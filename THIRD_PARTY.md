@@ -23,8 +23,8 @@ This list reflects the current design ([docs/architecture.md](docs/architecture.
 |---|---|---|---|
 | Docling Heron (43M) | PDF page layout (optional AI pass). Tomecast downloads the official FP32 ONNX export, pinned by commit and SHA-256 | Apache 2.0 | [docling-project/docling-layout-heron](https://huggingface.co/docling-project/docling-layout-heron), ONNX file from [docling-project/docling-layout-heron-onnx](https://huggingface.co/docling-project/docling-layout-heron-onnx) |
 | PaddleOCR-VL-1.6 | Scanned PDF pages | Apache 2.0 | [PaddlePaddle/PaddleOCR-VL-1.6-GGUF](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6-GGUF) |
-| LFM3-1.7B | Spotting front/back matter and chapter starts | LFM Open License v1.0 (free for personal use and for organizations under US$10M annual revenue) | [LiquidAI/LFM3-1.7B-GGUF](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF) |
-| MiniCPM5-2B | Backup for LFM3 | Apache 2.0 | [openbmb/MiniCPM5-2B](https://huggingface.co/OpenBMB/MiniCPM5-2B) |
+| LFM3-1.7B (`LFM3-1.7B-QAD-Q4_0.gguf`, 1.05 GB) | Judgment calls: lines to skip and where chapters start | **LFM Open License v1.0** (not an OSI license). Use, changes and sharing are allowed, but **commercial use is only licensed for a person or company with annual revenue under US$10M** (US$10M or more is outside the license). Non-commercial use has no revenue limit, and qualifying non-profits are exempt for non-commercial or research use. Anyone sharing the file must pass the license on. Tomecast never ships the file: each user downloads it from Liquid AI on first use | [LiquidAI/LFM3-1.7B-GGUF](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF), [license](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/blob/main/LICENSE) |
+| MiniCPM5-2B (`MiniCPM5-2B-Q4_K_M.gguf`, 1.56 GB) | Backup for LFM3 | Apache 2.0 | [openbmb/MiniCPM5-2B-GGUF](https://huggingface.co/openbmb/MiniCPM5-2B-GGUF) |
 
 ## Engines and tools
 
