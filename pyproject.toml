@@ -91,6 +91,7 @@ testpaths = ["tests"]
 addopts = ["-ra", "--strict-markers", "--strict-config", "-m", "not integration"]
 markers = [
     "integration: needs something from outside the repo, such as Tomecast's downloaded engines (opt-in: -m integration)",
+    "posix_only: needs POSIX behaviour (shebang scripts, permission bits, symlinks, Linux-only features); skipped on Windows (#39)",
 ]
 
 [[tool.mypy.overrides]]
