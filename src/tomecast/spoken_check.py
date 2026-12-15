@@ -605,7 +605,8 @@ class Listener:
 
 
 def stop(error: WordsSkippedError) -> Sequence[SpokenPiece]:
-    """The default ``on_unfixable``: stop the conversion with the error."""
+    """The plainest ``on_unfixable``: stop the conversion with the error. (A conversion's
+    default is to have Kokoro read the chunk instead: :mod:`tomecast.listen_back`.)"""
     raise error
 
 
@@ -615,6 +616,9 @@ class UseOtherVoice:
 
     The caller must tell the user (``CheckedChunk.fallback`` is set). With a ``listener``,
     the other voice's audio is checked too, and the original error is raised if it fails.
+    A conversion passes none for Kokoro, which doesn't skip words: its audio gets the same
+    length check as every Kokoro chunk, so a recogniser that keeps mishearing a name can't
+    stop the book.
     """
 
     synthesize: Callable[[str], Path]
@@ -705,3 +709,17 @@ def _speak(run: _Run, text: str, seed: int, level: int, tries_before: int) -> No
     for number, piece in enumerate(pieces, start=1):
         piece_seed = seed + (index + 1) * 7919 + number * plan.seed_step
         _speak(run, piece, piece_seed, index + 1, tries)
+
+
+def not_the_builds_fault(error: BaseException) -> bool:
+    """True for failures that belong to the voice and this check, never to the engine build:
+    words the voice kept leaving out (:class:`WordsSkippedError`) and text the check can't
+    read (:class:`UncheckableTextError`), however they reach the caller (a conversion's
+    :class:`~tomecast.convert.MissingAudioError` keeps them as its cause). A run that ends
+    with one never rolls a build back or counts against it."""
+    seen: BaseException | None = error
+    while seen is not None:
+        if isinstance(seen, WordsSkippedError | UncheckableTextError):
+            return True
+        seen = seen.__cause__
+    return False

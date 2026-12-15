@@ -17,7 +17,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal, TextIO
 
-from tomecast import __version__, pronunciations
+from tomecast import __version__, listen_back, pronunciations
 from tomecast.audio import concatenate_wavs
 from tomecast.book import Book, Chapter
 from tomecast.chunking import CoverageError, chunk_paragraphs
@@ -84,6 +84,7 @@ from tomecast.speed import (
     probe,
     words_in,
 )
+from tomecast.spoken_check import not_the_builds_fault
 from tomecast.textprep import TextPrep
 from tomecast.workdirs import WorkFolderBusy, exclusive, work_folder
 
@@ -393,6 +394,7 @@ def _convert(args: argparse.Namespace) -> int:
     progress = _ProgressPrinter(sys.stderr)
     started = time.monotonic()
     engine: AutoKokoro | None = None
+    check: listen_back.SpokenTextCheck | None = None
     with contextlib.ExitStack() as stack:
         try:
             stack.enter_context(exclusive(workdir))
@@ -424,6 +426,14 @@ def _convert(args: argparse.Namespace) -> int:
                     threads_line()
                 if speedup is not None:
                     print(_estimate_line(words_in(book, chapters), args.speed, speedup))
+                # The listen-back check, for a voice that asks for it (not Kokoro): a speech
+                # recogniser on the CPU hears every piece, until the book is made.
+                check = listen_back.for_engine(root, running, prep=prep, language=book.language)
+                if check is not None:
+                    if reason := check.uncheckable(c.text for c in plan if c.speakable):
+                        raise CliError(f"this book can't be checked for skipped words: {reason}")
+                    stack.enter_context(check)
+                    print(LISTENING_LINE)
 
                 def update(report: ConversionProgress) -> None:
                     # Partway through, the card ran out of memory and the engine carried on
@@ -452,6 +462,7 @@ def _convert(args: argparse.Namespace) -> int:
                     # made (another run's, say) is never replaced: the run stops instead.
                     overwrite=args.force,
                     rename=False,
+                    checked=check,
                 )
         except KeyboardInterrupt:
             progress.finish()
@@ -467,7 +478,11 @@ def _convert(args: argparse.Namespace) -> int:
             # is most likely short of memory too (on a graphics chip built into the processor,
             # the card's memory is the computer's).
             # Nor after the card was lost (reset by its driver, or the driver crashed).
-            blameless = engine is not None and (engine.out_of_memory or engine.device_lost)
+            # Nor for words the listen-back check kept hearing missing, or text it can't read:
+            # those are the voice's, not the build's.
+            blameless = not_the_builds_fault(error) or (
+                engine is not None and (engine.out_of_memory or engine.device_lost)
+            )
             if not blameless and roll_back(root, builds, str(error)):
                 raise CliError(f"{error}\nNote: {UPDATE_FAILED_NOTE} {AGAIN_NOTE}") from error
             raise CliError(f"{error}\n{_saved_note(workdir)}".rstrip()) from error
@@ -486,6 +501,8 @@ def _convert(args: argparse.Namespace) -> int:
 
     for warning in result.warnings:
         print(f"Note: {warning}")
+    if check is not None and check.note:  # Kokoro read pieces the voice kept skipping words in
+        print(f"Note: {check.note}")
     if result.reused_chunks:
         print(f"Picked up where the last run stopped ({_plural(result.reused_chunks, 'piece')}).")
     length = result.chapters[-1].end_seconds if result.chapters else 0.0
@@ -524,6 +541,7 @@ class _EngineNotes:
 
 
 AGAIN_NOTE = "Run the same command again to make the book with it."
+LISTENING_LINE = "Listening back to every piece for skipped words (speech recogniser, CPU)."
 
 NO_VULKAN_NOTE = (
     "No usable Vulkan graphics driver was found, so Tomecast will use the CPU. To use the "

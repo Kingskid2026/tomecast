@@ -25,6 +25,7 @@ from typing import Literal, Protocol
 
 from PySide6.QtCore import QObject, QThread, Signal, Slot
 
+from tomecast import listen_back
 from tomecast.audio import concatenate_wavs, wav_info
 from tomecast.book import Book
 from tomecast.chunking import Chunk, CoverageError, chunk_paragraphs
@@ -75,6 +76,7 @@ from tomecast.pronunciations import (
 )
 from tomecast.readers import InvalidEbookError, read_book
 from tomecast.speed import Speeds, probe
+from tomecast.spoken_check import not_the_builds_fault
 from tomecast.textprep import TextPrep
 from tomecast.workdirs import WorkFolderBusy, exclusive, work_folder
 
@@ -680,8 +682,12 @@ class ConversionWorker(QObject):
             failed_voicing = isinstance(error, EngineError | MissingAudioError)
             stopped = job.control.cancelled or self._stopping.is_set()
             # Nor after the card was lost (reset by its driver, or the driver crashed).
-            blameless = stopped or (
-                engine is not None and (engine.out_of_memory or engine.device_lost)
+            # Nor for words the listen-back check kept hearing missing, or text it can't read:
+            # those are the voice's, not the build's.
+            blameless = (
+                stopped
+                or not_the_builds_fault(error)
+                or (engine is not None and (engine.out_of_memory or engine.device_lost))
             )
             if failed_voicing and builds and not blameless and self._roll_back(job, builds, error):
                 message += f" {UPDATE_FAILED_NOTE} Start again to make the book with it."
@@ -731,12 +737,25 @@ class ConversionWorker(QObject):
             uses (the window would otherwise read today's, which on battery may differ)."""
             self.noticed.emit(job.job, engine.warning or "", engine.threads)
 
+        check: listen_back.SpokenTextCheck | None = None
         try:
             engine.start()
             if engine.out_of_memory:
                 tell_moved_to_cpu()
             else:
                 self.deviceChosen.emit(engine.gpu_description, job.use_gpu)
+            # The listen-back check, for a voice that asks for it (not Kokoro): a speech
+            # recogniser on the CPU hears every piece. A book it can't read is refused before
+            # anything is voiced; like words it keeps hearing missing, that's not the build's.
+            check = listen_back.for_engine(
+                self._root, engine, prep=prep, language=job.book.language
+            )
+            if check is not None:
+                if reason := check.uncheckable(c.text for c in chunks if c.speakable):
+                    raise listen_back.UncheckablePiece(
+                        f"this book can't be checked for skipped words: {reason}"
+                    )
+                check.start()
             started = time.monotonic()
             paused_before = control.paused_seconds
             meter = _Meter(
@@ -749,10 +768,13 @@ class ConversionWorker(QObject):
             result = convert_book(
                 job.book, meter, job.output, workdir=workdir, progress=report, control=control,
                 chapters=job.chapters, overwrite=False, format=job.format, prep=prep,
+                checked=check,
             )  # fmt: skip
             taken = time.monotonic() - started - (control.paused_seconds - paused_before)
         finally:
             engine.close()
+            if check is not None:
+                check.close()
         return ConvertResult(
             output=result.output,  # not job.output if that name was taken meanwhile
             audio_seconds=result.chapters[-1].end_seconds if result.chapters else 0.0,
@@ -762,6 +784,7 @@ class ConversionWorker(QObject):
             warnings=(
                 *install_notes,
                 *((engine.warning,) if engine.warning else ()),
+                *((check.note,) if check is not None and check.note else ()),
                 *result.warnings,
                 *(_as_sentence(f"Pronunciation list: {note}") for note in notes),
             ),
