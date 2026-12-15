@@ -310,6 +310,85 @@ def test_toc_entries_for_illustrations_dont_split_a_chapter(
     )
 
 
+@pytest.mark.parametrize("version", [2, 3])
+def test_chapter_headings_under_a_picture_of_their_title_still_start_chapters(
+    tmp_path: Path, version: Literal[2, 3]
+) -> None:
+    """Some books set each chapter's heading under a picture whose alt text repeats it
+    (Project Gutenberg's #76005 does). Nested in a table of contents, those headings look like
+    illustration captions, but they're chapters: when no ordinary chapter comes before them
+    under their part, when they open a section of the book with their picture, or when they
+    open a file."""
+    burrow, garden = "Once upon a time there were four rabbits.", "Now, my dears, said Mrs. Rabbit."
+    chapter_five = '<h2 id="c6">CHAPTER V</h2><p>The fifth chapter.</p>'
+    part_one = f"""
+        <h1 id="p1">PART ONE</h1>
+        <div><img alt="Chapter I. The Burrow" src="c1.png"/></div>
+        <h2 id="c1">CHAPTER I. THE BURROW</h2>
+        <p>{burrow}</p>
+        <div><img alt="Chapter II. The Garden" src="c2.png"/></div>
+        <h2 id="c2">CHAPTER II. THE GARDEN</h2>
+        <p>{garden}</p>
+    """
+    part_two = """
+        <h1 id="p2">PART TWO</h1>
+        <div class="chapter"><div class="divHead"><h2 id="c3">Voorwoord.</h2></div>
+        <div class="divBody"><p>Eerste hoofdstuk.</p></div></div>
+        <div class="chapter"><span class="pagenum">[14]</span>
+        <div class="divHead">
+        <div class="figure"><img alt="Op weg naar de velden." src="o040.png"/></div>
+        <h2 id="c4">Op weg naar de velden.</h2>
+        </div>
+        <div class="divBody"><p>Heerlijk schijnt het Aprilzonnetje.</p></div></div>
+    """
+    pages = [
+        Page("one.xhtml", part_one),
+        Page("two.xhtml", part_two),
+        Page("three.xhtml", '<h1>PART THREE</h1><h2 id="c5">PROLOGUE</h2><p>Before.</p>'),
+        Page("four.xhtml", f'<div><img alt="Chapter V" src="5.png"/></div>{chapter_five}'),
+    ]
+    toc = [
+        NavPoint(
+            "PART ONE",
+            "one.xhtml#p1",
+            children=[
+                NavPoint("Chapter I. The Burrow", "one.xhtml#c1"),
+                NavPoint("Chapter II. The Garden", "one.xhtml#c2"),
+            ],
+        ),
+        NavPoint(
+            "PART TWO",
+            "two.xhtml#p2",
+            children=[
+                NavPoint("Voorwoord.", "two.xhtml#c3"),
+                NavPoint("Op weg naar de velden.", "two.xhtml#c4"),
+            ],
+        ),
+        NavPoint(
+            "PART THREE",
+            "three.xhtml",
+            children=[
+                NavPoint("Prologue", "three.xhtml#c5"),
+                NavPoint("Chapter V", "four.xhtml#c6"),
+            ],
+        ),
+    ]
+
+    book = read_epub(build_epub(tmp_path / "book.epub", pages, version=version, toc=toc))
+
+    assert book.chapters == (
+        Chapter("PART ONE", ()),
+        Chapter("Chapter I. The Burrow", (burrow,)),
+        Chapter("Chapter II. The Garden", (garden,)),
+        Chapter("PART TWO", ()),
+        Chapter("Voorwoord.", ("Eerste hoofdstuk.",)),
+        Chapter("Op weg naar de velden.", ("Heerlijk schijnt het Aprilzonnetje.",)),
+        Chapter("PART THREE", ()),
+        Chapter("Prologue", ("Before.",)),
+        Chapter("Chapter V", ("The fifth chapter.",)),
+    )
+
+
 def test_a_toc_that_misses_most_of_the_book_falls_back_to_a_chapter_per_file(
     tmp_path: Path,
 ) -> None:
@@ -616,12 +695,37 @@ def test_a_drop_cap_in_its_own_block_continues_a_word_set_in_capitals(tmp_path: 
     ]
 
 
+def test_a_plate_number_isnt_a_drop_cap_for_a_caption_in_capitals(tmp_path: Path) -> None:
+    """A picture numbered "1" or "IV" over a plate's caption in capitals (Project Gutenberg's
+    #76005) isn't the caption's first letter. Capitals carry on only a single drawn letter,
+    in a paragraph that goes on in lowercase."""
+    body = """
+        <p class="figureHead">1</p><img alt="1" src="p1.png"/>
+        <p class="first">ENK. HYAC. ROI DES BELGES.</p>
+        <div><img alt="IV" src="p4.png"/></div><p>THE RABBIT SENDS IN A LITTLE BILL.</p>
+        <div><img alt="I" src="p1.png"/></div><p>THE POOL OF TEARS.</p>
+        <div><img alt="T" src="t.png"/></div><p>HEY were indeed a queer-looking party.</p>
+    """
+
+    book = read_epub(build_epub(tmp_path / "book.epub", [Page("book.xhtml", body)]))
+
+    assert all_paragraphs(book) == [
+        "1",
+        "ENK. HYAC. ROI DES BELGES.",
+        "THE RABBIT SENDS IN A LITTLE BILL.",
+        "THE POOL OF TEARS.",
+        "THEY were indeed a queer-looking party.",
+    ]
+
+
 def test_a_heading_drawn_as_a_picture_is_read_by_its_alt_text(tmp_path: Path) -> None:
     pages = [
         Page("c1.xhtml", '<h1><img alt="Chapter One" src="h1.png"/></h1><p>One.</p>'),
         Page("c2.xhtml", "<h1>Chapter 2</h1><p>Two.</p>"),
         # A heading with text of its own doesn't read its picture's description.
         Page("c3.xhtml", '<h1><img alt="A rabbit" src="r.png"/>Chapter 3</h1><p>Three.</p>'),
+        # A drop cap's letter in a heading's markup starts the paragraph after it.
+        Page("c4.xhtml", '<h1><img alt="T" src="t.png"/></h1><p>he fourth.</p>'),
     ]
 
     book = read_epub(build_epub(tmp_path / "book.epub", pages))
@@ -630,6 +734,7 @@ def test_a_heading_drawn_as_a_picture_is_read_by_its_alt_text(tmp_path: Path) ->
         Chapter("Chapter One", ("One.",)),
         Chapter("Chapter 2", ("Two.",)),
         Chapter("Chapter 3", ("Three.",)),
+        Chapter("", ("The fourth.",)),
     )
 
 

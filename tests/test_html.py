@@ -110,6 +110,9 @@ def test_words_in_another_script_drawn_in_a_sentence_are_read(tmp_path: Path) ->
         '<p>The word<img src="logos.png" alt="λόγος">means a word.</p>'
         '<p>The sign <img src="leaf.png" alt="Fleuron"> marked the end.</p>'
         '<p><img src="greek.png" alt="γνῶθι σεαυτόν"></p>'
+        # With no words of its own, a paragraph's script can't be told: alt text isn't read.
+        '<p><img src="map.png" alt="Map of the island"> 1843.</p>'
+        '<p>“<img src="motto.png" alt="Εικόνα">” 1843.</p>'
     )
 
     book = read_html(_write(tmp_path, _page(body)))
@@ -119,8 +122,29 @@ def test_words_in_another_script_drawn_in_a_sentence_are_read(tmp_path: Path) ->
             "The motto over the door was γνῶθι σεαυτόν and he read it aloud every morning.",
             "The word λόγος means a word.",
             "The sign marked the end.",
+            "1843.",
+            "“” 1843.",
         ]
     ]
+
+
+def test_latin_alt_text_in_a_book_in_another_script_describes_a_picture(tmp_path: Path) -> None:
+    """Transcribers describe pictures in English, so Latin-script alt text in a Russian
+    sentence isn't words that were drawn, and isn't read."""
+    body = '<h1>Глава 1</h1><p>Он открыл дверь <img src="door.png" alt="Illustration"> и вошёл.</p>'
+
+    book = read_html(_write(tmp_path, _page(body, lang="ru")))
+
+    assert paragraphs_of(book) == [["Он открыл дверь и вошёл."]]
+
+
+def test_a_drop_cap_in_a_heading_of_its_own_starts_the_next_paragraph(tmp_path: Path) -> None:
+    body = '<h2><img src="t.png" alt="T"></h2><p>he quick fox.</p>'
+
+    book = read_html(_write(tmp_path, _page(body)))
+
+    assert titles_of(book) == ["Alice"]
+    assert paragraphs_of(book) == [["The quick fox."]]
 
 
 def test_metadata_comes_from_the_head(tmp_path: Path) -> None:

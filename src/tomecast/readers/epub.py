@@ -41,11 +41,11 @@ from tomecast.readers._markup import (
     epub_types,
     first,
     image_type,
-    is_picture_caption,
     local_name,
     looks_like_markup,
     parse_document,
     parse_xml,
+    picture_caption,
     tokens,
 )
 from tomecast.readers.errors import InvalidEbookError
@@ -427,6 +427,19 @@ def _depth(element: etree._Element, top: etree._Element, name: str) -> int:
     return depth
 
 
+def _toc_parents(toc: Sequence[_TocEntry]) -> list[int | None]:
+    """Return the position of each entry's parent in the table: the closest entry before it
+    at a lower level, or None for a top-level entry."""
+    parents: list[int | None] = []
+    open_entries: list[int] = []  # the entry at each level above the current one
+    for index, entry in enumerate(toc):
+        while open_entries and toc[open_entries[-1]].level >= entry.level:
+            open_entries.pop()
+        parents.append(open_entries[-1] if open_entries else None)
+        open_entries.append(index)
+    return parents
+
+
 # --- Content documents ---------------------------------------------------------------------
 
 
@@ -440,10 +453,10 @@ def _read_chapters(
     also starts a chapter of its own, unless the table starts one at its top.
     """
     spine_paths = {item.path for item in spine}
-    toc_by_path: dict[str, list[_TocEntry]] = {}
-    for entry in toc:
+    toc_by_path: dict[str, list[tuple[_TocEntry, int | None]]] = {}
+    for entry, parent in zip(toc, _toc_parents(toc), strict=True):
         if entry.path in spine_paths:
-            toc_by_path.setdefault(entry.path, []).append(entry)
+            toc_by_path.setdefault(entry.path, []).append((entry, parent))
 
     documents = [
         _read_document(_read_spine_item(archive, item), toc_by_path.get(item.path, ()))
@@ -500,12 +513,21 @@ def _read_spine_item(archive: _Archive, item: _Item) -> etree._Element:
     return parse_document(data, item.path)
 
 
-def _read_document(root: etree._Element, entries: Sequence[_TocEntry]) -> list[Event]:
+def _read_document(
+    root: etree._Element, entries: Sequence[tuple[_TocEntry, int | None]]
+) -> list[Event]:
     """Turn one document into paragraphs, with chapter starts where the TOC entries point.
+
+    ``entries`` are the TOC entries pointing into this document, in table order, each with
+    the position of its parent entry (see :func:`_toc_parents`).
 
     An entry for the whole file, or for an id the file doesn't have, starts its chapter at the
     top of the file. A nested entry for a picture's caption starts no chapter: Project
     Gutenberg lists illustrations under their chapter, and they'd split it partway through.
+    That's an entry for a ``<figcaption>`` or a paragraph naming the picture above it, or for a
+    heading naming the picture above it when an entry listed before it under the same parent
+    starts an ordinary chapter in this file: the picture is in that chapter. When none does,
+    the parent's entries are chapters whose headings each sit under a picture of their title.
     An entry pointing inside skipped markup starts its chapter there if the markup is a mark
     in the text, like a page number, and starts none inside a skipped section (such as
     Project Gutenberg's license), because nothing there is read. An entry pointing inside a
@@ -517,12 +539,19 @@ def _read_document(root: etree._Element, entries: Sequence[_TocEntry]) -> list[E
             elements.setdefault(name, element)
     events: list[Event] = []
     targets: dict[str, list[str]] = {}
-    for entry in entries:
+    started: set[int | None] = set()  # parents of the ordinary chapters started in this file
+    for entry, parent in entries:
         target = elements.get(entry.fragment)
         if target is None:
             events.append(ChapterStart(entry.label))
-        elif entry.level == 1 or not is_picture_caption(target):
-            targets.setdefault(entry.fragment, []).append(entry.label)
+            started.add(parent)
+            continue
+        caption = picture_caption(target) if entry.level > 1 else None
+        if caption is None:
+            started.add(parent)
+        elif caption == "caption" or parent in started:
+            continue  # it names a picture in a chapter that's already started
+        targets.setdefault(entry.fragment, []).append(entry.label)
     events.extend(DocumentWalker(targets).walk(root))
     return events
 

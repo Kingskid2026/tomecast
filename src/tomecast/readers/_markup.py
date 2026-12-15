@@ -14,6 +14,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from html.entities import html5
 from pathlib import Path
+from typing import Literal
 
 import lxml.html
 from lxml import etree
@@ -182,12 +183,14 @@ class DocumentWalker:
         self._pieces, self._has_text = [], False
         heading_level = self._heading_level if self._heading_depth > 0 else 0
         pictures = [piece for piece in pieces if isinstance(piece, _Picture)]
+        lone_drop_cap = _drop_cap_letters(pictures[0].alt) if len(pictures) == 1 else ""
         # Without text around it, a picture isn't part of a word, so it isn't read, except in a
         # heading drawn as a picture ("CHAPTER I. THE BURROW" in ornate type): its alt text is
-        # the heading's words.
+        # the heading's words. A drop cap's letter is never a heading of its own, even in a
+        # heading's markup: it starts the next paragraph, like any drop cap in its own block.
         if has_text:
             raw = _render(pieces)
-        elif heading_level:
+        elif heading_level and not lone_drop_cap:
             raw = " ".join(picture.alt for picture in pictures)
         else:
             raw = ""
@@ -197,18 +200,20 @@ class DocumentWalker:
                 text = _with_drop_cap(self._detached_drop_cap, raw, text)
             self._detached_drop_cap = ""
             self._events.append(Block(text, heading_level))
-        elif len(pictures) == 1 and (letters := _drop_cap_letters(pictures[0].alt)):
-            self._detached_drop_cap = letters
+        elif lone_drop_cap:
+            self._detached_drop_cap = lone_drop_cap
 
 
 def _render(pieces: Sequence[str | _Picture]) -> str:
     """Join a paragraph's text and pictures into the text to read.
 
     A drop cap's letters start the word after them. A picture whose alt text is in a script
-    the paragraph's own text doesn't use, like a Greek motto in an English sentence, is words
-    that were drawn (old books set Greek and Hebrew this way), so its alt text is read in its
-    place, as a word of its own. Any other alt text describes a picture ("Map of the island",
-    "Fleuron"), so it isn't read.
+    other than Latin that the paragraph's own words don't use, like a Greek motto in an
+    English sentence, is words that were drawn (old books set Greek and Hebrew this way), so
+    its alt text is read in its place, as a word of its own. Any other alt text describes a
+    picture ("Map of the island", "Fleuron"), so it isn't read. That includes alt text in the
+    Latin script in a book in another script, where transcribers describe pictures in English,
+    and any alt text in a paragraph with no words of its own, whose script can't be told.
     """
     own_scripts = _scripts("".join(piece for piece in pieces if isinstance(piece, str)))
     parts: list[str] = []
@@ -219,7 +224,7 @@ def _render(pieces: Sequence[str | _Picture]) -> str:
         letters = _drop_cap_letters(piece.alt)
         if letters:
             parts.append(letters)  # no space after it: a drop cap starts the next word
-        elif _scripts(piece.alt) - own_scripts:
+        elif own_scripts and _scripts(piece.alt) - own_scripts - {"LATIN"}:
             following = pieces[index + 1] if index + 1 < len(pieces) else ""
             space_before = " " if parts and parts[-1][-1:].isalnum() else ""
             space_after = " " if isinstance(following, str) and following[:1].isalnum() else ""
@@ -240,20 +245,30 @@ def _with_drop_cap(drop_cap: str, raw: str, text: str) -> str:
     ``raw`` is the paragraph's text before its whitespace was normalized into ``text``. The
     paragraph carries on the drop cap's word if it starts mid-word: in lowercase ("he quick
     fox" after "T"), or in capitals, as illustrated books set the rest of the first word
-    ("LICE was beginning" after "A"). A word in mixed case ("Next"), or a capital that's a
-    word of its own ("I went"), starts afresh, so the picture wasn't a drop cap and isn't read.
-    A drop cap that's a word itself ("A") stays a word when a visible space, such as a no-break
-    space, opens the paragraph: "A LARGE rose-tree".
+    ("LICE was beginning" after "A"). Capitals only carry on a single drawn letter, and only
+    in a paragraph that goes on in lowercase: a number or a numeral ("1", "IV") over a caption
+    in capitals ("ENK. HYAC. ROI DES BELGES.") numbers a plate. A word in mixed case ("Next"),
+    or a capital that's a word of its own ("I went"), starts afresh, so the picture wasn't a
+    drop cap and isn't read. A drop cap that's a word itself ("A") stays a word when a visible
+    space, such as a no-break space, opens the paragraph: "A LARGE rose-tree".
     """
     match = _FIRST_WORD.match(text)
     if match is None:
         return text
     word = match.group()
-    if not (word[0].islower() or (word.isupper() and word not in _ONE_LETTER_WORDS)):
+    letter = drop_cap.lstrip(_OPENING_QUOTES)
+    in_capitals = (
+        len(letter) == 1
+        and letter.isalpha()
+        and word.isupper()
+        and word not in _ONE_LETTER_WORDS
+        and any(char.islower() for char in text)
+    )
+    if not (word[0].islower() or in_capitals):
         return text
     opening = raw[: len(raw) - len(raw.lstrip())]
     visible_space = any(char not in _COLLAPSIBLE_SPACE for char in opening)
-    if visible_space and drop_cap.lstrip(_OPENING_QUOTES) in _ONE_LETTER_WORDS:
+    if visible_space and letter in _ONE_LETTER_WORDS:
         return f"{drop_cap} {text}"
     return drop_cap + text
 
@@ -290,29 +305,88 @@ def anchor_names(element: etree._Element) -> list[str]:
     return [name for name in names if name]
 
 
-def is_picture_caption(element: etree._Element) -> bool:
-    """Return whether an element is in a picture's caption: the text that names a picture.
+def picture_caption(element: etree._Element) -> Literal["caption", "heading"] | None:
+    """Return whether an element is in text that names a picture right before it, and how.
 
-    That's a ``<figcaption>``, or a block whose text repeats the alt text of a picture right
-    before it, as Project Gutenberg sets an illustration's title under it (``<img
-    alt="Marley's Ghost"/>`` then ``<h4>Marley's Ghost</h4>``). Case and punctuation are
-    ignored. A heading drawn as a picture has no text of its own, so it's never a caption.
+    ``"caption"`` is a ``<figcaption>``, or a block that isn't a heading whose text repeats
+    the alt text of the picture right before it. ``"heading"`` is a heading that does that,
+    as Project Gutenberg sets an illustration's title under it (``<img alt="Marley's
+    Ghost"/>`` then ``<h4>Marley's Ghost</h4>``). Some books set a chapter's own heading under
+    a picture with the same alt text, though, so a heading may be either: the table of
+    contents tells them apart. A picture and a heading that open a section of the book (an
+    element that goes on with more text after them, such as ``<div class="chapter">`` or the
+    file itself) are that section's title under a headpiece, so they aren't a caption at all.
+
+    Case and punctuation are ignored. A heading drawn as a picture has no text of its own, so
+    it's never a caption.
     """
     lineage = [element, *element.iterancestors()]
     if any(local_name(ancestor) == "figcaption" for ancestor in lineage):
-        return True
+        return "caption"
     block = next((e for e in lineage if local_name(e) in _BLOCK_TAGS), None)
     words = _comparable_words(element_text(block)) if block is not None else []
     if block is None or not words:
+        return None
+    picture = block.getprevious()
+    while picture is not None and not isinstance(picture.tag, str):
+        picture = picture.getprevious()  # a comment or the like
+    if picture is None or not any(
+        _comparable_words(image.get("alt") or "") == words for image in descendants(picture, "img")
+    ):
+        return None
+    if local_name(block) not in _HEADING_TAGS:
+        return "caption"
+    return None if _opens_section(picture, block) else "heading"
+
+
+def _opens_section(first: etree._Element, last: etree._Element) -> bool:
+    """Return whether two sibling elements open an element that goes on with more text.
+
+    Nothing readable may come before ``first`` in it. When ``first`` and ``last`` are all of
+    their parent (a wrapper like ``<div class="divHead">``), the parent must open its own
+    parent in the same way, and so on up to the whole file.
+    """
+    container = last.getparent()
+    while container is not None:
+        if _has_readable_text_before(first):
+            return False
+        if _has_readable_text_after(last):
+            return True
+        first = last = container
+        container = container.getparent()
+    return False
+
+
+def _has_readable_text_before(element: etree._Element) -> bool:
+    """Return whether any text that's read comes before an element in its parent."""
+    parent = element.getparent()
+    if parent is None:
         return False
-    previous = block.getprevious()
-    while previous is not None and not isinstance(previous.tag, str):
-        previous = previous.getprevious()  # a comment or the like
-    if previous is None:
-        return False
-    return any(
-        _comparable_words(image.get("alt") or "") == words for image in descendants(previous, "img")
+    return _is_text(parent.text) or any(
+        _has_readable_text(sibling) or _is_text(sibling.tail)
+        for sibling in element.itersiblings(preceding=True)
     )
+
+
+def _has_readable_text_after(element: etree._Element) -> bool:
+    """Return whether any text that's read comes after an element in its parent."""
+    return _is_text(element.tail) or any(
+        _has_readable_text(sibling) or _is_text(sibling.tail) for sibling in element.itersiblings()
+    )
+
+
+def _has_readable_text(element: etree._Element) -> bool:
+    """Return whether an element holds text that's read (its tail aside)."""
+    if not isinstance(element.tag, str) or _is_skipped(element, local_name(element)):
+        return False
+    return _is_text(element.text) or any(
+        _has_readable_text(child) or _is_text(child.tail) for child in element
+    )
+
+
+def _is_text(text: str | None) -> bool:
+    """Return whether a run of text has anything but whitespace in it."""
+    return bool(text and not text.isspace())
 
 
 # --- Chapters ------------------------------------------------------------------------------
