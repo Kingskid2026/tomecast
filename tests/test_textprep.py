@@ -563,6 +563,50 @@ def test_numbers_that_only_look_grouped_stay_apart(written: str, spoken: str) ->
     assert say(written) == spoken
 
 
+def _prepared_whole(written: str) -> str:
+    """The text prep of ``written``, checked to lose no word: the safety net didn't have to
+    step in, and every word of ``written`` is still there."""
+    prepared = TextPrep.for_language("en").body(written)
+    assert prepared == say(written)  # the safety net left the rules' result alone
+    assert words_lost(written, prepared, english.consumed_words) == []
+    return prepared
+
+
+# Numbers that were half read, leaving digits and marks for the voice (F15).
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        # Midnight at the end of the day.
+        ("It was 24:00 exactly.", "It was twenty-four hundred exactly."),
+        # Numbers joined by full stops: a version or a section number...
+        ("Version 2.3.4 is out.", "Version two point three point four is out."),
+        ("See section 4.2.1 above.", "See section four point two point one above."),
+        ("Version 2.3.4. Next.", "Version two point three point four. Next."),
+        ("He saw 3.14.15 there.", "He saw three point fourteen point fifteen there."),
+        ("1.10.2", "one point ten point two"),
+        ("2.0.0", "two point zero point zero"),
+        # ...or thousands, grouped the European way.
+        ("1.000.000 people", "one million people"),
+        ("12.345.678",
+         "twelve million three hundred forty-five thousand six hundred seventy-eight"),
+        # Two numbers are still a decimal.
+        ("3.14", "three point one four"),
+        # Three numbers or more joined by hyphens are no range.
+        ("He saw 1-2-3 there.", "He saw one-two-three there."),
+        ("1 - 2 - 3", "one - two - three"),
+        ("1–2–3", "one–two–three"),
+        ("12-25-2020", "twelve-twenty-five-two thousand twenty"),
+        # Two are, as before.
+        ("5-7 men", "five to seven men"),
+        ("pp. 12-15", "pages twelve to fifteen"),
+    ],
+)  # fmt: skip
+def test_chains_of_numbers_are_said_whole(written: str, spoken: str) -> None:
+    prepared = _prepared_whole(written)
+    assert prepared == spoken
+    assert not re.search(r"\d", prepared)
+
+
 # F2: characters eSpeak has no reading for, so the voice skipped them without a sound.
 @pytest.mark.parametrize(
     ("written", "spoken"),
@@ -690,6 +734,84 @@ def test_years(written: str, spoken: str) -> None:
     assert say(written) == spoken
 
 
+# Years in clear year places that were read as plain numbers (the 0.3.0 bug sweep, TP-16 and
+# EPUB-19).
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        # A month, a comma and a year, as older books write it.
+        ("In July, 1776, the colonies declared independence.",
+         "In July, seventeen seventy-six, the colonies declared independence."),
+        ("Dated London, March, 1850.", "Dated London, March, eighteen fifty."),
+        ("Sept., 1862", "September, eighteen sixty-two"),
+        # Every year of a list, not only the first.
+        ("It was published in 1859 and revised in 1860, 1861, and 1872.",
+         "It was published in eighteen fifty-nine and revised in eighteen sixty, "
+         "eighteen sixty-one, and eighteen seventy-two."),
+        ("in 1860, 1861 and 1862", "in eighteen sixty, eighteen sixty-one and eighteen sixty-two"),
+        # "... of 1860" after an election, a census, an edition and the like.
+        ("The election of 1860 was decisive.", "The election of eighteen sixty was decisive."),
+        ("The census of 1850 counted them.", "The census of eighteen fifty counted them."),
+        ("The editions of 1859 and 1860 differ.",
+         "The editions of eighteen fifty-nine and eighteen sixty differ."),
+        ("the Great Exhibition of 1851", "the Great Exhibition of eighteen fifty-one"),
+        # A year that names the thing after it.
+        ("The 1860 election.", "The eighteen sixty election."),
+        ("In the 1914 war.", "In the nineteen fourteen war."),
+        ("the 1850 census", "the eighteen fifty census"),
+        # AD before the year, and an era said as letters after it.
+        ("A.D. 1066", "eh dee ten sixty-six"),
+        ("AD 1066", "AD ten sixty-six"),
+        ("In AD 1066 they came.", "In AD ten sixty-six they came."),
+        ("Anno Domini 1066", "Anno Domini ten sixty-six"),
+        ("1066 A.D.", "ten sixty-six eh dee."),
+        ("1500 B.C.", "fifteen hundred bee see."),
+        # A title page's year.
+        ("[Copyright 1894 by George Allen.]", "[Copyright eighteen ninety-four by George Allen.]"),
+        ("Copyright, 1894, by Harper & Brothers.",
+         "Copyright, eighteen ninety-four, by Harper and Brothers."),
+        ("COPYRIGHT 1894", "COPYRIGHT eighteen ninety-four"),
+        ("© 1894 Harper", "© eighteen ninety-four Harper"),
+        ("Published 1894.", "Published eighteen ninety-four."),
+        ("A letter dated 1850.", "A letter dated eighteen fifty."),
+        # A dateline closing a letter or a preface.
+        ("London, 1888", "London, eighteen eighty-eight"),
+        ("London, 1888.", "London, eighteen eighty-eight."),
+        ("New York, N.Y., 1888.", "New York, N.Y., eighteen eighty-eight."),
+        # Still counts, not years.
+        ("In May 1500 men marched.", "In May one thousand five hundred men marched."),
+        ("In May, 1500 men marched.", "In May, one thousand five hundred men marched."),
+        ("in 1860, 1500 horses died",
+         "in eighteen sixty, one thousand five hundred horses died"),
+        ("in 1860, 1870 men enlisted",
+         "in eighteen sixty, one thousand eight hundred seventy men enlisted"),
+        ("the 1500 horses", "the one thousand five hundred horses"),
+        ("the 1500 men", "the one thousand five hundred men"),
+        ("the 1500 who stayed", "the one thousand five hundred who stayed"),
+        ("the 1500 or so", "the one thousand five hundred or so"),
+        ("Of the 1500, few lived.", "Of the one thousand five hundred, few lived."),
+        ("He published 1236 articles.",
+         "He published one thousand two hundred thirty-six articles."),
+        ("He counted the men, 1888.",
+         "He counted the men, one thousand eight hundred eighty-eight."),
+        ("The census of 1500 people.", "The census of one thousand five hundred people."),
+        # An index: page numbers after "the" and at the end of a run of them.
+        ("Almond, the 1219 Bitter 1220 Cake 1752",
+         "Almond, the one thousand two hundred nineteen Bitter one thousand two hundred twenty "
+         "Cake one thousand seven hundred fifty-two"),
+        ("Yeast 1220, Zest, 1234",
+         "Yeast one thousand two hundred twenty, Zest, one thousand two hundred thirty-four"),
+        # A year that runs into a decimal is no year.
+        ("February, 1637.8", "February, one thousand six hundred thirty-seven point eight"),
+        # The words linking two years still link them before a count word.
+        ("Between 1914 and 1918 men died.",
+         "Between nineteen fourteen and nineteen eighteen men died."),
+    ],
+)  # fmt: skip
+def test_a_year_in_a_clear_year_place_is_a_year(written: str, spoken: str) -> None:
+    assert _prepared_whole(written) == spoken
+
+
 @pytest.mark.parametrize(
     ("written", "spoken"),
     [
@@ -704,13 +826,73 @@ def test_years(written: str, spoken: str) -> None:
         ("May 2005", "May two thousand five"),
         ("March 1999", "March nineteen ninety-nine"),
         ("2024-03-05", "March fifth, twenty twenty-four"),
-        ("2024-13-05", "two thousand twenty-four-thirteen-zero five"),
+        ("2024-13-05", "two thousand twenty-four, thirteen, zero five"),
         ("It was May 32 then", "It was May thirty-two then"),
         ("I may 5 times", "I may five times"),
     ],
 )
 def test_dates(written: str, spoken: str) -> None:
     assert say(written) == spoken
+
+
+# A day before a short month with its full stop, at the end of a sentence: the full stop ended
+# the sentence too, and once it went, the chunker ran the next sentence on (TP-17).
+@pytest.mark.parametrize(
+    ("written", "sentences"),
+    [
+        ("He arrived on 3 Jan. The next day he left.",
+         ["He arrived on the third of January.", "The next day he left."]),
+        ("The letter was dated 14th Feb. It said little.",
+         ["The letter was dated the fourteenth of February.", "It said little."]),
+        ("It was signed on 5 Sept. Nobody came.",
+         ["It was signed on the fifth of September.", "Nobody came."]),
+        ('He came on 5 Sept." He left.', ['He came on the fifth of September."', "He left."]),
+        ("It was 3 Jan.", ["It was the third of January."]),
+        # Before a lowercase word it ended no sentence, so nothing is added.
+        ("He arrived on 3 Jan. the next day.",
+         ["He arrived on the third of January the next day."]),
+        ("on 5 Sept.) and then", ["on the fifth of September) and then"]),
+        # The month after the day, as before.
+        ("We sailed on Oct. 5. The sea was rough.",
+         ["We sailed on October fifth.", "The sea was rough."]),
+    ],
+)  # fmt: skip
+def test_a_short_months_full_stop_still_ends_its_sentence(
+    written: str, sentences: list[str]
+) -> None:
+    prepared = _prepared_whole(written)
+    assert split_sentences(prepared) == sentences
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        # A short month without its full stop is a date's when a year follows.
+        ("On 1 Jan 1900 the century began.",
+         "On the first of January, nineteen hundred the century began."),
+        ("3 Jan, 1900", "the third of January, nineteen hundred"),
+        ("5 Sept 1862", "the fifth of September, eighteen sixty-two"),
+        # Without a year it may be a word, and stays as written.
+        ("On 1 Jan he came.", "On one Jan he came."),
+        ("I saw 3 Mar the paint.", "I saw three Mar the paint."),
+    ],
+)  # fmt: skip
+def test_a_day_and_a_short_month_without_its_full_stop(written: str, spoken: str) -> None:
+    assert _prepared_whole(written) == spoken
+
+
+# An ISO-shaped token that is no date is said as plain numbers, never as a range (F16).
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        ("He saw 2020-13-45 there.", "He saw two thousand twenty, thirteen, forty-five there."),
+        ("2020-00-07", "two thousand twenty, zero zero, zero seven"),
+    ],
+)
+def test_an_iso_shaped_token_that_is_no_date_is_plain_numbers(written: str, spoken: str) -> None:
+    prepared = _prepared_whole(written)
+    assert prepared == spoken
+    assert " to " not in prepared
 
 
 def _no_word_doubled_or_lost(written: str, prepared: str) -> None:
@@ -851,7 +1033,8 @@ def test_a_capital_a_starting_a_sentence_is_the_dates_article(written: str, spok
         ("From June 30 and 1 July.", "From June thirtieth and the first of July."),
         ("Apr. 2 - 3 May", "April second - the third of May"),
         ("Apr 2-3 May", "April second-the third of May"),
-        ("Sept. 30th\u20131st Oct.", "September thirtieth\u2013the first of October"),
+        # The month's full stop ends the paragraph too, so it stays.
+        ("Sept. 30th\u20131st Oct.", "September thirtieth\u2013the first of October."),
         ("April 30, 1 and 2 May", "April thirtieth, the first and second of May"),
         ("Sept. 30, 1 and 2 Oct. 1815",
          "September thirtieth, the first and second of October, eighteen fifteen"),
@@ -961,6 +1144,9 @@ def test_every_word_around_a_date_is_said_once() -> None:
         "Ages: " + ", ".join(f"{(n % 9 + 1) * 10}s" for n in range(10_000)),
         "Ages: " + " - ".join(f"{(n % 9 + 1) * 10}s" for n in range(10_000)),
         "Ages: " + " and ".join(f"{(n % 9 + 1) * 10}s" for n in range(10_000)),
+        "Years: " + " ".join(f"the {n % 1000 + 1000} election of" for n in range(10_000)),
+        "Pages: " + " ".join(f"Copyright, {n % 1000 + 1000} Zest," for n in range(10_000)),
+        "Versions: " + " ".join(f"{n % 9}.{n % 7}.{n % 5}" for n in range(10_000)),
     ],
     ids=[
         "commas",
@@ -982,6 +1168,9 @@ def test_every_word_around_a_date_is_said_once() -> None:
         "decades",
         "decade ranges",
         "decade ands",
+        "years",
+        "title-page years",
+        "dotted numbers",
     ],
 )
 def test_a_long_paragraph_is_prepared_in_time_that_grows_with_its_length(paragraph: str) -> None:
@@ -2433,8 +2622,22 @@ def test_a_numeral_title_in_a_numbered_book_is_a_number() -> None:
     ]  # fmt: skip
 
 
-def test_a_heading_year_has_no_context_so_it_is_a_number() -> None:
-    assert english.heading("1865") == "one thousand eight hundred sixty-five"
+def test_a_heading_that_is_only_a_year_is_a_year() -> None:
+    assert english.heading("1865") == "eighteen sixty-five"
+    assert english.heading(" 1914 ") == " nineteen fourteen "
+    # Anything else in the title is read by the usual rules.
+    assert english.heading("1865 men") == "one thousand eight hundred sixty-five men"
+    assert english.heading("999") == "nine hundred ninety-nine"
+    assert english.heading("2100") == "two thousand one hundred"
+    # In running text a year on its own is still a number.
+    assert say("1865") == "one thousand eight hundred sixty-five"
+    # The sweep's year headings (TP-16), through the whole text prep.
+    prep = TextPrep.for_language("en")
+    assert prep.heading("1914") == "nineteen fourteen"
+    assert prep.heading("1914-1918") == "nineteen fourteen to nineteen eighteen"
+    assert prep.heading("London, 1888") == "London, eighteen eighty-eight"
+    assert prep.heading("AD 1066") == "AD ten sixty-six"
+    assert prep.heading("Paris, May 1871") == "Paris, May eighteen seventy-one"
 
 
 # --- a whole sentence -------------------------------------------------------------------------
