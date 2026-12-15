@@ -1572,11 +1572,15 @@ def judge_book(
     return JudgedBook(judged, edits, stopped, book, tuple(found_verdicts), options)
 
 
-def _spoken_words(result: CleanupResult) -> tuple[Counter[str], Counter[str]]:
+def _spoken_words(
+    result: CleanupResult, headings_alone: frozenset[str] = frozenset()
+) -> tuple[Counter[str], Counter[str]]:
     """Every word a cleaned book speaks, with how many times, and the words of the headings
-    cleanup left out with nothing under them ("Contents" over a list that was dropped,
-    "ACT I" right over "SCENE I."): a heading alone is never the book's text, so losing it
-    doesn't count."""
+    cleanup left out with nothing under them that may go unspoken (``headings_alone``,
+    stripped): a heading the book already had ("Contents" over a list that was dropped),
+    or a line with a sign of junk, which could have been dropped. Any other line the model
+    made a heading that's left alone ("Richard Sympson.", a signature the model took for a
+    heading, that cleanup then left out as front matter) is the book's text."""
     chapters = result.book.chapters
     spoken = Counter(
         word
@@ -1587,7 +1591,7 @@ def _spoken_words(result: CleanupResult) -> tuple[Counter[str], Counter[str]]:
     headings = Counter(
         word
         for index in result.skipped
-        if not chapters[index].paragraphs
+        if not chapters[index].paragraphs and chapters[index].title.strip() in headings_alone
         for word in chapters[index].title.split()
     )
     return spoken, headings
@@ -1650,6 +1654,15 @@ def _rebuild(
     no_starts: frozenset[int] = frozenset()
     every = frozenset(range(len(verdicts)))
     judged, edits = _build(book, verdicts, options, no_starts)
+    headings_alone = frozenset(
+        {title.strip() for title, _ in judged_lines(book)}
+        | {
+            line.strip()
+            for edit in edits
+            for line, sign in zip(edit.original, edit.signs, strict=True)
+            if sign is not None
+        }
+    )
     baseline: Counter[str] | None = None
     while any(edit.starts for edit in edits):
         result = clean(judged)
@@ -1657,7 +1670,7 @@ def _rebuild(
             break  # cleanup leaves nothing out, so nothing can be lost
         if baseline is None:
             baseline, _ = _spoken_words(clean(_build(book, verdicts, options, every)[0]))
-        spoken, headings = _spoken_words(result)
+        spoken, headings = _spoken_words(result, headings_alone)
         if not baseline - spoken - headings:
             break
         culprits = _culprits(result, edits, book) - no_starts
