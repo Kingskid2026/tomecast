@@ -211,7 +211,9 @@ jobs:
         name: pytest
         continue-on-error: true
         timeout-minutes: 20  # leaves time for the results step if a test hangs
-        run: uv run pytest
+        # A module that can't be imported on macOS yet would otherwise stop the whole run
+        # before any test starts; this way every other test still runs and shows its result.
+        run: uv run pytest --continue-on-collection-errors
       - name: Results (they don't fail CI while the port is in progress)
         if: ${{ !cancelled() }}
         env:
