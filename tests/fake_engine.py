@@ -9,6 +9,9 @@ with it) change how it behaves:
 ``FAKE_LIST_FAIL``        ``--list-devices`` crashes; ``FAKE_LIST_HANG``: it hangs;
                           ``FAKE_LIST_EXIT``: it prints the list, then exits with this status
 ``FAKE_CRASH``            exit at start-up; ``FAKE_CRASH_VULKAN``: only on the Vulkan backend
+``FAKE_FAILS_FROM_START`` ``FAKE_CRASH_VULKAN``, ``FAKE_OOM_VULKAN_START`` and
+                          ``FAKE_LOST_VULKAN_START`` happen only from this start on (1, the
+                          first, by default): a crash restart that won't start on the card
 ``FAKE_REPORT_BACKEND``   the backend ``/health`` reports (default: the configured one)
 ``FAKE_LOADED_DEVICE``    the device ``/v1/models`` says the model is on (default: the config's)
 ``FAKE_SILENT``           voice silence instead of a tone
@@ -133,9 +136,9 @@ FAKE_SERVER = textwrap.dedent(
     signal.signal(signal.SIGTERM, on_signal)
 
     time.sleep(float(os.environ.get("FAKE_START_DELAY", "0")))  # a slow first start
-    if os.environ.get("FAKE_CRASH") or (
-        os.environ.get("FAKE_CRASH_VULKAN") and config["backend"] == "vulkan"
-    ):
+    ON_THE_CARD = config["backend"] == "vulkan" and START >= int(
+        os.environ.get("FAKE_FAILS_FROM_START", "1"))  # the start-up failures on the card
+    if os.environ.get("FAKE_CRASH") or (os.environ.get("FAKE_CRASH_VULKAN") and ON_THE_CARD):
         print("model failed to load", flush=True)
         sys.exit(3)
     if os.environ.get("FAKE_OOM_LOG"):
@@ -145,12 +148,12 @@ FAKE_SERVER = textwrap.dedent(
         print(first, end="", file=sys.stderr, flush=True)
         time.sleep(float(wait[0]) if wait else 1)
         print(rest, file=sys.stderr, flush=True)
-    if os.environ.get("FAKE_LOST_VULKAN_START") and config["backend"] == "vulkan":
+    if os.environ.get("FAKE_LOST_VULKAN_START") and ON_THE_CARD:
         print(LOST_GGML, file=sys.stderr, flush=True)
         if os.environ.get("FAKE_LOST_HANG"):
             time.sleep(60)
         sys.exit(1)
-    if os.environ.get("FAKE_OOM_VULKAN_START") and config["backend"] == "vulkan":
+    if os.environ.get("FAKE_OOM_VULKAN_START") and ON_THE_CARD:
         print("\\n".join(OOM_MING_START), file=sys.stderr, flush=True)
         if os.environ.get("FAKE_OOM_HANG"):
             time.sleep(60)

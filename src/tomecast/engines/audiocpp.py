@@ -54,7 +54,14 @@ from tomecast.downloads import (
     local_path,
     prepare,
 )
-from tomecast.hardware import GpuDevice, list_devices, pick_device, short_name
+from tomecast.hardware import (
+    GpuDevice,
+    cards_missing,
+    list_devices,
+    pick_device,
+    same_card,
+    short_name,
+)
 from tomecast.machine import voice_threads
 
 # The pins live in tomecast.manifest; they're re-exported so callers can import them here.
@@ -557,7 +564,9 @@ class KokoroServer:
         but an engine that crashes on the same text again and again gives up with its log.
         One that stopped because the graphics card ran out of memory, or was lost, hasn't
         crashed: that raises :class:`GpuOutOfMemory` or :class:`GpuDeviceLost` and is never
-        counted or restarted on the card.
+        counted or restarted on the card. A restart that comes back on another backend, or
+        won't start on the card at all, raises :class:`GpuUnavailable`, as :meth:`start`
+        does: the card stopped working, not the build.
         """
         try:
             data = self._request(text)
@@ -581,6 +590,17 @@ class KokoroServer:
                 # as if it were on the card. AutoKokoro carries on on the CPU and says so.
                 self._stop_process()
                 raise
+            except EngineError as restart_error:
+                if self.backend != "vulkan":
+                    raise
+                # It ran on the card a moment ago and now won't start there (the card is
+                # still being reset, say, without the log saying so): as start() does, that's
+                # the card not working, so AutoKokoro carries on on the CPU.
+                self._stop_process()
+                raise GpuUnavailable(
+                    f"the voice engine crashed and didn't start on the graphics card again: "
+                    f"{restart_error}"
+                ) from restart_error
             try:
                 data = self._request(text)
             except _ConnectionLost as retry_error:
@@ -997,13 +1017,16 @@ class AutoKokoro(KokoroServer):
     drivers expose, and starts on the best one. If there is none, or the engine won't start on
     it (or reports another backend), it starts again on the CPU with the same build and sets
     :attr:`warning`. So does a crash restart partway through a book that comes back up on
-    another backend: the rest of the book, from the piece that failed, is voiced on the CPU.
+    another backend, or won't start on the card again: the rest of the book, from the piece
+    that failed, is voiced on the CPU.
     After :meth:`start`, :attr:`device_label` says what is in use ("CPU" or the card's name),
     :attr:`gpu_description` is the card's full description (or ``""``), and
     :attr:`fell_back` is True if the card was wanted and there is one, but the CPU is used
     because it didn't work, so the run says nothing about how a new build does on the card
-    (it doesn't prove the engine build: :meth:`proves`). With no usable card at all, the CPU
-    is used just as the self-check used it, so that isn't falling back.
+    (it doesn't prove the engine build: :meth:`proves`). With no usable card (none listed, or
+    a built-in GPU with too little free memory just then), the CPU is used as on a machine
+    without one, so that isn't falling back. The self-check made sure the build sees every
+    card the build in use sees.
 
     **Out of graphics memory.** If the card runs out of memory as the engine starts, or on a
     request partway through a book, the same build carries on on its CPU backend with the same
@@ -1050,8 +1073,9 @@ class AutoKokoro(KokoroServer):
             return
         device = pick_device(devices)
         if device is None:
-            # No usable card: the CPU side of this build, as the self-check used it, so this
-            # isn't falling back, and a finished book proves the build.
+            # No usable card: the CPU side of this build, as on a machine without one, so
+            # this isn't falling back, and a finished book proves the build. (The self-check
+            # made sure the build sees every card the build in use sees.)
             self._use_cpu(NO_DEVICE_NOTE, fell_back=False)
             return
         self.backend, self.device = "vulkan", device.index
@@ -1111,15 +1135,17 @@ class AutoKokoro(KokoroServer):
             self._carry_on_on_cpu(DEVICE_LOST_NOTE)
             super().synthesize(text, output)  # the same text again: nothing is skipped
         except GpuUnavailable:
-            # It crashed and came back up, but not on the card (a driver reset, say).
+            # It crashed, and came back up on another backend or wouldn't start on the card
+            # again (a driver reset, say).
             self._carry_on_on_cpu(CPU_FALLBACK_NOTE)
             super().synthesize(text, output)
 
     def _carry_on_on_cpu(self, note: str) -> None:
-        """The card ran out of memory partway, was lost, or came back from a crash restart on
-        another backend: start the same build again on its CPU backend (the voice, speed and
-        seed are the engine's own, so they stay the same), keep it there for the rest of this
-        run, and say why with ``note``. It's not a crash, so it isn't counted as one."""
+        """The card ran out of memory partway, was lost, or a crash restart came back on
+        another backend or wouldn't start on the card: start the same build again on its CPU
+        backend (the voice, speed and seed are the engine's own, so they stay the same), keep
+        it there for the rest of this run, and say why with ``note``. It's not a crash, so it
+        isn't counted as one."""
         self.warning, self.fell_back = note, True
         self.device_label, self.gpu_description = "CPU", ""
         self._stop_process()
@@ -1191,27 +1217,32 @@ def self_check(root: Path, use_gpu: bool, cancelled: IsCancelled | None = None) 
     driver, or another program using it) is the problem, not the update, so the result is
     :class:`~tomecast.downloads.Inconclusive`: nothing is switched or recorded, and the next
     run checks again. A graphics-card build is never switched to on the strength of a CPU
-    check while there's a card to use; only when every build answers that it sees no card
-    (so a run voices on that build's CPU side anyway) is it checked on the CPU. If the new
-    builds don't answer at all (they crash or hang listing the cards) while the builds in use
-    do, the new builds have failed, whatever the builds in use see: a run lists the cards
-    first, so it would never use the card. So have new builds that see no usable card where
-    the builds in use see one: every run would use the CPU, and prove builds the card was
-    never tried with. If no build answers, or the card runs out of memory
-    (other programs are using it), there's no verdict. Each build's devices are listed once
-    per check, retries included, except that a new build that didn't answer is asked once more
-    on the retry before its failure counts.
+    check while there's a card to use; only when no build has a usable card (so a run voices
+    on that build's CPU side anyway) is it checked on the CPU.
+
+    With the card, the new builds must first see every card the builds in use see: each
+    ``gpu`` and ``igpu``, matched by what it is (:func:`~tomecast.hardware.same_card`), not
+    by its index or its free memory just then. If one is missing, they have failed: runs
+    would use another card, or the CPU, and a book made on the CPU because there's "no usable
+    card" would prove builds the card was never tried with. So have new builds that don't
+    answer at all (they crash or hang listing the cards) while the builds in use do: a run
+    lists the cards first, so it would never use the card. Either way, the new build is asked
+    once more on the retry before it counts. If no build answers, or the card runs out of
+    memory (other programs are using it), there's no verdict. Otherwise each build's cards
+    are listed once per check, retries included.
     """
     engine_slot = engine_asset(use_gpu).slot
 
     listed: dict[Path, list[GpuDevice] | None] = {}  # once per build, even when retried
+    doubtful: set[Path] = set()  # new builds whose answer failed them: asked once more
     asked_again: set[Path] = set()
 
     def devices_of(engine: Path, *, again: bool = False) -> list[GpuDevice] | None:
-        """The build's cards, listed once per check. With ``again``, a build that didn't
-        answer is asked once more (on the check's retry), so one hiccup isn't a failure."""
-        retry = again and engine in listed and listed[engine] is None
-        if engine not in listed or (retry and engine not in asked_again):
+        """The build's cards, listed once per check. With ``again``, a build whose answer
+        failed it (no answer, or a card missing) is asked once more, on the check's retry, so
+        one hiccup isn't a failure; never more than that."""
+        retry = again and engine in doubtful and engine not in asked_again
+        if engine not in listed or retry:
             if retry:
                 asked_again.add(engine)
             listed[engine] = list_devices(engine / EXECUTABLE, cancelled=cancelled)
@@ -1224,9 +1255,8 @@ def self_check(root: Path, use_gpu: bool, cancelled: IsCancelled | None = None) 
         old_engine, old_espeak = old.get(engine_slot), old.get(ESPEAK_NG.slot)
         if use_gpu:
             new_devices = devices_of(new_engine, again=True)
-            device = pick_device(new_devices or [])
-            # The new one may not see a card the build in use does.
-            old_devices = devices_of(old_engine) if device is None and old_engine else None
+            # Always the build in use's cards too: the new build must see each of them.
+            old_devices = devices_of(old_engine) if old_engine is not None else None
             if new_devices is None:
                 if old_devices is not None:
                     # The build in use answered and this one didn't (it crashed or hung
@@ -1234,6 +1264,7 @@ def self_check(root: Path, use_gpu: bool, cancelled: IsCancelled | None = None) 
                     # run lists the cards first, so it would never use the card even if it
                     # voices on it. Recorded, so it isn't asked again (up to 20 s) before
                     # every book until the failure expires.
+                    doubtful.add(new_engine)
                     return (
                         "it couldn't list the graphics cards (it crashed or hung), and the "
                         "build in use could"
@@ -1241,30 +1272,23 @@ def self_check(root: Path, use_gpu: bool, cancelled: IsCancelled | None = None) 
                 # No build answered: that says nothing about whether there's a card, so a
                 # CPU check couldn't stand in for one.
                 return Inconclusive("the graphics card didn't answer when asked what it is")
-            if device is None and old_engine is not None:
-                seen = pick_device(old_devices or [])
-                if seen is not None:
-                    same = next(
-                        (
-                            d
-                            for d in new_devices
-                            if (d.description, d.kind) == (seen.description, seen.kind)
-                        ),
-                        None,
-                    )
-                    if same is None:
-                        # The build in use sees a card this one doesn't: every run would use
-                        # the CPU, and a book made there would prove a build the card was
-                        # never tried with. So it has failed.
-                        return (
-                            "it found no usable graphics card, and the build in use found the "
-                            f"{seen.description}"
-                        )
-                    device = same  # the same card, with less free memory just then: try it
-                elif old_devices is None and not new_devices:
-                    # This one sees nothing, and the build in use didn't answer: whether
-                    # there's a card is unknown, so a CPU check couldn't stand in for one.
-                    return Inconclusive("the graphics card didn't answer when asked what it is")
+            if missing := cards_missing(old_devices or [], new_devices):
+                # A card the build in use sees (whatever its free memory just then) that this
+                # one doesn't see at all. Runs would use another card, or the CPU, where "no
+                # usable card" would prove a build the card was never tried with; and on a
+                # built-in GPU the verdict would turn on its free memory. So it has failed.
+                doubtful.add(new_engine)
+                return f"it can't see the {missing[0].description} the build in use sees"
+            device = pick_device(new_devices)
+            seen = pick_device(old_devices or [])
+            if device is None and seen is not None:
+                # The build in use has a usable card, and this one sees it too (nothing is
+                # missing), with less free memory just then: check it there all the same.
+                device = next(card for card in new_devices if same_card(card, seen))
+            elif not new_devices and old_engine is not None and old_devices is None:
+                # This one sees nothing, and the build in use didn't answer: whether there's
+                # a card is unknown, so a CPU check couldn't stand in for one.
+                return Inconclusive("the graphics card didn't answer when asked what it is")
             if device is not None:
                 problem = check_build(
                     root,

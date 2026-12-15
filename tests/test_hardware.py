@@ -8,7 +8,15 @@ from pathlib import Path
 
 import pytest
 
-from tomecast.hardware import GpuDevice, list_devices, pick_device, short_name, vulkan_possible
+from tomecast.hardware import (
+    GpuDevice,
+    cards_missing,
+    list_devices,
+    pick_device,
+    same_card,
+    short_name,
+    vulkan_possible,
+)
 
 GB = 1_000_000_000
 
@@ -222,6 +230,43 @@ def test_a_discrete_card_is_used_even_with_little_memory() -> None:
 def test_picks_nothing_without_a_usable_card() -> None:
     assert pick_device([]) is None
     assert pick_device([_device(0, "cpu", 50 * GB)]) is None
+
+
+# --- Which cards two builds both see (the self-check, #66 re-review) -------------------------
+
+_NVIDIA = "NVIDIA RTX PRO 1000 Blackwell Generation Laptop GPU"
+_860M = "AMD Radeon 860M Graphics (RADV KRACKAN1)"
+
+
+def _card(index: int, kind: str, description: str, free: int = 3 * GB) -> GpuDevice:
+    return GpuDevice(index, f"Vulkan{index}", description, kind, free, 20 * GB)
+
+
+def test_the_same_card_is_known_by_what_it_is_not_its_index_or_free_memory() -> None:
+    assert same_card(_card(0, "igpu", _860M, 1 * GB), _card(1, "igpu", _860M, 9 * GB))
+    assert not same_card(_card(0, "gpu", _NVIDIA), _card(0, "igpu", _860M))  # same index
+    assert not same_card(_card(0, "gpu", _860M), _card(0, "igpu", _860M))  # another kind
+
+
+def test_a_card_seen_by_one_build_and_not_the_other_is_missing() -> None:
+    seen = [_card(0, "gpu", _NVIDIA), _card(1, "igpu", _860M, 1 * GB)]
+    assert cards_missing(seen, [_card(0, "igpu", _860M)]) == [seen[0]]  # the discrete card
+    assert cards_missing(seen, []) == seen  # whatever their free memory
+    # The same cards in another order, with other free memory: nothing is missing.
+    assert cards_missing(seen, [_card(0, "igpu", _860M, 9 * GB), _card(1, "gpu", _NVIDIA)]) == []
+    # A card only the new build sees isn't missing from anything.
+    assert cards_missing([], [_card(0, "gpu", _NVIDIA)]) == []
+
+
+def test_two_of_the_same_card_are_two_cards() -> None:
+    two = [_card(0, "gpu", _NVIDIA), _card(1, "gpu", _NVIDIA)]
+    assert cards_missing(two, two[:1]) == [two[1]]
+    assert cards_missing(two[:1], two) == []
+
+
+def test_only_graphics_cards_can_be_missing() -> None:
+    # The CPU, and a software driver (Vulkan's "cpu" kind), aren't cards a run would use.
+    assert cards_missing([_card(0, "cpu", "llvmpipe (LLVM 19.1.7, 256 bits)")], []) == []
 
 
 # --- short_name -------------------------------------------------------------------------------
