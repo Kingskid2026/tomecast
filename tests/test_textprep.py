@@ -1532,7 +1532,8 @@ def test_money_ranges(written: str, spoken: str) -> None:
         ("£.5", "fifty pence"),
         ("$.999", "point nine nine nine dollars"),
         ("Wait...5 men came.", "Wait...five men came."),
-        ("It was 1.2.3 then.", "It was one point two.3 then."),
+        # The ".3" of a dotted chain is no leading decimal: the chain is read whole.
+        ("It was 1.2.3 then.", "It was one point two point three then."),
         # A caliber or a batting average is said as a whole number.
         ("a .22 rifle", "a twenty-two rifle"),
         ("He drew a .38.", "He drew a thirty-eight."),
