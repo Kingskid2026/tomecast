@@ -19,7 +19,7 @@ from format_factory import (
 )
 
 from tomecast.book import Book, Chapter
-from tomecast.cleanup import CleanupOptions, clean
+from tomecast.cleanup import CleanupOptions, CleanupResult, clean
 from tomecast.readers import InvalidEbookError, read_html
 from tomecast.readers._markup import Block, DocumentWalker, parse_document
 
@@ -651,6 +651,88 @@ def test_standard_ebooks_back_matter_and_notes_in_a_single_page(tmp_path: Path) 
     at_end = clean(book, CleanupOptions(footnotes="end")).book.chapters
     assert at_end[1].title == "Endnotes"
     assert at_end[1].paragraphs == ("Written for Alice Liddell.",)
+
+
+# Old Project Gutenberg HTML puts the contents under an <h2> and the stories in <h3>. With two
+# stories or more the reader starts a chapter at each <h3> (see chapter_level), but with one it
+# files the story under "Contents", so cleanup must see that the section isn't a list. A play's
+# short speeches and a poem's lines look like the lines of a list, so they're here too
+# (generated, every line different).
+_PAIRS = [
+    (thing, place)
+    for thing in ("fan", "gloves", "watch", "key", "bottle", "cake", "door", "hedge")
+    for place in ("hall", "pool", "garden", "table", "burrow", "river", "court", "wood")
+]
+_LONG_STORIES = {
+    "I. Down the Rabbit-Hole": [ALICE_1, ALICE_2] * 4,
+    "II. The Pool of Tears": [ALICE_3, ISHMAEL] * 4,
+}
+_PLAY = {
+    "Act I": [
+        f"ALICE. I left the {thing} by the {place}, and the Rabbit took it."
+        for thing, place in _PAIRS
+    ],
+    "Act II": [
+        f"THE RABBIT. My {thing} is by the {place}, and I am late." for thing, place in _PAIRS
+    ],
+}
+_POEMS = {
+    "The Hall": [f"The {thing} lay waiting by the {place}," for thing, place in _PAIRS[:32]],
+    "The Wood": [f"And the {thing} went down to the {place}." for thing, place in _PAIRS[32:]],
+}
+_ONE_STORY = {"I. Down the Rabbit-Hole": [ALICE_1, ALICE_2, ALICE_3, ISHMAEL] * 4}
+_ONE_ACT = {"Act I": _PLAY["Act I"]}
+_ONE_POEM = {"The Hall": [*_POEMS["The Hall"], *_POEMS["The Wood"]]}
+
+
+def _under_contents(tmp_path: Path, stories: dict[str, list[str]]) -> CleanupResult:
+    """Clean an old Project Gutenberg page with ``stories`` in <h3> under "Contents"."""
+    body = (
+        "<h1>Alice</h1><h2>Preface</h2>"
+        + "".join(f"<p>{escape(p)}</p>" for p in (ALICE_1, ALICE_2, ISHMAEL))
+        + "<h2>Contents</h2>"
+        + "".join(f'<p><a href="#c{n}">{escape(t)}</a></p>' for n, t in enumerate(stories))
+        + "".join(
+            f'<h3 id="c{n}">{escape(title)}</h3>' + "".join(f"<p>{escape(p)}</p>" for p in text)
+            for n, (title, text) in enumerate(stories.items())
+        )
+    )
+    return clean(read_html(_write(tmp_path, _page(body))))
+
+
+def _assert_all_voiced(result: CleanupResult, stories: dict[str, list[str]]) -> None:
+    kept = Book("Alice", (), None, tuple(result.book.chapters[i] for i in result.kept))
+    assert not set(sentences_of([p for text in stories.values() for p in text])) - (
+        spoken_sentences(kept)
+    )
+
+
+@pytest.mark.parametrize(
+    "stories", [_ONE_STORY, _ONE_ACT, _ONE_POEM], ids=["story", "play", "poem"]
+)
+def test_a_story_left_under_a_contents_heading_is_voiced(
+    tmp_path: Path, stories: dict[str, list[str]]
+) -> None:
+    """Cleanup must not skip the story, the play or the poem as contents."""
+    result = _under_contents(tmp_path, stories)
+
+    assert titles_of(result.book) == ["Alice", "Preface", "Contents"]
+    assert result.kept == [1, 2]
+    _assert_all_voiced(result, stories)
+
+
+@pytest.mark.parametrize(
+    "stories", [_LONG_STORIES, _PLAY, _POEMS], ids=["stories", "play", "poems"]
+)
+def test_stories_under_a_contents_heading_are_voiced(
+    tmp_path: Path, stories: dict[str, list[str]]
+) -> None:
+    """The reader starts their chapters, and cleanup skips none of them."""
+    result = _under_contents(tmp_path, stories)
+
+    assert titles_of(result.book) == ["Alice", "Preface", "Contents", *stories]
+    assert {1, 3, 4} <= set(result.kept)
+    _assert_all_voiced(result, stories)
 
 
 # --- Safety --------------------------------------------------------------------------------

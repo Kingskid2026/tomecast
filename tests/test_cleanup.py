@@ -5,6 +5,10 @@ from __future__ import annotations
 
 import dataclasses
 import re
+import textwrap
+import time
+from collections.abc import Iterable
+from itertools import cycle, islice, product
 from pathlib import Path
 
 import pytest
@@ -14,6 +18,9 @@ from format_factory import build_docx, fb2_document
 from tomecast.book import MARKER_END, MARKER_START, Band, Block, Book, Chapter, RawChapter, Role
 from tomecast.chunking import split_sentences
 from tomecast.cleanup import (
+    ENTRY_WORDS,
+    FRONT_MATTER_WORDS,
+    SHORT_SECTION_WORDS,
     CleanupOptions,
     Footnotes,
     Matter,
@@ -30,9 +37,38 @@ from tomecast.readers import read_book, read_html
 
 WORDS_200 = " ".join(["word"] * 199) + " end."
 
+_COLOURS = ("amber", "grey", "green", "silver", "russet", "pale", "dark", "golden")
+_THINGS = ("lamp", "gate", "boat", "hedge", "chimney", "orchard", "bridge", "mill")
+_PLACES = ("river", "church", "market", "harbour", "station", "common", "moor", "lane")
+
 
 def _book(*chapters: tuple[str, tuple[str, ...]], title: str = "A Book") -> Book:
     return Book(title, (), "en", tuple(Chapter(t, p) for t, p in chapters))
+
+
+def _prose(name: str, paragraphs: int) -> tuple[str, ...]:
+    """Made-up paragraphs of prose, about 75 words each, every sentence different."""
+    scenes = product(_COLOURS, _THINGS, _PLACES)
+    return tuple(
+        " ".join(
+            f"{name} saw the {colour} {thing} by the {place}, and the evening went quietly on."
+            for colour, thing, place in islice(scenes, 5)
+        )
+        for _ in range(paragraphs)
+    )
+
+
+def _words_of(paragraphs: tuple[str, ...]) -> int:
+    return sum(len(paragraph.split()) for paragraph in paragraphs)
+
+
+def _assert_kept(book: Book, *paragraphs: str) -> None:
+    """Every sentence of ``paragraphs`` is in a chapter that cleanup keeps."""
+    result = clean(book)
+    kept = " ".join(p for i in result.kept for p in result.book.chapters[i].paragraphs)
+    for paragraph in paragraphs:
+        for sentence in split_sentences(paragraph):
+            assert sentence in kept
 
 
 def _marked(text: str) -> str:
@@ -60,10 +96,95 @@ def _marked(text: str) -> str:
         (["page 1-", "12"], "page 1-12"),
         (["  spaced  ", "", " out "], "spaced out"),
         (["a soft­hyphen inside"], "a softhyphen inside"),
+        # Typesetters break ordinary words after "ex", "pre", "new" and the like.
+        (
+            ["Thanks to ex-", "periment, and the pre-", "vious work of New-", "ton"],
+            "Thanks to experiment, and the previous work of Newton",
+        ),
+        (["the great-", "est of all"], "the greatest of all"),
+        (["in the mid-", "dle"], "in the middle"),
+        (["a long-", "talked-of plan"], "a long-talked-of plan"),
+        (["a well-", "known face"], "a well-known face"),
+        (["twenty-", "five self-", "taught men"], "twenty-five self-taught men"),
+        # After a word that has a hyphen already, the hyphen at the line end is its own.
+        (["his father-in-", "law"], "his father-in-law"),
+        (["the jack-in-the-", "box"], "the jack-in-the-box"),
     ],
 )
 def test_lines_join_into_a_paragraph(lines: list[str], joined: str) -> None:
     assert join_lines(lines) == joined
+
+
+@pytest.mark.parametrize(
+    ("lines", "joined"),
+    [
+        (["his ex-", "wife"], "his ex-wife"),  # "wife" is a word of its own
+        (["a pre-", "war house"], "a pre-war house"),
+        (["his father-", "in-law"], "his father-in-law"),  # printed so elsewhere
+        (["a right-", "angled corner"], "a right-angled corner"),
+        (["it co-", "operates"], "it cooperates"),  # printed whole elsewhere
+    ],
+)
+def test_the_books_own_words_decide_how_a_split_word_joins(lines: list[str], joined: str) -> None:
+    words = frozenset({"wife", "war", "father-in-law", "right-angled", "cooperates"})
+    assert join_lines(lines, words) == joined
+
+
+@pytest.mark.parametrize(
+    ("lines", "joined"),
+    [
+        (["his father-in-", "law"], "his father-in-law"),  # "law" is a word of its own
+        (["an up-to-", "date map"], "an up-to-date map"),
+        (["a self-in-", "dulgent man"], "a self-indulgent man"),  # the book prints "indulgent"
+        (["a well-ac-", "quainted man"], "a well-acquainted man"),
+        (["a self-con-", "fident air"], "a self-confident air"),  # "fident" is no word
+    ],
+)
+def test_a_split_after_a_compound_joins_by_the_books_words(lines: list[str], joined: str) -> None:
+    words = frozenset({"law", "date", "map", "man", "indulgent", "acquainted", "air"})
+    assert join_lines(lines, words) == joined
+
+
+def test_split_words_join_as_the_book_prints_them_elsewhere() -> None:
+    """A book with pages is rebuilt with its own spelling: "right-angled" and "Newton" are
+    printed whole elsewhere in it, and nothing else changes."""
+    blocks = (
+        Block(("The right-angled triangle that Newton drew", "was the first of many."), page=0),
+        Block(("Then a right-", "angled one, which New-", "ton drew, ex-", "plained it."), page=1),
+    )
+    book = Book("B", (), None, (), raw=(RawChapter("One", blocks),))
+
+    assert clean(book).book.chapters[0].paragraphs == (
+        "The right-angled triangle that Newton drew was the first of many.",
+        "Then a right-angled one, which Newton drew, explained it.",
+    )
+
+
+def test_the_books_words_are_only_collected_when_a_line_ends_in_a_hyphen(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Collecting the book's words reads all of it, and the window cleans the book again on
+    every switch change, so a book with no split words (most EPUBs) doesn't collect them. A
+    dash typed as "--" at a line end splits no word."""
+    from tomecast import cleanup
+
+    collected: list[int] = []
+
+    def book_words(raw: Iterable[RawChapter]) -> frozenset[str]:
+        collected.append(1)
+        return real_book_words(raw)
+
+    real_book_words = cleanup.book_words
+    monkeypatch.setattr(cleanup, "book_words", book_words)
+    whole = Block(("The right-angled triangle--", "that Newton drew."))
+    split = Block(("Then a right-", "angled one."))
+
+    unsplit = clean(Book("B", (), None, (), raw=(RawChapter("One", (whole,)),)))
+    assert unsplit.book.chapters[0].paragraphs == ("The right-angled triangle--that Newton drew.",)
+    assert not collected
+    both = clean(Book("B", (), None, (), raw=(RawChapter("One", (whole, split)),)))
+    assert both.book.chapters[0].paragraphs[1] == "Then a right-angled one."
+    assert collected == [1]
 
 
 # --- Page furniture ----------------------------------------------------------------------------
@@ -596,10 +717,11 @@ def test_back_matter_after_the_last_numbered_chapter() -> None:
 
 
 def test_an_uncopyright_is_a_copyright_page() -> None:
-    """Standard Ebooks call their public-domain dedication "Uncopyright"."""
+    """Standard Ebooks call their public-domain dedication "Uncopyright". Theirs is 345
+    words, with no copyright notice to find it by its text."""
     book = _book(
         ("Chapter 1", (WORDS_200,)),
-        ("Uncopyright", (WORDS_200, WORDS_200)),  # too long to be found by its text
+        ("Uncopyright", (WORDS_200, " ".join(["word"] * 144) + " end.")),
     )
 
     assert find_matter(book) == (None, Matter.COPYRIGHT)
@@ -709,6 +831,420 @@ def test_lines_a_layout_model_listed_are_judged_without_the_sections_footnotes(
 def test_a_book_that_is_all_front_matter_has_none() -> None:
     book = _book(("Title Page", ("A Book",)), ("Contents", ("One",)))
     assert find_matter(book) == (None, None)
+
+
+# A heading can swallow the book: old Project Gutenberg HTML puts its stories in <h3>,
+# one level below the <h2> "CONTENTS", so the reader files every story under "CONTENTS".
+_STORY_1 = _prose("Holmes", 30)
+_STORY_2 = _prose("Watson", 30)
+_SWALLOWED = (
+    "I. A Scandal in Bohemia",
+    "II. The Red-Headed League",
+    "I. A Scandal in Bohemia",
+    *_STORY_1,
+    "II. The Red-Headed League",
+    *_STORY_2,
+)
+
+
+def test_a_contents_heading_that_swallowed_the_stories_is_not_contents() -> None:
+    book = _book(
+        ("The Adventures of Sherlock Holmes", ()),
+        ("Preface", _prose("The editor", 2)),
+        ("CONTENTS", _SWALLOWED),
+        title="The Adventures of Sherlock Holmes",
+    )
+
+    assert _words_of(_SWALLOWED) > 4000
+    assert find_matter(book) == (Matter.FRONT, None, None)
+    _assert_kept(book, *_STORY_1, *_STORY_2)
+
+
+def test_title_matched_back_matter_full_of_prose_is_story() -> None:
+    book = _book(
+        ("Chapter 1", (WORDS_200,)),
+        ("Chapter 2", (WORDS_200,)),
+        ("Contents", _SWALLOWED),  # at the back, as French books print it
+        ("Copyright", ("Copyright 1892. All rights reserved.", *_prose("Lestrade", 20))),
+    )
+
+    assert find_matter(book) == (None,) * 4
+    _assert_kept(book, *_STORY_1, *_STORY_2, *_prose("Lestrade", 20))
+
+
+def test_real_contents_and_copyright_pages_are_still_found_by_title() -> None:
+    synopses = tuple(  # long entries, as in Oliver Twist, without a full stop
+        f"Treats of the {colour} {thing} by the {place} and of the circumstances attending it"
+        for colour, thing, place in islice(product(_COLOURS, _THINGS, _PLACES), 40)
+    )
+    run_together = " ".join(  # entries run together into one paragraph by <br/>
+        f"Chapter {number}. The {colour.title()} {thing.title()}"
+        for number, (colour, thing) in enumerate(product(_COLOURS, _THINGS), start=1)
+    )
+    copyright_page = (
+        "Copyright 1892. All rights reserved.",
+        *(f"Permission to reprint {line} is gratefully acknowledged." for line in synopses),
+    )
+    book = _book(
+        ("Contents", synopses),
+        ("Contents", (run_together,)),
+        ("Copyright", copyright_page),
+        ("Chapter 1", _prose("Oliver", 40)),  # the rest of the book is much longer
+    )
+
+    assert _words_of(synopses) > 400 and len(run_together.split()) > 100
+    assert SHORT_SECTION_WORDS < _words_of(copyright_page) < 1000
+    assert find_matter(book) == (Matter.CONTENTS, Matter.CONTENTS, Matter.COPYRIGHT, None)
+
+
+def test_a_contents_list_run_together_with_long_titles_is_still_contents(tmp_path: Path) -> None:
+    """The TXT reader keeps a contents list as one paragraph. With long titles, as in Grant's
+    Memoirs ("CHAPTER IV. CORPUS CHRISTI--MEXICAN SMUGGLING--SPANISH RULE IN MEXICO
+    --SUPPLYING TRANSPORTATION."), it's too long to be one entry, has too few numbers to look
+    like a list and too many words to be a bare list of chapters. Each entry in it is short."""
+    titles = [
+        f"THE {colour} {thing}--MARCH TO THE {place}--A COUNCIL OF WAR--SUPPLYING "
+        "TRANSPORTATION--ARRIVAL AT CAMP--THE RIVER IN FLOOD.".upper()
+        for colour, thing, place in _SCENES[:20]
+    ]
+    contents = "\n\n".join(
+        textwrap.fill(f"CHAPTER {number}. {title}", 70)
+        for number, title in zip(_ROMANS, titles, strict=True)
+    )
+    chapters = "\n\n".join(
+        f"CHAPTER {number}.\n\n{textwrap.fill(title, 70)}\n\n" + "\n\n".join(_prose("Grant", 4))
+        for number, title in zip(_ROMANS, titles, strict=True)
+    )
+    path = tmp_path / "memoirs.txt"
+    path.write_text(f"MEMOIRS\n\nCONTENTS\n\nVOLUME I.\n\n{contents}\n\n\n\n{chapters}\n")
+    book = read_book(path)
+    result = clean(book)
+
+    listed = book.chapters[1]
+    assert listed.title == "CONTENTS" and len(listed.paragraphs) == 1
+    assert len(listed.paragraphs[0].split()) > 15 * len(titles)  # 17 words to an entry
+    assert result.matter[:3] == (Matter.FRONT, Matter.CONTENTS, None)
+    assert result.kept == list(range(2, 22))
+
+
+# A play's short speeches and a poem's lines, one to a paragraph, look like the lines of a
+# list. Under a "CONTENTS" heading that swallowed them they're still the book.
+_SCENES = tuple(product(_COLOURS, _THINGS, _PLACES))
+_SPEECHES = tuple(
+    f"{speaker}. The {colour} {thing} by the {place} is here, and the evening goes on."
+    for speaker, (colour, thing, place) in zip(cycle(("ALGERNON", "JACK")), _SCENES)
+)
+_VERSE = tuple(
+    f"The {colour} {thing} beside the {place}{'.' if n % 4 == 3 else ','}"
+    for n, (colour, thing, place) in enumerate(_SCENES)
+)
+
+
+@pytest.mark.parametrize("swallowed", [_SPEECHES, _VERSE], ids=["play", "poems"])
+def test_a_contents_heading_that_swallowed_a_play_or_poems_is_not_contents(
+    swallowed: tuple[str, ...],
+) -> None:
+    book = _book(
+        ("The Importance of Being Amber", ()),
+        ("Note", _prose("The editor", 2)),
+        ("CONTENTS", ("Act I", "Act II", "Act I", *swallowed[:256], "Act II", *swallowed[256:])),
+        title="The Importance of Being Amber",
+    )
+
+    assert all(len(line.split()) <= ENTRY_WORDS for line in swallowed)  # none of it is prose
+    assert find_matter(book) == (Matter.FRONT, None, None)
+    _assert_kept(book, *swallowed)
+
+
+@pytest.mark.parametrize("where", ["after-a-long-introduction", "first-of-five-books"])
+def test_a_contents_heading_that_swallowed_part_of_the_poems_is_not_contents(where: str) -> None:
+    """The poems under "CONTENTS" can be well under a quarter of the book: after a long
+    introduction, or when only the first of several books of poems sits a heading level
+    down. A real contents page is a few percent of its book at most."""
+    entries = ("Book I", "Book II", "Book III", "Book IV", "Book V")
+    contents = ("CONTENTS", (*entries, "Book I", *_VERSE))
+    if where == "after-a-long-introduction":
+        introduction = (*_prose("The editor", 100), *_prose("Wordsworth", 100))
+        sections = [("Introduction", introduction), contents]
+    else:
+        sections = [contents, *((entry, _VERSE) for entry in entries[1:])]
+    book = _book(("Poems", ()), *sections, title="Poems")
+
+    share = _words_of(contents[1]) / sum(_words_of(text) for _, text in sections)
+    assert 0.1 < share < 0.25
+    assert Matter.CONTENTS not in find_matter(book)
+    _assert_kept(book, *_VERSE)
+
+
+_ROMANS = (
+    "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X",
+    "XI", "XII", "XIII", "XIV", "XV", "XVI", "XVII", "XVIII", "XIX", "XX",
+)  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        # Tom Jones: "Chapter i. The introduction to the work, or bill of fare to the feast."
+        "Chapter {number}. In which the {colour} {thing} is found by the {place}, and of what "
+        "came of it afterwards.",
+        "In which the {colour} {thing} is found by the {place}, and of what came of it afterwards.",
+        # Gulliver's Travels: each entry is a paragraph of sentences.
+        "CHAPTER {number}. The author gives some account of the {colour} {thing}. His first "
+        "inducements to travel. He is shipwrecked by the {place}, and swims for his life. "
+        "Gets safe on shore, is made a prisoner, and is carried up the country.",
+    ],
+    ids=["numbered", "in-which", "paragraphs"],
+)
+def test_contents_entries_that_end_a_sentence_are_still_contents(entry: str) -> None:
+    entries = tuple(
+        entry.format(number=number, colour=colour, thing=thing, place=place)
+        for number, (colour, thing, place) in zip(_ROMANS, _SCENES, strict=False)
+    )
+    book = _book(("Contents", entries), ("Chapter I", (WORDS_200,)), ("Chapter II", (WORDS_200,)))
+
+    assert all(len(line.split()) > ENTRY_WORDS for line in entries)
+    assert find_matter(book) == (Matter.CONTENTS, None, None)
+
+
+@pytest.mark.parametrize(
+    "swallowed",
+    [
+        # Numbered paragraphs, as in Marcus Aurelius: "I. Of my grandfather Verus I have
+        # learned…". A bare number doesn't make a paragraph a contents entry.
+        tuple(
+            f"{number}. {text}" for number, text in zip(_ROMANS, _prose("Verus", 20), strict=True)
+        ),
+        # Chapters run together into one paragraph each by <br/>: too long to be entries.
+        tuple(f"CHAPTER {number}. {' '.join(_prose('Jim', 4))}" for number in _ROMANS[:8]),
+        # Or all into one: each chapter in it is too long to be an entry.
+        (" ".join(f"CHAPTER {number}. {' '.join(_prose('Jim', 2))}" for number in _ROMANS[:8]),),
+    ],
+    ids=["numbered-paragraphs", "run-together-chapters", "chapters-in-one-paragraph"],
+)
+def test_prose_that_starts_like_an_entry_under_a_contents_heading_is_story(
+    swallowed: tuple[str, ...],
+) -> None:
+    book = _book(
+        ("Meditations", ()),
+        ("Preface", _prose("The editor", 2)),
+        ("CONTENTS", ("THE FIRST BOOK", *swallowed)),
+        title="Meditations",
+    )
+
+    assert find_matter(book) == (Matter.FRONT, None, None)
+    _assert_kept(book, *swallowed)
+
+
+# The front of Pride and Prejudice's Gutenberg text: Saintsbury's preface and then the
+# list of illustrations, with no heading between them, in one section.
+_PREFACE = _prose("Saintsbury", 18)
+_ILLUSTRATIONS = tuple(
+    f"The {colour} {thing} by the {place}{' ' * 8}{page}"
+    for page, (colour, thing, place) in enumerate(islice(product(_COLOURS, _THINGS, _PLACES), 40))
+)
+
+
+def test_a_preface_with_a_list_of_illustrations_after_it_is_kept() -> None:
+    book = _book(("", ("PREFACE", *_PREFACE, *_ILLUSTRATIONS)), ("Chapter I.", (WORDS_200,)))
+
+    assert find_matter(book) == (None, None)
+    _assert_kept(book, *_PREFACE)
+
+
+def test_a_list_of_illustrations_on_its_own_is_still_a_contents_page() -> None:
+    book = _book(("", _ILLUSTRATIONS), ("Chapter I.", (WORDS_200,)))
+    assert find_matter(book) == (Matter.CONTENTS, None)
+
+
+def test_a_preface_a_layout_model_marks_as_contents_is_kept() -> None:
+    """A layout model (the optional AI pass) can mark a page of prose as a contents list. A
+    run of prose paragraphs is never one, so the preface is still read. A list it marks is
+    still contents, page numbers or not."""
+    entries = ("Down the Rabbit-Hole", "The Pool of Tears", "A Caucus-Race and a Long Tale")
+    sections = (("", _PREFACE[:4], True), ("", entries, True), ("Chapter I.", (WORDS_200,), False))
+    raw = tuple(
+        RawChapter(title, tuple(Block((text,), document_index=marked) for text in paragraphs))
+        for title, paragraphs, marked in sections
+    )
+    chapters = tuple(Chapter(title, paragraphs) for title, paragraphs, _ in sections)
+    book = Book("A Book", (), "en", chapters, raw=raw)
+
+    assert clean(book).matter == (None, Matter.CONTENTS, None)
+    _assert_kept(book, *_PREFACE[:4])
+
+
+# A story collection without numbered chapters: a story's title with "excerpt" in
+# it isn't another book's preview.
+_STORIES = (
+    ("The Open Window", "Vera"),
+    ("The Lumber Room", "Nicholas"),
+    ("Sredni Vashtar", "Conradin"),
+    ("Tobermory", "Lady Blemley"),
+    ("An Excerpt from a Diary", "The diarist"),
+    ("The Interlopers", "Ulrich"),
+    ("The Storyteller", "The bachelor"),
+    ("The Schartz-Metterklume Method", "Lady Carlotta"),
+)
+
+
+def test_a_story_titled_excerpt_is_not_a_preview() -> None:
+    stories = [(title, _prose(name, 4)) for title, name in _STORIES]
+    stories[4] = (stories[4][0], ("An excerpt from the diary of a gentleman:", *stories[4][1]))
+    book = _book(*stories)
+
+    assert all(_words_of(story) < SHORT_SECTION_WORDS for _, story in stories)
+    assert find_matter(book) == (None,) * 8
+    _assert_kept(book, *(paragraph for _, story in stories[4:] for paragraph in story))
+
+
+def test_without_numbered_chapters_a_preview_needs_an_introduction() -> None:
+    stories = [(title, _prose(name, 8)) for title, name in _STORIES[:6]]
+    by_title = _book(
+        *stories,
+        ("Excerpt from The Toys of Peace", ("A taste of the next collection, out in spring.",)),
+        ("The Toys of Peace", _prose("Harvey", 4)),
+    )
+    by_text = _book(
+        *stories,
+        ("", ("Read on for an excerpt from The Toys of Peace.",)),
+        ("The Toys of Peace", _prose("Harvey", 4)),
+    )
+
+    assert find_matter(by_title) == (None,) * 6 + (Matter.PREVIEW,) * 2
+    assert find_matter(by_text) == (None,) * 6 + (Matter.PREVIEW,) * 2
+
+
+# A novella whose prologue reads like a preview, before its "Chapter 1". The numbering only
+# starts there, it doesn't start again, so it's no preview and every chapter is voiced.
+_PROLOGUES = {
+    "excerpt title": ("Prologue: An Excerpt from the Captain's Log", _prose("The captain", 3)),
+    "excerpt opening": (
+        "Prologue",
+        ("An excerpt from the diary of the captain, found in 1850:", *_prose("The captain", 3)),
+    ),
+}
+_OPENINGS = {
+    "an introduction": (("Introduction", _prose("The editor", 6)),),
+    "a long introduction": (("Introduction", _prose("The editor", 160)),),  # more words
+    "many short sections": tuple(  # more sections
+        (title, _prose("The editor", 2))
+        for title in (
+            "Introduction",
+            "Acknowledgements",
+            "A Note on the Text",
+            "Chronology",
+            "Further Reading",
+            "Glossary",
+        )
+    ),
+}
+_NOVELLA = (
+    ("Chapter 1", _prose("Ahab", 12)),
+    ("Chapter 2", _prose("Ishmael", 12)),
+    ("Chapter 3", _prose("Starbuck", 12)),
+)
+
+
+@pytest.mark.parametrize("prologue", _PROLOGUES.values(), ids=_PROLOGUES)
+@pytest.mark.parametrize("opening", _OPENINGS.values(), ids=_OPENINGS)
+def test_numbering_that_starts_after_the_books_own_opening_is_no_preview(
+    prologue: tuple[str, tuple[str, ...]], opening: tuple[tuple[str, tuple[str, ...]], ...]
+) -> None:
+    book = _book(
+        ("The Captain's Log", ()),
+        ("Copyright", ("Copyright 1999. All rights reserved.",)),
+        ("Contents", ("Introduction", "Prologue", "Chapter 1", "Chapter 2", "Chapter 3")),
+        *opening,
+        prologue,
+        *_NOVELLA,
+        title="The Captain's Log",
+    )
+    front = (Matter.FRONT, Matter.COPYRIGHT, Matter.CONTENTS)
+
+    assert _words_of(prologue[1]) < SHORT_SECTION_WORDS
+    assert find_matter(book) == front + (None,) * (len(opening) + 1 + len(_NOVELLA))
+    _assert_kept(book, *prologue[1], *(paragraph for _, text in _NOVELLA for paragraph in text))
+
+
+# A story collection that ends with a novella: the stories have no numbers, the novella's
+# chapters do, and its prologue reads like a preview. Numbering that starts, after however
+# much of a book, never starts a preview: a real one there is read, which loses nothing.
+_COLLECTION = tuple(
+    (f"The Tale of the {colour.title()} {thing.title()}", _prose(name, 40))
+    for colour, thing, name in zip(
+        _COLOURS,
+        _THINGS,
+        ("Vera", "Nicholas", "Conradin", "Tobermory", "Ulrich", "Clovis", "Harvey", "Eleanor"),
+        strict=True,
+    )
+)
+_INTRODUCTIONS = {
+    **_PROLOGUES,
+    "excerpt opening, short": (
+        "The River Novella",
+        ("An excerpt from the old ballad, which the river people sang:", "Row, the river runs."),
+    ),
+    "sneak peek": ("A Sneak Peek at The Toys of Peace", _prose("Eleanor", 4)),
+}
+
+
+@pytest.mark.parametrize("introduction", _INTRODUCTIONS.values(), ids=_INTRODUCTIONS)
+def test_numbering_that_starts_after_a_story_collection_is_no_preview(
+    introduction: tuple[str, tuple[str, ...]],
+) -> None:
+    book = _book(*_COLLECTION, introduction, *_NOVELLA)
+    matter = find_matter(book)
+
+    assert all(_words_of(story) > 2500 for _, story in _COLLECTION)  # 3 times the novella
+    assert Matter.PREVIEW not in matter
+    assert matter[:8] == (None,) * 8  # the stories
+    assert matter[9:] == (None,) * 3  # the novella's chapters
+    _assert_kept(book, *(paragraph for _, text in _NOVELLA for paragraph in text))
+    if _words_of(introduction[1]) >= FRONT_MATTER_WORDS:  # a short one is front matter
+        _assert_kept(book, *introduction[1])
+
+
+# Long paragraphs: the contents and index checks look only at the end of a line.
+def test_cleaning_a_very_long_paragraph_is_fast() -> None:
+    lines = [f"Line {n} of a poem set as one paragraph, with breaks between" for n in range(5)]
+    paragraph = " ".join(lines * 140)  # over 40,000 characters, like <br/>-separated lines
+    book = _book(("", (paragraph,)), ("Chapter 1", (WORDS_200,)), ("", (paragraph,)))
+
+    start = time.perf_counter()
+    result = clean(book)
+    elapsed = time.perf_counter() - start
+
+    assert len(paragraph) > 40_000
+    assert result.matter == (None, None, None)
+    assert elapsed < 1.0  # it was 13 to 48 seconds
+
+
+# Many sections: the window cleans the book again on every switch change, so the preview
+# search reads each section's chapter number once, and its title before that.
+@pytest.mark.parametrize("title", ["Chapter {n}", "An Excerpt from Letter {n}"])
+def test_cleaning_a_book_of_thousands_of_sections_is_fast(title: str) -> None:
+    sections = 5000
+    words = " ".join(["word"] * 110)
+    book = _book(*((title.format(n=n), (f"Section {n} has {words}.",)) for n in range(sections)))
+
+    start = time.perf_counter()
+    result = clean(book)
+    elapsed = time.perf_counter() - start
+
+    assert result.kept == list(range(sections))  # every section is read
+    assert elapsed < 2.5  # it was 12 seconds for "Chapter n", and 40 for the excerpts
+
+
+def test_contents_lines_with_long_titles_end_in_page_numbers() -> None:
+    entry = "A very long chapter title that goes on " + "and on " * 30
+    book = _book(
+        ("", tuple(f"{entry}{n} ..... {n * 12}" for n in range(1, 6))),
+        ("Chapter 1", (WORDS_200,)),
+        ("", ("Della, 3, 7", f"{entry}watch, 12", "combs, 11, 14-19")),
+    )
+
+    assert find_matter(book) == (Matter.CONTENTS, None, Matter.INDEX)
 
 
 def test_each_kind_of_matter_is_its_own_switch() -> None:
