@@ -44,6 +44,9 @@ PREP = TextPrep.for_language("en").body
         ("Stra\u00dfe, \u00c6sir", ["strasse", "aesir"]),
         ("the U.S.A. and the USA", ["the", "usa", "and", "the", "usa"]),
         ("three pee em, 3 p.m., 3 PM", ["three", "pm", "3", "pm", "3", "pm"]),
+        # Text prep spells A "eh" (eSpeak reads "ay" as "eye"); "ay" still matches too.
+        ("ten eh em, 10 AM, ten ay em", ["ten", "am", "10", "am", "ten", "am"]),
+        ("476 eh dee, 476 AD, ay dee", ["476", "ad", "476", "ad", "ad"]),
         ("for example, e.g., E.g.", ["eg", "eg", "eg"]),
         ("two kilograms, 2 kg", ["two", "kg", "2", "kg"]),
         ("He wrote \u03bb\u03cc\u03b3\u03bf\u03c2.", ["he", "wrote", "*"]),

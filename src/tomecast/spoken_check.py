@@ -67,8 +67,8 @@ _FOREIGN = "*"  # stands for a word in another script: it must be heard as *some
 # writes "p.m." as "pee em" and "e.g." as "for example"; recognisers write "pm", "PM",
 # "p.m.", "E.g." or "eg". Matching both sides to the same form keeps correct audio passing.
 _SAME: dict[tuple[str, ...], str] = {
-    ("pee", "em"): "pm", ("ay", "em"): "am", ("bee", "see"): "bc", ("bee", "see", "ee"): "bce",
-    ("ay", "dee"): "ad", ("see", "ee"): "ce",
+    ("pee", "em"): "pm", ("eh", "em"): "am", ("ay", "em"): "am", ("bee", "see"): "bc",
+    ("bee", "see", "ee"): "bce", ("eh", "dee"): "ad", ("ay", "dee"): "ad", ("see", "ee"): "ce",
     ("for", "example"): "eg", ("et", "cetera"): "etc", ("also", "known", "as"): "aka",
     ("versus",): "vs", ("approximately",): "approx", ("okay",): "ok",
     ("mister",): "mr", ("missus",): "mrs", ("mizz",): "ms", ("doctor",): "dr",

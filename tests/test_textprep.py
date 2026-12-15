@@ -1,12 +1,17 @@
 import re
 import time
 from itertools import pairwise
+from pathlib import Path
 
 import pytest
 
 from tomecast.book import Chapter
 from tomecast.chunking import split_sentences
+from tomecast.cleanup import clean
+from tomecast.convert import plan_chunks
 from tomecast.pronunciations import Pronunciation, Pronunciations
+from tomecast.readers import read_book
+from tomecast.spoken_check import check
 from tomecast.textprep import PassthroughRules, TextPrep, rules_for, titled_by_letter, words_lost
 from tomecast.textprep_en import (
     EnglishRules,
@@ -24,6 +29,12 @@ english = EnglishRules()
 
 def say(text: str) -> str:
     return english.body(text)
+
+
+def prep_text(text: str) -> str:
+    """The rules through the safety net: a rule's output that lost a word would come back
+    as written."""
+    return TextPrep.for_language("en").body(text)
 
 
 # --- number words -----------------------------------------------------------------------------
@@ -116,7 +127,7 @@ def test_roman_values() -> None:
         ("There were 1,250 apples.", "There were one thousand two hundred fifty apples."),
         ("It is 3.14 long.", "It is three point one four long."),
         ("Room 007.", "Room zero zero seven."),
-        ("It weighs 5kg.", "It weighs five kg."),
+        ("It weighs 5kg.", "It weighs five kilograms."),
         ("The temperature fell to -5 degrees.", "The temperature fell to minus five degrees."),
         ("Chapter 3.", "Chapter three."),
         ("1,2,3", "one,two,three"),
@@ -196,7 +207,7 @@ def test_ranges_and_phone_numbers(written: str, spoken: str) -> None:
         ("Use a 3/16 bit and a 5/32 bit.",
          "Use a three sixteenths bit and a five thirty-seconds bit."),
         ("a 7/16-inch hole", "a seven sixteenths-inch hole"),
-        ("7/16 in. thick", "seven sixteenths in. thick"),
+        ("7/16 in. thick", "seven sixteenths inch thick"),  # the units step says "in." too
         ("cut 3/16 deep", "cut three sixteenths deep"),
         ("Bits: 3/16, 5/16, 7/16.", "Bits: three sixteenths, five sixteenths, seven sixteenths."),
         ("x = 5/13", "x = five thirteenths"),
@@ -254,7 +265,7 @@ def test_without_that_context_a_bigger_denominator_reads_as_before(
     [
         (
             "Add 1-1/2 oz. of salt and boil for 4-1/2 hours.",
-            "Add one and a half oz. of salt and boil for four and a half hours.",
+            "Add one and a half ounces of salt and boil for four and a half hours.",
         ),
         ("7-1/2 to 11", "seven and a half to eleven"),
         ("2-3/4 inches", "two and three quarters inches"),
@@ -284,7 +295,7 @@ def test_mixed_fractions_written_with_a_hyphen(written: str, spoken: str) -> Non
         ("A range of 100-1000 pages.", "A range of one hundred to one thousand pages."),
         ("From 999-1001 there was peace.",
          "From nine hundred ninety-nine to one thousand one there was peace."),
-        ("A 200-1000 mm lens.", "A two hundred to one thousand mm lens."),
+        ("A 200-1000 mm lens.", "A two hundred to one thousand millimetre lens."),
         ("a call for 300-1200 volunteers", "a call for three hundred to one thousand two hundred "
          "volunteers"),
         ("the number of men, 500-1000,", "the number of men, five hundred to one thousand,"),
@@ -814,9 +825,9 @@ def test_a_long_paragraph_is_prepared_in_time_that_grows_with_its_length(paragra
     [
         ("at 3:45 p.m. on Friday", "at three forty-five pee em on Friday"),
         ("at 3:45 p.m. Then", "at three forty-five pee em. Then"),
-        ("at 10 a.m.", "at ten ay em."),
+        ("at 10 a.m.", "at ten eh em."),
         ("at 3pm", "at three pee em"),
-        ("at 11:05 AM.", "at eleven oh five ay em."),
+        ("at 11:05 AM.", "at eleven oh five eh em."),
         ("at 12:00 p.m.,", "at twelve pee em,"),
         ("at 12:00", "at twelve o'clock"),
         ("at 9:05", "at nine oh five"),
@@ -827,6 +838,178 @@ def test_a_long_paragraph_is_prepared_in_time_that_grows_with_its_length(paragra
 )
 def test_times(written: str, spoken: str) -> None:
     assert say(written) == spoken
+
+
+def test_letters_are_never_respelled_ay_which_espeak_reads_as_eye() -> None:
+    # TP-03: eSpeak (and so Kokoro) reads "ay" as "eye": "ten ay em" was "ten eye em", and
+    # "ay dee" was "eye dee". "eh" is read as the letter's name (tests/test_espeak_marks.py).
+    prepared = prep_text("We left at 10 a.m. and Rome fell in 476 A.D.")
+    assert prepared == "We left at ten eh em and Rome fell in four hundred seventy-six eh dee."
+    for written in ("10 a.m.", "10am", "10 A.M.", "476 A.D.", "AD 476", "44 B.C.", "3 p.m."):
+        assert "ay" not in prep_text(written).split(), written
+
+
+@pytest.mark.parametrize(
+    ("written", "heard"),
+    [
+        ("It was 476 A.D. when Rome fell.", "It was 476 A.D. when Rome fell."),
+        ("We left at 10 a.m. sharp.", "We left at 10 a.m. sharp."),
+        ("We left at 10 a.m. sharp.", "We left at 10 AM sharp."),
+        ("We left at 10 a.m. sharp.", "We left at 10am sharp."),
+        # The letters written together ("AD") or apart ("a m"): spoken_check._SAME knows A's
+        # letter name as "eh" as well as "ay", so these aren't two unclear words.
+        ("It was 476 A.D. when Rome fell.", "It was 476 AD when Rome fell."),
+        ("It was 476 A.D. when Rome fell.", "It was four hundred seventy six AD when Rome fell."),
+        ("We left at 10 a.m. sharp.", "We left at ten a m sharp."),
+        ("We left at 10 a.m. sharp.", "We left at ten A.M. sharp."),
+        ("It was 476 A.D. when Rome fell.", "It was 476 a d when Rome fell."),
+    ],
+)  # fmt: skip
+def test_letter_names_pass_the_spoken_check(written: str, heard: str) -> None:
+    # The listen-back check compares the prepared text with what a recogniser heard, after
+    # preparing that too. "eh dee" and "eh em" must match however the recogniser writes them.
+    prep = TextPrep.for_language("en")
+    passed, comparison = check(prep.body(written), heard, prepare_heard=prep.body)
+    assert passed, comparison.gaps
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        # TP-11: Around the World in Eighty Days (Gutenberg #103) writes its times this way.
+        ("at 8.45 p.m. and 7.20 a.m. and 9.30 in the morning",
+         "at eight forty-five pee em and seven twenty eh em and nine thirty in the morning"),
+        ("at 11.40 a.m.", "at eleven forty eh em."),
+        ("by 5.15pm", "by five fifteen pee em"),
+        ("at 8.45 p.m. Then", "at eight forty-five pee em. Then"),
+        ("At 8.45 the train left.", "At eight forty-five the train left."),
+        ("They met at 8.45.", "They met at eight forty-five."),
+        ("at about 9.15, he", "at about nine fifteen, he"),
+        ("at 14.30", "at fourteen thirty"),
+        ("at 8.00", "at eight o'clock"),
+        ("8.00 o'clock", "eight o'clock"),
+        ("7.05 o’clock", "seven oh five o’clock"),
+        ("4.30 in the afternoon", "four thirty in the afternoon"),
+        ("11.15 at night", "eleven fifteen at night"),
+        # Still decimals: no "at" before, or an amount after.
+        ("the ratio was 1.45", "the ratio was one point four five"),
+        ("the 7.20 train", "the seven point two zero train"),
+        ("that 8.45 was", "that eight point four five was"),
+        ("at 3.50 per cent", "at three point five zero per cent"),
+        ("at 4.25%", "at four point two five percent"),
+        ("at 2.25 in. of rain", "at two point two five inches of rain"),
+        ("at 1.25 miles", "at one point two five miles"),
+        ("at 9.75", "at nine point seven five"),  # no 75th minute
+        ("at 0.30", "at zero point three zero"),
+        # After "at", a word that can't follow a time means an amount: a unit, or what it
+        # counts. British spellings too, in the same books that write "8.45".
+        ("at 4.20 metres", "at four point two zero metres"),
+        ("The wind blew at 1.50 metres per second.",
+         "The wind blew at one point five zero metres per second."),
+        ("at 2.30 degrees", "at two point three zero degrees"),
+        ("at 3.40 litres", "at three point four zero litres"),
+        ("selling at 1.25 apiece", "selling at one point two five apiece"),
+        ("at 1.25 each", "at one point two five each"),
+        ("at 3.14 radians", "at three point one four radians"),
+        ("at 1.50 a yard", "at one point five zero a yard"),
+        ("at 8.45 2.00", "at eight point four five two point zero zero"),
+        # ...and one that can follow a time keeps it a time.
+        ("at 8.45 sharp", "at eight forty-five sharp"),
+        ("at 9.30 next morning", "at nine thirty next morning"),
+        ("at 8.45 a cab came", "at eight forty-five a cab came"),
+        ("At 8.45 Fogg left.", "At eight forty-five Fogg left."),
+        ("at 8.45 \u2014 the train", "at eight forty-five \u2014 the train"),
+        ("at 8.45  and at 9.30", "at eight forty-five  and at nine thirty"),
+        ("The clock's hands pointed at 8.45.", "The clock's hands pointed at eight forty-five."),
+        # "at" after looking or selling is about a thing or a price, not a time.
+        ("Look at 3.14 and you will see", "Look at three point one four and you will see"),
+        ("Shares sold at 5.25.", "Shares sold at five point two five."),
+    ],
+)  # fmt: skip
+def test_dotted_british_times(written: str, spoken: str) -> None:
+    assert prep_text(written) == spoken
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        # A range or list after "at" is a price or an amount when the words after its end say
+        # so: every number in it stays a decimal (the first used to become a time).
+        ("Flour sold at 5.25 to 5.50 per barrel.",
+         "Flour sold at five point two five to five point five zero per barrel."),
+        ("Cotton sold at 1.25 to 1.50 a pound.",
+         "Cotton sold at one point two five to one point five zero a pound."),
+        ("It was quoted at 5.25 and 5.50 per barrel.",
+         "It was quoted at five point two five and five point five zero per barrel."),
+        ("He paid at 2.50 to 3.00 each.",
+         "He paid at two point five zero to three point zero zero each."),
+        ("at 5.25 to 6 per barrel", "at five point two five to six per barrel"),
+        ("at 2.25 to 2.50 in. of rain",
+         "at two point two five to two point five zero inches of rain"),
+        ("Trains leave at 8.45 and 9.30 daily.",
+         "Trains leave at eight point four five and nine point three zero daily."),
+        # Or one of its numbers can't be a time.
+        ("Look at 3.14 and 2.71, the constants.",
+         "Look at three point one four and two point seven one, the constants."),
+        ("at 8.45 and 9.75 per cent",
+         "at eight point four five and nine point seven five per cent"),
+        ("at 8.45 to 30.00.", "at eight point four five to thirty point zero zero."),
+        ("between 8.45 and 9.30", "between eight point four five and nine point three zero"),
+        # When they say it's a time, every number in it is one.
+        ("We met at 8.45 or 9.00.", "We met at eight forty-five or nine o'clock."),
+        ("Trains leave at 8.45 and 9.30.", "Trains leave at eight forty-five and nine thirty."),
+        ("at 8.45, 9.30 and 10.15.", "at eight forty-five, nine thirty and ten fifteen."),
+        ("at 8.45 to 9.30 he worked", "at eight forty-five to nine thirty he worked"),
+        ("at 8.45-9.30 we ate", "at eight forty-five to nine thirty we ate"),
+        ("at 8.45 \u2013 9.30.", "at eight forty-five to nine thirty."),
+        ("at 9.30 till 10 we waited", "at nine thirty till ten we waited"),
+        ("at 8.00 to 9.00 o'clock", "at eight o'clock to nine o'clock"),
+        ("from 9.30 to 10.15 in the morning", "from nine thirty to ten fifteen in the morning"),
+        ("from 8.45 to 9.30 p.m.", "from eight forty-five to nine thirty pee em."),
+        ("at 10.30-11.45 a.m. daily", "at ten thirty to eleven forty-five eh em daily"),
+        # A range that starts with "a.m." or "p.m." ends with a time too.
+        ("from 8.45 p.m. to 9.30 we sang", "from eight forty-five pee em to nine thirty we sang"),
+        ("at 8.45 p.m. to 9.30", "at eight forty-five pee em to nine thirty"),
+        ("at 5 p.m. to 6.15.", "at five pee em to six fifteen."),
+        ("at 5 p.m. to 3.75", "at five pee em to three point seven five"),  # no 75th minute
+        # Not a range: "and" before a count, or before a word.
+        ("at 8.45 and 2 others came", "at eight forty-five and two others came"),
+        ("at 8.45 and he left", "at eight forty-five and he left"),
+    ],
+)  # fmt: skip
+def test_dotted_ranges_and_lists_are_read_one_way(written: str, spoken: str) -> None:
+    # TP-11 follow-up: "at 5.25 to 5.50 per barrel" read the first number as a time and the
+    # second as a decimal.
+    prepared = prep_text(written)
+    assert prepared == spoken
+    assert words_lost(written, prepared, english.consumed_words) == []
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        # Money is never a time, whatever comes after it: the times step ran first and left
+        # "$eight o'clock", which the money step couldn't read.
+        ("He earned $8.00 in the morning and $5.00 at night.",
+         "He earned eight dollars in the morning and five dollars at night."),
+        ("He earned $8.30 in the morning.",
+         "He earned eight dollars and thirty cents in the morning."),
+        ("They paid £2.30 in the morning.",
+         "They paid two pounds and thirty pence in the morning."),
+        ("They paid £ 2.30 in the morning.",
+         "They paid two pounds and thirty pence in the morning."),
+        ("It sold at $8.30 a.m. prices.", "It sold at eight dollars and thirty cents a.m. prices."),
+        # Nor is a number below zero.
+        ("It was -2.30 in the morning.", "It was minus two point three zero in the morning."),
+        ("It was \u22122.30 at night.", "It was minus two point three zero at night."),
+        # A hyphen between words or numbers is no minus sign: that is still a time.
+        ("the 9.15-10.30 in the morning", "the nine fifteen to ten thirty in the morning"),
+    ],
+)  # fmt: skip
+def test_money_and_negative_numbers_are_not_dotted_times(written: str, spoken: str) -> None:
+    prepared = prep_text(written)
+    assert prepared == spoken
+    assert words_lost(written, prepared, english.consumed_words) == []
 
 
 # --- money and percentages --------------------------------------------------------------------
@@ -911,10 +1094,73 @@ def test_titles(written: str, spoken: str) -> None:
             "Fifth Avenue and Sunset Boulevard and Mill Road.",
         ),
         ("a st. bernard", "a st. bernard"),
+        # TP-12: after a street's name, a word that starts sentences means the street ends
+        # one, and an ordinary word means it's in the middle of a name.
+        ("Baker St. He was happy.", "Baker Street. He was happy."),
+        ("He lived on Baker St. He was happy.", "He lived on Baker Street. He was happy."),
+        ("on Baker St. \u201cHe was happy.\u201d", "on Baker Street. \u201cHe was happy.\u201d"),
+        ("She read the Wall St. Journal.", "She read the Wall Street Journal."),
+        ("He lived on Elm Dr. The house was old.", "He lived on Elm Drive. The house was old."),
+        ("on 5th St. The shop", "on fifth Street. The shop"),
+        ("I saw the Dr. He was kind.", "I saw the Doctor. He was kind."),
+        ("on Baker St. A man came", "on Baker Street. A man came"),
+        ("on Baker St. I was happy", "on Baker Street. I was happy"),
+        ("Dr. A. B. Smith", "Doctor A. B. Smith"),  # an initial, not a sentence's "A"
+        # ...and before a name they are still a saint and a doctor.
+        ("Dr. Watson", "Doctor Watson"),
+        ("DR. WATSON said", "DOCTOR WATSON said"),
+        ("Then Dr. Brown came.", "Then Doctor Brown came."),
+        ("In London Dr. Brown practised.", "In London Doctor Brown practised."),
+        ("He met Dr. Watson.", "He met Doctor Watson."),
+        ("said Mr. St. John Rivers", "said Mister Saint John Rivers"),
+        ("in the Faubourg St. Germain", "in the Faubourg Saint Germain"),
+        ("Near St. Mark's", "Near Saint Mark's"),  # capitalised only to start the sentence
+        ("Sir Hugh St. Clair came", "Sir Hugh Saint Clair came"),
+        ("Mt. St. Helens", "Mount Saint Helens"),
+        # Many saints' names are ordinary words too: after a name they are still saints.
+        ("They stayed at the Hotel St. Louis.", "They stayed at the Hotel Saint Louis."),
+        ("the old Fort St. Louis", "the old Fort Saint Louis"),
+        ("the Rue St. Louis was crowded.", "the Rue Saint Louis was crowded."),
+        ("They took the Missouri St. Louis train.", "They took the Missouri Saint Louis train."),
+        ("the Piazza St. Mark", "the Piazza Saint Mark"),
+        ("the Hotel St. Cloud", "the Hotel Saint Cloud"),
+        ("the church of England St. Bride's", "the church of England Saint Bride's"),
+        ("He said that John St. Mark was there.", "He said that John Saint Mark was there."),
+        # Words that follow streets' names in bigger names, even at the start of a sentence.
+        ("Wall St. Journal reported it.", "Wall Street Journal reported it."),
+        ("the Bow St. Runners", "the Bow Street Runners"),
+        ("at Liverpool St. Station", "at Liverpool Street Station"),
+        # An initial isn't a sentence's first word, even after a capitalised word.
+        ("Then Dr. A. B. Smith came.", "Then Doctor A. B. Smith came."),
+        ("Yesterday Dr. A. Smith called.", "Yesterday Doctor A. Smith called."),
+        ("Professor Dr. I. Newton", "Professor Doctor I. Newton"),
+        ("In London St. A. was", "In London Saint A. was"),
+        ("Then Dr. A.B. Smith came.", "Then Doctor A.B. Smith came."),
+        # "Dr." ends a sentence as the word "doctor" only after "the", "my" and the like.
+        ("Dr. So-and-so said", "Doctor So-and-so said"),
+        ("I saw Dr. Now and Dr. Little.", "I saw Doctor Now and Doctor Little."),
+        ("He said that Dr. So-and-so was coming.", "He said that Doctor So-and-so was coming."),
+        ("Call my Dr. Then come back.", "Call my Doctor. Then come back."),
     ],
 )
 def test_saints_and_streets(written: str, spoken: str) -> None:
     assert say(written) == spoken
+    assert prep_text(written) == spoken
+
+
+def test_a_street_that_ends_a_sentence_keeps_its_full_stop() -> None:
+    # TP-12: "Baker St. He was happy." was "Baker Saint He was happy.", one sentence.
+    written = (
+        "He lived on Baker St. He was happy. She read the Wall St. Journal. "
+        "He lived on Elm Dr. The house was old."
+    )
+    assert split_sentences(prep_text(written)) == [
+        "He lived on Baker Street.",
+        "He was happy.",
+        "She read the Wall Street Journal.",
+        "He lived on Elm Drive.",
+        "The house was old.",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -936,16 +1182,170 @@ def test_saints_and_streets(written: str, spoken: str) -> None:
         ("Fig. 3 and Figs. 4 and 5", "figure three and figures four and five"),
         ("Vol. 2, ch. 4", "volume two, chapter four"),
         ("c. 1850", "circa eighteen fifty"),
-        ("in 476 A.D. Then", "in four hundred seventy-six ay dee. Then"),
-        ("in 476 A.D. 500 followed", "in four hundred seventy-six ay dee five hundred followed"),
+        ("in 476 A.D. Then", "in four hundred seventy-six eh dee. Then"),
+        ("in 476 A.D. 500 followed", "in four hundred seventy-six eh dee five hundred followed"),
         ("in 44 B.C.", "in forty-four bee see."),
         ("No. ", "No. "),
         ("Tom & Jerry", "Tom and Jerry"),
         ("§ 5", "section five"),
+        # TP-13: "&c." is the old way of writing "etc." (Gibbon has 102 of them).
+        ("The pope, cardinals, &c. were present.", "The pope, cardinals, et cetera were present."),
+        ("cardinals, &c.", "cardinals, et cetera."),
+        ("cardinals, &c. Then", "cardinals, et cetera. Then"),
+        ("cardinals, &c., and", "cardinals, et cetera, and"),
+        ("cardinals &c", "cardinals et cetera"),
+        ("Smith &co.", "Smith &co."),
     ],
 )
 def test_latin_and_references(written: str, spoken: str) -> None:
     assert say(written) == spoken
+    assert prep_text(written) == spoken
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        # TP-19: eSpeak read "ft." as "eff-tee", "oz." as the word "Oz" and "lb." as "el bee".
+        ("5 ft. 10 in. and 2 oz. and 3 lb.",
+         "five feet ten inches and two ounces and three pounds."),
+        ("He was 5 ft. 10 in. tall.", "He was five feet ten inches tall."),
+        ("He was 5 ft. 10 in.", "He was five feet ten inches."),
+        ("He was 6 ft. He was tall.", "He was six feet. He was tall."),
+        ("a 1 ft. rule and a 1 in. nail", "a one foot rule and a one inch nail"),
+        ("5ft and 12in.", "five feet and twelve inches."),
+        ("1 lb. of butter", "one pound of butter"),
+        ("2 lbs. of flour", "two pounds of flour"),
+        ("1½ oz. of salt", "one and a half ounces of salt"),
+        ("½ lb. of butter", "one half pound of butter"),
+        ("1 1/2 lbs. of sugar", "one and a half pounds of sugar"),
+        ("0.5 kg", "zero point five kilograms"),
+        ("1,250 ft.", "one thousand two hundred fifty feet."),
+        ("5-6 ft. long", "five to six feet long"),
+        ("2 cwt. of coal", "two hundredweight of coal"),
+        ("1 cwt.", "one hundredweight."),
+        ("2 doz. eggs", "two dozen eggs"),
+        ("3 yds. of cloth", "three yards of cloth"),
+        ("1 lb. beefsteak, with 1 pt. bitter", "one pound beefsteak, with one pint bitter"),
+        ("2 pt. of milk", "two pints of milk"),
+        ("12 km", "twelve kilometres"),
+        ("1 km away", "one kilometre away"),
+        ("10 cm and 5 mm", "ten centimetres and five millimetres"),
+        ("60 mph", "sixty miles per hour"),
+        ("1 mph", "one mile per hour"),
+        ("100 km/h", "one hundred kilometres per hour"),
+        ("2 tsp. and 1 tbsp.", "two teaspoons and one tablespoon."),
+        ("a 40 hp engine", "a forty horsepower engine"),
+        ("in 1500 km", "in one thousand five hundred kilometres"),  # a distance, not a year
+        # Not units: "in" without its full stop is the word, and a unit needs a number.
+        ("in the house", "in the house"),
+        ("5 in the house", "five in the house"),
+        ("1 in 5 men", "one in five men"),
+        ("the ft. and the oz.", "the ft. and the oz."),
+        ("The Wizard of Oz", "The Wizard of Oz"),
+        ("Ft. Worth", "Fort Worth"),
+        ("5 kms", "five kms"),
+        ("B12 mg", "B12 mg"),
+        # "pt." before a word about type is a printer's point.
+        ("a 12 pt. font", "a twelve point font"),
+        ("set in 10 pt. type", "set in ten point type"),
+        ("a 12pt font", "a twelve point font"),
+        # After "a", the amount describes the next word, and the unit is singular.
+        ("a 12 in. ruler", "a twelve inch ruler"),
+        ("an 8 in. pipe", "an eight inch pipe"),
+        ("A 12 oz. glass", "A twelve ounce glass"),
+        ("a 5 ft. 10 in. man", "a five foot ten inch man"),
+        ("a 1\u00bd lb. loaf", "a one and a half pound loaf"),
+        # ...and so is the end of a range after "a".
+        ("a 5-10 lb. bag", "a five to ten pound bag"),
+        ("a 2 to 3 ft. drop", "a two to three foot drop"),
+        ("a 10 x 12 ft. room", "a ten x twelve foot room"),
+        ("a 70-200mm lens", "a seventy to two hundred millimetre lens"),
+        ("It was 200-1000 mm long.", "It was two hundred to one thousand millimetres long."),
+        ("Malta 2 lb.", "Malta two pounds."),
+        ("a mountain 500 ft. high", "a mountain five hundred feet high"),
+        # Stone, the British weight: with a space and its full stop, and not an ordinal.
+        ("She weighed 9 st. 4 lb.", "She weighed nine stone four pounds."),
+        ("He was 14 st.", "He was fourteen stone."),
+        ("He lost 11 st. in a year.", "He lost eleven stone in a year."),
+        ("He came 1st.", "He came first."),
+        ("the 21 st. of May", "the twenty-one st. of May"),
+        ("10 St. James's Square", "ten Saint James's Square"),
+    ],
+)  # fmt: skip
+def test_units_after_a_number(written: str, spoken: str) -> None:
+    assert prep_text(written) == spoken
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        # TP-23: eSpeak read these symbols out by name ("king asterisk", "tilde five").
+        ("The old king* was dead.", "The old king was dead."),
+        ("The old king*, and the queen", "The old king, and the queen"),
+        ("He was dead.* Then", "He was dead. Then"),
+        ("\u201cGo,\u201d* he said", "\u201cGo,\u201d he said"),
+        ("in 1066** and", "in ten sixty-six and"),
+        ("* The king died in 1066.", "The king died in ten sixty-six."),
+        ("*The king died.", "The king died."),
+        # Gibbon (Gutenberg #731) runs Milman's notes into the paragraph.
+        (
+            "the age of a tribune. * Note: These details",
+            "the age of a tribune. Note: These details",
+        ),
+        ("in a separate posting. *** We would ask", "in a separate posting. We would ask"),
+        ("he said.\u201d * Note: It", "he said.\u201d Note: It"),
+        ("It was ~5 miles away.", "It was about five miles away."),
+        ("~ 5 men", "about five men"),
+        ("The #1 hit", "The number one hit"),
+        ("Room # 12", "Room number twelve"),
+        ("\u00a7\u00a7 5-7", "sections five to seven"),
+        ("see \u00a7\u00a7 5 and 6", "see sections five and six"),
+        # Left alone: a scene break, arithmetic and symbols that aren't markers.
+        ("* * *", "* * *"),
+        ("WHALE. * * * Sw. and Dan.", "WHALE. * * * Sw. and Dan."),  # an elision, not a note
+        ("5 * 3", "five * three"),
+        ("d*mn", "d*mn"),
+        ("5~6", "five~six"),
+        ("C#5", "C#five"),  # a note, not "number": as on main
+        ("issue #", "issue #"),
+        # Emphasis in plain-text books: both asterisks go, not just the closing one.
+        ("a *very* good thing", "a very good thing"),
+        ("a *very good* thing", "a very good thing"),
+        ("a **bold** move", "a bold move"),
+        ("*BEFORE!* YOU USE IT", "BEFORE! YOU USE IT"),
+        ("the king.* *Note* the", "the king. Note the"),
+        ("Quis?[*] [*] What", "Quis?[*] [*] What"),
+        # A name's hidden letters: the letters that are there are read, without "asterisk".
+        ("Marquis de Sass****, private", "Marquis de Sass, private"),
+        ("M. de Cl****** T******* was", "M. de Cl T was"),
+        ("the Rue M***** on", "the Rue M on"),
+    ],
+)
+def test_symbols_that_espeak_reads_out(written: str, spoken: str) -> None:
+    assert prep_text(written) == spoken
+
+
+def test_a_plain_text_books_footnote_markers_are_not_voiced(tmp_path: Path) -> None:
+    # TP-23, from a reader to the chunks the voice gets: the markers go, every word stays.
+    # (Written for this test.)
+    book_file = tmp_path / "asterisk.txt"
+    book_file.write_text(
+        "The Asterisk Test\n\nCHAPTER I.\n\n"
+        "The old king* was dead, and the queen ruled alone.\n\n"
+        "* The king died in 1066.\n\nIt was ~5 miles away, the #1 inn.\n\n* * *\n\nThe End.\n",
+        encoding="utf-8",
+    )
+    book = clean(read_book(book_file)).book
+    texts = [chunk.text for chapter in plan_chunks(book, 200) for chunk in chapter]
+    assert texts[-5:] == [
+        "The old king was dead, and the queen ruled alone.",
+        "The king died in ten sixty-six.",
+        "It was about five miles away, the number one inn.",
+        "* * *",
+        "The End.",
+    ]
+    for paragraph in (paragraph for chapter in book.chapters for paragraph in chapter.paragraphs):
+        assert words_lost(paragraph, say(paragraph), english.consumed_words) == []
 
 
 # --- Roman numerals ---------------------------------------------------------------------------
@@ -1322,7 +1722,7 @@ def test_headings(heading: str, spoken: str) -> None:
         ("V. I. Lenin", "V. I. Lenin"),
         ("I. M. Pei", "I. M. Pei"),
         # A longer numeral is never a letter or an initial.
-        ("IV. A.D. 476-565", "four. ay dee four hundred seventy-six to five hundred sixty-five"),
+        ("IV. A.D. 476-565", "four. eh dee four hundred seventy-six to five hundred sixty-five"),
         ("II-The Return", "two-The Return"),
         ("ADVENTURE II. THE RED-HEADED LEAGUE", "ADVENTURE II. THE RED-HEADED LEAGUE"),
         # Section words take a cardinal, I and V included, so a book's titles read alike.
@@ -1445,6 +1845,13 @@ SAMPLE_PARAGRAPHS = [
     "His accession, June 16 632. Pindar, vol. ii. p. 86-96 243-248. Jerusalem, 3 311 they.",
     "Rooms 101 102 103 were let for four s. ⅘ths, or 10 000-20 000 men; a 5/16″ x 3″x5″ card.",
     "On 12/25 of that year, no later than 11/30, their number was 500-1000 men.",
+    # The repros of TP-03, TP-11, TP-12, TP-13, TP-19 and TP-23, and their reviews.
+    "He was 5 ft. 10 in. tall* and left at 8.45 p.m. on Baker St. He read the Wall St. Journal.",
+    "Add 1½ oz. of salt, 2 lb. of flour, &c. at 9.30 in the morning, ~5 km away (#1, §§ 5-7).",
+    "* The old king died in 476 A.D. on Elm Dr. The queen ruled at 60 mph.",
+    "Then Dr. A. B. Smith came to the Hotel St. Louis at 4.20 metres, a *very* good 12 pt. font.",
+    "the Rue M***** on Wall St. Journal day, at 8.45 sharp, I saw the Dr. He was **kind**.",
+    "Flour sold at 5.25 to 5.50 per barrel; we met at 8.45-9.30, and a 12 in. ruler weighs 9 st.",
 ]
 
 
@@ -1462,7 +1869,8 @@ def test_every_input_word_is_in_the_output_or_has_a_known_expansion(paragraph: s
     expansions = {
         "dr", "mr", "mrs", "ms", "st", "jr", "sr", "e", "g", "i", "etc", "vs", "approx", "fig",
         "p", "pp", "no", "nos", "ch", "a", "m", "d", "b", "c", "th", "nd", "rd", "s", "x",
-        "km", "ave", "et", "al", "cf", "vol", "chap", "rds", "ths",
+        "km", "ave", "et", "al", "cf", "vol", "chap", "rds", "ths", "ft", "in", "oz", "lb", "mph",
+        "pt",
     }  # fmt: skip
     prepared_words = set("".join(c if c.isalpha() else " " for c in say(paragraph)).lower().split())
     for word in "".join(c if c.isalpha() else " " for c in paragraph).split():
