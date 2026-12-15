@@ -534,9 +534,17 @@ def carries_on(before: Sequence[str], after: Sequence[str]) -> bool:
 
 _MARKER = re.compile(f"{MARKER_START}([^{MARKER_END}]*){MARKER_END}")
 _STRAY_MARKS = re.compile(f"[{MARKER_START}{MARKER_END}]")
-# A footnote's own label at its start: a marker, "1", "1.", "12)", "*", "†".
+# A footnote's own label at its start: a marker, "*", "†", or a number of up to three digits
+# with a space, the end, or "." or ")" after it ("12 See", "3. Ibid.", "4) Cf."), or run
+# straight into a capital ("1The…", "1“The…", as LibreOffice sets it). A number that goes on
+# ("1865 was", "1,000 men", "3.5 metres", "19th", "3:16", "3%") or starts a formula ("1 + x")
+# isn't a label, so none of its digits are cut. A note that opens "12 men came" can't be told
+# from one labelled "12", so there the number goes as the label.
 _NOTE_LABEL = re.compile(
-    rf"^\s*(?:{MARKER_START}[^{MARKER_END}]*{MARKER_END}|\d{{1,3}}[.)]?|[*\u2020\u2021\u00a7\u00b6#]+)\s*"
+    rf"^\s*(?:{MARKER_START}[^{MARKER_END}]*{MARKER_END}"
+    r"|\d{1,3}(?:[.)](?!\d)|(?=\s|$)(?!\s+[-+=<>/\u00b1\u00d7\u00f7\u2212\u2260\u2264\u2265\u2248])"
+    r"|(?=[\"'\u2018\u201c]?[A-Z\u00c0-\u00d6\u00d8-\u00de]))"
+    r"|[*\u2020\u2021\u00a7\u00b6#]+)\s*"
 )
 _TLD = r"(?:com|org|net|edu|gov|int|mil|info|biz|io|co|uk|us|ca|au|de|fr|eu)"
 # The rest of an address. It ends at a space, a quote, a dash ("www.census.gov—and", or

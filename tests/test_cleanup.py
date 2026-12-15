@@ -354,6 +354,103 @@ def test_a_chapter_of_only_notes_goes_whole_with_them_and_keeps_its_name_otherwi
         assert kept[1] == Chapter("Notes", ("A note.",))
 
 
+def _book_with_note(note: str) -> Book:
+    """A chapter of one paragraph, with ``note`` as its footnote."""
+    blocks = (
+        Block(("The war went on for four long years, and then it stopped.",), page=0),
+        Block((note,), role=Role.FOOTNOTE, page=0),
+    )
+    return Book("B", (), None, (), raw=(RawChapter("One", blocks),))
+
+
+def _note_as_read(note: str) -> tuple[tuple[str, ...], list[str]]:
+    """``note`` as cleanup reads it at the chapter's end, and as it logs it when dropped."""
+    at_end = clean(_book_with_note(note), CleanupOptions(footnotes="end"))
+    dropped = clean(_book_with_note(note))
+    assert at_end.book.chapters[0].paragraphs[0].startswith("The war went on")
+    logged = [r.text for r in dropped.removed if r.rule == "footnotes"]
+    return at_end.book.chapters[0].paragraphs[1:], logged
+
+
+@pytest.mark.parametrize(
+    "note",
+    [
+        "1865 was the year the war ended.",
+        "1,000 men came over the hill that night.",
+        "3.5 metres of rope were let down the well.",
+        "1865. The year the war ended.",
+        "100,000 copies were sold in the first year.",
+        "2.5 miles from the town, on the old road.",
+        "19th-century editions leave this line out.",
+        "90s reprints set it in full.",
+        "3:16 is the verse he quoted.",
+        "3/4 of the first printing was lost.",
+        "3% of the copies were sent back.",
+        "3, 4 and 5 are the pages he means.",
+        "1 + cosh u sinh u cosh u + 1",  # McMahon, "Hyperbolic Functions", a formula as a note
+        "2 = 1 + 1, as the first proof shows.",
+    ],
+)
+def test_a_note_that_opens_with_a_number_keeps_all_its_digits(note: str) -> None:
+    """A note's own label can be a number of up to three digits, but a number that goes on
+    (more digits, ",000", ".5", "th", ":16", "%") or starts a formula ("1 + cosh u") is the
+    note's first word, not its label. Every word of the note is read, every digit included."""
+    spoken, logged = _note_as_read(note)
+
+    assert spoken == (note,)
+    assert logged == [note]
+
+
+@pytest.mark.parametrize(
+    ("label", "text"),
+    [
+        ("12 ", "See Smith, Life of Johnson, vol. ii, p. 41."),
+        ("3. ", "Ibid."),
+        ("4) ", "Cf. the first edition, which leaves the line out."),
+        ("3.", "Ibid., p. 12."),
+        ("12\u00a0", "See Smith."),
+        (_marked("^5^ "), "Ibid., p. 9."),
+        (_marked("^12^ "), "1865 was the year the war ended."),
+        ("1", "The White Rabbit is thought to be modelled on Henry Liddell."),
+        ("1", "\u201cThe White Rabbit\u201d is thought to be modelled on Henry Liddell."),
+        ("* ", "December the twenty-fifth."),
+        ("\u2020 ", "December the twenty-fifth."),
+        ("12 ", "1865 was the year the war ended."),
+        ("7. ", "3.5 metres of rope were let down the well."),
+        ("8) ", "1,000 men came over the hill that night."),
+    ],
+)
+def test_a_notes_own_label_is_all_of_it_that_goes(label: str, text: str) -> None:
+    """A note's own label goes ("12 See…" reads "See…", and "1The…", as LibreOffice runs a
+    label into the first word, reads "The…"), and every word after it is read, a number
+    that opens the note's text included ("12 1865 was…" reads "1865 was…")."""
+    spoken, logged = _note_as_read(label + text)
+
+    assert spoken == (text,)
+    assert logged == [text]
+
+
+def test_a_note_in_an_html_book_that_opens_with_a_number_is_read_whole(tmp_path: Path) -> None:
+    """The bug sweep's case, from a reader: notes that open with a year or a number of
+    thousands lost their first digits ("1865 was" read "5 was", "1,000 men" read ",000 men")."""
+    notes = ("1865 was the year the war ended.", "1,000 men came home that summer.")
+    path = tmp_path / "notes.html"
+    path.write_text(
+        "<!DOCTYPE html><html lang='en'><head><title>Notes</title></head><body>"
+        "<h1>Chapter 1</h1><p>The war went on for four long years"
+        "<a epub:type='noteref' href='#n1'>1</a>, and then it stopped.</p>"
+        f"<aside epub:type='footnote' id='n1'><p>{notes[0]}</p></aside>"
+        f"<p class='foot'>{notes[1]}</p></body></html>",
+        encoding="utf-8",
+    )
+
+    result = clean(read_html(path), CleanupOptions(footnotes="end"))
+
+    assert result.book.chapters == (
+        Chapter("Chapter 1", ("The war went on for four long years, and then it stopped.", *notes)),
+    )
+
+
 # The marker characters in a book's own text, as a medieval or an icon font puts them there:
 # raw, and as character references in markup.
 SCRIBE = (
