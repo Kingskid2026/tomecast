@@ -69,6 +69,8 @@ def test_kokoros_other_languages_wait_for_its_multilingual_file(language: str) -
     assert route.voice == "af_heart"
     assert route.note is not None
     assert "larger voice file" in route.note
+    # Japanese needs UniDic and MeCab as well, so its voices aren't offered at all.
+    assert ("dictionary" in route.note) == (language == "ja")
 
 
 @pytest.mark.parametrize("language", ["de", "ko-KR"])

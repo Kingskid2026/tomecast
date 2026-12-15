@@ -14,7 +14,9 @@ A list is a text file with one fix per line::
   spelling, and its ALL-CAPS version (for headings).
 * Apostrophe-like marks touching a letter count as apostrophes on both sides
   (:func:`tomecast.marks.speakable`), so ``Qurʾān`` matches the book's ``Qur'ān`` and the
-  other way round, and a fix for ``Siobhan`` covers ``Siobhanʼs``.
+  other way round, and a fix for ``Siobhan`` covers ``Siobhanʼs``. Letters are compared the
+  way text prep writes them (:func:`tomecast.marks.normalised`), so an accent typed as a
+  separate combining mark, or a zero-width space inside a word, makes no difference.
 * Several words work too: ``New Zealand → noo zee-lund``.
 * Lines starting with ``#`` are comments, and so is anything after `` #`` on a line.
 
@@ -56,7 +58,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
-from tomecast.marks import speakable
+from tomecast.marks import normalised, speakable
 from tomecast.textprep_en import EXPANDED_ABBREVIATIONS, starts_with_numeral
 
 GLOBAL_FILE_NAME = "pronunciations.txt"
@@ -162,7 +164,7 @@ def respelling(value: str) -> str:
     ``her-MY-oh-nee`` -> ``her-my-oh-nee``, ``ha-WAI-ʼee`` -> ``ha-wai-'ee``. Single capital
     letters are left alone.
     """
-    value = speakable(value)
+    value = speakable(normalised(value))
     return _CAPITALS.sub(lambda m: m.group().lower() if m.group().isupper() else m.group(), value)
 
 
@@ -212,10 +214,11 @@ class Pronunciations:
         A word that starts with a capital letter gets a respelling that starts with one too
         (:func:`_with_capital`), whatever the case of the list's left side.
 
-        The text is matched, and comes back, with its apostrophe-like marks as apostrophes
-        (:func:`tomecast.marks.speakable`), the way the left sides are matched.
+        The text is matched, and comes back, with its letters normalised and its
+        apostrophe-like marks as apostrophes (:func:`tomecast.marks.normalised`,
+        :func:`tomecast.marks.speakable`), the way the left sides are matched.
         """
-        text = speakable(text)
+        text = speakable(normalised(text))
         if self._pattern is None:
             return text
 
@@ -282,9 +285,9 @@ def _with_capital(written: str, spoken: str) -> str:
 
 
 def _normalise_key(text: str) -> str:
-    """A left side or word as it is compared: spacing evened out, and apostrophe-like marks
-    as apostrophes."""
-    return speakable(" ".join(text.split()))
+    """A left side or word as it is compared: spacing evened out, letters normalised, and
+    apostrophe-like marks as apostrophes."""
+    return speakable(normalised(" ".join(text.split())))
 
 
 def _literal(key: str) -> str:

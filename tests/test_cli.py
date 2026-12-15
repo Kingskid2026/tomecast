@@ -417,7 +417,24 @@ def test_voices_lists_every_language(capsys: pytest.CaptureFixture[str]) -> None
     out = capsys.readouterr().out
     assert "American English: af_alloy" in out
     assert "bm_george" in out
+    assert "Mandarin Chinese: zf_xiaobei" in out
     assert "Default: af_heart" in out
+
+
+@pytest.mark.parametrize("command", ["convert", "preview"])
+def test_japanese_voices_are_not_offered(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], command: str
+) -> None:
+    """The voice model Tomecast downloads can't speak Japanese: every chunk failed."""
+    assert cli.main(["voices"]) == 0
+    out = capsys.readouterr().out
+    assert "Japanese" not in out
+    assert "jf_" not in out and "jm_" not in out
+    target = str(_epub(tmp_path)) if command == "convert" else "Hello."
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main([command, target, "--voice", "jf_alpha"])
+    assert exit_info.value.code == 2
+    assert "invalid choice: 'jf_alpha'" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("speed", ["3.5", "0.1", "fast"])

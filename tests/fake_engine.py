@@ -274,6 +274,10 @@ FAKE_SERVER = textwrap.dedent(
             text = body["input"]
             if "DIGITS" in text and len(text) > 12:
                 return self.fail("Kokoro phoneme string exceeds 510 symbols")
+            # As audio.cpp does, a Chinese voice refuses a number of more than 12 digits.
+            runs = "".join(c if c.isdigit() else " " for c in text).split()
+            if str(body.get("voice")).startswith("z") and max(map(len, runs), default=0) > 12:
+                return self.fail("Kokoro CJK number exceeds 12 digits; spell it out")
             if "EXPLODE" in text:
                 return self.fail("something broke")
             if MODEL == "kokoro" and body.get("voice") not in KOKORO_VOICES:

@@ -17,6 +17,13 @@ left sides are compared the same way, so a fix for "Siobhan" covers a book's pos
 written with U+02BC, and their right sides are made speakable too. A mark standing on its
 own is left as it is.
 
+Before that, letters are written the way eSpeak reads them (:func:`tomecast.marks.normalised`):
+in NFC, without zero-width characters inside a word, and with compatibility letters (fullwidth
+and mathematical letters and digits, Roman numeral signs...) made plain. English text then has
+the letters eSpeak's English reads out by code ("ṛ", "ễ", "ǎ", polytonic Greek) folded to
+their base letters, after the pronunciation fixes, so a list can still say how "Kṛṣṇa" sounds
+(:func:`tomecast.marks.folded`).
+
 Language comes from the book. English has rules (:mod:`tomecast.textprep_en`); a book in a
 language without rules is voiced as written, apart from the pronunciation lists. A new language
 plugs in by adding an object with ``heading`` and ``body`` methods to :data:`RULES`.
@@ -31,7 +38,7 @@ from dataclasses import dataclass, field
 from typing import Protocol
 
 from tomecast.book import Chapter
-from tomecast.marks import speakable
+from tomecast.marks import folded, normalised, speakable
 from tomecast.pronunciations import Pronunciations
 from tomecast.textprep_en import NUMBERED_I_BEFORE, ROMAN_PATTERN, EnglishRules, roman_value
 
@@ -163,9 +170,10 @@ def titled_by_letter(chapters: Iterable[Chapter]) -> bool:
 
 @dataclass(frozen=True, slots=True)
 class TextPrep:
-    """Prepares the text of a book for the voice: marks the voice would read out by name
-    made speakable, then the pronunciation fixes, then the language's rules. Build one with
-    :meth:`for_language`."""
+    """Prepares the text of a book for the voice: letters and marks the voice would read out
+    by name or code made speakable, then the pronunciation fixes, then (for English) the
+    letters eSpeak's English reads out by code folded to their base letters, then the
+    language's rules. Build one with :meth:`for_language`."""
 
     rules: TextRules
     pronunciations: Pronunciations = field(default_factory=Pronunciations)
@@ -201,8 +209,10 @@ class TextPrep:
         # Taken from the text as written, before any step: a paragraph that says something
         # (even just a hamza sign, in a transliteration table) must not become a scene break.
         has_content = _has_content(text)
-        # The marks first, so the fixes see them as apostrophes, as the lists' left sides are.
-        fixed = self.pronunciations.apply(speakable(text))
+        # The letters and marks first, so the fixes see them as the lists' left sides are.
+        fixed = self.pronunciations.apply(speakable(normalised(text)))
+        if self.rules.language == "en":
+            fixed = folded(fixed)  # after the fixes, which may say how "Kṛṣṇa" sounds
         prepared = rule(fixed)
         if prepared == fixed:
             return fixed
