@@ -230,6 +230,7 @@ Both sit behind one small interface (`voices()`, `languages()`, `synthesize(chun
   - **Shaped for a recommendation.** `recommend()` returns the voice too (`"kokoro"`, the only one for now); recommending Ming on a card with 4 GB or more is added there, from the picked device and the memory, with issue #11.
 - `tomecast doctor` prints the distro, glibc, CPU threads, memory, power, the voice's thread count, `vulkan_possible()`, the Vulkan devices (once a Vulkan build is installed) and every pinned engine and model with its state: installed, not installed, or an older build in use (and why: the update isn't downloaded, is waiting for its check, or failed its check here, with the first line of the reason), for bug reports.
 - Measured on the maintainer's laptop (Gift of the Magi, 13 min of audio, whole run including start-up and packaging): 41 s on the NVIDIA RTX PRO 1000 (about 19× real time) and 2 min 51 s on the CPU (about 4.6×).
+- With audio.cpp 0.9.8 (2026-12-15, each the first run after updating from 0.9.4, so after the new build's download and check, with a load average of 7 to 12 from other work): 43 s on the card and 3 min 7 s on the CPU.
 
 **The speed test and the estimates (`tomecast/speed.py`, issue #8).**
 
