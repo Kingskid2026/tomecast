@@ -172,6 +172,15 @@ class _KeptPass:
     restored: frozenset[tuple[int, int]]  # the lines put back, as the list showed them
 
 
+def _stop_llama_servers() -> None:
+    """Stop every llama-server the AI cleanup pass is running, now: a start-up or request in
+    progress ends at once. Its module is loaded only once a pass has run."""
+    if "tomecast.ai.llama" in sys.modules:
+        from tomecast.ai.llama import stop_all_servers
+
+        stop_all_servers()
+
+
 def _ai_minutes_left(seconds: float) -> str:
     """``"ABOUT 2 MIN LEFT"``."""
     return f"ABOUT {max(1, math.ceil(seconds / 60 - 0.25))} MIN LEFT"
@@ -1378,6 +1387,7 @@ class Backend(QObject):
             stop_all_engines()  # a start-up or request in progress ends now
             if not self._thread.wait(SHUTDOWN_WAIT_MS):
                 stop_all_engines()  # one that started meanwhile
+                _stop_llama_servers()  # an AI pass's server too
                 if not self._thread.wait(SHUTDOWN_WAIT_MS):
                     print(
                         "tomecast: the worker didn't stop in time; closing anyway.", file=sys.stderr
@@ -1768,10 +1778,7 @@ class Backend(QObject):
         if self._ai_cancel is not None:
             self._ai_cancel.set()
             self._ai_cancel = None
-            if "tomecast.ai.llama" in sys.modules:  # loaded only once a pass has run
-                from tomecast.ai.llama import stop_all_servers
-
-                stop_all_servers()
+            _stop_llama_servers()
 
     def _reset_ai(self) -> None:
         """Forget the AI pass (a new book, or none): the switch goes off."""
