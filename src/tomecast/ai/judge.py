@@ -215,6 +215,7 @@ class Stats:
     generated_ms: float = 0.0
     errors: list[str] = field(default_factory=list)
     lines_asked: int = 0  # lines the model was asked to label (once each, retries aside)
+    timeouts_in_a_row: int = 0  # across requests and chapters: too many stop the AI pass
 
     def add(self, reply: Reply) -> None:
         self.requests += 1
@@ -1241,7 +1242,6 @@ def judge_lines(
     options = options or JudgeOptions()
     stats = stats if stats is not None else Stats()
     verdicts: dict[int, Verdict] = {}
-    timeouts_in_a_row = 0
     for request in requests(lines, options, signs):
         if cancelled is not None and cancelled():
             raise JudgeStopped("The AI pass was stopped.", verdicts)
@@ -1259,10 +1259,10 @@ def judge_lines(
                 stats.timeouts += 1
                 stats.failed_requests += 1
                 stats.errors.append(f"{where}: no answer within {timeout:.0f} seconds")
-                timeouts_in_a_row += 1
-                if timeouts_in_a_row >= options.max_timeouts:
+                stats.timeouts_in_a_row += 1
+                if stats.timeouts_in_a_row >= options.max_timeouts:
                     raise JudgeStopped(
-                        f"The AI pass stopped: the model took too long {timeouts_in_a_row} "
+                        f"The AI pass stopped: the model took too long {stats.timeouts_in_a_row} "
                         "times in a row, so this computer is too slow or too busy for it. "
                         "The rest of the book is converted without it.",
                         verdicts,
@@ -1274,7 +1274,7 @@ def judge_lines(
                     "The rest of the book is converted without it.",
                     verdicts,
                 ) from None
-            timeouts_in_a_row = 0
+            stats.timeouts_in_a_row = 0
             stats.add(reply)
             try:
                 found = parse_reply(reply.text, numbers)
@@ -1537,6 +1537,7 @@ def judge_book(
     :attr:`JudgedBook.stopped` says why.
     """
     options = options or JudgeOptions()
+    stats = stats if stats is not None else Stats()  # one for the book: timeouts add up
     units = judged_lines(book)
     furniture = layout_signs(book)
     found_verdicts: list[dict[int, Verdict]] = []

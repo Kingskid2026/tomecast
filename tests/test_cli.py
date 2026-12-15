@@ -1239,6 +1239,102 @@ def test_convert_cleanup_options(tmp_path: Path, capsys: pytest.CaptureFixture[s
     )
 
 
+# --- the AI cleanup pass (--ai-cleanup) ----------------------------------------------------
+
+AI_JUNK = ("[Blank Page]", "TRANSCRIBER'S NOTE")
+
+
+def _story_txt(tmp_path: Path) -> Path:
+    path = tmp_path / "story.txt"
+    path.write_text(
+        "A Story\n\nby Someone\n\n\nCHAPTER I.\n\nIt began. It went on.\n\n"
+        f"{AI_JUNK[0]}\n\nIt ended.\n\n{AI_JUNK[1]}\n\nCHAPTER II.\n\nMore of it.\n"
+    )
+    return path
+
+
+class _DropAllServer:
+    """Stands in for llama-server: a model that labels every line it's asked about "drop"."""
+
+    started = 0
+    stopped = 0
+
+    def __init__(self, executable: Path, model: Path, threads: int) -> None:
+        _DropAllServer.started += 1
+
+    def __enter__(self) -> "_DropAllServer":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        _DropAllServer.stopped += 1
+
+    def generate_json(
+        self, messages: object, schema: Mapping[str, Any], max_tokens: int, timeout: float
+    ) -> Any:
+        from tomecast.ai.judge import Reply
+
+        return Reply(json.dumps(dict.fromkeys(schema["properties"], "drop")))
+
+
+@pytest.fixture
+def ai_pass(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[Sequence[Asset]]:
+    """The AI pass's download step and server, faked: what consent was asked about."""
+    from tomecast import downloads
+    from tomecast.ai import cleanup_pass
+
+    asked: list[Sequence[Asset]] = []
+
+    def prepare(assets: Sequence[Asset], root: Path, *, consent: Any, **kwargs: object) -> Any:
+        asked.append(assets)
+        if not consent(assets, False):
+            raise downloads.DownloadDeclined("nothing was downloaded")
+        return downloads.Prepared(builds={})
+
+    monkeypatch.setattr(downloads, "prepare", prepare)
+    monkeypatch.setattr(cleanup_pass, "_llama_server", _DropAllServer)
+    monkeypatch.setattr(cleanup_pass, "voice_threads", lambda: 2)
+    _DropAllServer.started = _DropAllServer.stopped = 0
+    FakeKokoro.texts = []
+    return asked
+
+
+def test_convert_with_ai_cleanup_shows_the_licence_and_leaves_out_stray_lines(
+    tmp_path: Path, ai_pass: list[Sequence[Asset]], capsys: pytest.CaptureFixture[str]
+) -> None:
+    from tomecast import manifest
+
+    assert cli.main(["convert", str(_story_txt(tmp_path)), "--ai-cleanup", "--yes"]) == 0
+    out = capsys.readouterr().out
+    assert ai_pass == [manifest.AI_CLEANUP_ASSETS]
+    assert "LFM3-1.7B AI cleanup model" in out and "Total: 1.07 GB" in out
+    assert "LFM Open License v1.0" in out and "US$10 million" in out
+    assert manifest.LFM3_LICENCE.url in out
+    assert "The AI pass left out 2 lines." in out
+    assert _DropAllServer.started == _DropAllServer.stopped == 1
+    spoken_text = " ".join(FakeKokoro.texts)
+    assert "Blank Page" not in spoken_text and "TRANSCRIBER" not in spoken_text
+    assert "It began. It went on." in spoken_text and "More of it." in spoken_text
+
+
+def test_convert_with_ai_cleanup_without_yes_and_no_terminal_goes_on_with_the_rules(
+    tmp_path: Path, ai_pass: list[Sequence[Asset]], capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert cli.main(["convert", str(_story_txt(tmp_path)), "--ai-cleanup"]) == 0
+    captured = capsys.readouterr()
+    assert "run again with --yes to allow the download" in captured.out
+    assert "cleaned by the rules alone" in captured.err
+    assert _DropAllServer.started == 0
+    assert "TRANSCRIBER'S NOTE" in " ".join(FakeKokoro.texts)  # the rules keep it
+    assert (tmp_path / "story.m4b").is_file()
+
+
+def test_convert_without_ai_cleanup_never_runs_the_pass(
+    tmp_path: Path, ai_pass: list[Sequence[Asset]]
+) -> None:
+    assert cli.main(["convert", str(_story_txt(tmp_path))]) == 0
+    assert ai_pass == [] and _DropAllServer.started == 0
+
+
 def test_convert_rejects_an_unknown_footnote_choice(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
