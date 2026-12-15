@@ -122,9 +122,9 @@ def make_minutes(words: int, speed: float, speedup: float) -> float:
 def measure(engine: Tunable) -> float:
     """Voice the sample on ``engine`` (already started) and return how many times real time
     it voices. The warm-up sentence and a first pass through the sample aren't timed (see
-    :data:`WARM_UP`); a second pass is. Takes several seconds on a CPU, a few on a graphics
-    card. Uses the default voice at speed 1.0, and puts the engine's own voice and speed back
-    afterwards.
+    :data:`WARM_UP`); a second pass is. Takes about 7 s on a CPU and 2 to 3 s on a graphics
+    card (longer the first time on a card). Uses the default voice at speed 1.0, and puts the
+    engine's own voice and speed back afterwards.
 
     Raises:
         EngineError: if the engine fails, or made no audio.
