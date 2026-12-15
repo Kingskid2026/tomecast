@@ -1124,6 +1124,68 @@ def test_a_pdf_without_project_gutenberg_markers_keeps_every_block(tmp_path: Pat
     )
 
 
+@pytest.mark.parametrize(
+    "end_line",
+    [
+        "End of Project Gutenberg's The Gift of the Magi, by O. Henry",
+        "End of The Project Gutenberg Etext of The Gift of the Magi",
+    ],
+    ids=["possessive", "etext"],
+)
+def test_an_older_gutenberg_book_ends_at_its_end_of_the_ebook_line(
+    tmp_path: Path, end_line: str
+) -> None:
+    """Older texts have no ``*** END`` line. As in the TXT reader, the book ends at "End of
+    Project Gutenberg's …" instead, and the license after it goes too. Their START line may
+    have two asterisks and say "Etext"."""
+    header = PageBuilder()
+    header.paragraph(GUTENBERG_HEADER, indent=0).gap(20)
+    header.line("** START OF THE PROJECT GUTENBERG ETEXT THE GIFT OF THE MAGI **")
+    chapters = [
+        _story_page(title.split(". ")[0], [wrap(plain(p)) for p in paragraphs])
+        for title, paragraphs in SAMPLE_CHAPTERS[:2]
+    ]
+    license_page = PageBuilder()
+    license_page.paragraph([end_line], indent=0).gap(14)
+    license_page.paragraph(GUTENBERG_LICENSE, indent=0)
+    path = build_pdf(tmp_path / "old.pdf", [header.page, *chapters, license_page.page])
+
+    book = read_pdf(path)
+    result = clean(book)
+
+    as_found = [p for chapter in book.chapters for p in chapter.paragraphs]
+    assert not [p for p in as_found if "gutenberg" in p.lower()]
+    assert spoken(result) == [
+        (title.split(". ")[0], tuple(plain(p) for p in paragraphs))
+        for title, paragraphs in SAMPLE_CHAPTERS[:2]
+    ]
+    _assert_all_spoken(result, [p for _, paragraphs in SAMPLE_CHAPTERS[:2] for p in paragraphs])
+
+
+def test_an_end_of_the_ebook_line_inside_a_paragraph_does_not_end_the_book(
+    tmp_path: Path,
+) -> None:
+    """The older end line counts only where a paragraph starts: a sentence that wraps just
+    before "End of the Project Gutenberg EBook" is read whole, and so is the rest of the book."""
+    paragraphs = [
+        [
+            "Della turned to the last page and read the line printed there, 'The",
+            "End of the Project Gutenberg EBook of Nothing,' and laughed at it.",
+        ],
+        ["Then she put the book away and went to the window."],
+    ]
+    header = PageBuilder()
+    header.line("*** START OF THE PROJECT GUTENBERG EBOOK THE GIFT OF THE MAGI ***")
+    story = _story_page("The Last Page", paragraphs)
+    end = PageBuilder()
+    end.line("*** END OF THE PROJECT GUTENBERG EBOOK THE GIFT OF THE MAGI ***")
+    path = build_pdf(tmp_path / "wrapped.pdf", [header.page, story, end.page])
+
+    result = clean(read_pdf(path))
+
+    _assert_all_spoken(result, [" ".join(lines) for lines in paragraphs])
+
+
 def test_what_follows_the_start_marker_in_its_block_starts_a_paragraph() -> None:
     """The START marker's block may carry on the paragraph before it (the header's last
     one): the book's text kept from that block starts a paragraph of its own."""

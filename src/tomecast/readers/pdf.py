@@ -75,9 +75,8 @@ from tomecast.cleanup import (
     is_page_number,
     join_lines,
 )
-from tomecast.readers._markup import _repeats
+from tomecast.readers._markup import GUTENBERG_END, GUTENBERG_START, _repeats
 from tomecast.readers.errors import InvalidEbookError
-from tomecast.readers.gutenberg import END_MARKER, START_MARKER
 
 # Lines and gaps are measured in ems (multiples of the font size).
 SEGMENT_GAP_EMS = 1.0  # a wider gap between two characters on a line starts a new segment
@@ -1196,13 +1195,17 @@ _Position = tuple[int, int]  # a line in the document: (block index, line index)
 def _gutenberg_bounds(blocks: Sequence[_PageBlock]) -> tuple[_Position, _Position] | None:
     """Where a Project Gutenberg book's own text starts and ends, or None if it has neither
     marker: just after the ``*** START OF THE PROJECT GUTENBERG EBOOK`` line, and at the
-    ``*** END`` line, or at the "End of the Project Gutenberg EBook of …" note before it."""
+    ``*** END`` line, or at the "End of the Project Gutenberg EBook of …" note before it.
+    The markers are the TXT and HTML readers' (``GUTENBERG_START`` and ``GUTENBERG_END``)."""
     lines = [
         (b, n, line.text) for b, block in enumerate(blocks) for n, line in enumerate(block.lines)
     ]
-    marker = next((i for i, (_, _, text) in enumerate(lines) if START_MARKER.match(text)), None)
+    marker = next((i for i, (_, _, text) in enumerate(lines) if GUTENBERG_START.match(text)), None)
     first = marker + 1 if marker is not None else 0
-    stop = next((i for i in range(first, len(lines)) if END_MARKER.match(lines[i][2])), None)
+    started = marker is not None
+    stop = next(
+        (i for i in range(first, len(lines)) if _ends_book(*lines[i][1:], started=started)), None
+    )
     if marker is None and stop is None:
         return None
     if stop is not None:
@@ -1217,6 +1220,17 @@ def _gutenberg_bounds(blocks: Sequence[_PageBlock]) -> tuple[_Position, _Positio
     begin = lines[first][:2] if first < len(lines) else (len(blocks), 0)
     end = lines[stop][:2] if stop is not None else (len(blocks), 0)
     return begin, end
+
+
+def _ends_book(line: int, text: str, *, started: bool) -> bool:
+    """Whether a block's line ends a Project Gutenberg book. The ``*** END`` line does,
+    wherever it is. So does the older "End of the Project Gutenberg EBook of …" line that some
+    books end at instead, but only after a START line (so the book is Gutenberg's) and only as
+    a block's first line, because it counts only where a paragraph starts: a sentence can wrap
+    before "End of", and a book that merely mentions the line must lose nothing."""
+    if GUTENBERG_END.match(text) is None:
+        return False
+    return text.lstrip().startswith("*") or (started and line == 0)
 
 
 def _without_gutenberg_boilerplate(
