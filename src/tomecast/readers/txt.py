@@ -9,7 +9,9 @@ Plain text has no structure, so this reader finds it:
   NUL, are removed. Text saved from a terminal loses its formatting: colour codes go whole, and
   a letter overstruck with a backspace (underlined or bold) is read once.
 - **Project Gutenberg:** the license text outside the ``*** START`` and ``*** END`` markers is
-  dropped, and the ``Title:`` and ``Author:`` lines of the header name the book.
+  dropped, and the ``Title:`` and ``Author:`` lines of the header name the book. Older texts
+  are covered too: a header that ends ``*END*THE SMALL PRINT!``, and a book that ends at
+  "End of the Project Gutenberg Etext of …".
 - **Chapters:** a line that is only "Chapter 12", "CHAPTER TWELVE", "Chapter XII. Title",
   "Part One" and so on starts a chapter. Bare capital roman numerals ("XII") on a line of
   their own count too, when at least two of them appear and no "Chapter" lines do.
@@ -26,6 +28,8 @@ from tomecast.book import Book
 from tomecast.chunking import normalize_whitespace
 from tomecast.readers._decoding import decode_text, readable_text
 from tomecast.readers._markup import (
+    GUTENBERG_END,
+    GUTENBERG_START,
     Block,
     ChapterStart,
     Event,
@@ -47,12 +51,8 @@ _TERMINAL_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|[()*+][0-~])")
 _OVERSTRUCK = re.compile(r"[^\x08\n](?:\x08[^\x08\n])+")
 _MAX_CHAPTER_LINE = 100
 
-_GUTENBERG_START = re.compile(
-    r"^[ \t]*\*{3}[ \t]*START OF (?:THE|THIS) PROJECT GUTENBERG EBOOK.*$", re.IGNORECASE | re.M
-)
-_GUTENBERG_END = re.compile(
-    r"^[ \t]*\*{3}[ \t]*END OF (?:THE|THIS) PROJECT GUTENBERG EBOOK.*$", re.IGNORECASE | re.M
-)
+# The last line of the "Small Print" license that opens texts from the 1990s.
+_SMALL_PRINT_END = re.compile(r"^[ \t]*\*END\*?[ \t]*THE SMALL PRINT!.*$", re.IGNORECASE | re.M)
 _GUTENBERG_TITLE = re.compile(r"^Title:[ \t]*(\S.*)$", re.M)
 _GUTENBERG_AUTHOR = re.compile(r"^Authors?:[ \t]*(\S.*)$", re.M)
 
@@ -115,7 +115,7 @@ def _overstruck_letter(match: re.Match[str]) -> str:
 
 def _gutenberg_details(text: str) -> tuple[str, tuple[str, ...]]:
     """The title and authors from a Project Gutenberg header, or empty values."""
-    start = _GUTENBERG_START.search(text)
+    start = _header_end(text)
     if start is None:
         return "", ()
     header = text[: start.start()]
@@ -129,11 +129,30 @@ def _gutenberg_details(text: str) -> tuple[str, tuple[str, ...]]:
 
 def _without_gutenberg_boilerplate(text: str) -> str:
     """Keep only what's between the START and END markers, if the file has them."""
-    start = _GUTENBERG_START.search(text)
+    start = _header_end(text)
     if start is not None:
         text = text[start.end() :]
-    end = _GUTENBERG_END.search(text)
+    end = GUTENBERG_END.search(text)
     return text[: end.start()] if end is not None else text
+
+
+def _header_end(text: str) -> re.Match[str] | None:
+    """Find the line that ends a Project Gutenberg header: the START line, or else the end of
+    an old "Small Print" license.
+
+    Some texts put the Small Print at their end instead, after the book, so it only counts as
+    the header when no END line comes before it and it's in the first half of the file:
+    taking a footer for a header would drop the whole book.
+    """
+    start = GUTENBERG_START.search(text)
+    if start is not None:
+        return start
+    small_print = _SMALL_PRINT_END.search(text)
+    if small_print is None or small_print.start() > len(text) // 2:
+        return None
+    if GUTENBERG_END.search(text, 0, small_print.start()) is not None:
+        return None
+    return small_print
 
 
 def _events(text: str, book_title: str) -> list[Event]:

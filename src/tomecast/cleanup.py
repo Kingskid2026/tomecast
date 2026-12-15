@@ -15,7 +15,8 @@ The rules (see "Cleanup" in docs/architecture.md):
     Superscript footnote markers ("Della¹ counted" reads "Della counted").
 ``footnotes``
     Footnote text: dropped (the default), read at the end of its chapter, or kept where
-    it was printed.
+    it was printed. A chapter that is nothing but notes (an "Endnotes" section) is dropped
+    whole, title and all, when its notes are.
 ``links``
     Web addresses and email addresses.
 ``captions``
@@ -250,9 +251,19 @@ def _clean_chapter(
             log.append(("footnotes", _plain(text), note.page))
 
     title = _finish(raw.title, options, [], None, links=False)
+    if title and not paragraphs and _only_notes(raw) and options.footnotes == "drop":
+        # A section of nothing but notes (an "Endnotes" chapter) goes with its notes, so its
+        # title isn't read on its own.
+        log.append(("footnotes", _plain(title), None))
+        return None, lines, listed
     if not title and not paragraphs:
         return None, lines, listed
     return Chapter(title, tuple(paragraphs)), lines, listed
+
+
+def _only_notes(raw: RawChapter) -> bool:
+    """Return whether a chapter has text and all of it is footnotes."""
+    return bool(raw.blocks) and all(block.role is Role.FOOTNOTE for block in raw.blocks)
 
 
 # --- Page furniture ----------------------------------------------------------------------------
@@ -544,7 +555,7 @@ SHORT_SECTION_WORDS = 400
 
 _TITLES: dict[Matter, re.Pattern[str]] = {
     Matter.CONTENTS: re.compile(r"^\W*(?:table\s+of\s+)?contents\W*$", re.IGNORECASE),
-    Matter.COPYRIGHT: re.compile(r"\b(?:copyright|imprint|legal\s+notice)\b", re.IGNORECASE),
+    Matter.COPYRIGHT: re.compile(r"\b(?:(?:un)?copyright|imprint|legal\s+notice)\b", re.I),
     Matter.INDEX: re.compile(r"^\W*(?:general\s+|subject\s+)?index\b", re.IGNORECASE),
     Matter.ALSO_BY: re.compile(
         r"^\W*(?:also\s+(?:by|available)|other\s+(?:books|titles|works)\s+by|"

@@ -176,6 +176,139 @@ def test_a_start_marker_alone_drops_only_the_header(tmp_path: Path) -> None:
     assert paragraphs_of(book) == [[ALICE_1]]
 
 
+OLD_GUTENBERG = f"""\
+The Project Gutenberg Etext of Alice's Adventures in Wonderland
+#2 in our series by Lewis Carroll
+
+Copyright laws are changing all over the world, be sure to check
+the copyright laws for your country before posting these files!!
+
+***START**THE SMALL PRINT!**FOR PUBLIC DOMAIN ETEXTS**START***
+Why is this "Small Print!" statement here?  You know: lawyers.
+*END*THE SMALL PRINT! FOR PUBLIC DOMAIN ETEXTS*Ver.04.29.93*END*
+
+CHAPTER I. Down the Rabbit-Hole
+
+{ALICE_1}
+
+CHAPTER II. The Pool of Tears
+
+{ALICE_3}
+
+End of The Project Gutenberg Etext of Alice's Adventures in Wonderland
+"""
+
+
+def test_old_project_gutenberg_headers_and_footers_are_dropped(tmp_path: Path) -> None:
+    book = read_txt(_write(tmp_path, OLD_GUTENBERG, "alice30.txt"))
+
+    assert titles_of(book) == ["CHAPTER I. Down the Rabbit-Hole", "CHAPTER II. The Pool of Tears"]
+    assert paragraphs_of(book) == [[ALICE_1], [ALICE_3]]
+    assert "Gutenberg" not in str(book.chapters) and "Small Print" not in str(book.chapters)
+
+
+@pytest.mark.parametrize(
+    "end",
+    [
+        pytest.param(
+            "End of the Project Gutenberg EBook of Alice's Adventures in Wonderland, by\n"
+            "Lewis Carroll\n\n*** END OF THIS PROJECT GUTENBERG EBOOK ALICE ***",
+            id="end-of-the-ebook-line",
+        ),
+        pytest.param(
+            "End of Project Gutenberg's Alice's Adventures in Wonderland, by Lewis Carroll",
+            id="end-of-project-gutenbergs",
+        ),
+        pytest.param("*** END OF THE PROJECT GUTENBERG EBOOK 11 ***", id="numbered"),
+        pytest.param("***END OF THE PROJECT GUTENBERG ETEXT OF ALICE***", id="etext"),
+        pytest.param(
+            "End of The Project Gutenberg Etext of Alice's Adventures in Wonderland",
+            id="end-of-the-etext",
+        ),
+        pytest.param("END OF THE PROJECT GUTENBERG EBOOK ALICE", id="capitals-without-stars"),
+    ],
+)
+def test_every_form_of_the_gutenberg_end_line_ends_the_book(tmp_path: Path, end: str) -> None:
+    start = "*** START OF THIS PROJECT GUTENBERG EBOOK ALICE ***"
+    text = f"{start}\n\n{ALICE_1}\n\n{end}\n\nLicense.\n"
+
+    book = read_txt(_write(tmp_path, text, "x.txt"))
+
+    assert paragraphs_of(book) == [[ALICE_1]]
+
+
+def test_old_end_lines_are_found_with_windows_line_ends(tmp_path: Path) -> None:
+    text = (
+        "*** START OF THIS PROJECT GUTENBERG EBOOK ALICE ***\r\n\r\n"
+        f"{ALICE_1}\r\n\r\n"
+        "End of this Project Gutenberg Etext of Alice's Adventures in Wonderland\r\n\r\n"
+        "License.\r\n"
+    )
+
+    book = read_txt(_write(tmp_path, text.encode(), "x.txt"))
+
+    assert paragraphs_of(book) == [[ALICE_1]]
+
+
+@pytest.mark.parametrize(
+    "note",
+    [
+        pytest.param(
+            "Transcriber's Note: Footnotes have been collected at the\n"
+            "end of this Project Gutenberg eBook, after the last chapter.",
+            id="wrapped-lowercase",
+        ),
+        pytest.param(
+            "Transcriber's Note: Footnotes have been collected at the\n"
+            "End of this Project Gutenberg eBook, after the last chapter.",
+            id="wrapped-capital",
+        ),
+        pytest.param(
+            "end of this Project Gutenberg eBook, after the last chapter, are the notes.",
+            id="paragraph-start-lowercase",
+        ),
+        pytest.param(
+            "End of Project Gutenberg volunteers' work is never in sight, the editor wrote.",
+            id="not-an-end-line",
+        ),
+    ],
+)
+def test_a_sentence_that_mentions_the_end_of_the_ebook_never_ends_it(
+    tmp_path: Path, note: str
+) -> None:
+    """Everything after an end line is cut, so a sentence that only looks like one (wrapped,
+    or in another shape) must not lose the rest of the book."""
+    text = (
+        "Title: Alice\n\n*** START OF THIS PROJECT GUTENBERG EBOOK ALICE ***\n\n"
+        f"{note}\n\nCHAPTER I\n\n{ALICE_1}\n\nCHAPTER II\n\n{ALICE_3}\n"
+    )
+
+    book = read_txt(_write(tmp_path, text, "x.txt"))
+
+    assert titles_of(book)[-2:] == ["CHAPTER I", "CHAPTER II"]
+    assert paragraphs_of(book)[-2:] == [[ALICE_1], [ALICE_3]]
+    assert " ".join(note.split()) in str(book.chapters)
+
+
+def test_a_small_print_license_after_the_book_never_drops_the_book(tmp_path: Path) -> None:
+    small_print = (
+        '***START**THE SMALL PRINT!**FOR PUBLIC DOMAIN EBOOKS**START***\nWhy is this "Small '
+        'Print!" statement here? You know: lawyers.\n'
+        "*END THE SMALL PRINT! FOR PUBLIC DOMAIN EBOOKS*Ver.02/11/02*END*\n"
+    )
+    after_the_end = (
+        f"{ALICE_1}\n\nEnd of the Project Gutenberg EBook of Alice\n\n{small_print}\n"
+        + "More of the license, line after line.\n" * 40
+    )
+    at_the_bottom = f"{ALICE_1}\n\n{ALICE_2}\n\n{small_print}"
+
+    assert paragraphs_of(read_txt(_write(tmp_path, after_the_end, "a.txt"))) == [[ALICE_1]]
+    assert paragraphs_of(read_txt(_write(tmp_path, at_the_bottom, "b.txt")))[0][:2] == [
+        ALICE_1,
+        ALICE_2,
+    ]
+
+
 def test_every_sentence_of_the_source_is_in_the_book(tmp_path: Path) -> None:
     text = "\n\n".join(
         f"Chapter {number}. {title}\n\n" + "\n\n".join(_wrap(p) for p in paragraphs)
