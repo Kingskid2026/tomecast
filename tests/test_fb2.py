@@ -9,6 +9,7 @@ from format_factory import (
     ALICE_2,
     ALICE_3,
     CHAPTERS,
+    FB2_NAMESPACES,
     ISHMAEL,
     expected_source_text,
     fb2_document,
@@ -23,7 +24,7 @@ from format_factory import (
 from tomecast.book import MARKER_END, MARKER_START, Block, Role
 from tomecast.cleanup import CleanupOptions, clean
 from tomecast.readers import InvalidEbookError, read_fb2
-from tomecast.readers.fb2 import MAX_DEPTH
+from tomecast.readers.fb2 import MAX_DEPTH, parse_fb2
 
 
 def _write(tmp_path: Path, data: bytes, name: str = "book.fb2") -> Path:
@@ -728,6 +729,116 @@ def test_text_outside_a_known_element_is_not_lost(tmp_path: Path) -> None:
     book = read_fb2(_write(tmp_path, fb2_document(body)))
 
     assert paragraphs_of(book) == [["Stray words.", "Inside unknown."]]
+
+
+# --- HTML entities -------------------------------------------------------------------------
+
+
+def _fb2_with(body: str, *, doctype: str = "") -> bytes:
+    """An FB2 file around ``body``, written as is (entities and all), after ``doctype``."""
+    return (
+        f'<?xml version="1.0" encoding="utf-8"?>{doctype}<FictionBook {FB2_NAMESPACES}>'
+        "<description><title-info><book-title>Alice</book-title><lang>en</lang></title-info>"
+        f"</description><body>{body}</body></FictionBook>"
+    ).encode()
+
+
+def test_html_entities_are_read_as_their_characters(tmp_path: Path) -> None:
+    # Converters write HTML's entities into FB2 files, though XML doesn't define them, and the
+    # whole book was refused ("Entity 'nbsp' not defined").
+    body = (
+        "<section><title><p>Chapter{nbsp}I</p></title>"
+        "<p>“Curiouser and curiouser!” cried{nbsp}Alice. It’s caf{eacute} time{hellip}</p>"
+        "<p>Down{mdash}down{mdash}down. {frac12} a mile{rsquo}s fall.</p></section>"
+    )
+    entities = {name: f"&{name};" for name in ("nbsp", "eacute", "hellip", "mdash", "frac12")}
+    characters = {"nbsp": "\u00a0", "eacute": "é", "hellip": "…", "mdash": "—", "frac12": "½"}
+    with_entities = _fb2_with(body.format(**entities, rsquo="&rsquo;"))
+    with_characters = _fb2_with(body.format(**characters, rsquo="’"))
+
+    tree = parse_fb2(with_entities, "book.fb2")
+    book = read_fb2(_write(tmp_path, with_entities))
+
+    # A no-break space where &nbsp; was, read as the reader reads one written out.
+    assert "cried\u00a0Alice. It’s café time…" in "".join(tree.itertext())
+    assert paragraphs_of(book) == paragraphs_of(
+        read_fb2(_write(tmp_path, with_characters, "written-out.fb2"))
+    )
+    assert paragraphs_of(book) == [
+        [
+            "“Curiouser and curiouser!” cried Alice. It’s café time…",
+            "Down—down—down. ½ a mile’s fall.",
+        ]
+    ]
+    assert titles_of(book) == ["Chapter I"]
+
+
+def test_an_html_entity_for_a_character_xml_reserves_is_read_as_text(tmp_path: Path) -> None:
+    # HTML's &LT;, &AMP;, &GT; and &QUOT; aren't XML's (which are lowercase). Their characters
+    # are markup in XML, so they're put in as XML's own entities: text, never tags.
+    body = (
+        "<section><title><p>T</p></title><p>If a &LT; b &AMP;&AMP; b &GT; c, say &QUOT;yes&QUOT;."
+        '</p><p>See <a l:href="#&QUOT;n&QUOT;">the note</a> below.</p>'
+        "<p>Links look like &lsqb;&lsqb;this&rsqb;&rsqb;> here.</p></section>"
+    )
+
+    book = read_fb2(_write(tmp_path, _fb2_with(body)))
+
+    assert paragraphs_of(book) == [
+        ['If a < b && b > c, say "yes".', "See the note below.", "Links look like [[this]]> here."]
+    ]
+
+
+def test_entities_where_xml_never_expands_them_are_left_alone(tmp_path: Path) -> None:
+    body = (
+        "<section><title><p>T</p></title><!-- a&nbsp;comment --><?note &nbsp;?>"
+        "<p><![CDATA[Fish &amp; chips&nbsp;]]> and&nbsp;peas.</p></section>"
+    )
+
+    book = read_fb2(_write(tmp_path, _fb2_with(body)))
+
+    assert paragraphs_of(book) == [["Fish &amp; chips&nbsp; and peas."]]
+
+
+def test_an_entity_html_doesnt_know_still_refuses_the_book(tmp_path: Path) -> None:
+    body = "<section><title><p>T</p></title><p>A&nbsp;&madeup; word.</p></section>"
+
+    with pytest.raises(InvalidEbookError, match="isn't a well-formed FB2 file"):
+        read_fb2(_write(tmp_path, _fb2_with(body)))
+
+
+def test_html_entities_are_read_in_a_file_that_names_an_outside_dtd(tmp_path: Path) -> None:
+    # The DTD is never loaded. HTML's entities are read as their characters, and any other
+    # entity is still refused, so its text is never silently lost.
+    doctype = '<!DOCTYPE FictionBook SYSTEM "http://example.com/fictionbook.dtd">'
+    body = "<section><title><p>T</p></title><p>Down&mdash;down&nbsp;{last}.</p></section>"
+
+    book = read_fb2(_write(tmp_path, _fb2_with(body.format(last="down"), doctype=doctype)))
+
+    assert paragraphs_of(book) == [["Down—down down."]]
+    with pytest.raises(InvalidEbookError, match="entit"):
+        read_fb2(_write(tmp_path, _fb2_with(body.format(last="&madeup;"), doctype=doctype)))
+
+
+def test_a_file_that_defines_entities_is_refused_even_with_html_names(tmp_path: Path) -> None:
+    # Its own definition of &nbsp; would win in XML, so HTML's isn't put in its place.
+    doctype = '<!DOCTYPE FictionBook [<!ENTITY nbsp "hidden words">]>'
+    body = "<section><title><p>T</p></title><p>Alice&nbsp;ran.</p></section>"
+
+    with pytest.raises(InvalidEbookError, match="entit"):
+        read_fb2(_write(tmp_path, _fb2_with(body, doctype=doctype)))
+
+
+def test_a_file_of_unclosed_comments_is_refused_quickly(tmp_path: Path) -> None:
+    # Entities aren't expanded in comments, so each one's end is looked for once, not again
+    # from every "<!--" after it.
+    body = "<section><p>A&nbsp;B</p>" + "<!--" * 1_000_000
+
+    started = time.monotonic()
+    with pytest.raises(InvalidEbookError, match="well-formed"):
+        read_fb2(_write(tmp_path, _fb2_with(body)))
+
+    assert time.monotonic() - started < 5
 
 
 # --- Safety --------------------------------------------------------------------------------

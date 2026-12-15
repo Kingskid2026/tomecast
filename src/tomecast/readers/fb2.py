@@ -23,7 +23,10 @@ exactly as it does a PDF's footnotes.
 FB2 files are untrusted input. They're decoded like HTML (never failing, see
 :mod:`tomecast.readers._decoding`) and parsed without expanding entities, loading DTDs or
 touching the network, and a file that defines entities at all is refused, because a reference
-to one would otherwise silently lose its text (and is how "billion laughs" files work). A
+to one would otherwise silently lose its text (and is how "billion laughs" files work). HTML's
+named entities (``&nbsp;``, ``&mdash;``), which converters often write though XML doesn't
+define them, are put in as their characters before parsing (see
+:func:`~tomecast.readers._markup.expand_html_entities`); any other is refused. A
 picture is one base64 text, which can be larger than libxml2's usual 10 MB limit for a text,
 so that limit is lifted: the whole file is still capped at 64 MB, and nesting deeper than 256
 levels (libxml2's usual cap) is refused.
@@ -52,6 +55,7 @@ from tomecast.readers._markup import (
     child_elements,
     descendants,
     element_text,
+    expand_html_entities,
     first,
     image_type,
     local_name,
@@ -174,10 +178,9 @@ def read_fb2(path: Path) -> Book:
 
 def parse_fb2(data: bytes, name: str) -> etree._Element:
     """Parse FB2 bytes safely and check that they are a FictionBook."""
+    source = expand_html_entities(readable_source(data)).encode("utf-8")
     try:
-        root = etree.fromstring(
-            readable_source(data).encode("utf-8"), xml_parser(encoding="utf-8", huge_tree=True)
-        )
+        root = etree.fromstring(source, xml_parser(encoding="utf-8", huge_tree=True))
     except etree.XMLSyntaxError as error:
         raise InvalidEbookError(f"{name} isn't a well-formed FB2 file: {error}") from error
     if local_name(root) != "fictionbook":
