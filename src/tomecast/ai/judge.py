@@ -24,11 +24,14 @@ which lines it may drop:
   real text (a line of verse, a dedication, "Dear Sir", "Epilogue") from junk, so its "drop"
   only counts on a line that is plainly junk on its own: a page number ("12", "xiv"), a line
   with no words ("* * *"), the heading of a contents list or a list of illustrations, an
-  entry in one ("I. Down the Rabbit-Hole 1", next to other entries), a running header with a
-  page number that comes up again and again ("THE POOL OF TEARS 13"), an editor's note in
-  brackets ("[Illustration:" and the lines inside it), or an ebook producer's note
-  ("Transcriber's note", "Project Gutenberg"). The model decides which of those really are
-  junk; on every other line, a "drop" is refused.
+  entry in one ("I. Down the Rabbit-Hole 1", in a list under such a heading), a running
+  header with the page's own number at the top or bottom of the page, in a book laid out in
+  pages ("THE POOL OF TEARS 13"), an editor's note in brackets ("[Illustration:" and the
+  lines inside it), or an ebook producer's note in the words producers use ("Transcriber's
+  note", "Project Gutenberg", "Produced by"). The model decides which of those really are
+  junk; on every other line, a "drop" is refused. A line of real text can look like junk
+  ("Monday, March 12", "Harvard 12", "THE GUTENBERG BIBLE"), so each sign asks for more
+  than the line itself: a heading over the list, the page it's on, the producer's words.
 - **Only short lines can be dropped.** A drop on a line longer than
   :attr:`JudgeOptions.max_drop_words` words is refused (the line is kept) and reported.
 - **Sentences are never dropped**, however short: a line with lowercase letters that ends like
@@ -41,10 +44,12 @@ which lines it may drop:
   on the line after a bare "CHAPTER I.", and a signature ("F. W. P.", "—Thomas Wentworth
   Higginson").
 - **Only short headings can start a chapter.** A chapter start is refused on a blank line, a
-  long line, a line that reads as a sentence, a contents entry (a title followed by a page
-  number, such as "Heading to Chapter IV. 18"), a note in brackets ("[Illustration:"), a
-  line of fewer than 4 letters ("OF") and a line that isn't in capitals or title case (a
-  line of verse), unless the rules read it as a heading ("II").
+  long line, a signature ("—Thomas Wentworth Higginson": the text under it isn't a new
+  chapter, and a short section there could be left out by cleanup as front matter), a line
+  that reads as a sentence, a contents entry (a title followed by a page number, such as
+  "Heading to Chapter IV. 18"), a note in brackets ("[Illustration:"), a line of fewer than
+  4 letters ("OF") and a line that isn't in capitals or title case (a line of verse),
+  unless the rules read it as a heading ("II").
 - **Anything unexpected keeps the text.** A reply that isn't valid JSON or has the wrong
   keys is asked again, then those lines are kept as they were. A request that takes too long
   is given up and its lines kept (:func:`request_timeout`); if that keeps happening, or the
@@ -63,9 +68,8 @@ from __future__ import annotations
 
 import json
 import re
-from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Protocol
 
@@ -396,10 +400,16 @@ def requests(
     ]
 
 
+def example_signs() -> tuple[str | None, ...]:
+    """The worked example's signs of junk (:func:`junk_signs`). Its last line is a running
+    header: in the scan it comes from, it's at the top of page 13."""
+    return junk_signs([line for line, _ in EXAMPLE], headers={len(EXAMPLE) - 1})
+
+
 def _example(options: JudgeOptions) -> list[dict[str, str]]:
     """The worked example as a user message and the assistant's answer."""
     lines = [line for line, _ in EXAMPLE]
-    signs = junk_signs(lines)
+    signs = example_signs()
     asked = [i for i, line in enumerate(lines) if can_change(line, signs[i], options)]
     labels = {index + 1: EXAMPLE[index][1] for index in asked}
     return [
@@ -546,7 +556,10 @@ def looks_like_signature(line: str) -> bool:
 # numbers a chapter ("PART II"), and only real numerals count, so "ill" and "civil" don't.
 _PAGE_FIGURE = r"(?:\d{1,3}|(?=[ivxlc])c{0,3}(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3}))"
 # A title, then dots or a space, then a page number: "Mr. and Mrs. Bennet 5", "Preface .... xi".
-_CONTENTS_ENTRY = re.compile(rf"[^\W\d_].*?(?:\.{{2,}}|\s)\s*{_PAGE_FIGURE}\s*$")
+# The end is looked for first, then a letter before it, so a long paragraph is quick to rule
+# out (one pattern for both took time that grew with the square of the line's length).
+_ENTRY_END = re.compile(rf"(?:\.{{2,}}|\s)\s*{_PAGE_FIGURE}\s*$")
+_LETTER = re.compile(r"[^\W\d_]")
 
 
 def looks_like_contents_entry(line: str) -> bool:
@@ -554,8 +567,10 @@ def looks_like_contents_entry(line: str) -> bool:
     followed by a page number ("I. Down the Rabbit-Hole 1", "Heading to Chapter IV. 18"), but
     not a chapter heading such as "Chapter 12" or "Letter 4"."""
     text = line.strip()
+    end = _ENTRY_END.search(text)
     return (
-        bool(_CONTENTS_ENTRY.search(text))
+        end is not None
+        and _LETTER.search(text, 0, end.start()) is not None
         and not is_chapter_heading(text)
         and not _BARE_HEADING.match(text)
     )
@@ -638,22 +653,44 @@ _CONTENTS_HEADING = re.compile(
     r"\s*[.:]?\s*$",
     re.IGNORECASE,
 )
+# Such a heading in an editor's note: "[Illustration: List of Illustrations.]".
+_LIST_NOTE = re.compile(r"^\[\s*illustration\s*:\s*(.*?)\s*\]?$", re.IGNORECASE)
+# The "PAGE" over a contents list's column of page numbers.
+_PAGE_COLUMN = re.compile(r"^\s*page\s*$", re.IGNORECASE)
 # Dots between a title and its page number: "Preface .... xi", "I. One Dollar ........ 1".
 _LEADERS = re.compile(rf"(?:\.\s?){{3,}}\s*{_PAGE_FIGURE}\s*$")
-# A page number at the start or end of a line with words: "12 THE GIFT", "THE GIFT 13".
-_NUMBERED_LINE = re.compile(rf"^\s*{_PAGE_FIGURE}\s+[^\W\d_]|[^\W\d_].*\s{_PAGE_FIGURE}\s*$")
-# What ebook producers and transcribers add: "Transcriber's Note", "End of Project
-# Gutenberg's …", "Produced by …", copyright lines and web addresses.
+# The page number at the end of a contents entry.
+_ENTRY_PAGE = re.compile(rf"(?<!\w)({_PAGE_FIGURE})\s*$")
+# A page number at the start or the end of a line with words: "12 THE GIFT", "THE GIFT 13".
+_LEADING_NUMBER = re.compile(rf"\s*({_PAGE_FIGURE})\s+[^\W\d_]")
+_TRAILING_NUMBER = re.compile(rf"\s({_PAGE_FIGURE})\s*$")
+# What ebook producers and transcribers add, in the words they use: "Transcriber's Note",
+# "End of Project Gutenberg's …", "Produced by …", "This ebook is …", a copyright line
+# ("Copyright, 1916,", "© 1925 by …"), "All rights reserved", an ISBN, or a web address on its
+# own. Only these phrases count: "THE GUTENBERG BIBLE", "My Ebook Diary" and "Copyright is
+# theft, he cried" are the book's own text.
 _PRODUCERS_NOTE = re.compile(
-    r"gutenberg|transcriber|proof-?read|\be-?text\b|\be-?book\b|\bproduced\s+by\b|"
-    r"\bcopyright\b|all\s+rights\s+reserved|\bisbn\b|https?://|www\.",
+    r"project\s+gutenberg|gutenberg(?:-tm|['\u2019]?s?\s+e-?(?:book|text))|"
+    r"transcriber['\u2019]?s?['\u2019]?\s+notes?\b|scanner['\u2019]?s?['\u2019]?\s+notes?\b|"
+    r"^\W*(?:produced|scanned)\s+by\b|\be-?text\s+prepared\s+by\b|distributed\s+proof-?read|"
+    r"\bthis\s+(?:particular\s+)?e-?(?:book|text)\b|\be-?(?:book|text)\s+(?:no\.|#)\s*\d|"
+    r"\bstandard\s+ebooks\b|"
+    r"^\W*(?:copyright|\u00a9|\(c\))\s*,?\s*(?:\u00a9\s*|\(c\)\s*)?(?:\d{4}|by\b)|"
+    r"all\s+rights\s+reserved|\bisbn(?:-1[03])?\s*:?\s*[\dx][\dx\s-]{8,}|"
+    r"^\W*(?:https?://|www\.)\S+\W*$",
     re.IGNORECASE,
 )
 _ROMAN_WORD = re.compile(r"\b[ivxlcdm]+\b")
-# How far apart two contents entries may be and still be one list, and how often a running
-# header must come up (its words, numbers ignored) to count as one.
-_ENTRY_NEIGHBOURS = 5
+_ROMAN_VALUES = {"i": 1, "v": 5, "x": 10, "l": 50, "c": 100, "d": 500, "m": 1000}
+# How many times a running header must come up, with its page number going up with the page,
+# and the most words it can have.
 _HEADER_REPEATS = 3
+_HEADER_WORDS = 12
+# The most lines between a contents heading and its list's first entry, and between two
+# entries of one list. A list that doesn't start right under its heading needs at least
+# _LONG_LIST entries.
+_LIST_GAP = 2
+_LONG_LIST = 3
 # The most lines after "[Illustration:" before its closing "]" for them to count as inside it.
 _NOTE_LINES = 4
 
@@ -676,45 +713,164 @@ def header_key(line: str) -> str:
     return " ".join(re.sub(r"[\W_]+", " ", folded).split())
 
 
-def header_counts(lines: Iterable[str]) -> Counter[str]:
-    """How often each :func:`header_key` comes up, for spotting running headers."""
-    return Counter(key for key in map(header_key, lines) if key)
+def page_value(number: str) -> tuple[int, int]:
+    """A page number ("12", "xiv") as something to sort by: front matter's roman numerals
+    come before the figures, so "xxv" comes before "1"."""
+    if number.isdigit():
+        return 1, int(number)
+    values = [_ROMAN_VALUES[char] for char in number.casefold()]
+    total = sum(
+        -value if position + 1 < len(values) and value < values[position + 1] else value
+        for position, value in enumerate(values)
+    )
+    return 0, total
+
+
+def heads_a_list(line: str) -> bool:
+    """Whether a line is the heading of a contents list or a list of illustrations:
+    "CONTENTS", "List of Illustrations", "[Illustration: List of Illustrations.]"."""
+    text = plain(line).strip()
+    note = _LIST_NOTE.match(text)
+    return bool(_CONTENTS_HEADING.match(text) or (note and _CONTENTS_HEADING.match(note[1])))
+
+
+def _filler(text: str) -> bool:
+    """Whether a line can come between a contents heading and its first entry: nothing, a
+    "PAGE" over the page numbers, a page number, or a line with no words."""
+    return not any(char.isalnum() for char in text) or bool(
+        _PAGE_COLUMN.match(text) or _PAGE_LINE.match(text)
+    )
+
+
+def contents_entries(lines: Sequence[str], *, title: str = "") -> frozenset[int]:
+    """The lines that are entries in a contents list or a list of illustrations.
+
+    A line reads as an entry if it's words and a page number (:func:`looks_like_contents_entry`),
+    but so do lines of real text: "Monday, March 12", "Harvard 12", "The clock struck 12". So
+    an entry only counts if it has dot leaders ("Preface .... xi"), or if it's in a list
+    under a contents heading. A list is entries with at most 2 lines between each one and
+    the next, no sentence or chapter heading among those lines, and page numbers that never
+    go down (roman numerals before figures). It must start right under a contents heading
+    ("CONTENTS", "List of Illustrations", or the chapter's title), with only "PAGE" or page
+    numbers between, or have at least 3 entries and start within 2 lines of one.
+    """
+    texts = [plain(line).strip() for line in lines]
+    entries = [index for index, text in enumerate(texts) if looks_like_contents_entry(text)]
+    found = {index for index in entries if _LEADERS.search(texts[index])}
+    runs: list[list[int]] = []
+    for index in entries:
+        run = runs[-1] if runs else None
+        if (
+            run is not None
+            and index - run[-1] <= _LIST_GAP + 1
+            and not any(
+                looks_like_sentence(texts[between]) or looks_like_heading(texts[between])
+                for between in range(run[-1] + 1, index)
+            )
+            and _entry_page(texts[run[-1]]) <= _entry_page(texts[index])
+        ):
+            run.append(index)
+        else:
+            runs.append([index])
+    headings = [index for index, text in enumerate(texts) if heads_a_list(text)]
+    for run in runs:
+        start = run[0]
+        heading = max(
+            (index for index in headings if index < start),
+            default=-1 if heads_a_list(title) else None,  # the chapter's title heads the list
+        )
+        if heading is None or start - heading - 1 > _LIST_GAP:
+            continue
+        if len(run) >= _LONG_LIST or all(_filler(text) for text in texts[heading + 1 : start]):
+            found.update(run)
+    return frozenset(found)
+
+
+def _header_number(text: str) -> str | None:
+    """The page number at the start or the end of a line with words, if it has one."""
+    leading = _LEADING_NUMBER.match(text)
+    if leading:
+        return leading[1]
+    trailing = _TRAILING_NUMBER.search(text)
+    if trailing and _LETTER.search(text, 0, trailing.start()):
+        return trailing[1]
+    return None
+
+
+def _entry_page(text: str) -> tuple[int, int]:
+    """The page number at the end of a contents entry, to sort by (:func:`page_value`)."""
+    match = _ENTRY_PAGE.search(text)
+    return page_value(match[1]) if match else (0, 0)
+
+
+def running_headers(book: Book) -> tuple[frozenset[int], ...]:
+    """For each chapter the judge reads (:func:`judged_lines`), the lines that are running
+    headers or footers with a page number ("THE POOL OF TEARS 13", "14 THE POOL OF TEARS").
+
+    Only a book laid out in pages (:attr:`Book.has_pages`) has them: in an EPUB, a line like
+    "Monday, March 12" that comes up again and again is the book's own text. A block of the
+    layout counts if it's at the top or bottom of its page (the first or last block on it,
+    or set apart in a band), it has more than one word besides its number ("Day 3" is a
+    heading), and its words come up at least 3 times at the top or bottom of a page with a
+    number that goes up with the page, the same way each time: the page's own number.
+    """
+    if not book.has_pages:
+        return tuple(frozenset() for _ in judged_lines(book))
+    first: dict[int, tuple[int, int]] = {}
+    last: dict[int, tuple[int, int]] = {}
+    for chapter_index, chapter in enumerate(book.raw):
+        for block_index, block in enumerate(chapter.blocks):
+            if block.page is not None:
+                first.setdefault(block.page, (chapter_index, block_index))
+                last[block.page] = (chapter_index, block_index)
+    edges = set(first.values()) | set(last.values())
+    groups: dict[tuple[str, int, int], list[tuple[int, int]]] = {}
+    for chapter_index, chapter in enumerate(book.raw):
+        for block_index, block in enumerate(chapter.blocks):
+            place = (chapter_index, block_index)
+            if block.page is None or (block.band is None and place not in edges):
+                continue
+            text = block_text(block).strip()
+            if words(text) > _HEADER_WORDS:
+                continue  # a paragraph, not a running header
+            found_number = _header_number(text)
+            key = header_key(text)
+            if found_number is None or len(key.split()) < 2:
+                continue
+            kind, number = page_value(found_number)
+            groups.setdefault((key, kind, number - block.page), []).append(place)
+    found = {
+        place for places in groups.values() if len(places) >= _HEADER_REPEATS for place in places
+    }
+    return tuple(
+        frozenset(block for chapter, block in found if chapter == index)
+        for index in range(len(book.raw))
+    )
 
 
 def junk_signs(
-    lines: Sequence[str], repeats: Mapping[str, int] | None = None, *, title: str = ""
+    lines: Sequence[str], *, title: str = "", headers: Collection[int] = frozenset()
 ) -> tuple[str | None, ...]:
     """For each line, what marks it as junk a narrator skips, or None if nothing does.
 
     Only a line with a sign may be dropped (the model decides whether it really is junk), and
     then only if no other guard keeps it. The signs: a page number ("12", "xiv", "[12]"); a
     line with no letters or figures ("* * *", "]"); the heading of a contents list or a list
-    of illustrations; an entry in one, with dot leaders or with another entry within 5 lines
-    ("I. Down the Rabbit-Hole 1", "“The arrival” 9"); a running header with a page number
-    whose words come up at least 3 times ("THE POOL OF TEARS 13"); an editor's note in
-    brackets ("[Illustration]", "[_Copyright 1894 by George Allen._]"), and the lines inside
-    one that's split over lines, up to its "]"; and an ebook producer's or transcriber's note.
+    of illustrations; an entry in one (:func:`contents_entries`); a running header with a
+    page number (``headers``, found by :func:`running_headers`: only a book laid out in pages
+    has them); an editor's note in brackets ("[Illustration]", "[_Copyright 1894 by George
+    Allen._]"), and the lines inside one that's split over lines, up to its "]"; and an
+    ebook producer's or transcriber's note, in the words they use ("Transcriber's Note",
+    "Project Gutenberg", "Produced by").
 
-    A running header must have more than one word, since a word and a number that come up
-    again and again are numbered headings ("Psalm 23", "Day 3"), and two entries next to
-    each other must have different words.
-
-    ``repeats`` counts each line's :func:`header_key` across the whole book; without it, the
-    lines given are counted. ``title`` is the title of the chapter the lines are in: when
-    it's "Contents", the entries at the top of the chapter are in a contents list too.
+    ``title`` is the title of the chapter the lines are in: when it's "Contents", the entries
+    at the top of the chapter are in a contents list. ``headers`` are the indices of the
+    lines that are running headers.
     """
     texts = [plain(line).strip() for line in lines]
-    keys = [header_key(text) for text in texts]
-    counts = header_counts(texts) if repeats is None else repeats
-    entries = [
-        bool(_CONTENTS_HEADING.match(text)) or looks_like_contents_entry(text) for text in texts
-    ]
-    listed = bool(_CONTENTS_HEADING.match(plain(title).strip()))  # the title heads a list
+    entries = contents_entries(texts, title=title)
     signs: list[str | None] = []
     for index, text in enumerate(texts):
-        near = range(
-            max(0, index - _ENTRY_NEIGHBOURS), min(len(texts), index + _ENTRY_NEIGHBOURS + 1)
-        )
         if not text:
             sign = None
         elif _PAGE_LINE.match(text):
@@ -727,19 +883,9 @@ def junk_signs(
             sign = EDITORS_NOTE
         elif _PRODUCERS_NOTE.search(text):
             sign = PRODUCERS_NOTE
-        elif looks_like_contents_entry(text) and (
-            _LEADERS.search(text)
-            or (listed and index < _ENTRY_NEIGHBOURS)
-            # Another entry close by, with other words: "Psalm 117" and "Psalm 118", two short
-            # psalms' headings, aren't a contents list.
-            or any(entries[other] and keys[other] != keys[index] for other in near)
-        ):
+        elif index in entries:
             sign = CONTENTS_ENTRY
-        elif (
-            _NUMBERED_LINE.search(text)
-            and len(keys[index].split()) > 1  # "Psalm 23", "Day 3": numbered headings
-            and counts.get(keys[index], 0) >= _HEADER_REPEATS
-        ):
+        elif index in headers:
             sign = RUNNING_HEADER
         else:
             sign = None
@@ -790,6 +936,11 @@ def _start_refusal(line: str) -> str | None:
     """Why a chapter can't start at this line, or None if it can (length aside)."""
     if not line.strip():
         return "a blank line can't be a heading"
+    if looks_like_signature(line):
+        # The text under a signature isn't a chapter: a new one there would make a short
+        # section that cleanup could leave out as front matter, like the poem after the
+        # preface's "—Thomas Wentworth Higginson".
+        return "it looks like a signature"
     if looks_like_heading(line):
         return None
     if looks_like_contents_entry(line):
@@ -1189,7 +1340,8 @@ def judge_book(
     edits are made there: :func:`tomecast.cleanup.clean` rebuilds such a book's chapters
     from its layout, so edits made only to ``chapters`` would be lost. Its ``chapters`` are
     then rebuilt from the edited layout, as its reader builds them. Running headers are
-    counted across the whole book (:func:`junk_signs`).
+    found across the whole book's layout (:func:`running_headers`). The reader's
+    :attr:`Book.warnings` are kept.
 
     With ``edges``, only the first and last ``edges`` lines of the book are judged (see
     :func:`edge_ranges`); the rest are kept as they are. Every result is checked
@@ -1202,9 +1354,7 @@ def judge_book(
     """
     options = options or JudgeOptions()
     units = judged_lines(book)
-    repeats = header_counts(
-        [title for title, _ in units] + [line for _, lines in units for line in lines]
-    )
+    headers = running_headers(book)
     chapters: list[Chapter] = []
     layout: list[RawChapter] = []
     edits: list[Edit] = []
@@ -1212,7 +1362,7 @@ def judge_book(
     for number, ((title, lines), parts) in enumerate(
         zip(units, edge_ranges(book, edges), strict=True)
     ):
-        signs = junk_signs(lines, repeats, title=title)
+        signs = junk_signs(lines, title=title, headers=headers[number])
         verdicts: dict[int, Verdict] = {}
         for part in parts:
             if stopped is not None:
@@ -1248,11 +1398,10 @@ def judge_book(
         chapters=tuple(chapters),
         cover=book.cover,
         raw=tuple(layout),
+        warnings=book.warnings,  # what the reader couldn't read is still said
     )
     if book.raw:
         # The chapters as found, from the edited layout: what the PDF reader makes.
         found_chapters = clean(judged, CleanupOptions.keep_everything()).book.chapters
-        judged = Book(
-            judged.title, judged.authors, judged.language, found_chapters, judged.cover, judged.raw
-        )
+        judged = replace(judged, chapters=found_chapters)
     return JudgedBook(judged, tuple(edits), stopped)
