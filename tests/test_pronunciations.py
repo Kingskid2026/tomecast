@@ -324,6 +324,27 @@ def test_a_respelling_that_would_start_with_a_roman_numeral_keeps_its_small_lett
     assert fixes((written.lower(), spoken)).apply(f"{written} came.") == f"{expected} came."
 
 
+@pytest.mark.parametrize(
+    ("written", "spoken", "expected"),
+    [
+        # A capital would make text prep's abbreviation ("Sen." is "Senator").
+        ("Senn", "sen", "sen"),
+        ("Kohl", "col", "col"),
+        ("Mizz", "ms", "ms"),
+        ("Dorr", "dr", "dr"),
+        ("Senn", "sen-uh", "sen-uh"),  # the first word is still "sen"
+        # Not an abbreviation: these get the capital.
+        ("Senna", "senna", "Senna"),
+        ("Colm", "colm", "Colm"),
+    ],
+)
+def test_a_respelling_that_would_be_an_abbreviation_keeps_its_small_letter(
+    written: str, spoken: str, expected: str
+) -> None:
+    # #91 review: "Senn -> sen" became "Sen.", read as "Senator" with the full stop dropped.
+    assert fixes((written, spoken)).apply(f"{written} came.") == f"{expected} came."
+
+
 def test_capitalised_entries_match_that_spelling_and_all_caps() -> None:
     fix = fixes(("Hermione", "her-my-oh-nee"))
     assert (

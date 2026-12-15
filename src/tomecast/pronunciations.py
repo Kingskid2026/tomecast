@@ -56,7 +56,7 @@ from pathlib import Path
 from typing import Literal
 
 from tomecast.marks import speakable
-from tomecast.textprep_en import starts_with_numeral
+from tomecast.textprep_en import EXPANDED_ABBREVIATIONS, starts_with_numeral
 
 GLOBAL_FILE_NAME = "pronunciations.txt"
 BOOK_FILE_SUFFIX = ".pronunciations.txt"
@@ -255,6 +255,10 @@ def _with_capital(written: str, spoken: str) -> str:
     (``Ivan → i-vahn`` stays ``i-vahn``): text prep reads a capital ``I``, ``V``, ``X``,
     ``L``, ``C``, ``D`` or ``M`` standing on its own as a number, so a chapter titled
     "I-vahn" would be read as "one-vahn", and "Book I-vahn" as "Book one-vahn".
+
+    So does a respelling whose first word is one of text prep's abbreviations (``Senn →
+    sen``, ``Kohl → col``): with a capital and a full stop after it, text prep would say
+    "Sen." as "Senator" and drop the full stop.
     """
     first = next((c for c in written if c.isalnum()), "")
     if not first.isupper():
@@ -264,7 +268,13 @@ def _with_capital(written: str, spoken: str) -> str:
             if not character.islower():
                 return spoken
             capitalised = spoken[:index] + character.upper() + spoken[index + 1 :]
-            return spoken if starts_with_numeral(capitalised[index:]) else capitalised
+            rest = capitalised[index:]
+            first_word = re.match(r"[^\W\d_]*", rest)
+            if starts_with_numeral(rest) or (
+                first_word is not None and first_word.group().lower() in EXPANDED_ABBREVIATIONS
+            ):
+                return spoken
+            return capitalised
     return spoken
 
 

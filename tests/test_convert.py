@@ -845,6 +845,23 @@ def test_a_fixed_name_is_never_read_as_a_roman_numeral(
     assert " ".join(c.text for c in chunks) == " ".join(expected)
 
 
+@pytest.mark.parametrize(
+    ("written", "spoken"), [("Senn", "sen"), ("Kohl", "col"), ("Mizz", "ms"), ("Dorr", "dr")]
+)
+def test_a_fixed_name_is_never_read_as_an_abbreviation(written: str, spoken: str) -> None:
+    # #91 review: "Senn -> sen" became "Sen.", and text prep said "Senator" and dropped the
+    # full stop: "They met Senator Then they left."
+    from tomecast.pronunciations import Pronunciation, Pronunciations
+    from tomecast.textprep import TextPrep
+
+    paragraphs = (f"They met {written}. Then they left.", f"He said {written}")
+    book = Book("Names", (), "en", (Chapter("One", paragraphs),))
+    prep = TextPrep.for_language("en", Pronunciations((Pronunciation(written, spoken),)))
+    chunks = plan_chunks(book, 200, prep=prep)[0]  # checks every character is in a chunk
+    expected = ["One", *(paragraph.replace(written, spoken) for paragraph in paragraphs)]
+    assert " ".join(c.text for c in chunks) == " ".join(expected)
+
+
 def test_a_book_in_another_language_is_voiced_as_written() -> None:
     texts = [c.text for c in plan_chunks(_prep_book("fr"), 200)[0]]
     assert texts[0] == "Chapter XII"
