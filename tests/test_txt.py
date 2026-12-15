@@ -16,6 +16,8 @@ from format_factory import (
     titles_of,
 )
 
+from tomecast.book import Book
+from tomecast.cleanup import Matter, clean, is_numbered_chapter, join_lines
 from tomecast.readers import InvalidEbookError, read_txt
 
 
@@ -38,6 +40,19 @@ def _wrap(text: str, width: int = 60) -> str:
     return "\n".join([*lines, line])
 
 
+def _letters(text: str) -> str:
+    """The letters and digits of ``text``, in order: what must survive reading."""
+    return "".join(character for character in text if character.isalnum())
+
+
+def _assert_no_words_lost(source: str, book: Book) -> None:
+    """Every letter of the source is in the book's titles and paragraphs, in order."""
+    read = " ".join(
+        text for chapter in book.chapters for text in (chapter.title, *chapter.paragraphs)
+    )
+    assert _letters(read) == _letters(source)
+
+
 @pytest.mark.parametrize(
     "heading",
     [
@@ -54,6 +69,14 @@ def _wrap(text: str, width: int = 60) -> str:
         "PART II",
         "Book the First",
         "Section 2",
+        "STAVE ONE",
+        "Stave Five: The End of It",
+        "LETTER IV",
+        "Letter 1",
+        "Chapter One Hundred and Five",
+        "CHAPTER I THERE IS NO ONE LEFT",
+        "CHAPTER XIII Fifty-two",
+        "Chapter 2 \u201cMight I Have a Bit of Earth?\u201d",
     ],
 )
 def test_chapter_lines_start_chapters(tmp_path: Path, heading: str) -> None:
@@ -74,6 +97,10 @@ def test_chapter_lines_start_chapters(tmp_path: Path, heading: str) -> None:
         "Chapter",
         "Chapter - Untitled",
         "She read Chapter 12 twice.",
+        "Chapter 3 was the hardest to write.",
+        "Letter from home.",
+        "Stave off the cold.",
+        "Part one and two of it.",
     ],
 )
 def test_ordinary_lines_are_not_chapters(tmp_path: Path, line: str) -> None:
@@ -83,11 +110,75 @@ def test_ordinary_lines_are_not_chapters(tmp_path: Path, line: str) -> None:
     assert len(book.chapters[0].paragraphs) == 3
 
 
-def test_a_chapter_line_needs_no_blank_lines_around_it(tmp_path: Path) -> None:
-    book = read_txt(_write(tmp_path, "Chapter 1\nIt began.\nChapter 2\nIt ended.\n"))
+def test_a_chapter_line_needs_a_blank_line_before_it_or_a_short_one_after_it(
+    tmp_path: Path,
+) -> None:
+    text = (
+        "Chapter 1\nIt began.\n\nChapter 2\nIt went on.\n\nIt ended.\nChapter 3\n\nIt was over.\n"
+    )
 
-    assert titles_of(book) == ["Chapter 1", "Chapter 2"]
-    assert paragraphs_of(book) == [["It began."], ["It ended."]]
+    book = read_txt(_write(tmp_path, text))
+
+    assert titles_of(book) == ["Chapter 1", "Chapter 2", "Chapter 3"]
+    assert paragraphs_of(book) == [["It began."], ["It went on.", "It ended."], ["It was over."]]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "part two\u2014the hardest part\u2014was over by noon, and he rested in the shade",
+        "chapter one. That was all he had written of it, and he",
+        "section 3: the rest was hidden under the floor of the",
+        "Book Two. It was the second one he read that summer, and",
+        "PART II",
+    ],
+)
+def test_a_chapter_line_inside_a_paragraph_is_not_a_chapter(tmp_path: Path, line: str) -> None:
+    paragraph = (
+        "The first part of the climb was easy enough, and the second, which we call\n"
+        f"{line}\nbefore going on to the top."
+    )
+    text = f"CHAPTER I.\n\n{paragraph}\n\nCHAPTER II.\n\n{_wrap(ALICE_3)}\n"
+
+    book = read_txt(_write(tmp_path, text))
+
+    assert titles_of(book) == ["CHAPTER I.", "CHAPTER II."]
+    assert paragraphs_of(book) == [[" ".join(paragraph.split())], [ALICE_3]]
+    _assert_no_words_lost(text, book)
+
+
+def test_a_long_chapter_like_line_that_starts_a_paragraph_is_not_a_chapter(
+    tmp_path: Path,
+) -> None:
+    # From the "Cetology" chapter of Moby-Dick, where each whale's paragraph starts this way.
+    paragraph = (
+        "BOOK I. (Folio), CHAPTER I. (Sperm Whale).\u2014This whale, among the English of old\n"
+        "vaguely known as the Trumpa whale, and the Physeter whale, and the\n"
+        "Anvil Headed whale, is the present Cachalot of the French, and the\n"
+        "Pottsfich of the Germans, and the Macrocephalus of the Long Words."
+    )
+    text = f"CHAPTER 32. Cetology.\n\n{_wrap(ISHMAEL)}\n\n{paragraph}\n"
+
+    book = read_txt(_write(tmp_path, text))
+
+    assert titles_of(book) == ["CHAPTER 32. Cetology."]
+    assert paragraphs_of(book) == [[ISHMAEL, " ".join(paragraph.split())]]
+
+
+def test_a_chapter_title_too_long_for_one_line_is_still_a_chapter(tmp_path: Path) -> None:
+    text = (
+        "CHAPTER 56. Of the Less Erroneous Pictures of Whales, and the True\n"
+        f"Pictures of Whaling Scenes.\n\n{_wrap(ISHMAEL)}\n\n"
+        f"CHAPTER 57. Of Whales in Paint.\n\n{_wrap(ALICE_1)}\n"
+    )
+
+    book = read_txt(_write(tmp_path, text))
+
+    assert titles_of(book) == [
+        "CHAPTER 56. Of the Less Erroneous Pictures of Whales, and the True",
+        "CHAPTER 57. Of Whales in Paint.",
+    ]
+    assert paragraphs_of(book) == [["Pictures of Whaling Scenes.", ISHMAEL], [ALICE_1]]
 
 
 def test_bare_roman_numerals_are_chapters_when_there_are_several(tmp_path: Path) -> None:
@@ -165,6 +256,7 @@ def test_project_gutenberg_boilerplate_outside_the_markers_is_dropped(tmp_path: 
     assert paragraphs_of(book) == [[ALICE_1], [ALICE_3]]
     assert book.title == "Alice's Adventures in Wonderland"
     assert book.authors == ("Lewis Carroll",)
+    assert book.language == "en"
     assert "Donations" not in str(book) and "license" not in str(book)
 
 
@@ -324,6 +416,431 @@ def test_every_sentence_of_the_source_is_in_the_book(tmp_path: Path) -> None:
     assert expected_source_text()  # the shared sample is what the other formats use
 
 
+# --- Language --------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("header", "language"),
+    [
+        ("Language: French", "fr"),
+        ("Language: English", "en"),
+        ("Language: German\r", "de"),
+        ("Language:   portuguese  ", "pt"),
+        ("Language: English, French", "en"),
+        ("Language: Klingon", None),
+        ("Release date: 1994", None),
+    ],
+)
+def test_the_language_comes_from_the_gutenberg_header(
+    tmp_path: Path, header: str, language: str | None
+) -> None:
+    text = (
+        "The Project Gutenberg eBook of Candide\n\nTitle: Candide\n\n"
+        f"{header}\n\n*** START OF THE PROJECT GUTENBERG EBOOK CANDIDE ***\n\n"
+        "Il y avait en Westphalie, dans le ch\u00e2teau de M. le baron, un jeune gar\u00e7on.\n"
+    )
+
+    book = read_txt(_write(tmp_path, text, "pg4650.txt"))
+
+    assert book.language == language
+
+
+def test_a_language_line_outside_a_gutenberg_header_is_text(tmp_path: Path) -> None:
+    book = read_txt(_write(tmp_path, f"Language: French\n\n{ALICE_1}\n"))
+
+    assert book.language is None
+    assert paragraphs_of(book) == [["Language: French", ALICE_1]]
+
+
+# --- Contents lists ----------------------------------------------------------------------------
+
+# Laid out as Project Gutenberg's Alice's Adventures in Wonderland (pg11.txt) is.
+ALICE_WITH_CONTENTS = f"""Alice\u2019s Adventures in Wonderland
+
+by Lewis Carroll
+
+Contents
+
+ CHAPTER I.     Down the Rabbit-Hole
+ CHAPTER II.    The Pool of Tears
+ CHAPTER III.   A Caucus-Race and a Long Tale
+
+
+
+
+CHAPTER I.
+Down the Rabbit-Hole
+
+
+{_wrap(ALICE_1, 72)}
+
+{_wrap(ALICE_2, 72)}
+
+
+
+
+CHAPTER II.
+The Pool of Tears
+
+
+{_wrap(ALICE_3, 72)}
+
+
+
+
+CHAPTER III.
+A Caucus-Race and a Long Tale
+
+
+{_wrap(ISHMAEL, 72)}
+"""
+
+
+def test_a_contents_list_is_one_paragraph_not_a_chapter_per_line(tmp_path: Path) -> None:
+    book = read_txt(_write(tmp_path, ALICE_WITH_CONTENTS))
+
+    assert titles_of(book) == ["", "Contents", "CHAPTER I.", "CHAPTER II.", "CHAPTER III."]
+    assert paragraphs_of(book) == [
+        ["Alice\u2019s Adventures in Wonderland", "by Lewis Carroll"],
+        [
+            "CHAPTER I. Down the Rabbit-Hole CHAPTER II. The Pool of Tears "
+            "CHAPTER III. A Caucus-Race and a Long Tale"
+        ],
+        ["Down the Rabbit-Hole", ALICE_1, ALICE_2],
+        ["The Pool of Tears", ALICE_3],
+        ["A Caucus-Race and a Long Tale", ISHMAEL],
+    ]
+    _assert_no_words_lost(ALICE_WITH_CONTENTS, book)
+
+
+def test_cleanup_flags_the_contents_list_and_keeps_every_chapter(tmp_path: Path) -> None:
+    result = clean(read_txt(_write(tmp_path, ALICE_WITH_CONTENTS)))
+
+    assert result.matter == (Matter.FRONT, Matter.CONTENTS, None, None, None)
+    assert [result.book.chapters[i].title for i in result.kept] == [
+        "CHAPTER I.",
+        "CHAPTER II.",
+        "CHAPTER III.",
+    ]
+
+
+# Laid out as Project Gutenberg's Moby-Dick (pg2701.txt) is: blank lines between the entries,
+# a title too long for one line, and front matter between the list and the first chapter.
+MOBY_DICK_WITH_CONTENTS = f"""MOBY-DICK;
+
+or, THE WHALE.
+
+CONTENTS
+
+ETYMOLOGY.
+
+EXTRACTS (Supplied by a Sub-Sub-Librarian).
+
+CHAPTER 1. Loomings.
+
+CHAPTER 2. The Carpet-Bag.
+
+CHAPTER 3. Of the Less Erroneous Pictures of Whales, and the True
+Pictures of Whaling Scenes.
+
+CHAPTER 4. The Counterpane.
+
+Epilogue
+
+
+
+
+ETYMOLOGY.
+
+{_wrap(ALICE_2, 70)}
+
+CHAPTER 1. Loomings.
+
+{_wrap(ISHMAEL, 70)}
+
+CHAPTER 2. The Carpet-Bag.
+
+{_wrap(ALICE_1, 70)}
+
+CHAPTER 3. Of the Less Erroneous Pictures of Whales, and the True
+Pictures of Whaling Scenes.
+
+{_wrap(ALICE_3, 70)}
+
+CHAPTER 4. The Counterpane.
+
+{_wrap(ISHMAEL, 70)}
+"""
+
+
+def test_a_contents_list_with_blank_lines_between_its_entries_is_not_chapters(
+    tmp_path: Path,
+) -> None:
+    book = read_txt(_write(tmp_path, MOBY_DICK_WITH_CONTENTS))
+
+    assert titles_of(book) == [
+        "",
+        "CONTENTS",
+        "",
+        "CHAPTER 1. Loomings.",
+        "CHAPTER 2. The Carpet-Bag.",
+        "CHAPTER 3. Of the Less Erroneous Pictures of Whales, and the True",
+        "CHAPTER 4. The Counterpane.",
+    ]
+    assert all(chapter.paragraphs for chapter in book.chapters)
+    assert book.chapters[1].paragraphs == (
+        "ETYMOLOGY. EXTRACTS (Supplied by a Sub-Sub-Librarian). CHAPTER 1. Loomings. "
+        "CHAPTER 2. The Carpet-Bag. CHAPTER 3. Of the Less Erroneous Pictures of Whales, and "
+        "the True Pictures of Whaling Scenes. CHAPTER 4. The Counterpane.",
+    )
+    # The front matter after the list is the book's, so it's read, not filed under a chapter.
+    assert paragraphs_of(book)[2] == ["Epilogue", "ETYMOLOGY.", ALICE_2]
+    matter = clean(book).matter
+    assert matter[1] is Matter.CONTENTS
+    assert matter[3:] == (None, None, None, None)
+    _assert_no_words_lost(MOBY_DICK_WITH_CONTENTS, book)
+
+
+# Laid out as Project Gutenberg's A Tale of Two Cities (pg98.txt) is: parts and chapters in
+# the list, chapter numbers that start again in each part, and no full stop after them.
+TWO_CITIES_WITH_CONTENTS = f"""CONTENTS
+
+
+     Book the First--Recalled to Life
+
+     CHAPTER I      The Period
+     CHAPTER II     The Mail
+
+
+     Book the Second--the Golden Thread
+
+     CHAPTER I      Five Years Later
+     CHAPTER II     A Sight
+
+
+
+
+
+Book the First--Recalled to Life
+
+
+
+
+CHAPTER I.
+The Period
+
+
+{_wrap(ALICE_1)}
+
+
+CHAPTER II.
+The Mail
+
+
+{_wrap(ALICE_2)}
+
+
+Book the Second--the Golden Thread
+
+
+
+
+CHAPTER I.
+Five Years Later
+
+
+{_wrap(ALICE_3)}
+
+
+CHAPTER II.
+A Sight
+
+
+{_wrap(ISHMAEL)}
+"""
+
+
+def test_a_contents_list_of_parts_and_chapters_ends_where_the_story_starts(
+    tmp_path: Path,
+) -> None:
+    book = read_txt(_write(tmp_path, TWO_CITIES_WITH_CONTENTS))
+
+    assert titles_of(book) == [
+        "CONTENTS",
+        "Book the First--Recalled to Life",
+        "CHAPTER I.",
+        "CHAPTER II.",
+        "Book the Second--the Golden Thread",
+        "CHAPTER I.",
+        "CHAPTER II.",
+    ]
+    assert len(book.chapters[0].paragraphs) == 1
+    # Only the part titles stand alone: a part's first chapter starts straight after it.
+    assert [c.title for c in book.chapters if not c.paragraphs] == [
+        "Book the First--Recalled to Life",
+        "Book the Second--the Golden Thread",
+    ]
+    _assert_no_words_lost(TWO_CITIES_WITH_CONTENTS, book)
+
+
+def test_a_part_heading_over_a_chapter_heading_is_not_a_contents_list(tmp_path: Path) -> None:
+    text = (
+        f"PART ONE\n\nCHAPTER 1\n\n{ALICE_1}\n\nCHAPTER 2\n\n{ALICE_2}\n\n"
+        f"PART TWO\nCHAPTER 3\n\n{ALICE_3}\n"
+    )
+
+    book = read_txt(_write(tmp_path, text))
+
+    assert titles_of(book) == ["PART ONE", "CHAPTER 1", "CHAPTER 2", "PART TWO", "CHAPTER 3"]
+    _assert_no_words_lost(text, book)
+
+
+def test_a_chapter_line_with_only_another_chapter_line_after_it_starts_no_chapter(
+    tmp_path: Path,
+) -> None:
+    text = f"CHAPTER 1\n\nCHAPTER 2\n\n{ALICE_1}\n\nCHAPTER 3\n\n{ALICE_2}\n"
+
+    book = read_txt(_write(tmp_path, text))
+
+    assert titles_of(book) == ["", "CHAPTER 2", "CHAPTER 3"]
+    assert paragraphs_of(book) == [["CHAPTER 1"], [ALICE_1], [ALICE_2]]
+
+
+def test_a_contents_list_the_story_does_not_repeat_is_still_one_paragraph(
+    tmp_path: Path,
+) -> None:
+    # The stories are headed "ADVENTURE I. ...", which isn't a chapter line, so the list's
+    # entries aren't found again; their parts' bare numerals are the chapters instead.
+    text = (
+        "   I. A Scandal in Bohemia\n  II. The Red-headed League\n\n\n"
+        f"ADVENTURE I. A SCANDAL IN BOHEMIA\n\nI.\n\n{ALICE_1}\n\nII.\n\n{ALICE_2}\n\n"
+        f"ADVENTURE II. THE RED-HEADED LEAGUE\n\n{ALICE_3}\n"
+    )
+
+    book = read_txt(_write(tmp_path, text))
+
+    assert titles_of(book) == ["", "I.", "II."]
+    assert paragraphs_of(book)[0] == [
+        "I. A Scandal in Bohemia II. The Red-headed League",
+        "ADVENTURE I. A SCANDAL IN BOHEMIA",
+    ]
+    _assert_no_words_lost(text, book)
+
+
+# --- Numbered stories ----------------------------------------------------------------------------
+
+# Laid out as Project Gutenberg's The Adventures of Sherlock Holmes (pg1661.txt) is: each story
+# is "I. A TITLE", and its parts are bare numerals.
+SHERLOCK_WITH_CONTENTS = f"""The Adventures of Sherlock Holmes
+
+Contents
+
+   I.     A Scandal in Bohemia
+   II.    The Red-Headed League
+   III.   A Case of Identity
+
+
+
+
+I. A SCANDAL IN BOHEMIA
+
+
+I.
+
+{_wrap(ALICE_1)}
+
+II.
+
+{_wrap(ALICE_2)}
+
+
+
+
+II. THE RED-HEADED LEAGUE
+
+
+{_wrap(ALICE_3)}
+
+
+
+
+III. A CASE OF IDENTITY
+
+
+{_wrap(ISHMAEL)}
+"""
+
+
+def test_stories_headed_by_a_roman_numeral_and_a_title_are_chapters(tmp_path: Path) -> None:
+    book = read_txt(_write(tmp_path, SHERLOCK_WITH_CONTENTS))
+
+    assert titles_of(book) == [
+        "",
+        "Contents",
+        "I. A SCANDAL IN BOHEMIA",
+        "II. THE RED-HEADED LEAGUE",
+        "III. A CASE OF IDENTITY",
+    ]
+    # The bare numerals are parts of the first story, not chapters of their own.
+    assert paragraphs_of(book)[2:] == [["I.", ALICE_1, "II.", ALICE_2], [ALICE_3], [ISHMAEL]]
+    assert clean(book).matter[1:] == (Matter.CONTENTS, None, None, None)
+    _assert_no_words_lost(SHERLOCK_WITH_CONTENTS, book)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "I. A SCANDAL IN BOHEMIA",  # one alone could be anything
+        "D. APPLETON AND COMPANY",  # a publisher, not chapter 500
+        "C. S. Lewis",  # initials
+    ],
+)
+def test_a_lone_roman_numeral_and_title_is_not_a_chapter(tmp_path: Path, line: str) -> None:
+    book = read_txt(_write(tmp_path, f"{ALICE_1}\n\n{line}\n\n{ALICE_2}\n", "story.txt"))
+
+    assert titles_of(book) == ["story"]
+    assert paragraphs_of(book) == [[ALICE_1, line, ALICE_2]]
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "STAVE ONE",
+        "LETTER IV",
+        "Chapter One Hundred and Five",
+        "CHAPTER I THERE IS NO ONE LEFT",
+        "I. A SCANDAL IN BOHEMIA",
+    ],
+)
+def test_cleanup_knows_chapters_the_reader_finds_are_numbered(title: str) -> None:
+    # Cleanup looks for front matter before the first numbered chapter, so it must know them.
+    assert is_numbered_chapter(title)
+
+
+# --- Hyphens at line ends --------------------------------------------------------------------
+
+
+def test_words_hyphenated_at_line_ends_are_joined(tmp_path: Path) -> None:
+    text = (
+        "CHAPTER I.\n\nShe had saved sixty-two pen-\nnies, one and two at a time, by bull-\n"
+        "dozing the grocer and the vege-\ntable man and the butcher until her cheeks burned\n"
+        "with the silent imputation of parsimony that such close dealing im-\nplied. Twenty-\n"
+        "one of them were Anglo-\nSaxon in their spirit--\nor so she said.\n"
+    )
+
+    book = read_txt(_write(tmp_path, text))
+
+    assert paragraphs_of(book) == [
+        [
+            "She had saved sixty-two pennies, one and two at a time, by bulldozing the grocer "
+            "and the vegetable man and the butcher until her cheeks burned with the silent "
+            "imputation of parsimony that such close dealing implied. Twenty-one of them were "
+            "Anglo-Saxon in their spirit--or so she said."
+        ]
+    ]
+    _assert_no_words_lost(text, book)
+
+
 # --- Encodings -----------------------------------------------------------------------------
 
 
@@ -464,3 +981,23 @@ def test_a_file_too_large_to_read_safely_is_refused(
 
     with pytest.raises(InvalidEbookError, match="too large"):
         read_txt(_write(tmp_path, "word " * 1_000))
+
+
+def test_a_paragraph_of_thousands_of_lines_is_joined_the_same_way(tmp_path: Path) -> None:
+    # A file with no blank lines is one long paragraph, which is joined a few lines at a time
+    # (join_lines itself takes seconds for this many lines).
+    wrapped = (
+        "She had saved sixty-two pen-\nnies by bull-\ndozing the grocer, twenty-\none in all;\n"
+        "Anglo-\nSaxon in spirit--\nor so she said, and/\nor wrote.\n"
+    )
+    text = "CHAPTER I.\n\n" + wrapped * 500
+
+    book = read_txt(_write(tmp_path, text))
+
+    once = join_lines(wrapped.splitlines())
+    assert once == (
+        "She had saved sixty-two pennies by bulldozing the grocer, twenty-one in all; "
+        "Anglo-Saxon in spirit--or so she said, and/or wrote."
+    )
+    assert book.chapters[0].paragraphs == (" ".join([once] * 500),)
+    _assert_no_words_lost(text, book)
