@@ -26,7 +26,7 @@ from typing import Literal, TextIO, cast
 from tomecast import __version__, layout_pass, listen_back, pronunciations, voices
 from tomecast.audio import concatenate_wavs
 from tomecast.book import Book, Chapter
-from tomecast.chunking import CoverageError, chunk_paragraphs
+from tomecast.chunking import Chunk, CoverageError, chunk_paragraphs
 from tomecast.cleanup import RULES, CleanupOptions, Matter, Removal, clean
 from tomecast.convert import (
     ConversionProgress,
@@ -100,12 +100,15 @@ from tomecast.readers import FORMATS, InvalidEbookError, read_book
 from tomecast.readers.heron import LayoutUnavailable
 from tomecast.speed import (
     audio_minutes,
+    audiobook_bytes,
     engine_speed,
     forget_speeds,
     known_card_speed,
     known_cpu_speed,
     make_minutes,
+    pieces_bytes,
     probe,
+    spoken_words,
     words_in,
 )
 from tomecast.spoken_check import not_the_builds_fault
@@ -591,6 +594,8 @@ def _convert(args: argparse.Namespace) -> int:
     choice = recommend(machine)
     if note := memory_note(machine):
         print(f"Note: {note}")
+    for note in _space_notes(plan, voice, speed, workdir, root, output):
+        print(f"Note: {note}")
     progress = _ProgressPrinter(sys.stderr)
     started = time.monotonic()
     engine: AutoKokoro | None = None
@@ -696,7 +701,7 @@ def _convert(args: argparse.Namespace) -> int:
             # The user's choice (--if-card-fails stop): nothing is blamed on the build, and
             # the pieces made so far are kept for the same command to finish on a working card.
             progress.finish()
-            raise CliError(f"{error}\n{_saved_note(workdir)}".rstrip()) from error
+            raise CliError(_stopped(error, workdir, root, output)) from error
         except (EngineError, MissingAudioError) as error:
             progress.finish()
             # A switched-to update that crashes (or makes no usable audio) on the book, before
@@ -717,7 +722,7 @@ def _convert(args: argparse.Namespace) -> int:
             )
             if not blameless and roll_back(root, builds, str(error)):
                 raise CliError(f"{error}\nNote: {UPDATE_FAILED_NOTE} {AGAIN_NOTE}") from error
-            raise CliError(f"{error}\n{_saved_note(workdir)}".rstrip()) from error
+            raise CliError(_stopped(error, workdir, root, output)) from error
         except OutputExistsError as error:
             progress.finish()
             raise CliError(
@@ -727,7 +732,7 @@ def _convert(args: argparse.Namespace) -> int:
             ) from error
         except (PackagingError, CoverageError, OSError, wave.Error) as error:
             progress.finish()
-            raise CliError(f"{error}\n{_saved_note(workdir)}".rstrip()) from error
+            raise CliError(_stopped(error, workdir, root, output)) from error
         progress.finish()
     shutil.rmtree(workdir, ignore_errors=True)
 
@@ -797,10 +802,10 @@ def _os_problem(
 ) -> str:
     """A plain sentence for a file error, as the window gives one: "couldn't open
     locked.txt: permission denied", "couldn't write to /…/tomecast (Tomecast's data folder):
-    permission denied", "the disk holding /… is full". ``path`` is what was being opened or
+    permission denied", "the disk holding /… is full: …". ``path`` is what was being opened or
     written to, and ``what`` what it is, if its name doesn't say."""
-    if error.errno in {errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)}:
-        return f"the disk holding {path} is full"
+    if error.errno in _DISK_FULL:
+        return f"the disk holding {path} is full: free some space, then run the same command again"
     why = (error.strerror or str(error)).rstrip(".")
     why = why[:1].lower() + why[1:]
     name = path.name if action == "open" else str(path)
@@ -1084,11 +1089,14 @@ def _scan(args: argparse.Namespace) -> int:
     print(f"This computer: {_machine_summary(machine)}.")
     if note := memory_note(machine):
         print(f"Note: {note}")
-    forget_failures(root, on_wait=_waiting_for_install)
-    forget_speeds(root)
-    _prepare(use_gpu, root, assume_yes=args.yes, take_over=True)
-    print("Measuring how fast this computer voices (a few seconds each)…")
-    speeds = probe(root, gpu=use_gpu)
+    try:
+        forget_failures(root, on_wait=_waiting_for_install)
+        forget_speeds(root)
+        _prepare(use_gpu, root, assume_yes=args.yes, take_over=True)
+        print("Measuring how fast this computer voices (a few seconds each)…")
+        speeds = probe(root, gpu=use_gpu)  # which writes what it measured to the data folder
+    except OSError as error:
+        raise CliError(_os_problem(error, root, "write to", "Tomecast's data folder")) from error
     choice = recommend(scan_machine())
     # The count the CPU was measured with (a charger pulled meanwhile changes today's).
     measured_with = speeds.cpu_threads or choice.threads
@@ -1400,7 +1408,10 @@ def _preview(args: argparse.Namespace) -> int:
     _unused, speed, route_notes = _route(args.voice, None, args.speed, use_gpu, root, book=False)
     for line in route_notes:
         print(f"Note: {line}")
-    builds = _prepare(use_gpu, root, assume_yes=args.yes, voice=args.voice).builds
+    try:
+        builds = _prepare(use_gpu, root, assume_yes=args.yes, voice=args.voice).builds
+    except OSError as error:
+        raise CliError(_os_problem(error, root, "write to", "Tomecast's data folder")) from error
     with tempfile.TemporaryDirectory(prefix="tomecast-preview-") as folder:
         wav = Path(folder) / "preview.wav"
         try:
@@ -1427,6 +1438,15 @@ def _preview(args: argparse.Namespace) -> int:
             else:
                 play(wav)
         except (EngineError, OSError, wave.Error, RuntimeError, ming.CardStopped) as error:
+            if isinstance(error, OSError) and error.errno in _DISK_FULL:
+                # The preview is made in a temporary folder, unless the error names a file.
+                named = error.filename
+                where = (
+                    Path(os.fsdecode(named)).parent
+                    if isinstance(named, str | bytes | os.PathLike)
+                    else Path(folder).parent
+                )
+                raise CliError(_os_problem(error, where, "write to")) from error
             raise CliError(str(error)) from error
     return 0
 
@@ -1598,7 +1618,7 @@ def _try_writing(path: Path, output: Path, *, folder: bool = False) -> None:
 
 def _unwritable(error: OSError, folder: Path, name: str) -> str:
     where = os.path.abspath(folder)
-    if error.errno in {errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)}:
+    if error.errno in _DISK_FULL:
         return (
             f"the disk holding {where} is full: free some space on it, or use -o to save the "
             "audiobook somewhere else"
@@ -1624,6 +1644,123 @@ def _saved_note(workdir: Path) -> str:
     if any((workdir / "chunks").glob("*.wav")):
         return "The audio made so far is saved. Run the same command again to continue."
     return ""
+
+
+# errno values that mean the disk (or the user's share of it) is full.
+_DISK_FULL = frozenset({errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)})
+# What ffmpeg says for those (its log is all Tomecast gets from it).
+_FFMPEG_DISK_FULL = ("No space left on device", "Disk quota exceeded")
+
+
+def _stopped(error: BaseException, workdir: Path, root: Path, output: Path) -> str:
+    """What a run that stopped with ``error`` while voicing or packaging says: the error, and
+    that the audio made so far is saved. A disk that filled up is said plainly, naming its
+    folder, instead of "[Errno 28] No space left on device" or ffmpeg's log, and says to free
+    some space first: running the same command again before that fails the same way."""
+    saved = _saved_note(workdir)
+    folder = _full_disk(error, root, output.parent)
+    if folder is None:
+        return f"{error}\n{saved}".rstrip()
+    message = f"the disk holding {folder} is full: free some space, then run the same command again"
+    if saved:
+        message += " to continue (the audio made so far is saved)"
+    if folder == os.path.abspath(output.parent) and folder != os.path.abspath(root):
+        message += ". Or use -o to save the audiobook somewhere else"
+    return message
+
+
+def _full_disk(error: BaseException, root: Path, output_folder: Path) -> str | None:
+    """The folder whose disk filled up, if that's what stopped the run (``error``, or what
+    caused it): the data folder or the audiobook's, whichever holds the file the error names
+    (else that file's own folder). With no file named, the audiobook's folder if ffmpeg said
+    so (it writes only the audiobook), and otherwise the data folder (the voiced pieces and
+    packaging's scratch files go there)."""
+    data, books = os.path.abspath(root), os.path.abspath(output_folder)
+    seen: set[int] = set()
+    link: BaseException | None = error
+    while link is not None and id(link) not in seen:
+        seen.add(id(link))
+        if (
+            isinstance(link, PackagingError)
+            and link.exit_code is not None  # ffmpeg failed: its last lines say why
+            and any(words in (link.log_tail or "") for words in _FFMPEG_DISK_FULL)
+        ):
+            return books
+        if isinstance(link, OSError) and link.errno in _DISK_FULL:
+            for name in (link.filename, link.filename2):
+                if isinstance(name, str | bytes | os.PathLike):
+                    path = Path(os.path.abspath(os.fsdecode(name)))
+                    # The deeper folder first, if one is inside the other.
+                    for folder in sorted((data, books), key=len, reverse=True):
+                        if path.is_relative_to(folder):
+                            return folder
+                    return str(path.parent)
+            return data
+        suppressed = link.__cause__ is not None or link.__suppress_context__
+        link = link.__cause__ if suppressed else link.__context__
+    return None
+
+
+# The disk-space estimate is rough (a voice's pace varies, and the audiobook's pauses between
+# pieces aren't words), so it's taken a quarter higher.
+_SPACE_MARGIN = 1.25
+_PIECES = "the voiced pieces"
+
+
+def _space_notes(
+    plan: Sequence[Chunk], voice: str, speed: float, workdir: Path, root: Path, output: Path
+) -> list[str]:
+    """A note for each disk that looks too full for this run, said before anything is voiced:
+    the voiced pieces go into the work folder (:func:`~tomecast.speed.pieces_bytes`) and the
+    audiobook next to ``output`` (:func:`~tomecast.speed.audiobook_bytes`), and a disk that
+    holds both needs room for both. Pieces already voiced (a run that picks up where one
+    stopped) are counted as done. Only notes: the estimate can be wrong, so the run goes on.
+    A disk whose free space can't be read isn't checked."""
+    words = sum(spoken_words(chunk.text) for chunk in plan if chunk.speakable)
+    try:
+        done = sum(wav.stat().st_size for wav in (workdir / "chunks").glob("*.wav"))
+    except OSError:
+        done = 0
+    pieces = pieces_bytes(words, speed, premium=ming.is_ming_voice(voice)) * _SPACE_MARGIN - done
+    audiobook = audiobook_bytes(words, speed) * _SPACE_MARGIN
+    # Each disk's needs: the folder to look at, the folder to name, the bytes, and what for.
+    disks: dict[int, list[tuple[Path, Path, float, str]]] = {}
+    for need in (
+        (workdir, root, pieces, _PIECES),
+        (output.parent, output.parent, audiobook, "the audiobook"),
+    ):
+        if need[2] > 0 and (disk := _disk_of(need[0])) is not None:
+            disks.setdefault(disk, []).append(need)
+    notes = []
+    for needs in disks.values():
+        needed = sum(size for _, _, size, _ in needs)
+        try:
+            free = shutil.disk_usage(needs[0][0]).free
+        except OSError:
+            continue
+        if free >= needed:
+            continue
+        where = " and ".join(dict.fromkeys(os.path.abspath(named) for _, named, _, _ in needs))
+        what = " and ".join(what for _, _, _, what in needs)
+        advice = (
+            "the run will stop when the disk is full"
+            if needs[0][3] == _PIECES
+            else "use -o to save the audiobook somewhere else"
+        )
+        notes.append(
+            f"Tomecast needs about {math.ceil(needed / 1_000_000):,} MB free in {where} for "
+            f"{what}, and that disk has {free // 1_000_000:,} MB free. Free some space, or "
+            f"{advice}."
+        )
+    return notes
+
+
+def _disk_of(path: Path) -> int | None:
+    """The disk ``path`` is on (its device number), or ``None`` if that can't be read."""
+    try:
+        return path.stat().st_dev
+    except OSError:
+        return None
 
 
 def _prepare(

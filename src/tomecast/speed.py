@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import time
 import wave
@@ -48,6 +49,8 @@ from tomecast.engines.audiocpp import (
     default_threads,
     split_speed,
 )
+from tomecast.engines.audiocpp import SAMPLE_RATE as KOKORO_SAMPLE_RATE
+from tomecast.engines.ming import SAMPLE_RATE as MING_SAMPLE_RATE
 from tomecast.hardware import GpuDevice, list_devices, pick_device
 
 # Narration speed used for estimates (Kokoro at speed 1.0 reads about this fast).
@@ -127,6 +130,41 @@ def make_minutes(
     own = split_speed(speed)[0] if voice_speed is None else voice_speed
     voiced = words / WORDS_PER_MINUTE / own
     return voiced / speedup if speedup > 0 else 0.0
+
+
+# Chinese and Japanese characters, written without spaces between words (Hangul has spaces).
+_UNSPACED = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+
+
+def spoken_words(text: str) -> int:
+    """Words in ``text`` for the disk-space estimate: those between spaces, but each Chinese
+    or Japanese character counts as one, since they're written without spaces ("學而時習之"
+    is five, not one). Kokoro's Chinese voice says about 130 of them a minute (the 36 that
+    open the Analects took 17 s), close to :data:`WORDS_PER_MINUTE`."""
+    unspaced = len(_UNSPACED.findall(text))
+    if not unspaced:
+        return len(text.split())
+    return unspaced + sum(1 for word in text.split() if not _UNSPACED.search(word))
+
+
+# The audiobook's bit rate, M4B or MP3 (64 kbps, see tomecast.packaging), in bytes a second.
+AUDIOBOOK_BYTES_PER_SECOND = 64_000 // 8
+
+
+def pieces_bytes(words: int, speed: float, *, premium: bool = False) -> int:
+    """About how much disk the voiced pieces of ``words`` take in the work folder: 16-bit mono
+    WAVs at the voice's own rate, 24 kHz for Kokoro (about 170 MB an hour of audio) and 44.1
+    kHz for the premium voice (about 320 MB). They're spoken at the voice's own speed
+    (Kokoro's stops at 1.5x, and the premium voice's is always 1.0): the rest of ``speed`` is
+    a time-stretch, done when the audiobook is made."""
+    rate, own = (MING_SAMPLE_RATE, 1.0) if premium else (KOKORO_SAMPLE_RATE, split_speed(speed)[0])
+    return round(audio_minutes(words, own) * 60 * rate * 2)
+
+
+def audiobook_bytes(words: int, speed: float) -> int:
+    """About how big the audiobook of ``words`` is at the speaking speed ``speed`` (about 29 MB
+    an hour)."""
+    return round(audio_minutes(words, speed) * 60 * AUDIOBOOK_BYTES_PER_SECOND)
 
 
 # --- Measuring --------------------------------------------------------------------------------

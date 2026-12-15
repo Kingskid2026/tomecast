@@ -1704,6 +1704,115 @@ def test_a_one_line_failure_is_unchanged_and_not_logged(
     assert caplog.records == []
 
 
+def test_a_book_folder_that_cant_be_written_while_packaging_is_one_plain_sentence(
+    qtbot: QtBot,
+    make_backend: MakeBackend,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Not "[Errno 13] Permission denied: '…/.Short Book.1234abcd.partial.m4b'": the folder
+    was writable when Start was pressed, and isn't any more."""
+
+    def denied(*args: object, **kwargs: object) -> object:
+        partial = tmp_path / ".Short Book.1234abcd.partial.m4b"
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(partial))
+
+    monkeypatch.setattr("tomecast.convert.write_m4b", denied)
+    backend = make_backend()
+    _open(qtbot, backend, _short_book(tmp_path))
+
+    _convert(qtbot, backend)
+
+    assert backend.screen == "voice"
+    _assert_plain(backend.errorMessage)
+    assert backend.errorMessage == (
+        f"Tomecast can't save the audiobook in {tmp_path}: permission denied. Move the book to "
+        f"a folder you can write to, and open it again.{KEPT}"
+    )
+    assert "Short Book.1234abcd.partial.m4b" in caplog.text  # the raw error is in the log
+
+
+def test_a_read_only_data_folder_while_voicing_is_one_plain_sentence(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
+) -> None:
+    """A disk that went read-only partway (the kernel does that after disk errors)."""
+    engines = Engines()
+
+    def read_only(count: int, output: Path) -> None:
+        if count >= 3:
+            raise OSError(errno.EROFS, os.strerror(errno.EROFS), str(output))
+
+    engines.before_piece = read_only
+    backend = make_backend(engines)
+    _open(qtbot, backend, _short_book(tmp_path))
+
+    _convert(qtbot, backend)
+
+    assert backend.screen == "voice"
+    _assert_plain(backend.errorMessage)
+    assert backend.errorMessage == (
+        f"Tomecast can't use its data folder ({tmp_path / 'data'}): its disk is read-only. "
+        f"Check that you can write there, then press Start again.{KEPT}"
+    )
+
+
+def test_folders_that_cant_be_written_are_named_plainly(tmp_path: Path) -> None:
+    book, data = tmp_path / "books", tmp_path / "data"
+    sentence = worker_module.failure_sentence
+
+    def failed(code: int, *filename: str) -> OSError:
+        return OSError(code, os.strerror(code), *filename)
+
+    for code in (errno.EACCES, errno.EPERM):
+        assert sentence(failed(code, str(book / "x.m4b")), book, data) == (
+            f"Tomecast can't save the audiobook in {book}: permission denied. Move the book to "
+            "a folder you can write to, and open it again."
+        )
+    assert sentence(failed(errno.EROFS, str(book / "x.m4b")), book, data) == (
+        f"Tomecast can't save the audiobook in {book}: its disk is read-only. Move the book to "
+        "a folder you can write to, and open it again."
+    )
+    assert sentence(failed(errno.ENAMETOOLONG, str(book / "x.m4b")), book, data) == (
+        f"Tomecast can't save the audiobook in {book}: a file name there is too long for its "
+        "disk. Move the book to a folder with a shorter path, and open it again."
+    )
+    assert sentence(failed(errno.EACCES, str(data / "cache" / "x.wav")), book, data) == (
+        f"Tomecast can't use its data folder ({data}): permission denied. Check that you can "
+        "write there, then press Start again."
+    )
+    elsewhere = tmp_path / "elsewhere"
+    assert sentence(failed(errno.EROFS, str(elsewhere / "x")), book, data) == (
+        f"Tomecast can't use {elsewhere}: its disk is read-only. Check that you can write "
+        "there, then press Start again."
+    )
+    # Under a download that couldn't be saved: the data folder's, said for the AI layout pass.
+    try:
+        raise DownloadError("couldn't download it", asset_name="Docling Heron") from failed(
+            errno.EACCES, str(data / "models" / "heron.onnx")
+        )
+    except DownloadError as error:
+        assert sentence(error, book, data, again=worker_module.LAYOUT_AGAIN) == (
+            f"Tomecast can't use its data folder ({data}): permission denied. Check that you "
+            "can write there, then turn on Read complex layouts with AI again."
+        )
+    # A connection the computer refused (a firewall) is the download's, not a folder's.
+    try:
+        raise DownloadError("couldn't download it", asset_name="Kokoro voice model") from (
+            urllib.error.URLError(PermissionError(errno.EPERM, "Operation not permitted"))
+        )
+    except DownloadError as error:
+        assert sentence(error, book, data) == (
+            "Tomecast couldn't download the Kokoro voice model. Check the internet connection, "
+            "then press Start again."
+        )
+    # One that names no file keeps its own text, as does any other error number.
+    assert sentence(failed(errno.EACCES), book, data) == "[Errno 13] Permission denied."
+    assert sentence(failed(errno.EIO, str(book / "x.m4b")), book, data) == (
+        f"[Errno 5] Input/output error: '{book / 'x.m4b'}'."
+    )
+
+
 def test_text_the_voice_has_no_sound_for_is_refused_before_voicing(
     qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
 ) -> None:
