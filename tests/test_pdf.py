@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import struct
+import time
 import unicodedata
 import zlib
 from collections.abc import Callable, Sequence
@@ -45,14 +46,18 @@ from tomecast.chunking import split_sentences
 from tomecast.cleanup import CleanupOptions, CleanupResult, Matter, clean, join_lines
 from tomecast.readers import FORMATS, SUFFIXES, InvalidEbookError, read_book
 from tomecast.readers.pdf import (
+    DROP_CAP_LOOKS,
     _Char,
     _character,
     _combine_accents,
+    _first_letter_is_lowercase,
     _gap,
+    _join_drop_caps,
     _Line,
     _page_chars,
     _page_list,
     _PageBlock,
+    _Segment,
     _without_gutenberg_boilerplate,
     read_pdf,
 )
@@ -2903,16 +2908,35 @@ def test_a_number_beside_one_line_only_is_not_a_line_number(tmp_path: Path) -> N
 
 
 @pytest.mark.parametrize(
-    "dates", [{3: "1905"}, {0: "1904", 4: "1905"}], ids=["lone", "not-in-step-with-the-lines"]
+    ("story", "dates"),
+    [
+        (0, {3: "1905"}),
+        (0, {0: "1904", 4: "1905"}),
+        (0, {0: "1904", 1: "1905"}),
+        (1, {1: "1904", 2: "1905", 3: "1906"}),
+        (0, {1: "1810"}),
+    ],
+    ids=[
+        "lone",
+        "not-in-step-with-the-lines",
+        "on-lines-next-to-each-other",
+        "on-every-line-of-running-text",
+        "beside-a-line-carried-on",
+    ],
 )
 def test_dates_in_small_type_in_the_margin_are_read_with_their_lines(
-    tmp_path: Path, dates: dict[int, str]
+    tmp_path: Path, story: int, dates: dict[int, str]
 ) -> None:
     """Numbers in small type in the margin are line numbers only if they count up with the
     lines. A date beside a line (as histories print them) is read with that line, as on
     main, and isn't left out as a page number. Beside a sentence that runs on from the line
-    above, it doesn't split the paragraph either."""
-    lines = wrap(STORY[0], 50)
+    above, it doesn't split the paragraph either.
+
+    Years on lines next to each other count up by one, a line at a time, as line numbers on
+    every line do. But two aren't enough for that, and numbers of 1000 or more may be
+    years, so they're never line numbers on every line, even beside lines that carry on a
+    sentence (1904, 1905 and 1906 here), which line numbers usually are."""
+    lines = wrap(STORY[story], 50)
     page = PageBuilder()
     for number, text in enumerate(lines):
         y = page.y
@@ -2928,6 +2952,190 @@ def test_dates_in_small_type_in_the_margin_are_read_with_their_lines(
     )
     assert result.book.chapters[0].paragraphs == (expected,)
     assert result.removed == ()
+
+
+def test_years_every_few_lines_are_line_numbers_only_if_they_keep_time(tmp_path: Path) -> None:
+    """Numbers that count in tens every ten lines or so are line numbers below 1000. At
+    1000 or more they may be years beside a history's paragraphs (1810 nine lines above
+    1820, both beside lines that carry on a sentence), so there they must keep time with
+    the lines exactly, three or more of them, as a long poem's line numbers do (1010, 1020
+    and 1030, every tenth line)."""
+    prose = wrap(" ".join(STORY), 50)
+    verse = [*TYGER_LINES * 3, *TYGER_LINES[:2]]  # 32 lines
+    marks = ({1: "1810", 10: "1820"}, {9: "1010", 19: "1020", 29: "1030"})
+    paths = []
+    for name, lines, numbers in (("history", prose, marks[0]), ("poem", verse, marks[1])):
+        page = PageBuilder()
+        for number, text in enumerate(lines):
+            y = page.y
+            page.line(text, x=MARGIN + 30)
+            if number in numbers:
+                page.line(numbers[number], size=8, y=y, x=MARGIN - 10)
+        paths.append(build_pdf(tmp_path / f"{name}.pdf", [page.page]))
+    assert all(_first_letter_is_lowercase(prose[number]) for number in marks[0])
+
+    history, poem = (clean(read_pdf(path)) for path in paths)
+
+    spoken = " ".join(history.book.chapters[0].paragraphs)
+    assert spoken == " ".join(
+        f"{marks[0][number]} {text}" if number in marks[0] else text
+        for number, text in enumerate(prose)
+    )
+    assert history.removed == ()
+    assert " ".join(poem.book.chapters[0].paragraphs) == " ".join(verse)
+    assert [(r.rule, r.text) for r in poem.removed] == [
+        ("page-numbers", "1010"), ("page-numbers", "1020"), ("page-numbers", "1030"),
+    ]  # fmt: skip
+
+
+@pytest.mark.parametrize("text", ["running", "verse"])
+def test_line_numbers_on_every_line_are_left_out_beside_running_text(
+    tmp_path: Path, text: str
+) -> None:
+    """Small numbers in the margin counting up by one on every line, beside prose whose lines
+    mostly carry on a sentence, are line numbers, and are left out. Beside lines that each
+    start with a capital (verse, or a list's items), they can't be told from a list's
+    numbers, so they're read with their lines."""
+    lines = wrap(STORY[1], 50) if text == "running" else list(TYGER_LINES[:6])
+    page = PageBuilder()
+    for number, line in enumerate(lines, start=1):
+        y = page.y
+        page.line(line, x=MARGIN + 30)
+        page.line(str(number), size=8, y=y, x=MARGIN)
+    path = build_pdf(tmp_path / "numbered.pdf", [page.page])
+
+    result = clean(read_pdf(path))
+
+    numbers = [str(number) for number in range(1, len(lines) + 1)]
+    if text == "running":
+        assert result.book.chapters[0].paragraphs == (STORY[1],)
+        assert [(r.rule, r.text) for r in result.removed] == [("page-numbers", n) for n in numbers]
+    else:
+        assert result.book.chapters[0].paragraphs == tuple(
+            f"{number} {line}" for number, line in zip(numbers, lines, strict=True)
+        )
+        assert result.removed == ()
+
+
+CHRONOLOGY = (
+    ("1860", "Elected President"),
+    ("1861", "Inaugurated; war begins at Fort Sumter"),
+    ("1862", "Signs the Homestead Act"),
+    ("1863", "Issues the Emancipation Proclamation"),
+    ("1864", "Re-elected President"),
+    ("1865", "Assassinated at Ford’s Theatre"),
+)
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+@pytest.mark.parametrize("ending", ["", ";", ","], ids=["no-stop", "semicolon", "comma"])
+def test_a_chronology_carried_over_from_the_page_before_keeps_its_years(
+    tmp_path: Path, ending: str, side: str
+) -> None:
+    """A chronology that carries on from the page before, with no heading: a year on every
+    line, set small and bold in the margin, before or after one-line entries that don't end
+    a sentence. Its years count up by one on lines next to each other, as line numbers on
+    every line do, but they're years, and its entries start with capitals: they're read
+    with their entries."""
+    page = PageBuilder()
+    for year, entry in CHRONOLOGY:
+        y = page.y
+        page.line(entry + ending, x=MARGIN + 40)
+        x = MARGIN if side == "left" else PAGE_WIDTH - MARGIN - 10
+        page.page.lines.append(Line(x, y, spans(year, 9.0, "bold")))
+    path = build_pdf(tmp_path / "chronology.pdf", [page.page])
+
+    result = clean(read_pdf(path))
+
+    paragraphs = result.book.chapters[0].paragraphs
+    if side == "left":
+        assert paragraphs == tuple(f"{year} {entry}{ending}" for year, entry in CHRONOLOGY)
+    else:
+        assert " ".join(paragraphs) == " ".join(
+            f"{entry}{ending} {year}" for year, entry in CHRONOLOGY
+        )
+    assert result.removed == ()
+
+
+def test_a_list_s_numbers_in_small_type_in_the_margin_are_read_with_its_items(
+    tmp_path: Path,
+) -> None:
+    """A list whose numbers hang in the margin in smaller type than its items, one item a
+    line and none ending a sentence: the numbers count up by one on every line, like line
+    numbers, but its items start with capitals, so they're read with their items, each a
+    paragraph of its own."""
+    introduction = wrap("The steps are simple enough for anyone to follow at home.", 60)
+    items = (
+        "Preheat the oven to a moderate heat",
+        "Butter a deep baking dish well",
+        "Mix the flour and the sugar together",
+        "Beat in the eggs one at a time",
+        "Bake for forty minutes or until golden",
+    )
+    page = PageBuilder()
+    for line in introduction:
+        page.line(line)
+    for number, item in enumerate(items, start=1):
+        y = page.y
+        page.line(item)
+        page.line(str(number), size=9, y=y, x=MARGIN - 20)
+    path = build_pdf(tmp_path / "list.pdf", [page.page])
+
+    result = clean(read_pdf(path))
+
+    assert result.book.chapters[0].paragraphs == (
+        " ".join(introduction),
+        *(f"{number} {item}" for number, item in enumerate(items, start=1)),
+    )
+    assert result.removed == ()
+
+
+SIDENOTE = "Pennies were worth more in 1905 than they are now: a loaf of bread cost five cents."
+
+
+@pytest.mark.parametrize(
+    ("note", "line_of_text"),
+    [
+        (wrap(SIDENOTE, 24), 3),
+        (wrap(SIDENOTE, 14), 7),  # beside the text's last three lines, and on below them
+        (["Lincoln was born", "in the year", "1809", "in Kentucky."], 3),
+        (["Lincoln was born", "in the year", "1809"], 3),
+    ],
+    ids=["wider-than-a-sidenote", "running-below-the-text", "a-number-inside", "a-number-last"],
+)
+def test_a_sidenote_is_read_or_left_out_whole(
+    tmp_path: Path, note: list[str], line_of_text: int
+) -> None:
+    """A note in small type beside the text is judged as a whole, all its lines together. A
+    note with a line wider than three tenths of the text isn't a sidenote: it's read with
+    the text, every line of it, as if it weren't in the margin, and so is a note that runs
+    on below the text. Judged line by line, the short lines (often a sentence's last words)
+    were left out with the notes and the rest read. A line of digits alone ("1809") carries
+    on the note it's under, so the note is left out whole, or read whole at the chapter's
+    end."""
+    body = wrap(" ".join(STORY[:2]), 50)
+    page = PageBuilder(width=260)
+    for line in body:
+        page.line(line)
+    y = PAGE_HEIGHT - MARGIN - BODY_SIZE - LEADING * line_of_text - 3
+    for line in note:
+        page.line(line, size=8, x=MARGIN + 280, y=y)
+        y -= 10
+    path = build_pdf(tmp_path / "sidenote.pdf", [page.page])
+
+    result = clean(read_pdf(path))
+    at_end = clean(read_pdf(path), CleanupOptions(footnotes="end"))
+
+    spoken = " ".join(result.book.chapters[0].paragraphs)
+    whole = " ".join(note)
+    if note[-1].endswith("cents."):
+        assert result.removed == ()
+        assert all(line in spoken for line in (*body, *note))
+        assert len(spoken) == len(" ".join((*body, *note)))
+    else:
+        assert spoken == " ".join(STORY[:2])
+        assert [(r.rule, r.text) for r in result.removed] == [("footnotes", whole)]
+        assert at_end.book.chapters[0].paragraphs == (*result.book.chapters[0].paragraphs, whole)
 
 
 ENTRIES = (
@@ -3132,6 +3340,44 @@ TWO_CITIES = (
     "epoch of belief, it was the epoch of incredulity, it was the",
     "season of Light, it was the season of Darkness.",
 )  # Charles Dickens, "A Tale of Two Cities" (1859)
+
+
+def _cell(text: str, x: float, baseline: float, size: float) -> _Segment:
+    width = 0.5 * size
+    return _Segment(
+        [
+            _Char(char, x + n * width, x + (n + 1) * width, baseline, size, False)
+            for n, char in enumerate(text)
+        ]
+    ).finish()
+
+
+@pytest.mark.parametrize("sizes", ["one-size", "big-and-small-on-one-line"])
+def test_looking_for_drop_caps_on_a_page_of_short_cells_is_quick(sizes: str) -> None:
+    """Every segment of one to three letters may be a drop cap, so a page of thousands of
+    short cells (a table, or a file made to be slow) once took minutes, each cell compared
+    with every other. Now only an initial bigger than the page's smallest text is looked
+    at, against the lines within its height, and a page stops looking after DROP_CAP_LOOKS
+    lines a segment. No text is lost either way."""
+    if sizes == "one-size":
+        cells = [
+            _cell("ab", 10 + (n % 140) * 4, 600 - (n // 140) * 2.2, 2.0) for n in range(20_000)
+        ]
+    else:  # every big cell's height holds every small one
+        cells = [
+            *(_cell("AB", 10 + n * 0.1, 500, 4.0) for n in range(5_000)),
+            *(_cell("cd", 2000 + n * 0.1, 500 + (n % 3), 2.0) for n in range(15_000)),
+        ]
+
+    start = time.perf_counter()
+    joined = _join_drop_caps(cells)
+    elapsed = time.perf_counter() - start
+
+    assert elapsed < 5.0  # minutes before; well under a second now
+    assert sorted(char.text for s in joined for char in s.chars) == sorted(
+        char.text for s in cells for char in s.chars
+    )
+    assert DROP_CAP_LOOKS * len(cells) < len(cells) ** 2 / 100
 
 
 @pytest.mark.parametrize(

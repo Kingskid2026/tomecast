@@ -148,12 +148,15 @@ PROSE_LINES = 3  # a body-size paragraph this long, after a table of contents, i
 ENTRY_LOOKAHEAD = 3  # one-line blocks allowed between a "Chapter N" contents line and its entry
 PAGE_NUMBER_LIMIT = 999  # a bigger number is a page number only in a PDF with that many pages
 DROP_CAP_RATIO = 1.6  # an initial this many times the size of the text beside it is a drop cap
+DROP_CAP_LOOKS = 50  # lines a page may look at, per segment, to find its drop caps
 MARGIN_GAP_EMS = 2.0  # a line number this far from its line's text is in the margin
 LABEL_BASELINE_EMS = 0.2  # a label in the margin is this close to a line's baseline
 TABLE_WORDS = 2.5  # cells of running text hold this many words or more, on average
 INDENT_EMS = 5.0  # a paragraph's first line is indented less than this; text set further in
 # is set narrower (beside a figure), or a quote
 LINE_NUMBER_STEP = 5  # line numbers not on every line come every fifth line (5, 10, 15)
+EVERY_LINE_RUN = 3  # line numbers on every line come at least this many in a row
+YEAR_LIKE = 1000  # a number this big may be a year, so it's held to more (see _counting_up)
 
 # Characters to read as something else, or not at all.
 _HYPHEN_CODES = {0x02, 0xFFFE}  # PDFium's marks for a hyphen at the end of a line
@@ -1019,34 +1022,62 @@ def _join_drop_caps(segments: Sequence[_Segment]) -> list[_Segment]:
     An initial raised on the first line's baseline is joined to it too, as it's drawn: it's
     set like any other letter on the line, so where the pen goes says whether a space
     follows it (see :func:`_gap`).
+
+    Only an initial at least DROP_CAP_RATIO times the size of the page's smallest text can
+    be a drop cap, and only the lines whose baselines are within its height are looked at,
+    so a page of short cells (a table, a crafted file) costs no more than reading it. The
+    search stops on a page once it has looked at DROP_CAP_LOOKS lines for each segment on
+    it: the initials not looked at yet are read where they are, as without this step.
     """
-    result = list(segments)
+    pool = [segment for segment in segments if len(segment.chars) > 1]
+    if not pool:
+        return list(segments)
+    smallest = min(segment.size for segment in pool)
+    caps = [
+        segment for segment in segments
+        if len(text := "".join(char.text for char in segment.chars)) <= 3
+        and any(character.isalpha() for character in text)
+        and segment.size >= DROP_CAP_RATIO * smallest
+    ]  # fmt: skip
+    if not caps:
+        return list(segments)
+    largest = max(cap.size for cap in caps)
+    pool = sorted(
+        (segment for segment in pool if DROP_CAP_RATIO * segment.size <= largest),
+        key=lambda segment: segment.baseline,
+    )
+    baselines = [segment.baseline for segment in pool]
+    now: dict[int, _Segment | None] = {}  # what a segment has become (None: joined to a line)
     joined_ids: set[int] = set()
-    for cap in segments:
-        text = "".join(char.text for char in cap.chars)
-        if (
-            id(cap) in joined_ids
-            or len(text) > 3
-            or not any(character.isalpha() for character in text)
-        ):
+    looks = DROP_CAP_LOOKS * len(segments)
+    for cap in caps:
+        if id(cap) in joined_ids or id(cap) in now:
             continue
-        beside = [
-            segment for segment in result
-            if segment is not cap and len(segment.chars) > 1
-            and DROP_CAP_RATIO * segment.size <= cap.size
-            and cap.x1 - 0.5 * segment.size <= segment.x0 <= cap.x1 + segment.size
-            and cap.baseline - 0.5 * segment.size <= segment.baseline < cap.baseline + cap.size
-        ]  # fmt: skip
+        low = bisect.bisect_left(baselines, cap.baseline - cap.size)
+        high = bisect.bisect_right(baselines, cap.baseline + cap.size)
+        looks -= high - low
+        if looks < 0:
+            break
+        beside: list[tuple[_Segment, _Segment]] = []  # (as it came, as it is now)
+        for original in pool[low:high]:
+            segment = now.get(id(original), original)
+            if (
+                segment is not None and segment is not cap
+                and DROP_CAP_RATIO * segment.size <= cap.size
+                and cap.x1 - 0.5 * segment.size <= segment.x0 <= cap.x1 + segment.size
+                and cap.baseline - 0.5 * segment.size <= segment.baseline < cap.baseline + cap.size
+            ):  # fmt: skip
+                beside.append((original, segment))
         if not beside:
             continue
-        first = max(beside, key=lambda segment: segment.baseline)
+        first_original, first = max(beside, key=lambda pair: pair[1].baseline)
         level_tops = abs(
             (cap.baseline + 0.7 * cap.size) - (first.baseline + 0.7 * first.size)
         ) <= max(first.size, 0.15 * cap.size)
         raised = abs(cap.baseline - first.baseline) <= 0.2 * first.size
         if not (level_tops or raised):
             continue
-        below = [s for s in beside if s is not first and s.baseline < first.baseline]
+        below = [pair for pair in beside if pair[1].baseline < first.baseline]
         initial, chars = list(cap.chars), list(first.chars)
         if not raised:
             # The initial moves onto the first line, and ends where the line's text starts,
@@ -1057,21 +1088,16 @@ def _join_drop_caps(segments: Sequence[_Segment]) -> list[_Segment]:
                 for char in cap.chars
             ]
             initial[-1].x1 = max(initial[-1].x1, first.chars[0].x0)
-            further = first.x0 - min((s.x0 for s in below), default=first.x0)
+            further = first.x0 - min((s.x0 for _, s in below), default=first.x0)
             if 0.2 * first.size <= further <= 0.75 * first.size:
                 chars[0] = dataclasses.replace(chars[0], space_before=True)
-        joined = _Segment([*initial, *chars]).finish()
-        joined_ids.update((id(cap), id(first), id(joined)))
-        moved = {
-            id(segment): dataclasses.replace(segment, x0=min(segment.x0, cap.x0))
-            for segment in below
-        }
-        result = [
-            joined if segment is first else moved.get(id(segment), segment)
-            for segment in result
-            if segment is not cap
-        ]
-    return result
+        joined_ids.update((id(cap), id(first_original)))
+        now[id(cap)] = None
+        now[id(first_original)] = _Segment([*initial, *chars]).finish()
+        for original, segment in below:
+            now[id(original)] = dataclasses.replace(segment, x0=min(segment.x0, cap.x0))
+    result = [now.get(id(segment), segment) for segment in segments]
+    return [segment for segment in result if segment is not None]
 
 
 @dataclass(slots=True)
@@ -1507,8 +1533,10 @@ def _is_section_number(line: _Line, after: _Line | None, footer: _Line | None, s
 # --- Margins ---------------------------------------------------------------------------------
 
 
-def _margin(segments: list[_Segment]) -> tuple[list[_Segment], list[_Segment]]:
-    """Split off what's printed in the margin beside the text: ``(margin, rest)``.
+def _margin(segments: list[_Segment]) -> tuple[list[list[_Segment]], list[_Segment]]:
+    """Split off what's printed in the margin beside the text: ``(margin, rest)``, the
+    margin as runs (see :func:`_margin_runs`): each line number on its own, and each
+    sidenote's lines together.
 
     Two kinds of thing are, and both are kept out of the lines they sit beside:
 
@@ -1518,6 +1546,12 @@ def _margin(segments: list[_Segment]) -> tuple[list[_Segment], list[_Segment]]:
       they count up with the lines (see :func:`_counting_up`);
     * line numbers printed every few lines beside verse, even where other lines on the page
       reach that far: see :func:`_line_numbers`.
+
+    A sidenote is judged as a whole, all its lines together: each must be beside the text
+    and narrow (no wider than three tenths of the text), or the whole note stays in the
+    text, read with the lines it sits beside, as if it weren't in the margin. Judged line
+    by line, a note's long lines would be read with the text and its short ones (often a
+    sentence's last words) left out with the notes.
 
     Words in the margin set on the baselines of the text's lines are labels, not sidenotes:
     a speaker's name hanging before a speech (in small capitals made by shrinking the type),
@@ -1544,13 +1578,20 @@ def _margin(segments: list[_Segment]) -> tuple[list[_Segment], list[_Segment]]:
     right = max(segment.x1 for segment in body)
     top = max(segment.baseline for segment in body) + size
     bottom = min(segment.baseline for segment in body) - size
-    beside = [
+    outside = [
         segment for segment in segments
-        if segment.size < 0.95 * size and segment.x1 - segment.x0 <= 0.3 * (right - left)
+        if segment.size < 0.95 * size
         and (segment.x1 <= left - 0.5 * size or segment.x0 >= right + 0.5 * size)
-        and bottom <= segment.baseline <= top
         and any(char.text.isalnum() for char in segment.chars)
     ]  # fmt: skip
+    runs = [
+        run for run in _margin_runs(outside)
+        if all(
+            bottom <= segment.baseline <= top and segment.x1 - segment.x0 <= 0.3 * (right - left)
+            for segment in run
+        )
+    ]  # fmt: skip
+    beside = [segment for run in runs for segment in run]
     baselines = sorted(segment.baseline for segment in body)
     grouped = _group_lines(body)  # top to bottom
     body_lines = [line.baseline for line in grouped]
@@ -1563,29 +1604,32 @@ def _margin(segments: list[_Segment]) -> tuple[list[_Segment], list[_Segment]]:
     def row(segment: _Segment) -> int:
         return min(range(len(body_lines)), key=lambda n: abs(body_lines[n] - segment.baseline))
 
-    notes: list[_Segment] = []
+    notes: list[list[_Segment]] = []
     numbers: list[_Number] = []
-    for run in _margin_runs(beside):
+    for run in runs:
         text = _segment_text(run[0])
-        if _LINE_NUMBER.match(text):
+        if len(run) == 1 and _LINE_NUMBER.match(text):
             at_end, at = run[0].x0 >= right, row(run[0])
-            entry = _starts_entry(body_rows, at, body_rows[at][-1 if at_end else 0])
-            numbers.append(_Number(at_end, at, int(text), run[0], entry))
+            beside_text = body_rows[at][-1 if at_end else 0]
+            numbers.append(_number(body_rows, at, at_end, run[0], beside_text))
         elif not text.isdigit() and not all(on_a_line(segment) for segment in run):
-            notes.extend(run)
-    margin = {id(segment) for segment in (*notes, *_counting_up(numbers))}
+            notes.append(run)
+    found = [[segment] for segment in _counting_up(numbers)]
+    margin_runs = [*notes, *found]
+    margin = {id(segment) for run in margin_runs for segment in run}
     if sum(len(s.chars) for s in segments if id(s) in margin) > 0.2 * sum(
         len(s.chars) for s in segments
     ):
-        margin, beside = set(), []
+        margin, beside, margin_runs = set(), [], []
     # What's left beside the text is read with the line it's on: labels.
     labels = {id(segment) for segment in beside if id(segment) not in margin}
     rows = [line.segments for line in _group_lines([s for s in segments if id(s) not in margin])]
     numbered, hanging = _line_numbers(rows)
     margin.update(id(segment) for segment in numbered)
+    margin_runs.extend([segment] for segment in numbered)
     labels.update(id(segment) for segment in hanging)
     return (
-        [segment for segment in segments if id(segment) in margin],
+        sorted(margin_runs, key=lambda run: (-run[0].baseline, run[0].x0)),
         [
             dataclasses.replace(segment, label=True) if id(segment) in labels else segment
             for segment in segments
@@ -1636,8 +1680,7 @@ def _line_numbers(
                 and gap >= MARGIN_GAP_EMS * text.size
                 and all(_overlap(s, number) < 0.5 * (number.x1 - number.x0) for s in around)
             ):
-                entry = _starts_entry(rows, index, text)
-                candidates.append(_Number(at_end, index, int(digits), number, entry))
+                candidates.append(_number(rows, index, at_end, number, text))
     found = _counting_up(candidates)
     kept = {id(segment) for segment in found}
     hanging = [c.segment for c in candidates if not c.at_end and id(c.segment) not in kept]
@@ -1653,6 +1696,21 @@ class _Number:
     value: int
     segment: _Segment
     starts_entry: bool  # the text beside it starts an entry (see :func:`_starts_entry`)
+    runs_on: bool  # the text beside it starts in lowercase: it carries on a sentence
+
+
+def _number(
+    rows: Sequence[Sequence[_Segment]], index: int, at_end: bool, number: _Segment, text: _Segment
+) -> _Number:
+    """The number ``number`` beside ``text``, on row ``index`` of ``rows``."""
+    return _Number(
+        at_end,
+        index,
+        int(_segment_text(number)),
+        number,
+        _starts_entry(rows, index, text),
+        _first_letter_is_lowercase(_segment_text(text)),
+    )
 
 
 def _counting_up(candidates: Sequence[_Number]) -> list[_Segment]:
@@ -1670,13 +1728,33 @@ def _counting_up(candidates: Sequence[_Number]) -> list[_Segment]:
     entry. A run where more than half do is read with its lines, as text: one entry in a
     chronology without its full stop, or an introduction that runs on into the first
     entry, mustn't make its years line numbers.
+
+    A count up by one on every row is held to more than that, because years on lines next
+    to each other (1904 and 1905 beside a history's text, 1863, 1864 and 1865 down a
+    chronology) and a list's numbers (1 to 8, an item a line) count the same way, and
+    entries without full stops don't show that they start anything. So such a run must be
+    of three numbers or more (EVERY_LINE_RUN), under 1000 (a bigger one may be a year),
+    and more than half of the lines beside them must carry on a sentence, starting in
+    lowercase, as most lines of running text do. Numbers of 1000 or more that skip rows
+    must be three or more, each as many rows below the last as it counts up (1010, 1020,
+    1030 every tenth line, as in a long poem): dates beside a history's paragraphs rarely
+    keep such strict time. Numbers that are line numbers but miss these tests are read
+    with their lines, as they would be with no margins step at all.
     """
     found: list[_Segment] = []
 
     def finish(run: Sequence[_Number]) -> None:
         entries = sum(number.starts_entry for number in run)
-        if len(run) >= 2 and 2 * entries <= len(run):
-            found.extend(number.segment for number in run)
+        if len(run) < 2 or 2 * entries > len(run):
+            return
+        years = any(number.value >= YEAR_LIKE for number in run)
+        if any(later.value - earlier.value == 1 for earlier, later in itertools.pairwise(run)):
+            running = sum(number.runs_on for number in run)
+            if years or len(run) < EVERY_LINE_RUN or 2 * running <= len(run):
+                return
+        elif years and len(run) < EVERY_LINE_RUN:
+            return
+        found.extend(number.segment for number in run)
 
     for side in (False, True):
         run: list[_Number] = []
@@ -1690,14 +1768,19 @@ def _counting_up(candidates: Sequence[_Number]) -> list[_Segment]:
                 step, rows = number.value - last.value, number.row - last.row
                 # A count up by one is a number on every line; on every other line it's
                 # a list's items, not lines. Line numbers that skip lines count in fives
-                # (5, 10, 15, or 10, 20, 30); years don't (1801, 1803, 1805).
+                # (5, 10, 15, or 10, 20, 30); years don't (1801, 1803, 1805). Above 1000,
+                # where years are, they must keep time with the rows exactly.
                 in_step = (
                     rows == 1
                     if step == 1
                     else step % LINE_NUMBER_STEP == 0
                     and number.value % LINE_NUMBER_STEP == 0
                     and last.value % LINE_NUMBER_STEP == 0
-                    and 0.5 * step <= rows <= 2.5 * step
+                    and (
+                        rows == step
+                        if number.value >= YEAR_LIKE
+                        else 0.5 * step <= rows <= 2.5 * step
+                    )
                 )
                 if lined_up and in_step:
                     run.append(number)
@@ -1755,33 +1838,40 @@ def _heading_over(
 def _margin_runs(segments: Sequence[_Segment]) -> list[list[_Segment]]:
     """The margin's segments in runs, top to bottom: each line number on its own, and the
     lines of each note, every one starting where the one above it does and a line or less
-    below it."""
+    below it. A line of digits alone carries on a note it's under ("Born in" over "1809"),
+    as does a line of words under it, but a note doesn't start with one: two numbers a line
+    apart are two runs, as line numbers on every line are."""
+    if not segments:
+        return []
+    reach = 1.8 * max(segment.size for segment in segments)
+    digits = {id(segment): _segment_text(segment).isdigit() for segment in segments}
     runs: list[list[_Segment]] = []
+    open_runs: list[list[_Segment]] = []  # runs the next lines down may still carry on
     for segment in sorted(segments, key=lambda s: (-s.baseline, s.x0)):
-        if not _segment_text(segment).isdigit():
-            for run in reversed(runs):
-                last = run[-1]
-                if (
-                    not _segment_text(last).isdigit()
-                    and abs(segment.x0 - last.x0) < 2 * segment.size
-                    and 0 < last.baseline - segment.baseline <= 1.8 * max(segment.size, last.size)
-                ):
-                    run.append(segment)
-                    break
-            else:
-                runs.append([segment])
-            continue
-        runs.append([segment])
+        open_runs = [run for run in open_runs if run[-1].baseline - segment.baseline <= reach]
+        for run in reversed(open_runs):
+            last = run[-1]
+            if (
+                not digits[id(run[0])]
+                and not (digits[id(segment)] and digits[id(last)])
+                and abs(segment.x0 - last.x0) < 2 * segment.size
+                and 0 < last.baseline - segment.baseline <= 1.8 * max(segment.size, last.size)
+            ):
+                run.append(segment)
+                break
+        else:
+            runs.append([segment])
+            open_runs.append(runs[-1])
     return runs
 
 
-def _margin_blocks(segments: Sequence[_Segment], page: int, unit: int) -> list[_PageBlock]:
+def _margin_blocks(runs: Sequence[Sequence[_Segment]], page: int, unit: int) -> list[_PageBlock]:
     """The margin's blocks: each line number on its own, as page furniture (cleanup's page
-    numbers rule), and the sidenotes as notes, a block for each run of lines on one side."""
+    numbers rule), and the sidenotes as notes, a block for each (see :func:`_margin`)."""
     blocks: list[_PageBlock] = []
-    for run in _margin_runs(segments):
+    for run in runs:
         lines = [_make_line([segment]) for segment in run]
-        if lines[0].text.isdigit():
+        if len(lines) == 1 and lines[0].text.isdigit():
             blocks.append(_PageBlock(lines, page, unit, Band.MARGIN))
         else:
             blocks.append(_PageBlock(lines, page, unit, role=Role.FOOTNOTE))
