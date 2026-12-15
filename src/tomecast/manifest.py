@@ -12,7 +12,8 @@ their current build until the new one passes a self-check (:func:`tomecast.downl
 
 Which of these a run needs is decided elsewhere (``required_assets`` in
 :mod:`tomecast.engines.audiocpp`). A voice that is downloaded only when the user chooses it
-(the premium Ming-3.0-tts voice, about 1.74 GB) is pinned here too, with ``opt_in=True``.
+(the premium Ming-3.0-tts voice, about 1.74 GB) is pinned here too, with ``opt_in=True``, and
+so is the speech recogniser the listen-back check needs for that voice (:data:`RECOGNISER`).
 """
 
 from __future__ import annotations
@@ -105,5 +106,22 @@ HERON_LAYOUT = Asset(
     opt_in=True,
 )
 
+# The speech recogniser for the listen-back check (tomecast.spoken_check, docs/spoken-check.md):
+# Moonshine Streaming Tiny, run by the same audio.cpp build on its CPU backend. Downloaded only
+# with a voice that needs the check (opt-in), never with Kokoro.
+RECOGNISER = Asset(
+    id="moonshine-streaming-tiny-q8_0",
+    name="Moonshine speech recogniser (tiny, 8-bit), for the listen-back check",
+    url=(
+        "https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/"
+        "d10b30545a7488e023baf7e34833c26a431734d7/Moonshine-Streaming-GGUF/"
+        "moonshine-streaming-tiny-q8_0.gguf"
+    ),
+    sha256="0f795f14924dbfe40d2ee0e220382c9b23cd9e89064c6ffb97e236d81f1d7020",
+    size=60_409_088,
+    path="models/moonshine-streaming-tiny-q8_0.gguf",
+    opt_in=True,
+)
+
 # Everything pinned, in the order `tomecast doctor` lists it.
-ASSETS: tuple[Asset, ...] = (AUDIOCPP_CPU, AUDIOCPP_VULKAN, ESPEAK_NG, KOKORO_Q8)
+ASSETS: tuple[Asset, ...] = (AUDIOCPP_CPU, AUDIOCPP_VULKAN, ESPEAK_NG, KOKORO_Q8, RECOGNISER)

@@ -11,6 +11,12 @@ This list reflects the current design ([docs/architecture.md](docs/architecture.
 | Kokoro 82M | Default voice, any computer | Apache 2.0 | [hexgrad/Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M), GGUF from [audio-cpp](https://huggingface.co/audio-cpp/audio.cpp-gguf) |
 | Ming-3.0-tts 0.5B | Premium voice, graphics card | MIT | [inclusionAI/Ming-3.0-tts](https://github.com/inclusionAI/Ming-3.0-tts), GGUF from [audio-cpp](https://huggingface.co/audio-cpp/Ming-3.0-TTS-0.5B-GGUF) |
 
+## Speech recogniser
+
+| Model | Used for | License | Source |
+|---|---|---|---|
+| Moonshine Streaming Tiny | The listen-back check: hearing the premium voice's audio back to catch skipped words, on the CPU. Downloaded with the premium voice, never with Kokoro | MIT | [moonshine-ai/moonshine-streaming-tiny](https://huggingface.co/moonshine-ai/moonshine-streaming-tiny), GGUF from [audio-cpp](https://huggingface.co/audio-cpp/audio.cpp-gguf) |
+
 ## Optional AI cleanup models
 
 | Model | Used for | License | Source |
@@ -24,7 +30,7 @@ This list reflects the current design ([docs/architecture.md](docs/architecture.
 
 | Component | Used for | License | Source |
 |---|---|---|---|
-| audio.cpp | Running the voice models: a CPU build, and a Vulkan build for graphics cards (through the installed driver; downloaded only when the graphics card is used) | Apache 2.0 | Built by Tomecast from [0xShug0/audio.cpp](https://github.com/0xShug0/audio.cpp), see [below](#audiocpp-builds-distributed-by-tomecast) |
+| audio.cpp | Running the voice models and the speech recogniser: a CPU build, and a Vulkan build for graphics cards (through the installed driver; downloaded only when the graphics card is used) | Apache 2.0 | Built by Tomecast from [0xShug0/audio.cpp](https://github.com/0xShug0/audio.cpp), see [below](#audiocpp-builds-distributed-by-tomecast) |
 | llama.cpp | Running the text and OCR models | MIT | [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) |
 | ONNX Runtime 1.31+ (with numpy, protobuf, flatbuffers, packaging) | Running Docling Heron. Python dependencies of the optional `layout` extra only (`tomecast[layout]`), not of the base install | ONNX Runtime: MIT. numpy: BSD-3-Clause. protobuf: BSD-3-Clause. flatbuffers: Apache 2.0. packaging: Apache 2.0 or BSD-2-Clause | [microsoft/onnxruntime](https://github.com/microsoft/onnxruntime) |
 | python-docx | Reading DOCX documents (it also installs typing-extensions, PSF-2.0) | MIT | [python-openxml/python-docx](https://github.com/python-openxml/python-docx) |
