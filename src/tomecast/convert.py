@@ -248,7 +248,7 @@ def convert_book(
     ``format="mp3"`` writes a folder of MP3 files, one per chapter, at ``output`` (which is
     then the folder's name) instead of an M4B file. Everything else is the same.
     """
-    warnings: list[str] = []
+    warnings = list(book.warnings)  # what the reader couldn't read: a damaged page, say
     cover = book.cover
     if cover is not None and not cover_is_usable(cover):
         warnings.append("The book's cover image is damaged, so the audiobook has no cover.")

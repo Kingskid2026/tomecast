@@ -83,6 +83,10 @@ class Book:
     (PDF): its readers fill ``chapters`` with every block of text as found, and
     :func:`tomecast.cleanup.clean` rebuilds ``chapters`` from ``raw``, leaving out page
     numbers, footnote markers and the like. Formats without a layout leave ``raw`` empty.
+
+    ``warnings`` are sentences for people about text the reader couldn't read, such as a
+    damaged page, so nothing is left out without a word. They end up in the conversion's
+    warnings.
     """
 
     title: str
@@ -91,6 +95,7 @@ class Book:
     chapters: tuple[Chapter, ...]
     cover: Cover | None = None
     raw: tuple[RawChapter, ...] = ()
+    warnings: tuple[str, ...] = ()
 
     @property
     def has_pages(self) -> bool:

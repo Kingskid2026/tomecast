@@ -174,6 +174,7 @@ def clean(book: Book, options: CleanupOptions | None = None) -> CleanupResult:
         chapters=tuple(chapters),
         cover=book.cover,
         raw=book.raw,
+        warnings=book.warnings,
     )
     matter = _find_matter(chapters, book.title, chapter_lines)
     skipped = frozenset(i for i, kind in enumerate(matter) if kind in options.skip)

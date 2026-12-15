@@ -42,8 +42,16 @@ FONTS = {
 # ("typeset-private"). The rest of _TYPESET_GLYPHS are glyphs that share a spot with their
 # neighbours, accents drawn as glyphs of their own, characters beyond U+FFFF, and glyphs the
 # ToUnicode map gives private-use code points. All other text in these fonts must be
-# printable ASCII.
-TYPESET_FONTS = {"typeset": "letters", "typeset-forms": "forms", "typeset-private": "private"}
+# printable ASCII. "typeset-icons" is "typeset-private" under an icon font's name (Font
+# Awesome's, as a web page printed to PDF has it: see _TYPESET_NAMES), so its ﬁ and ﬂ are
+# U+F001 and U+F002, which are icons in Font Awesome.
+TYPESET_FONTS = {
+    "typeset": "letters",
+    "typeset-forms": "forms",
+    "typeset-private": "private",
+    "typeset-icons": "private",
+}
+_TYPESET_NAMES = {"typeset-icons": "FontAwesome5Free-Solid"}  # their /BaseFont, if any
 _TYPESET_LETTER = 500  # a printable ASCII glyph's width, in thousandths of an em
 _TYPESET_SPACE = 333  # the gap between words
 
@@ -83,10 +91,11 @@ _TYPESET_GLYPHS = {
     # Accents drawn as glyphs of their own. TeX draws one before its letter, moving the pen
     # on a little, drawing the accent (half an em wide) and moving back to where the letter
     # starts: its ink is over the letter's. Others draw it after the letter, moving the pen
-    # back over the letter and then on again past it.
+    # back over the letter and then on again past it. The circumflex is narrower than the
+    # acute, so the two stacked on one letter (TeX draws one after the other) aren't one glyph.
     "\u00b4": _Glyph(0xA8, 500, 20, 480, "\u00b4", kerns=(-100, 600)),  # acute
     "\u00b8": _Glyph(0xA9, 500, 20, 480, "\u00b8", kerns=(-100, 600)),  # cedilla
-    "\u02c6": _Glyph(0xAA, 500, 20, 480, "\u02c6", kerns=(-100, 600)),  # circumflex
+    "\u02c6": _Glyph(0xAA, 500, 60, 440, "\u02c6", kerns=(-100, 600)),  # circumflex
     "\u00a8": _Glyph(0xAB, 333, 20, 313, "\u00a8", kerns=(450, -117)),  # diaeresis, after
     "\u0131": _Glyph(0xAC, 500, 20, 480, "\u0131"),  # a dotless i, for an accent to go on
     # A glyph whose ToUnicode text is a private-use code point that means nothing outside
@@ -336,10 +345,10 @@ def _typeset_text(text: str) -> bytes:
     return b"[" + f" -{_TYPESET_SPACE} ".encode().join(words) + b"] TJ"
 
 
-def _typeset_font(objects: _Objects, ligatures: str) -> int:
+def _typeset_font(objects: _Objects, ligatures: str, name: str | None = None) -> int:
     """A Type 3 font: printable ASCII, five ligatures and the glyphs of _TYPESET_GLYPHS, each
     a filled rectangle inside its box (or nothing, for an empty box), and a ToUnicode map
-    from codes to text."""
+    from codes to text. ``name`` is its /BaseFont, which a Type 3 font needn't have."""
     letter = _Glyph(0, _TYPESET_LETTER, 20, _TYPESET_LETTER - 20, "")
     shapes = {code: letter for code in range(ord("!"), ord("~") + 1)}
     shapes.update((glyph.code, glyph) for glyph in _TYPESET_GLYPHS.values())
@@ -378,8 +387,9 @@ def _typeset_font(objects: _Objects, ligatures: str) -> int:
     width_list = " ".join(
         str(shapes[code].width if code in shapes else 0) for code in range(first, last + 1)
     )
+    base_font = f"/BaseFont /{name} " if name is not None else ""
     return objects.add(
-        f"<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 700] "
+        f"<< /Type /Font /Subtype /Type3 {base_font}/FontBBox [0 0 1000 700] "
         f"/FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << {char_procs} >> "
         f"/Encoding << /Type /Encoding /Differences [{differences}] >> "
         f"/FirstChar {first} /LastChar {last} /Widths [{width_list}] /Resources << >> "
@@ -482,7 +492,7 @@ def build_pdf(
         for name, base in FONTS.items()
     }  # fmt: skip
     for name, ligatures in TYPESET_FONTS.items():
-        fonts[name] = _typeset_font(objects, ligatures)
+        fonts[name] = _typeset_font(objects, ligatures, _TYPESET_NAMES.get(name))
     font_resources = " ".join(f"/{_FONT_KEYS[name]} {number} 0 R" for name, number in fonts.items())
     grey = objects.stream(
         bytes([150, 150, 150] * 4),

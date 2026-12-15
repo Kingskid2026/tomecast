@@ -441,6 +441,17 @@ def test_a_damaged_cover_is_dropped_with_a_warning(tmp_path: Path) -> None:
     assert (tmp_path / "b.m4b").is_file()
 
 
+def test_what_the_reader_couldnt_read_is_in_the_warnings(tmp_path: Path) -> None:
+    """A page the reader couldn't read is named in the conversion's warnings, which the
+    command line and the window show, so no text goes missing without a word."""
+    lost = "Page 2 of the PDF can't be read (the file seems to be damaged there)."
+    book = Book("B", ("A",), "en", (Chapter("One", ("Hello.",)),), warnings=(lost,))
+
+    result = convert_book(book, FakeEngine(), tmp_path / "b.m4b", workdir=tmp_path / "w")
+
+    assert result.warnings == (lost,)
+
+
 def test_progress_reports_the_text_being_spoken_and_audio_made(tmp_path: Path) -> None:
     seen: list[ConversionProgress] = []
     convert_book(

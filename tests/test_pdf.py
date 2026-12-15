@@ -24,8 +24,10 @@ from pdf_factory import (
     SAMPLE_TITLE,
     TYPESET_FONTS,
     Bookmark,
+    Line,
     PageBuilder,
     PdfPage,
+    Span,
     build_pdf,
     build_sample_book,
     plain,
@@ -35,7 +37,7 @@ from tomecast.book import MARKER_END, MARKER_START, Band, Book, Role
 from tomecast.chunking import split_sentences
 from tomecast.cleanup import CleanupOptions, CleanupResult, Matter, clean
 from tomecast.readers import FORMATS, SUFFIXES, InvalidEbookError, read_book
-from tomecast.readers.pdf import _character, _page_chars, read_pdf
+from tomecast.readers.pdf import _Char, _character, _combine_accents, _gap, _page_chars, read_pdf
 
 # --- The known pages ---------------------------------------------------------------------------
 
@@ -550,7 +552,8 @@ def _char_texts(path: Path) -> list[str]:
     return [char.text for char in chars]
 
 
-@pytest.mark.parametrize("font", TYPESET_FONTS)
+# Not in the icon font, where U+F001 and U+F002 are icons.
+@pytest.mark.parametrize("font", [font for font in TYPESET_FONTS if font != "typeset-icons"])
 def test_words_with_ligatures_read_whole(tmp_path: Path, font: str) -> None:
     """PDFium hands a ligature glyph over as one character per letter, each with the whole
     glyph's box; that overlap must not cut the word ("f inite"). The spaces around the
@@ -660,9 +663,7 @@ def _small_caps(text: str) -> str:
     return "".join(chr(0xF761 + ord(c) - ord("a")) if "a" <= c <= "z" else c for c in text)
 
 
-def test_adobe_old_style_figures_and_small_capitals_are_read(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
+def test_adobe_old_style_figures_and_small_capitals_are_read(tmp_path: Path) -> None:
     """An expert font's ToUnicode map gives its old-style figures and small capitals Adobe's
     private-use code points. They were skipped with the rest of private use, so "1905" (U+F731
     F739 F730 F735) and "ella" went missing."""
@@ -671,11 +672,12 @@ def test_adobe_old_style_figures_and_small_capitals_are_read(
         f"J{_small_caps('im')} in December.",
     ]
     path = _typeset_pdf(tmp_path / "expert.pdf", lines)
+    book = read_pdf(path)
 
     expected = "New York, 1905. Printed for Della and Jim in December."
-    assert read_pdf(path).chapters[0].paragraphs == (expected,)
+    assert book.chapters[0].paragraphs == (expected,)
     assert "".join(_char_texts(path)) == "".join(expected.split())
-    assert not caplog.records
+    assert not book.warnings
 
 
 def test_adobe_private_use_code_points_map_to_their_letters_and_figures() -> None:
@@ -689,20 +691,79 @@ def test_adobe_private_use_code_points_map_to_their_letters_and_figures() -> Non
     ]  # fmt: skip
 
 
-def test_a_page_mostly_in_private_use_characters_gets_a_note(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+def test_private_use_icons_in_an_icon_font_are_left_out(tmp_path: Path) -> None:
+    """Font Awesome puts icons on private-use code points that are letters in an expert font
+    (temperature-low on U+F76B, a small capital k; temperature-high on U+F769, an i) or the
+    fl of old Windows fonts (its search icon on U+F002). In a font whose name says it's an
+    icon font, they're icons and left out, not letters said out of nowhere. The same code
+    points in other fonts are still read."""
+    page = PageBuilder()
+    icons = (
+        Span("Lows of ", font="typeset"),
+        Span("\uf76b", font="typeset-icons"),
+        Span(" 12 and highs of ", font="typeset"),
+        Span("\uf769", font="typeset-icons"),
+        Span(" 30. ", font="typeset"),
+        Span("\ufb02", font="typeset-icons"),  # U+F002 in this font
+        Span(" Search for", font="typeset"),
+    )
+    page.page.lines.append(Line(MARGIN, page.y, icons))
+    page.y -= LEADING
+    page.line(
+        f"D{_small_caps('ella')} in {_old_style('1905')}, a \ufb02ower.", font="typeset-private"
+    )
+    path = build_pdf(tmp_path / "icons.pdf", [page.page])
+
+    expected = "Lows of 12 and highs of 30. Search for Della in 1905, a flower."
+    assert read_pdf(path).chapters[0].paragraphs == (expected,)
+    assert "".join(_char_texts(path)) == "".join(expected.split())
+
+
+def test_pages_mostly_in_private_use_characters_are_named_in_the_warnings(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Private-use code points mean nothing outside their font, so they can't be read. When
-    they're most of a page's text, a note says so rather than losing it in silence."""
-    caplog.set_level(logging.WARNING, logger="tomecast.readers.pdf")
+    they're most of a page's text, the book's warnings say so, once for all such pages (the
+    command line and the window show them), rather than losing the text in silence or
+    printing a line on the console for every page."""
     unreadable = " ".join(["\ue000" * 6] * 6)  # 36 private-use characters
-    path = _typeset_pdf(tmp_path / "private.pdf", [f"One {unreadable} two."])
+    pages = []
+    for number in range(5):
+        page = PageBuilder()
+        lines = [unreadable, "One two."] if number != 3 else ["Della counted it."]
+        page.paragraph(lines, font="typeset")
+        pages.append(page.page)
+    caplog.set_level(logging.DEBUG)
+    book = read_pdf(build_pdf(tmp_path / "private.pdf", pages))
 
-    assert read_pdf(path).chapters[0].paragraphs == ("One two.",)
-    assert [record.getMessage() for record in caplog.records] == [
-        "Most of the text on page 1 is in private-use characters, which only their font can "
-        "draw, so it can't be read"
-    ]
+    assert book.warnings == (
+        "Most of the text on pages 1\u20133 and 5 is in private-use characters, which mean "
+        "something only to the font that draws them, so it's left out.",
+    )
+    assert clean(book).book.warnings == book.warnings
+    assert not caplog.records
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize(
+    ("ornaments", "lines", "named"),
+    [
+        (24, ["One two."], True),
+        (12, ["One two."], False),  # a few ornaments: not enough to say anything
+        (24, ["Della counted it three times. One dollar", "and eighty-seven cents."], False),
+    ],
+    ids=["most-of-the-page", "only-a-few", "outnumbered"],
+)
+def test_a_page_is_named_only_if_private_use_characters_are_most_of_it(
+    tmp_path: Path, ornaments: int, lines: list[str], named: bool
+) -> None:
+    """A page is named when it has at least 20 private-use characters and they outnumber the
+    readable ones: a few dozen ornaments in a page of text lose nothing worth a warning."""
+    unreadable = " ".join(["\ue000" * 6] * (ornaments // 6))
+    book = read_pdf(_typeset_pdf(tmp_path / "ornaments.pdf", [unreadable, *lines]))
+
+    assert book.chapters[0].paragraphs == (" ".join(lines),)
+    assert bool(book.warnings) is named
 
 
 # Accents drawn as glyphs of their own: before their letter, as TeX draws them in its OT1
@@ -728,6 +789,44 @@ def test_accents_drawn_as_glyphs_of_their_own_go_on_their_letters(tmp_path: Path
     texts = _char_texts(path)
     assert "".join(texts) == "".join(expected.split())  # every letter and accent, once
     assert all(len(text) == 1 for text in texts)  # precomposed
+
+
+def test_accents_stacked_on_one_letter_all_go_on_it(tmp_path: Path) -> None:
+    """TeX draws a letter with two accents (Vietnamese "tiếng") as the outer accent, the
+    inner one and then the letter, all over the letter. The outer accent used to go on the
+    inner one, which then stayed a character of its own, next to the "e". Both go on the
+    letter, the inner one first."""
+    path = _typeset_pdf(tmp_path / "stacked.pdf", ["Ti´ˆeng Anh, and a n´ˆe."])
+
+    expected = "Tiếng Anh, and a nế."
+    assert read_pdf(path).chapters[0].paragraphs == (expected,)
+    texts = _char_texts(path)
+    assert "".join(texts) == "".join(expected.split())
+    assert all(len(text) == 1 for text in texts)
+
+    # Made by hand: both accents over the "e", none over the "n".
+    chars = [
+        _Char("n", 0.0, 5.0, 100.0, 10.0, False),
+        _Char("´", 6.5, 10.5, 100.0, 10.0, False),
+        _Char("ˆ", 6.5, 10.5, 100.0, 10.0, False),
+        _Char("e", 6.0, 11.0, 100.0, 10.0, False),
+    ]
+    assert [char.text for char in _combine_accents(chars)] == ["n", "ế"]
+
+
+def test_without_pen_positions_a_gap_is_judged_by_the_ink() -> None:
+    """A character made up from another (a drop cap moved onto its line, say) needn't say
+    where the pen went: a gap between two glyphs' ink wider than a quarter of an em is then a
+    space, as it was before the pen was looked at. With the pen known, a glyph that starts
+    where the one before it takes the pen isn't spaced from it, whatever its ink."""
+    a = _Char("a", 0.0, 5.0, 100.0, 10.0, False)
+    assert _gap(a, _Char("b", 8.0, 13.0, 100.0, 10.0, False))
+    assert not _gap(a, _Char("b", 6.0, 11.0, 100.0, 10.0, False))
+
+    a.pen_x1 = 8.0
+    assert _gap(a, _Char("b", 8.0, 13.0, 100.0, 10.0, False))  # its own pen isn't known
+    assert not _gap(a, _Char("b", 8.0, 13.0, 100.0, 10.0, False, pen_x0=8.0))
+    assert _gap(a, _Char("b", 8.0, 13.0, 100.0, 10.0, False, pen_x0=9.0))
 
 
 # Monospaced text (Courier): a narrow glyph sits in the middle of a wide cell, so the gaps

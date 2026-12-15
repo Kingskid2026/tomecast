@@ -36,7 +36,6 @@ from __future__ import annotations
 
 import ctypes
 import itertools
-import logging
 import math
 import re
 import statistics
@@ -71,8 +70,6 @@ from tomecast.cleanup import (
 )
 from tomecast.readers._markup import _repeats
 from tomecast.readers.errors import InvalidEbookError
-
-logger = logging.getLogger(__name__)
 
 # Lines and gaps are measured in ems (multiples of the font size).
 SEGMENT_GAP_EMS = 1.0  # a wider gap between two characters on a line starts a new segment
@@ -113,8 +110,13 @@ _PRIVATE_USE_TEXT = {
     **{code: chr(code - 0xF700) for code in (0xF721, 0xF724, 0xF726, 0xF73F, 0xF7A1, 0xF7A2)},
     0xF7BF: "\u00bf",
 }
-# A page with at least this many private-use characters, and more of them than readable
-# ones, gets a note: most of its text is lost.
+# Icon fonts put their icons on private-use code points too, among them the ones above: Font
+# Awesome's search icon is U+F002 and its temperature-low icon U+F76B (a "k" in an expert
+# font). In a font whose name says it's one of them, every private-use character is an icon.
+# The name is lowercased, with everything but letters left out.
+_ICON_FONT = re.compile(r"awesome|icons|icomoon|fontello|codicon|remixicon|materialsymbols")
+# A book's warnings name the pages with at least this many private-use characters, and more
+# of them than readable ones: most of their text is lost.
 _PRIVATE_NOTE_MIN = 20
 # Accents that TeX (in its OT1 encoding) and some typesetting systems draw as glyphs of their
 # own, over or under a letter, and the combining marks they stand for.
@@ -206,6 +208,13 @@ def _read_document(document: Any, path: Path) -> Book:
 
     body_size = _body_size(pages)
     blocks = _classify(pages, body_size)
+    warnings: list[str] = []
+    private_pages = [page.index for page in pages if page.mostly_private]
+    if private_pages:
+        warnings.append(
+            f"Most of the text on {_page_list(private_pages)} is in private-use characters, "
+            "which mean something only to the font that draws them, so it's left out."
+        )
     starts = _outline_starts(document, pages, blocks) or _heading_starts(blocks, body_size)
     raw = _assemble(blocks, starts, pages)
     title, authors = _metadata(document, path)
@@ -216,12 +225,30 @@ def _read_document(document: Any, path: Path) -> Book:
         chapters=(),
         cover=_cover(document, pages),
         raw=raw,
+        warnings=tuple(warnings),
     )
     # The chapters as found: every block of text, with only the layout repaired.
     as_found = clean(book, CleanupOptions.keep_everything()).book.chapters
     if not as_found:
         raise InvalidEbookError(f"{path.name} has no readable text")
-    return Book(book.title, book.authors, None, as_found, book.cover, raw)
+    return Book(book.title, book.authors, None, as_found, book.cover, raw, book.warnings)
+
+
+def _page_list(indices: Sequence[int]) -> str:
+    """Pages (0-based indices) as people number them: "page 3", "pages 3 and 5", "pages 3,
+    5\u20138 and 12"."""
+    runs: list[list[int]] = []
+    for number in sorted({index + 1 for index in indices}):
+        if runs and number == runs[-1][-1] + 1:
+            runs[-1].append(number)
+        else:
+            runs.append([number])
+    parts: list[str] = []
+    for run in runs:  # three or more in a row make a range
+        parts.extend([f"{run[0]}\u2013{run[-1]}"] if len(run) > 2 else map(str, run))
+    if len(parts) == 1:
+        return f"page {parts[0]}" if len(runs[0]) == 1 else f"pages {parts[0]}"
+    return f"pages {', '.join(parts[:-1])} and {parts[-1]}"
 
 
 # --- Characters ------------------------------------------------------------------------------
@@ -235,11 +262,15 @@ class _Char:
     baseline: float
     size: float
     space_before: bool
-    pen_x0: float  # where the pen was when the glyph was drawn (its origin)...
-    pen_x1: float  # ...and where the glyph's width takes it
+    # Where the pen was when the glyph was drawn (its origin), and where the glyph's width
+    # (from its font) takes it, on the same axis as the ink. None if it isn't known (a
+    # character made up from another, a drop cap moved to its line, say): then a gap between
+    # two glyphs is judged by their ink alone (see _gap).
+    pen_x0: float | None = None
+    pen_x1: float | None = None
 
 
-def _page_chars(textpage: Any, page: int | None = None) -> tuple[list[_Char], int]:
+def _page_chars(textpage: Any, *, private: list[str] | None = None) -> tuple[list[_Char], int]:
     """The page's characters in drawing order, and how many were set sideways (skipped).
 
     A glyph that stands for several characters stays one character with all of them, so a
@@ -251,12 +282,11 @@ def _page_chars(textpage: Any, page: int | None = None) -> tuple[list[_Char], in
     pair, which are put back together. An accent drawn as a glyph of its own over a letter
     is put on the letter (see :func:`_combine_accents`).
 
-    ``page`` (counted from 0) is only for the note logged when most of the page's text is in
-    private-use characters, which can't be read.
+    Private-use characters that mean nothing outside their font (an ornament, an icon, a
+    symbol font's letter) are skipped too. If ``private`` is given, they're added to it.
     """
     chars: list[_Char] = []
     sideways = 0
-    private = 0  # private-use characters skipped
     count = textpage.count_chars()
     left, right = ctypes.c_double(), ctypes.c_double()
     bottom, top = ctypes.c_double(), ctypes.c_double()
@@ -277,8 +307,11 @@ def _page_chars(textpage: Any, page: int | None = None) -> tuple[list[_Char], in
             if 0xDC00 <= low < 0xE000:
                 code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
                 last = pair = index + 1
-        if (0xE000 <= code <= 0xF8FF or code >= 0xF0000) and code not in _PRIVATE_USE_TEXT:
-            private += 1
+        if (0xE000 <= code <= 0xF8FF or code >= 0xF0000) and (
+            code not in _PRIVATE_USE_TEXT or _is_icon_font(textpage, index)
+        ):
+            if private is not None:
+                private.append(chr(code))
             continue
         # PDFium's line breaks say nothing about spaces: lines are rebuilt from positions.
         if code in (0x0D, 0x0A) or code in _SKIPPED_CODES:
@@ -310,8 +343,11 @@ def _page_chars(textpage: Any, page: int | None = None) -> tuple[list[_Char], in
             size = max(1.0, top.value - bottom.value)
         # The "loose" box runs from the glyph's origin to where its width (from the font)
         # takes the pen. PDFium falls back to the ink box if the font has no ascent and
-        # descent, so the pen then seems to stop where the ink does.
-        pen_x1 = right.value
+        # descent, so the pen then seems to stop where the ink does. Like the ink box, the
+        # pen's x is a position on the page as PDFium gives it: whatever moves or turns the
+        # ink box (a page's /Rotate) must move these the same way, or _gap compares the ink
+        # with pen positions on another axis.
+        pen_x1 = None
         if pdfium_c.FPDFText_GetLooseCharBox(textpage, index, loose):
             pen_x1 = float(loose.right)
         chars.append(
@@ -327,15 +363,19 @@ def _page_chars(textpage: Any, page: int | None = None) -> tuple[list[_Char], in
             )
         )
         space = False
-    chars = _combine_accents(chars)
-    if private >= _PRIVATE_NOTE_MIN and private > sum(len(char.text) for char in chars):
-        where = f"page {page + 1}" if page is not None else "a page"
-        logger.warning(
-            "Most of the text on %s is in private-use characters, which only their font "
-            "can draw, so it can't be read",
-            where,
-        )
-    return chars, sideways
+    return _combine_accents(chars), sideways
+
+
+def _is_icon_font(textpage: Any, index: int) -> bool:
+    """Whether a character is drawn in an icon font (Font Awesome, Bootstrap Icons...), going
+    by the font's name, so its private-use code points are icons (see :data:`_ICON_FONT`)."""
+    length = int(pdfium_c.FPDFText_GetFontInfo(textpage, index, None, 0, None))
+    if length <= 0:
+        return False
+    buffer = ctypes.create_string_buffer(length)
+    pdfium_c.FPDFText_GetFontInfo(textpage, index, buffer, length, None)
+    name = re.sub(r"^[A-Z]{6}\+", "", buffer.value.decode("latin-1"))  # a subset: "ABCDEF+"
+    return _ICON_FONT.search(re.sub(r"[^a-z]", "", name.lower())) is not None
 
 
 def _combine_accents(chars: list[_Char]) -> list[_Char]:
@@ -347,38 +387,58 @@ def _combine_accents(chars: list[_Char]) -> list[_Char]:
     ("M\u00b4ecanique", "fu\u00a8r"). An accent next to a letter in drawing order (before
     it, as TeX draws them, or after it) with at least half its ink over the letter's goes on
     the letter, as one precomposed letter where Unicode has one ("M\u00e9canique"), and the
-    letter keeps its own box. An accent over nothing (a grave quoting a word, a prime after a
-    digit) stays as it is.
+    letter keeps its own box. Accents drawn one after another next to a letter all go on it,
+    the one drawn nearest the letter first: TeX draws an e with a circumflex and an acute
+    ("\u1ebf") as an acute, a circumflex and an "e". An accent over nothing (a grave quoting a
+    word, a prime after a digit) stays as it is.
     """
     result: list[_Char] = []
-    for number, char in enumerate(chars):
-        mark = _SPACING_ACCENTS.get(char.text)
-        if mark is None:
-            result.append(char)
+    number = 0
+    while number < len(chars):
+        end = number  # a run of accents, drawn one after another
+        while end < len(chars) and chars[end].text in _SPACING_ACCENTS:
+            end += 1
+        if end == number:
+            result.append(chars[number])
+            number += 1
             continue
         before = result[-1] if result else None
-        after = chars[number + 1] if number + 1 < len(chars) else None
-        letter = max(
-            (c for c in (before, after) if c is not None and _accent_over(char, c)),
-            key=lambda c: _overlap(char, c),
-            default=None,
-        )
-        if letter is None:
-            result.append(char)
-            continue
-        base = _DOTLESS.get(letter.text, letter.text)
-        letter.text = unicodedata.normalize("NFC", base + mark)
-        if letter is after:
-            # A space before the accent is a space before its letter, unless the letter
+        after = chars[end] if end < len(chars) else None
+        on_before: list[_Char] = []
+        on_after: list[_Char] = []
+        for accent in chars[number:end]:
+            letter = max(
+                (c for c in (before, after) if c is not None and _accent_over(accent, c)),
+                key=lambda c: _overlap(accent, c),
+                default=None,
+            )
+            if letter is None:
+                result.append(accent)
+            else:
+                (on_before if letter is before else on_after).append(accent)
+        if before is not None and on_before:
+            _put_accents(before, on_before)
+            if after is not None and after.space_before and _next_to(before, after):
+                # PDFium puts a space after an accent drawn back over the letter before it,
+                # since the pen then jumps on to the next letter ("Vela\u00b4 zquez").
+                after.space_before = False
+        if after is not None and on_after:
+            # A space before an accent is a space before its letter, unless the letter
             # follows the character before the accent with no gap: PDFium puts a space where
             # the pen moves on to centre an accent over a wide letter.
-            glued = bool(result) and _next_to(result[-1], letter)
-            letter.space_before = (letter.space_before or char.space_before) and not glued
-        elif after is not None and after.space_before and _next_to(letter, after):
-            # PDFium puts a space after an accent drawn back over the letter before it,
-            # since the pen then jumps on to the next letter ("Vela\u00b4 zquez").
-            after.space_before = False
+            spaced = after.space_before or any(accent.space_before for accent in on_after)
+            glued = before is not None and _next_to(before, after)
+            after.space_before = spaced and not glued
+            _put_accents(after, on_after[::-1])
+        number = end
     return result
+
+
+def _put_accents(letter: _Char, accents: Sequence[_Char]) -> None:
+    """Put accents on a letter, the one nearest the letter first, as one precomposed letter
+    where Unicode has one. A dotless i or j under an accent becomes i or j."""
+    marks = "".join(_SPACING_ACCENTS[accent.text] for accent in accents)
+    letter.text = unicodedata.normalize("NFC", _DOTLESS.get(letter.text, letter.text) + marks)
 
 
 def _accent_over(accent: _Char, letter: _Char) -> bool:
@@ -577,10 +637,11 @@ def _gap(previous: _Char, char: _Char) -> bool:
     before that, doesn't count as abutting: some symbols are drawn back from their origin, and
     the next glyph is placed on its own."""
     em = min(char.size, previous.size)
-    return (
-        char.x0 - previous.x1 > _WORD_GAP_EMS * em
-        and abs(char.pen_x0 - previous.pen_x1) > _PEN_GAP_EMS * em
-    )
+    if char.x0 - previous.x1 <= _WORD_GAP_EMS * em:
+        return False
+    if char.pen_x0 is None or previous.pen_x1 is None:  # where the pen went isn't known
+        return True
+    return abs(char.pen_x0 - previous.pen_x1) > _PEN_GAP_EMS * em
 
 
 # --- Pages -----------------------------------------------------------------------------------
@@ -621,17 +682,20 @@ class _Page:
     sideways: int
     picture_share: float
     sizes: Counter[float]
+    mostly_private: bool = False  # most of its text is in private-use characters, unread
 
 
 def _read_page(page: Any, index: int) -> _Page:
     width, height = (float(value) for value in page.get_size())
     textpage = page.get_textpage()
+    private: list[str] = []
     try:
-        chars, sideways = _page_chars(textpage, index)
+        chars, sideways = _page_chars(textpage, private=private)
     finally:
         textpage.close()
     sizes: Counter[float] = Counter(round(char.size, 1) for char in chars)
     blocks = _page_blocks(_segments(chars), index, width, height)
+    readable = sum(len(char.text) for char in chars)
     return _Page(
         index=index,
         width=width,
@@ -641,6 +705,7 @@ def _read_page(page: Any, index: int) -> _Page:
         sideways=sideways,
         picture_share=_picture_share(page, width, height) if len(chars) < 200 else 0.0,
         sizes=sizes,
+        mostly_private=len(private) >= _PRIVATE_NOTE_MIN and len(private) > readable,
     )
 
 
