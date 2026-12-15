@@ -1078,7 +1078,9 @@ class AutoKokoro(KokoroServer):
     (Ming, #11) gets it as it is.
 
     **The card lost** (``VK_ERROR_DEVICE_LOST``: its driver reset it, or crashed) is handled
-    the same way, with :attr:`device_lost` set instead: a run never blames the build for it.
+    the same way, with :attr:`device_lost` set instead: a run never blames the build for it at
+    once, but a just-switched build is rolled back once it has lost the card on 3 books
+    (:func:`tomecast.downloads.lost_card`, #86).
     """
 
     def __init__(self, root: Path, *, use_gpu: bool = True, **kwargs: object) -> None:

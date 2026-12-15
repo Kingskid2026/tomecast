@@ -25,6 +25,8 @@ import pytest
 from tomecast import __version__, downloads
 from tomecast.downloads import (
     FAILURE_DAYS,
+    LOST_CARD_BOOKS,
+    LOST_CARD_REASON,
     UPDATE_FAILED_NOTE,
     UPDATE_NO_SPACE_NOTE,
     UPDATE_NOT_DOWNLOADED_NOTE,
@@ -48,6 +50,7 @@ from tomecast.downloads import (
     installed_sha256,
     is_installed,
     is_usable,
+    lost_card,
     mark_proven,
     needs_download,
     prepare,
@@ -1834,3 +1837,203 @@ def test_an_update_that_fills_the_disk_keeps_the_old_build_and_says_so(
 
     assert prepared.notes == (UPDATE_NO_SPACE_NOTE,)
     assert _version(root, new) == "v1"
+
+
+# --- A build that loses the graphics card on every book (#86) ----------------------------------
+
+
+def _state(root: Path) -> dict[str, Any]:
+    state: dict[str, Any] = json.loads((root / "installed.json").read_text())
+    return state
+
+
+def test_a_build_that_loses_the_card_on_three_books_is_rolled_back(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    old, new, prepared = _switched(tmp_path, root)
+    assert LOST_CARD_BOOKS == 3
+
+    assert not lost_card(root, prepared.builds)  # the first book: a driver reset, maybe
+    assert not lost_card(root, prepared.builds)  # the second
+    assert _version(root, new) == "v2"  # two don't roll back...
+    assert failure(new, root) is None  # ...or blame the build
+    assert _state(root)["slots"]["engine"]["lost_card"] == 2
+
+    assert lost_card(root, prepared.builds)  # the third: it's the build
+
+    assert _version(root, new) == "v1"  # the next book uses the build that worked
+    assert failure(new, root) == LOST_CARD_REASON
+    assert "lost_card" not in _state(root)["slots"]["engine"]  # the count went with it
+    check = Check()
+    again = prepare([new], root, check=check)
+    assert check.calls == []  # the bad build isn't picked again (for 3 days)
+    assert again.builds == {"engine": build_folder(old, root)}
+    assert build_sha256(build_folder(new, root)) == new.sha256  # kept, for a retry later
+
+
+def test_a_proven_build_never_rolls_back_for_a_lost_card(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    _, new, prepared = _switched(tmp_path, root)
+    mark_proven(root, prepared.builds)  # it finished a book on the card
+
+    for _ in range(LOST_CARD_BOOKS + 2):
+        assert not lost_card(root, prepared.builds)
+
+    assert _version(root, new) == "v2"
+    assert failure(new, root) is None
+    assert "lost_card" not in _state(root)["slots"]["engine"]  # not even counted
+
+
+def test_a_book_finished_on_the_card_ends_the_count(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    _, new, prepared = _switched(tmp_path, root)
+    lost_card(root, prepared.builds)
+    lost_card(root, prepared.builds)
+
+    mark_proven(root, prepared.builds)
+
+    assert "lost_card" not in _state(root)["slots"]["engine"]
+    assert not lost_card(root, prepared.builds)  # a third lost card, after a good book
+    assert _version(root, new) == "v2"
+
+
+def test_a_lost_card_is_counted_only_against_the_build_the_run_used(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    old, new, _ = _switched(tmp_path, root)
+
+    for _ in range(LOST_CARD_BOOKS):
+        assert not lost_card(root, {"engine": build_folder(old, root)})
+
+    assert _version(root, new) == "v2"
+    assert "lost_card" not in _state(root)["slots"]["engine"]
+
+
+def test_a_first_install_has_nothing_to_go_back_to_after_lost_cards(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    asset = _build(tmp_path, "v1")
+    prepared = prepare([asset], root, check=Check())
+
+    for _ in range(LOST_CARD_BOOKS):
+        assert not lost_card(root, prepared.builds)
+
+    assert _version(root, asset) == "v1"
+
+
+def test_a_newer_tomecasts_build_is_left_alone_when_it_loses_the_card(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "data"
+    monkeypatch.setattr(downloads, "__version__", "0.4.0")
+    _, new, prepared = _switched(tmp_path, root)  # 0.4.0 chose v2; it hasn't finished a book
+    monkeypatch.setattr(downloads, "__version__", "0.3.0")
+
+    for _ in range(LOST_CARD_BOOKS):
+        assert not lost_card(root, prepared.builds)
+
+    assert _version(root, new) == "v2"
+    assert failure(new, root) is None
+    assert "lost_card" not in _state(root)["slots"]["engine"]  # nothing counted, either
+
+
+def test_a_newer_tomecast_counts_lost_cards_on_a_build_an_older_one_chose(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "data"
+    monkeypatch.setattr(downloads, "__version__", "0.2.0")
+    _, new, prepared = _switched(tmp_path, root)
+    monkeypatch.setattr(downloads, "__version__", "0.3.0")
+
+    rolled = [lost_card(root, prepared.builds) for _ in range(LOST_CARD_BOOKS)]
+
+    assert rolled == [False, False, True]  # as roll_back() does
+    assert _version(root, new) == "v1"
+
+
+def _saved_by_tomecast_0_2(root: Path) -> None:
+    """installed.json rewritten as Tomecast 0.2.x's save writes it: only the keys it knows."""
+    state = _state(root)
+    known = ("current", "previous", "chosen_by", "proven", "failed")
+    state["slots"] = {
+        name: {key: value for key, value in slot.items() if key in known}
+        for name, slot in state["slots"].items()
+    }
+    (root / "installed.json").write_text(json.dumps(state, indent=2) + "\n")
+
+
+def test_an_older_tomecasts_save_only_starts_the_count_again(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    _, new, prepared = _switched(tmp_path, root)
+    lost_card(root, prepared.builds)
+    lost_card(root, prepared.builds)
+
+    _saved_by_tomecast_0_2(root)  # an older Tomecast ran meanwhile, and saved
+
+    assert not lost_card(root, prepared.builds)  # counted from 1 again: no harm
+    assert not lost_card(root, prepared.builds)
+    assert _version(root, new) == "v2"
+    assert _state(root)["slots"]["engine"]["proven"] is False  # nothing else changed
+    assert lost_card(root, prepared.builds)
+    assert _version(root, new) == "v1"
+
+
+@pytest.mark.parametrize("value", [True, "2", -1, 1.5, None, [2]])
+def test_a_count_that_isnt_one_is_read_as_none(tmp_path: Path, value: object) -> None:
+    root = tmp_path / "data"
+    _, new, prepared = _switched(tmp_path, root)
+    state = _state(root)
+    state["slots"]["engine"]["lost_card"] = value
+    (root / "installed.json").write_text(json.dumps(state))
+
+    assert not lost_card(root, prepared.builds)
+
+    assert _state(root)["slots"]["engine"]["lost_card"] == 1
+    assert _version(root, new) == "v2"
+
+
+def test_the_count_starts_again_with_each_new_build(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    _, _, prepared = _switched(tmp_path, root)
+    lost_card(root, prepared.builds)
+    lost_card(root, prepared.builds)  # v2 has lost the card twice
+    v3 = _build(tmp_path, "v3")
+
+    again = prepare([v3], root, check=Check())  # the next update arrives and passes
+
+    assert again.switched == (v3,)
+    assert "lost_card" not in _state(root)["slots"]["engine"]
+    assert not lost_card(root, again.builds)  # v3's first, not v2's third
+    assert _version(root, v3) == "v3"
+
+
+def test_the_count_survives_the_next_runs_prepare(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    _, new, prepared = _switched(tmp_path, root)
+    lost_card(root, prepared.builds)
+    lost_card(root, prepared.builds)
+
+    again = prepare([new], root, check=Check())  # each book prepares first
+
+    assert _state(root)["slots"]["engine"]["lost_card"] == 2
+    assert lost_card(root, again.builds)
+
+
+def test_counting_a_lost_card_never_waits_for_good(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    _, new, prepared = _switched(tmp_path, root)
+    lost_card(root, prepared.builds)
+    lost_card(root, prepared.builds)
+    with _another_tomecast_installing(root):
+        started = time.monotonic()
+        assert not lost_card(root, prepared.builds, wait=0.5)
+        assert time.monotonic() - started < 3
+        assert not lost_card(root, {})  # nothing to count: the lock isn't even asked for
+    assert _state(root)["slots"]["engine"]["lost_card"] == 2  # not counted this time
+    assert lost_card(root, prepared.builds)
+    assert _version(root, new) == "v1"
+
+
+def test_a_stopped_run_counts_no_lost_card(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    _, _, prepared = _switched(tmp_path, root)
+    with _another_tomecast_installing(root), pytest.raises(Cancelled):
+        lost_card(root, prepared.builds, lambda: True)
+    assert "lost_card" not in _state(root)["slots"]["engine"]

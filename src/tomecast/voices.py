@@ -14,7 +14,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Protocol
 
 from tomecast import listen_back
 from tomecast.downloads import (
@@ -218,6 +218,31 @@ def listen_back_check(
         root, engine, prep=prep, language=language, voice_name=ming.VOICE_NAME,
         fallback_name=ming.kokoro_name(voice), builds=builds,
     )  # fmt: skip
+
+
+class CardRun(Protocol):
+    """What a run's engine says, once the book is done or has failed, about how the graphics
+    card went (:class:`~tomecast.engines.audiocpp.AutoKokoro`'s attributes)."""
+
+    @property
+    def device_lost(self) -> bool: ...
+
+    @property
+    def out_of_memory(self) -> bool: ...
+
+    def proves(self, builds: Mapping[str, Path]) -> dict[str, Path]: ...
+
+
+def lost_card_on(engine: CardRun, builds: Mapping[str, Path]) -> dict[str, Path]:
+    """The builds of ``builds`` (``Prepared.builds``) that a run with ``engine`` lost the
+    graphics card on, for :func:`tomecast.downloads.lost_card` to count (#86): the engine
+    build, which the run doesn't prove because it moved to the CPU. None if the card wasn't
+    lost, or if it ran out of memory (other programs did that), or under the premium voice
+    (what happens to the card under it is never blamed on the shared build)."""
+    if not engine.device_lost or engine.out_of_memory or isinstance(engine, ming.MingServer):
+        return {}
+    proven = engine.proves(builds)
+    return {slot: folder for slot, folder in builds.items() if slot not in proven}
 
 
 def premium_note(missing: Sequence[Asset]) -> str | None:
