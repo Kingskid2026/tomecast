@@ -576,24 +576,16 @@ def _convert(args: argparse.Namespace) -> int:
                 "page by its layout already.",
                 file=sys.stderr,
             )
-    elif book.picture_pages:
-        if args.ocr:  # a few pages that are pictures: read them with OCR
-            book, scanned = _read_scan(args, book_path, book.picture_pages, len(book.picture_pages))
-            if args.ai_layout:  # the pages with text, with the AI layout pass
-                try:
-                    book = _read_with_layout(book_path, root, assume_yes=args.yes, scanned=scanned)
-                except InvalidEbookError as error:
-                    raise CliError(str(error)) from error
-                except OSError as error:
-                    raise CliError(_os_problem(error, book_path, "open")) from error
-                book = ocr.with_unread_warning(book, scanned)
-        else:
-            one = len(book.picture_pages) == 1
-            print(
-                f"Note: {ocr.page_list(book.picture_pages).capitalize()} of {book_path.name} "
-                f"{'is a picture' if one else 'are pictures'} with little or no text; run again "
-                f"with --ocr to read {'it' if one else 'them'} with OCR."
-            )
+    elif args.ocr and book.picture_pages:  # a few pages that are pictures: read them with OCR
+        book, scanned = _read_scan(args, book_path, book.picture_pages, len(book.picture_pages))
+        if args.ai_layout:  # the pages with text, with the AI layout pass
+            try:
+                book = _read_with_layout(book_path, root, assume_yes=args.yes, scanned=scanned)
+            except InvalidEbookError as error:
+                raise CliError(str(error)) from error
+            except OSError as error:
+                raise CliError(_os_problem(error, book_path, "open")) from error
+            book = ocr.with_unread_warning(book, scanned)
     if args.language is not None:  # for the rules, routing, the voice check and the tags
         book = dataclasses.replace(book, language=args.language)
     cleaned = clean(book, _cleanup_options(args))
@@ -607,6 +599,8 @@ def _convert(args: argparse.Namespace) -> int:
     # after hours of speech; the notes at the end repeat it.
     for warning in book.warnings:
         print(f"Note: {warning}")
+    if book.picture_pages:  # named in the warnings: say how to read them
+        print(f"Note: run again with --ocr to read {ocr.page_list(book.picture_pages)} with OCR.")
 
     use_gpu = _wants_gpu(args.gpu)
     route, speed, route_notes = _route(args.voice, book.language, args.speed, use_gpu, root)
@@ -1569,9 +1563,8 @@ def _read_scan(
         print(f"Note: {result.warning}")
     if result.book is None or result.scanned is None:  # not stopped from here, but to be safe
         raise CliError("reading the scanned pages stopped before the end")
+    # Pages read only in part are in the book's warnings, said before the voice starts.
     print(f"Read {_plural(len(pages), 'scanned page')} in {_duration(result.seconds)}.")
-    if result.unread:
-        print(f"Note: {ocr.unread_warning(result.unread)} Some of the text may be missing there.")
     return result.book, result.scanned
 
 

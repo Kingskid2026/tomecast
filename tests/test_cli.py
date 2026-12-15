@@ -3571,8 +3571,10 @@ def test_a_page_read_only_in_part_is_named_and_its_text_kept(
     assert cli.main(["convert", str(_scan_pdf(tmp_path)), "--ocr"]) == 0
 
     out = capsys.readouterr().out
-    note = "Note: Scanned page 2 couldn't be read in full. Some of the text may be missing there."
-    assert note in out
+    # Named before the voice starts, and again in the notes at the end.
+    note = "Note: Scanned page 2 couldn't be read in full.\n"
+    assert out.count(note) == 2
+    assert out.index(note) < out.index("Converting “A Scan”")
     spoken = " ".join(FakeKokoro.texts)
     assert "eighty-seven" in spoken and "howl" in spoken
 
@@ -3602,12 +3604,13 @@ def test_a_picture_page_in_a_text_pdf_is_named_and_read_with_ocr(
 
     assert cli.main(["convert", str(path)]) == 0
     out = capsys.readouterr().out
-    assert (
-        "Note: Page 3 of plate.pdf is a picture with little or no text; run again with --ocr "
-        "to read it with OCR."
-    ) in out
-    # And once more with the notes at the end (pdf-PDF-24: never left out silently).
-    assert "Note: Page 3 is a picture with no text, so it wasn't read. It may need OCR." in out
+    # Named before the voice starts, with how to read it, and again in the notes at the end
+    # (pdf-PDF-24: never left out silently).
+    note = "Note: Page 3 is a picture with no text, so it wasn't read. It may need OCR.\n"
+    assert out.count(note) == 2
+    hint = "Note: run again with --ocr to read page 3 with OCR.\n"
+    assert out.count(hint) == 1
+    assert out.index(note) < out.index(hint) < out.index("Converting “A Plate”")
 
     no_real_ocr(monkeypatch, FakeReader(["Della counted it."]))
     FakeKokoro.texts = []
