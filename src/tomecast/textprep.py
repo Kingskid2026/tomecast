@@ -132,10 +132,14 @@ def words_lost(before: str, after: str, consumed: Iterable[str] = ()) -> list[st
         lost.append(word)
     pronouns_gone = len(_PRONOUN_I.findall(before)) - len(_PRONOUN_I.findall(after))
     lost.extend(["I"] * pronouns_gone)
-    joined_before = Counter(letter.lower() for letter in _JOINED_LETTER.findall(before))
-    joined_after = Counter(letter.lower() for letter in _JOINED_LETTER.findall(after))
-    lost.extend((joined_before - joined_after).elements())
+    lost.extend((_joined_letters(before) - _joined_letters(after)).elements())
     return lost
+
+
+def _joined_letters(text: str) -> Counter[str]:
+    """The letters joined by a hyphen to a word in ``text``. Only real letters count: the
+    pattern also matches a number in a circle, and "①-③" is a range ("one to three")."""
+    return Counter(letter.lower() for letter in _JOINED_LETTER.findall(text) if letter.isalpha())
 
 
 def titled_by_letter(chapters: Iterable[Chapter]) -> bool:

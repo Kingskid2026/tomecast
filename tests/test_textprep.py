@@ -374,8 +374,8 @@ def test_other_ways_of_writing_numbers(written: str, spoken: str) -> None:
          "of Yesdegird dates from his accession, June sixteenth six hundred thirty-two."),
         # ...two page ranges...
         ("in his Pindar, vol. ii. p. 86-96 243-248]",
-         "in his Pindar, vol. ii. page eighty-six to ninety-six two hundred forty-three to two "
-         "hundred forty-eight]"),
+         "in his Pindar, volume two, page eighty-six to ninety-six two hundred forty-three to "
+         "two hundred forty-eight]"),
         # ...and footnote marks after a comma, a colon, a semicolon or a word.
         ("first Christians of Jerusalem, 3 311 they resigned",
          "first Christians of Jerusalem, three three hundred eleven they resigned"),
@@ -444,6 +444,15 @@ def test_every_vulgar_fraction_is_said(written: str, spoken: str) -> None:
 )  # fmt: skip
 def test_enclosed_numbers_are_said(written: str, spoken: str) -> None:
     assert say(written) == spoken
+
+
+def test_a_range_of_enclosed_numbers_is_said_through_the_whole_text_prep() -> None:
+    # The no-word-lost check counts letters joined to a word by a hyphen ("x-ray"). A number
+    # in a circle isn't a letter, so "①-③" becoming "one to three" loses nothing.
+    assert words_lost("steps ①-③ and ⑴-⑶", "steps one to three and one to three") == []
+    prepared = TextPrep.for_language("en").body("Do steps ①-③, then ⑴-⑶ and ❶-❸.")
+    assert prepared == "Do steps one to three, then one to three and one to three."
+    assert words_lost("an x-ray", "an ten-ray") == ["x"]  # a joined letter still counts
 
 
 @pytest.mark.parametrize(
