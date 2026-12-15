@@ -209,7 +209,7 @@ ASSETS: tuple[Asset, ...] = (
 
 # The optional AI add-ons (0.3.0), in the order `tomecast doctor` lists them. Each is off by
 # default and downloads its files only after the user turns it on and agrees; none of their
-# files is in ASSETS. The OCR and AI cleanup add-ons join this list as they're wired in.
+# files is in ASSETS. The AI cleanup add-on joins this list once it's wired in.
 LAYOUT_ADDON = AddOn(
     name="AI page layout for PDFs (Docling Heron)",
     switch="--ai-layout",
@@ -218,7 +218,17 @@ LAYOUT_ADDON = AddOn(
     extra="layout",
     modules=("numpy", "onnxruntime"),
 )
-ADDONS: tuple[AddOn, ...] = (LAYOUT_ADDON,)
+# Its models; it also downloads llama.cpp's build for the CPU or the graphics card (16 or
+# 29 MB), whichever it reads on, as the cleanup pass will.
+OCR_ADDON = AddOn(
+    name="OCR for scanned PDFs (MiniCPM-OCR 1.0)",
+    switch="--ocr",
+    assets=OCR_ASSETS,
+    licence="Apache 2.0",
+    extra="layout",  # Heron finds the blocks to read
+    modules=("numpy", "onnxruntime"),
+)
+ADDONS: tuple[AddOn, ...] = (LAYOUT_ADDON, OCR_ADDON)
 
 LLAMACPP_VERSION = "1.1.1"
 # Tomecast's own build of that release (upstream build b12977), published as a release of the

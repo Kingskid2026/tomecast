@@ -3627,3 +3627,19 @@ def test_ocr_without_the_layout_extra_is_refused_before_anything_downloads(
     assert "needs Tomecast's 'layout' extra" in error
     assert "uv tool install 'tomecast[layout]'" in error
     assert not (tmp_path / "data" / "models").exists()
+
+
+def test_doctor_lists_the_ocr_add_on_without_downloading_it(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert manifest.OCR_ADDON in manifest.ADDONS
+    assert manifest.OCR_ADDON.assets == manifest.OCR_ASSETS
+
+    assert cli.main(["doctor"]) == 0
+
+    size = cli._megabytes(sum(asset.size for asset in manifest.OCR_ASSETS))
+    assert (
+        f"  --ocr, OCR for scanned PDFs (MiniCPM-OCR 1.0): not installed ({size}, Apache 2.0; "
+        "downloaded when first used, after asking)"
+    ) in capsys.readouterr().out
+    assert not (tmp_path / "data" / "models").exists()

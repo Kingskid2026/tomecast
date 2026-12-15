@@ -16,10 +16,21 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from pdf_factory import build_sample_book
+from fake_ocr import LOOP, FakeReader, no_real_ocr
+from pdf_factory import PAGE_HEIGHT, PAGE_WIDTH, PageBuilder, build_pdf, build_sample_book
 from PySide6.QtCore import QSettings
 from pytestqt.qtbot import QtBot
-from test_backend import Engines, _open, _rows, _short_book, _speakable_texts, _url
+from test_backend import (
+    SCANNED,
+    Engines,
+    _asked,
+    _chapter_words,
+    _open,
+    _rows,
+    _short_book,
+    _speakable_texts,
+    _url,
+)
 
 from tomecast import layout_pass, manifest
 from tomecast.book import Book
@@ -503,3 +514,44 @@ def test_the_note_says_what_the_pass_found(
 ) -> None:
     result = layout_pass.LayoutResult(Book("T", (), None, ()), pages, fallbacks, found, 1.0)
     assert layout_done_note(result) == note
+
+
+# --- A book read with OCR ---------------------------------------------------------------------
+
+
+def test_a_scan_read_with_ocr_is_read_again_with_the_pages_ocr_read(
+    qtbot: QtBot,
+    backend: Backend,
+    tmp_path: Path,
+    fake_pass: Pass,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ticking the switch on a scan read with OCR reads the book again with the pages OCR
+    read: the pass reads the page with text, the scanned pages stay as OCR read them (the
+    switch never turns the scan back into an error), and a page read only in part is still
+    named."""
+    no_real_ocr(monkeypatch, FakeReader([SCANNED[0], *[LOOP] * 4, SCANNED[2]]))
+    title = "The magi, as you know, were wise men."
+    text = PageBuilder().paragraph([title]).page
+    picture = PageBuilder().picture(0, 0, PAGE_WIDTH, PAGE_HEIGHT).page
+    path = build_pdf(tmp_path / "magi.pdf", [text, picture, picture, picture], title="Magi")
+    _asked(qtbot, backend, path)
+    backend.readScannedPages()
+    qtbot.waitUntil(lambda: backend.screen == "chapters", timeout=PASS_TIMEOUT)
+    before = _chapter_words(backend)
+    words = " ".join(before)  # what the model read of page 3 is kept, between the others
+    assert words.startswith(f"{title} {SCANNED[0]}") and words.endswith(SCANNED[2])
+    unread = "Scanned page 3 couldn't be read in full."
+    assert backend._raw_book is not None and unread in backend._raw_book.warnings
+    banner = backend.errorMessage
+    assert banner.startswith("Tomecast couldn't read all of the text on 1 of the 4 pages")
+
+    backend.setAiLayout(True)
+    assert backend.aiLayout is True
+    qtbot.waitUntil(lambda: not backend.aiLayoutBusy, timeout=PASS_TIMEOUT)
+
+    assert backend.errorMessage == banner  # no "is a scan" error
+    assert backend.aiLayout is True
+    assert fake_pass.detector.pages == 1  # the page with text: OCR read the others
+    assert _chapter_words(backend) == before
+    assert backend._raw_book is not None and unread in backend._raw_book.warnings
