@@ -1177,6 +1177,54 @@ def test_a_part_page_followed_by_an_unlisted_colophon_is_kept(
     assert book.chapters == (Chapter("Part One", ()), Chapter("Chapter I", (ALICE_1,)))
 
 
+def test_a_toc_entry_inside_a_skipped_section_with_no_blocks_reads_no_title(
+    tmp_path: Path,
+) -> None:
+    """A contents entry pointing at a mark inside a skipped section with no paragraphs of its
+    own starts its chapter right there, and the section then drops that chapter, so
+    "Copyright" isn't read on its own."""
+    copyright_page = (
+        '<div epub:type="copyright-page"><span id="copy">Copyright 1900, all rights '
+        "reserved.</span></div>"
+    )
+    pages = [
+        Page("one.xhtml", f"<h2>Chapter I</h2><p>{ALICE_1}</p>"),
+        Page("copyright.xhtml", copyright_page),
+        Page("two.xhtml", f"<h2>Chapter II</h2><p>{ALICE_2}</p>"),
+    ]
+    toc = [
+        NavPoint("Chapter I", "one.xhtml"),
+        NavPoint("Copyright", "copyright.xhtml#copy"),
+        NavPoint("Chapter II", "two.xhtml"),
+    ]
+
+    book = read_epub(build_epub(tmp_path / "book.epub", pages, toc=toc))
+
+    assert book.chapters == (Chapter("Chapter I", (ALICE_1,)), Chapter("Chapter II", (ALICE_2,)))
+    assert spoken(book) == ["Chapter I", ALICE_1, "Chapter II", ALICE_2]
+
+
+def test_a_file_that_opens_with_a_skipped_section_is_still_a_chapter_without_a_toc(
+    tmp_path: Path,
+) -> None:
+    """With no table of contents each file is a chapter. A copyright page at the top of a file
+    isn't read, and the file's text still starts a chapter of its own, titled by its heading,
+    instead of running on in the chapter before it."""
+    pages = [
+        Page("one.xhtml", f"<h1>Alpha</h1><p>{ALICE_1}</p>"),
+        Page(
+            "two.xhtml",
+            '<section epub:type="copyright-page"><p>All rights reserved.</p></section>'
+            f"<h1>Beta</h1><p>{ALICE_2}</p>",
+        ),
+        Page("three.xhtml", '<section epub:type="colophon"><p>Set in Libertine.</p></section>'),
+    ]
+
+    book = read_epub(build_epub(tmp_path / "book.epub", pages))
+
+    assert book.chapters == (Chapter("Alpha", (ALICE_1,)), Chapter("Beta", (ALICE_2,)))
+
+
 def test_hgroup_titles_that_repeat_the_chapter_title_are_not_read_twice(tmp_path: Path) -> None:
     tarts = (
         '<section id="c11"><hgroup><h2 epub:type="ordinal z3998:roman">XI</h2>'
