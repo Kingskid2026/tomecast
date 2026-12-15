@@ -87,6 +87,42 @@ def test_scripts_styles_and_markup_noise_are_not_read(tmp_path: Path) -> None:
     assert "never read" not in str(book) and "neverRead" not in str(book)
 
 
+def test_headings_drawn_as_pictures_start_chapters(tmp_path: Path) -> None:
+    rabbits = "Once upon a time there were four little Rabbits, and their names were Peter."
+    garden = "Now, my dears, said old Mrs. Rabbit one morning, you may go into the fields."
+    body = (
+        f'<h2><img src="ch1.png" alt="CHAPTER I. THE BURROW"></h2><p>{rabbits}</p>'
+        f'<h2><img src="ch2.png" alt="CHAPTER II. THE GARDEN"></h2><p>{garden}</p>'
+    )
+
+    book = read_html(_write(tmp_path, _page(body, head="<title>Peter Rabbit</title>")))
+
+    assert titles_of(book) == ["CHAPTER I. THE BURROW", "CHAPTER II. THE GARDEN"]
+    assert paragraphs_of(book) == [[rabbits], [garden]]
+
+
+def test_words_in_another_script_drawn_in_a_sentence_are_read(tmp_path: Path) -> None:
+    """Old books drew Greek words as pictures. Their alt text is read in their place, but alt
+    text in the sentence's own script describes a picture, and isn't."""
+    body = (
+        '<h1>Chapter 1</h1><p>The motto over the door was <img src="greek.png" alt="γνῶθι '
+        'σεαυτόν"> and he read it aloud every morning.</p>'
+        '<p>The word<img src="logos.png" alt="λόγος">means a word.</p>'
+        '<p>The sign <img src="leaf.png" alt="Fleuron"> marked the end.</p>'
+        '<p><img src="greek.png" alt="γνῶθι σεαυτόν"></p>'
+    )
+
+    book = read_html(_write(tmp_path, _page(body)))
+
+    assert paragraphs_of(book) == [
+        [
+            "The motto over the door was γνῶθι σεαυτόν and he read it aloud every morning.",
+            "The word λόγος means a word.",
+            "The sign marked the end.",
+        ]
+    ]
+
+
 def test_metadata_comes_from_the_head(tmp_path: Path) -> None:
     head = (
         "<title>Through the Looking-Glass</title>"

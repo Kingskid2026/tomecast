@@ -177,6 +177,20 @@ def without_file(epub: Path, name: str) -> Path:
     return epub
 
 
+def damage_file(epub: Path, name: str) -> Path:
+    """Garble one file's compressed bytes inside an EPUB, so it can't be decompressed."""
+    with zipfile.ZipFile(epub) as archive:
+        info = archive.getinfo(name)
+    data = bytearray(epub.read_bytes())
+    # The data follows the file's 30-byte local header, its name and its extra field.
+    name_length, extra_length = struct.unpack_from("<HH", data, info.header_offset + 26)
+    start = info.header_offset + 30 + name_length + extra_length
+    for offset in range(start, start + info.compress_size):
+        data[offset] ^= 0xFF
+    epub.write_bytes(bytes(data))
+    return epub
+
+
 def replace_in_file(epub: Path, name: str, old: str, new: str) -> Path:
     """Rewrite an EPUB with ``old`` replaced by ``new`` in one of its text files."""
     with zipfile.ZipFile(epub) as original:

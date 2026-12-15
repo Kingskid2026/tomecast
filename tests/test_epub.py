@@ -10,6 +10,7 @@ from epub_factory import (
     NavPoint,
     Page,
     build_epub,
+    damage_file,
     replace_in_file,
     tiny_png,
     without_file,
@@ -259,6 +260,117 @@ def test_headings_that_repeat_the_title_are_dropped(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.parametrize("version", [2, 3])
+def test_toc_entries_for_illustrations_dont_split_a_chapter(
+    tmp_path: Path, version: Literal[2, 3]
+) -> None:
+    """Project Gutenberg lists a chapter's illustrations under it, pointing at the title set
+    under each picture. Those entries start no chapter, and the captions are still read."""
+    body = """
+        <h2 id="s1">STAVE ONE.</h2>
+        <h3 id="t1">MARLEY’S GHOST.</h3>
+        <p>Marley was dead: to begin with.</p>
+        <div class="fig"><img alt="Marley’s Ghost" src="01.jpg"/><br/></div>
+        <h4 id="f1"><i>Marley’s Ghost</i></h4>
+        <p>The same face: the very same.</p>
+        <figure><img alt="" src="02.jpg"/><figcaption id="f2">The Phantom</figcaption></figure>
+        <p>Scrooge fell upon his knees.</p>
+        <h2 id="s2">STAVE TWO.</h2>
+        <p>When Scrooge awoke, it was so dark.</p>
+    """
+    toc = [
+        NavPoint(
+            "STAVE ONE.",
+            "c1.xhtml#s1",
+            children=[
+                NavPoint("MARLEY’S GHOST.", "c1.xhtml#t1"),
+                NavPoint("Marley’s Ghost", "c1.xhtml#f1"),
+                NavPoint("The Phantom", "c1.xhtml#f2"),
+            ],
+        ),
+        NavPoint("STAVE TWO.", "c1.xhtml#s2"),
+    ]
+
+    path = build_epub(tmp_path / "book.epub", [Page("c1.xhtml", body)], version=version, toc=toc)
+    book = read_epub(path)
+
+    assert book.chapters == (
+        Chapter("STAVE ONE.", ()),
+        Chapter(
+            "MARLEY’S GHOST.",
+            (
+                "Marley was dead: to begin with.",
+                "Marley’s Ghost",
+                "The same face: the very same.",
+                "The Phantom",
+                "Scrooge fell upon his knees.",
+            ),
+        ),
+        Chapter("STAVE TWO.", ("When Scrooge awoke, it was so dark.",)),
+    )
+
+
+def test_a_toc_that_misses_most_of_the_book_falls_back_to_a_chapter_per_file(
+    tmp_path: Path,
+) -> None:
+    """A table of contents that lists only front and back matter (Project Gutenberg's
+    illustrated Alice, #28885) would put the whole story under "List of the Plates". The
+    files it misses become chapters of their own instead, and nothing is lost."""
+    story = [
+        "Alice was beginning to get very tired of sitting by her sister on the bank.",
+        "So she was considering in her own mind what to do.",
+    ]
+    front = """
+        <h2 id="contents">CONTENTS</h2><p>Down the Rabbit-Hole.</p>
+        <h2 id="plates">LIST OF THE PLATES</h2><p>Alice and the White Rabbit.</p>
+    """
+    pages = [
+        Page("front.xhtml", front),
+        Page(
+            "c1.xhtml",
+            '<div class="chapter">CHAPTER I</div>' + f"<p>{story[0]}</p><p>{story[1]}</p>",
+        ),
+        Page("c2.xhtml", f"<h2>CHAPTER II</h2><p>{story[0]}</p>"),
+        Page("c3.xhtml", f"<p>{story[1]}</p><h2>CHAPTER III</h2><p>{story[0]}</p>"),
+        Page("back.xhtml", f"<p>{story[1]}</p><h2 id='end'>THE END</h2><p>Printed in England.</p>"),
+    ]
+    toc = [
+        NavPoint("CONTENTS", "front.xhtml#contents"),
+        NavPoint("LIST OF THE PLATES", "front.xhtml#plates"),
+        NavPoint("THE END", "back.xhtml#end"),
+    ]
+
+    book = read_epub(build_epub(tmp_path / "book.epub", pages, toc=toc))
+
+    assert book.chapters == (
+        Chapter("CONTENTS", ("Down the Rabbit-Hole.",)),
+        Chapter("LIST OF THE PLATES", ("Alice and the White Rabbit.",)),
+        Chapter("", ("CHAPTER I", *story)),  # not a heading, so the chapter has no title
+        Chapter("CHAPTER II", (story[0],)),
+        Chapter("", (story[1], "CHAPTER III", story[0])),  # a heading further in stays put
+        Chapter("", (story[1],)),
+        Chapter("THE END", ("Printed in England.",)),
+    )
+
+
+def test_toc_chapters_split_over_a_few_files_stay_whole(tmp_path: Path) -> None:
+    """Books split long chapters into files to keep them small. As long as no one chapter
+    holds most of the book, the table of contents is trusted."""
+    pages = [
+        Page(f"series{series}-{part}.xhtml", f"<p>Poem {part} of series {series}.</p>")
+        for series in (1, 2, 3)
+        for part in (1, 2, 3)
+    ]
+    toc = [NavPoint(f"Series {series}", f"series{series}-1.xhtml") for series in (1, 2, 3)]
+
+    book = read_epub(build_epub(tmp_path / "book.epub", pages, toc=toc))
+
+    assert book.chapters == tuple(
+        Chapter(f"Series {series}", tuple(f"Poem {part} of series {series}." for part in (1, 2, 3)))
+        for series in (1, 2, 3)
+    )
+
+
 # --- The reading order (spine) -------------------------------------------------------------
 
 
@@ -466,6 +578,61 @@ def test_a_detached_drop_cap_never_crosses_into_another_chapter(tmp_path: Path) 
     )
 
 
+def test_a_drop_cap_in_its_own_block_continues_a_word_set_in_capitals(tmp_path: Path) -> None:
+    """Illustrated books (Project Gutenberg's Rackham Alice, #28885) set the rest of the first
+    word in capitals after the pictured letter."""
+
+    def opening(alt: str, text: str) -> str:
+        return f'<div class="figleft"><img alt="{alt}" src="cap.png"/></div><div>{text}</div>'
+
+    body = "".join(
+        [
+            opening("A", "LICE was beginning to get very tired."),
+            opening("T", "HERE was a table set out under a tree."),
+            # A no-break space after a letter that's a word of its own keeps the word apart.
+            opening("A", " \u00a0\u00a0LARGE rose-tree stood near the entrance."),
+            # Whitespace that only lays out the markup shows no gap, so the word goes on.
+            opening("I", "\n    T was the White Rabbit, trotting slowly back again."),
+            opening("&quot;C", 'URIOUSER and curiouser!" cried Alice.'),
+            opening("O", "f course it was."),
+            # A capital that's a word of its own starts a new sentence: no drop cap.
+            '<div class="figcenter"><img alt="A" src="plate-a.png"/></div>',
+            "<p>I went home.</p>",
+            "<p><img alt=\u2018T src='t.png'/>is the voice of the Lobster.</p>",
+        ]
+    )
+
+    book = read_epub(build_epub(tmp_path / "book.epub", [Page("book.xhtml", body)]))
+
+    assert all_paragraphs(book) == [
+        "ALICE was beginning to get very tired.",
+        "THERE was a table set out under a tree.",
+        "A LARGE rose-tree stood near the entrance.",
+        "IT was the White Rabbit, trotting slowly back again.",
+        '"CURIOUSER and curiouser!" cried Alice.',
+        "Of course it was.",
+        "I went home.",
+        "\u2018Tis the voice of the Lobster.",
+    ]
+
+
+def test_a_heading_drawn_as_a_picture_is_read_by_its_alt_text(tmp_path: Path) -> None:
+    pages = [
+        Page("c1.xhtml", '<h1><img alt="Chapter One" src="h1.png"/></h1><p>One.</p>'),
+        Page("c2.xhtml", "<h1>Chapter 2</h1><p>Two.</p>"),
+        # A heading with text of its own doesn't read its picture's description.
+        Page("c3.xhtml", '<h1><img alt="A rabbit" src="r.png"/>Chapter 3</h1><p>Three.</p>'),
+    ]
+
+    book = read_epub(build_epub(tmp_path / "book.epub", pages))
+
+    assert book.chapters == (
+        Chapter("Chapter One", ("One.",)),
+        Chapter("Chapter 2", ("Two.",)),
+        Chapter("Chapter 3", ("Three.",)),
+    )
+
+
 def test_page_numbers_and_gutenberg_boilerplate_are_skipped(tmp_path: Path) -> None:
     body = """
         <section id="pg-header" class="pg-boilerplate pgheader">
@@ -500,6 +667,53 @@ def test_toc_entries_pointing_into_skipped_boilerplate_start_no_chapter(tmp_path
     book = read_epub(build_epub(tmp_path / "book.epub", [Page("book.xhtml", body)], toc=toc))
 
     assert book.chapters == (Chapter("The Story", ("The end.",)),)
+
+
+def test_a_toc_entry_inside_a_page_number_starts_its_chapter_there(tmp_path: Path) -> None:
+    body = """
+        <h2 id="c1">Chapter 1</h2>
+        <p>First chapter text.</p>
+        <p><span class="pagenum"><a id="Page_2">[2]</a></span>Second chapter text here.</p>
+        <p>More of the second chapter <span class="pagenum"><a id="Page_3">[3]</a></span>and
+        the third starts mid-paragraph.</p>
+    """
+    toc = [
+        NavPoint("Chapter 1", "book.xhtml#c1"),
+        NavPoint("Chapter 2", "book.xhtml#Page_2"),
+        NavPoint("Chapter 3", "book.xhtml#Page_3"),
+    ]
+
+    book = read_epub(build_epub(tmp_path / "book.epub", [Page("book.xhtml", body)], toc=toc))
+
+    assert book.chapters == (
+        Chapter("Chapter 1", ("First chapter text.",)),
+        Chapter("Chapter 2", ("Second chapter text here.", "More of the second chapter")),
+        Chapter("Chapter 3", ("and the third starts mid-paragraph.",)),
+    )
+
+
+def test_a_toc_entry_inside_a_heading_starts_the_whole_heading(tmp_path: Path) -> None:
+    body = """
+        <h2 id="c1">CHAPTER I.</h2>
+        <p>First text.</p>
+        <h2>CHAPTER II.<br/><span id="c2">The Second</span></h2>
+        <p>Second text.</p>
+        <h2>CHAPTER III.<span class="pagenum"><a id="Page_9">[9]</a></span> The Third</h2>
+        <p>Third text.</p>
+    """
+    toc = [
+        NavPoint("Chapter I", "book.xhtml#c1"),
+        NavPoint("The Second", "book.xhtml#c2"),
+        NavPoint("Chapter III. The Third", "book.xhtml#Page_9"),
+    ]
+
+    book = read_epub(build_epub(tmp_path / "book.epub", [Page("book.xhtml", body)], toc=toc))
+
+    assert book.chapters == (
+        Chapter("Chapter I", ("First text.",)),
+        Chapter("The Second", ("CHAPTER II. The Second", "Second text.")),
+        Chapter("Chapter III. The Third", ("Third text.",)),
+    )
 
 
 @pytest.mark.parametrize(
@@ -697,6 +911,18 @@ def test_cover_type_comes_from_the_image_bytes(tmp_path: Path) -> None:
     )
 
     assert read_epub(path).cover == Cover(jpeg, "image/jpeg")
+
+
+def test_a_cover_that_cant_be_decompressed_is_left_out(tmp_path: Path) -> None:
+    pages = [Page("book.xhtml", "<p>Text.</p>")]
+    path = damage_file(
+        build_epub(tmp_path / "book.epub", pages, cover=tiny_png()), "OEBPS/images/cover.png"
+    )
+
+    book = read_epub(path)
+
+    assert book.cover is None
+    assert all_paragraphs(book) == ["Text."]
 
 
 def test_unsupported_cover_formats_are_ignored(tmp_path: Path) -> None:
