@@ -96,6 +96,10 @@ class Book:
     ``warnings`` are sentences for people about text the reader couldn't read, such as a
     damaged page, so nothing is left out without a word. They end up in the conversion's
     warnings.
+
+    ``picture_pages`` are the pages (0-based) of a PDF that are pictures with no text the
+    reader could read, left out of a book that isn't a scan (a picture cover isn't counted).
+    They may be scanned pages of text: the OCR add-on (:mod:`tomecast.ocr`) can read them.
     """
 
     title: str
@@ -105,6 +109,7 @@ class Book:
     cover: Cover | None = None
     raw: tuple[RawChapter, ...] = ()
     warnings: tuple[str, ...] = ()
+    picture_pages: tuple[int, ...] = ()
 
     @property
     def has_pages(self) -> bool:

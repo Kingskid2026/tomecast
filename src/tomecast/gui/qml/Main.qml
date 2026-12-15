@@ -63,7 +63,7 @@ ApplicationWindow {
         id: dropArea
         objectName: "bookDropArea"
         anchors.fill: parent
-        enabled: Backend.screen !== "converting" && !Backend.loading
+        enabled: Backend.screen !== "converting" && !Backend.loading && Backend.scanState !== "reading"
         onEntered: (drag) => { drag.accepted = drag.hasUrls }
         onDropped: (drop) => {
             if (drop.hasUrls && drop.urls.length > 0) {

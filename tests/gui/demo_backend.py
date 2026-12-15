@@ -226,6 +226,23 @@ def name_rows(names: list[list[Any]]) -> list[dict[str, Any]]:
     return rows
 
 
+# Design 2A's scan (scan-A.html): Alice as a 192-page scan, and the real download's size.
+SCAN_FILE = "ALICE-1866.PDF"
+SCAN_DOWNLOAD = "1.9 GB"
+NO_SCAN: dict[str, Any] = {
+    "scanState": "",
+    "scanTitle": "",
+    "scanFacts": "",
+    "scanModelLine": "",
+    "scanStatus": "",
+    "scanPages": 0,
+    "scanDone": 0,
+    "scanCurrent": -1,
+    "scanUnread": [],
+    "scanFile": "",
+}
+
+
 def _notify(name: str) -> Callable[[DemoBackend], None]:
     def emit(backend: DemoBackend) -> None:
         getattr(backend, f"{name}Changed").emit()
@@ -294,6 +311,16 @@ class DemoBackend(QObject):
     audioLengthChanged = Signal()
     doneSummaryChanged = Signal()
     warningsChanged = Signal()
+    scanStateChanged = Signal()
+    scanTitleChanged = Signal()
+    scanFactsChanged = Signal()
+    scanModelLineChanged = Signal()
+    scanStatusChanged = Signal()
+    scanPagesChanged = Signal()
+    scanDoneChanged = Signal()
+    scanCurrentChanged = Signal()
+    scanUnreadChanged = Signal()
+    scanFileChanged = Signal()
 
     def __init__(self, parent: QObject | None = None, *, data: dict[str, Any] | None = None):
         super().__init__(parent)
@@ -404,6 +431,7 @@ class DemoBackend(QObject):
             "audioLength": "2:47:00",
             "doneSummary": "OF AUDIO · 12 CHAPTERS · ABOUT 79 MB · MADE IN ABOUT 36 MIN",
             "warnings": [],
+            **NO_SCAN,
         }
         values["voiceLabel"] = self._label_for(values["voice"])
         values["selectionSummary"] = self._summary()
@@ -560,6 +588,44 @@ class DemoBackend(QObject):
 
     def set_fixes(self, fixes: list[dict[str, str]]) -> None:
         self._set_fixes([dict(fix) for fix in fixes])
+
+    def set_scan(self, state: str) -> None:
+        """Show a scan on the drop screen as design 2A does (scan-A.html, with Alice as a
+        192-page scan): ``"question"`` (s1), ``"reading"`` (s2: page 37, page 12 unread),
+        ``"downloading"`` (s2 before page 1) or ``""`` (no scan)."""
+        values: dict[str, Any] = dict(NO_SCAN)
+        if state == "question":
+            values |= {
+                "scanState": "question",
+                "scanTitle": "THIS PDF IS A SCAN",
+                "scanFacts": f"{SCAN_FILE} · 192 PAGES · ABOUT 40 MIN HERE",
+                "scanModelLine": f"MINICPM-OCR · {SCAN_DOWNLOAD} DOWNLOAD ONCE · APACHE 2.0",
+            }
+        elif state in ("reading", "downloading"):
+            values |= {
+                "scanState": "reading",
+                "scanTitle": "READING PAGE 37 OF 192",
+                "scanStatus": "ABOUT 32 MIN LEFT · 1 PAGE COULDN\u2019T BE READ",
+                "scanPages": 192,
+                "scanDone": 36,
+                "scanCurrent": 36,
+                "scanUnread": [11],
+                "scanFile": SCAN_FILE,
+            }
+            if state == "downloading":
+                values |= {
+                    "scanTitle": f"DOWNLOADING THE OCR MODEL ONCE · 45% OF {SCAN_DOWNLOAD}",
+                    "scanStatus": "ABOUT 40 MIN LEFT",
+                    "scanDone": 0,
+                    "scanCurrent": -1,
+                    "scanUnread": [],
+                }
+        elif state:
+            raise ValueError(f"unknown scan state {state!r}")
+        for name, value in values.items():
+            self._set(name, value)
+        if state:
+            self._set("screen", "drop")
 
     def show(self, screen: str, theme: str | None = None) -> None:
         """Jump straight to any screen (and theme), opening Alice first if needed.
@@ -793,6 +859,23 @@ class DemoBackend(QObject):
     def openOutputFolder(self) -> None:
         self._record("openOutputFolder")
 
+    # -- A scan ---------------------------------------------------------------------------------
+
+    @Slot()
+    def readScannedPages(self) -> None:
+        self._record("readScannedPages")
+        self.set_scan("reading")
+
+    @Slot()
+    def cancelScan(self) -> None:
+        self._record("cancelScan")
+        self.set_scan("question")
+
+    @Slot()
+    def dismissScan(self) -> None:
+        self._record("dismissScan")
+        self.set_scan("")
+
     @Slot()
     def convertAnother(self) -> None:
         self._record("convertAnother")
@@ -901,6 +984,18 @@ class DemoBackend(QObject):
     audioLength = Property(str, lambda self: self._get("audioLength"), notify=audioLengthChanged)
     doneSummary = Property(str, lambda self: self._get("doneSummary"), notify=doneSummaryChanged)
     warnings = Property(list, lambda self: self._get("warnings"), notify=warningsChanged)
+    scanState = Property(str, lambda self: self._get("scanState"), notify=scanStateChanged)
+    scanTitle = Property(str, lambda self: self._get("scanTitle"), notify=scanTitleChanged)
+    scanFacts = Property(str, lambda self: self._get("scanFacts"), notify=scanFactsChanged)
+    scanModelLine = Property(
+        str, lambda self: self._get("scanModelLine"), notify=scanModelLineChanged
+    )
+    scanStatus = Property(str, lambda self: self._get("scanStatus"), notify=scanStatusChanged)
+    scanPages = Property(int, lambda self: self._get("scanPages"), notify=scanPagesChanged)
+    scanDone = Property(int, lambda self: self._get("scanDone"), notify=scanDoneChanged)
+    scanCurrent = Property(int, lambda self: self._get("scanCurrent"), notify=scanCurrentChanged)
+    scanUnread = Property(list, lambda self: self._get("scanUnread"), notify=scanUnreadChanged)
+    scanFile = Property(str, lambda self: self._get("scanFile"), notify=scanFileChanged)
 
 
 # -- registration -------------------------------------------------------------------------------

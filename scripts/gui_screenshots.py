@@ -2,7 +2,7 @@
 
     uv run python scripts/gui_screenshots.py [--out local/screenshots] [--cover IMAGE]
                                              [--width 1200 520] [--height 780]
-                                             [--screens chapters ...]
+                                             [--screens chapters ...] [--scan]
 
 Uses the demo backend in ``tests/gui/demo_backend.py`` (Alice in Wonderland's real numbers),
 the bundled fonts, the real ``DotGrid`` and the ``dots`` image provider when they exist, and
@@ -11,6 +11,10 @@ from 400 up) at its own height (the taller of the mockup's height and what the c
 ``<out>/<screen>-<theme>-<width>.png``, or at a fixed height with ``--height`` (what a window of
 that size shows, from the top). Some screens are also drawn in other states (``VARIANTS``):
 ``<out>/<screen>-<variant>-<theme>-<width>.png``.
+With ``--scan``, it draws the screens a scanned PDF changes instead (design 2A, scan-A.html):
+the drop screen's question, download and page grid, the banner on Chapters naming pages read
+only in part, and Done's warning, as ``<out>/scan-<state>-<theme>-<width>.png``, and the
+banner on Chapters naming a text PDF's picture pages (``picture-pages-banner``).
 Any QML warning or error fails the run, after every screen has been tried.
 """
 
@@ -21,8 +25,10 @@ import importlib.util
 import os
 import sys
 import time
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 # Always headless, and at scale 1 unless --scale asks otherwise (1.6 shows what a fractionally
 # scaled screen sees), even inside a desktop session that sets these. Qt takes the scale from
@@ -159,6 +165,49 @@ def find_screen(window: QQuickWindow, screen: str) -> QQuickItem:
     return page
 
 
+# (file name, screen, what to set on the demo backend once the screen is shown)
+Shot = tuple[str, str, Callable[[Any], None]]
+
+
+def _nothing(backend: Any) -> None:
+    pass
+
+
+def _calling(method: str, argument: str) -> Callable[[Any], None]:
+    return lambda backend: getattr(backend, method)(argument)
+
+
+def screen_shots(screens: Sequence[str]) -> list[Shot]:
+    """Each screen, then its other states (``VARIANTS``)."""
+    shots: list[Shot] = []
+    for screen in screens:
+        shots.append((screen, screen, _nothing))
+        for variant, method, argument in VARIANTS.get(screen, ()):
+            shots.append((f"{screen}-{variant}", screen, _calling(method, argument)))
+    return shots
+
+
+def scan_shots() -> list[Shot]:
+    """The screens a scanned PDF changes (design 2A), with the real wording for pages read
+    only in part: Alice as a 192-page scan, pages 12, 96 and 97 unread."""
+    sys.path.insert(0, str(ROOT / "src"))
+    from tomecast import ocr
+    from tomecast.readers.pdf import picture_pages_warning
+
+    unread = [11, 95, 96]
+    banner = ocr.unread_banner(unread, 192)
+    warning = ocr.unread_warning(unread)
+    pictures = picture_pages_warning([13, 14])  # a text PDF's picture pages (pdf-PDF-24)
+    return [
+        ("scan-question", "drop", lambda backend: backend.set_scan("question")),
+        ("scan-downloading", "drop", lambda backend: backend.set_scan("downloading")),
+        ("scan-reading", "drop", lambda backend: backend.set_scan("reading")),
+        ("scan-chapters-banner", "chapters", lambda backend: backend.set_error(banner)),
+        ("scan-done-warnings", "done", lambda backend: backend.set_warnings([warning])),
+        ("picture-pages-banner", "chapters", lambda backend: backend.set_error(pictures)),
+    ]
+
+
 def render(
     app: QGuiApplication,
     window: QQuickWindow,
@@ -166,21 +215,17 @@ def render(
     out: Path,
     problems: Problems,
     width: int,
-    screens: tuple[str, ...] = SCREENS,
+    shots: Sequence[Shot],
     fixed_height: int | None = None,
 ) -> list[Path]:
     show = getattr(backend, "show")  # noqa: B009  (the demo module is loaded dynamically)
     written: list[Path] = []
-    shots = [
-        (screen, variant) for screen in screens for variant in (None, *VARIANTS.get(screen, ()))
-    ]
     for theme in THEMES:
-        for screen, variant in shots:
+        for name, screen, setup in shots:
             backend.reset()  # type: ignore[attr-defined]
             backend.set_reduce_motion(True)  # type: ignore[attr-defined]
             show(screen, theme)
-            if variant is not None:
-                getattr(backend, variant[1])(variant[2])
+            setup(backend)
             window.resize(width, fixed_height or window.height())
             settle(app)
             page = find_screen(window, screen)
@@ -200,7 +245,6 @@ def render(
                 height = needed
             scale = os.environ["QT_SCALE_FACTOR"]
             suffix = "" if float(scale) == 1 else f"@{scale}x"
-            name = f"{screen}-{variant[0]}" if variant is not None else screen
             path = out / f"{name}-{theme}-{width}{suffix}.png"
             image = window.grabWindow()
             if image.isNull() or not image.save(str(path)):
@@ -241,6 +285,11 @@ def main(argv: list[str] | None = None) -> int:
         choices=SCREENS,
         default=list(SCREENS),
         help="which screens to draw (default: all)",
+    )
+    parser.add_argument(
+        "--scan",
+        action="store_true",
+        help="draw the screens a scanned PDF changes (design 2A) instead",
     )
     parser.add_argument(
         "--scale",
@@ -286,10 +335,9 @@ def main(argv: list[str] | None = None) -> int:
 
     args.out.mkdir(parents=True, exist_ok=True)
     written: list[Path] = []
+    shots = scan_shots() if args.scan else screen_shots(args.screens)
     for width in args.width:
-        written += render(
-            app, window, backend, args.out, problems, width, tuple(args.screens), args.height
-        )
+        written += render(app, window, backend, args.out, problems, width, shots, args.height)
     window.close()
     return report(problems, written)
 
