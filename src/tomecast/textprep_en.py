@@ -1789,6 +1789,25 @@ def _roman_heading(text: str) -> str:
     return f"{match['lead']}{cardinal(value)}{match['rest']}"
 
 
+# A numeral that opens a paragraph, numbering a section of the running text: "II. The second
+# period of the Decline and Fall..." (Gibbon), "VII. BY THIS TIME..." (Mrs Beeton). eSpeak
+# says "roman two". Only II to XXXIX, written with I, V and X, before a full stop, a space
+# and a capital (or an opening quote and one): a lone "I" may be the pronoun, and "V." or
+# "X." an initial.
+_SECTION_NUMERAL = re.compile(
+    r"(?P<lead>\s*)(?P<num>(?=[IVX]{2})X{0,3}(?:IX|IV|V?I{0,3}))\."
+    rf"(?=\s+[{re.escape(_OPENERS)}]?(?P<next>[^\W\d_]))"
+)
+
+
+def _section_numeral(text: str) -> str:
+    """ "II. The second part" -> "two. The second part"."""
+    match = _SECTION_NUMERAL.match(text)
+    if match is None or not match["next"].isupper():
+        return text
+    return f"{match['lead']}{cardinal(roman_value(match['num']))}{text[match.end('num') :]}"
+
+
 # --- Numbers --------------------------------------------------------------------------------
 
 _DECADE = re.compile(r"(?<![\w.,/$])(?P<century>1\d|20)(?P<decade>\d)0['\u2019]?s\b")
@@ -2473,11 +2492,37 @@ _PRIME_UNITS = {
     ("\u2032", True): ("minute", "minutes"),
     ("\u2033", True): ("second", "seconds"),
 }
+# A prime (U+2032) after a letter, as in f-prime-of-x ("f\u2032(x)"), "y\u2032 = 2x" and the
+# points "P\u2032" and "OQ\u2032", is read "prime": eSpeak says nothing for it, so "f\u2032(x)"
+# was "f x". Two primes (U+2033) are "double prime" and three (U+2034) "triple prime". Only
+# after a lone letter or two or three capitals, not after a longer word ("the boys\u2032
+# toys"), and not before a letter, where the mark is an apostrophe ("O\u2032Brien"), unless
+# that letter has a prime of its own ("P\u2032T\u2032"). Not after a lone "o", "i" or "I"
+# either, which verse elides that way ("o\u2032 the").
+_PRIMES = "\u2032\u2033\u2034"
+_LETTER_PRIME = re.compile(
+    rf"(?<![^\W\d_'\u2019])(?P<base>[^\W\d_]|[A-Z]{{2,3}})(?P<marks>[{_PRIMES}]{{1,3}})"
+    rf"(?=[^\W\d_][{_PRIMES}]|(?![^\W\d_]|[{_PRIMES}]))"
+)
+_PRIME_COUNTS = {"\u2032": 1, "\u2033": 2, "\u2034": 3}
+_PRIME_NAMES = {1: "prime", 2: "double prime", 3: "triple prime"}
+_NOT_PRIMED = frozenset({"o", "i", "I"})
+
+
+def _letter_prime(match: re.Match[str]) -> str:
+    base = match["base"]
+    count = sum(_PRIME_COUNTS[mark] for mark in match["marks"])
+    if not base.isalpha() or base in _NOT_PRIMED or count not in _PRIME_NAMES:
+        return match.group(0)
+    following = match.string[match.end() : match.end() + 1]
+    space = " " if following.isalnum() or (following and following in _OPENERS) else ""
+    return f"{base} {_PRIME_NAMES[count]}{space}"
 
 
 def _degrees_and_primes(text: str) -> str:
-    """Say the signs eSpeak skips: "5℃" -> "5 degrees Celsius", and a prime or double prime
-    after a number as feet and inches, or after degrees as minutes and seconds."""
+    """Say the signs eSpeak skips: "5℃" -> "5 degrees Celsius", a prime or double prime
+    after a number as feet and inches, or after degrees as minutes and seconds, and one after
+    a letter as "prime": "f\u2032(x)" -> "f prime (x)"."""
 
     def prime(match: re.Match[str]) -> str:
         following = match.string[match.end() : match.end() + 1]
@@ -2501,7 +2546,93 @@ def _degrees_and_primes(text: str) -> str:
         return _apart(match.string, match.start(), match.end(), spoken)
 
     text = _PRIME.sub(prime, text)
+    if any(mark in text for mark in _PRIMES):
+        text = _LETTER_PRIME.sub(_letter_prime, text)
     return _DEGREE_SIGN.sub(degrees, text)
+
+
+# --- Powers ---------------------------------------------------------------------------------
+
+# Superscript digits, as some books write a power ("10⁶", "x²"), and the superscript minus of a
+# negative one ("10⁻⁶"). eSpeak reads the digits as a number of their own ("ten six"), and says
+# nothing for the minus or for the digits after it: "10⁻⁶" was just "ten".
+_SUPERSCRIPT_DIGITS = "\u2070\u00b9\u00b2\u00b3\u2074\u2075\u2076\u2077\u2078\u2079"
+_FROM_SUPERSCRIPT = str.maketrans(_SUPERSCRIPT_DIGITS, "0123456789")
+# A power right after what it raises: "^" and a whole number, as the PDF reader writes an
+# exponent ("10^6", "x^2", "(a + b)^2", "cos^2 x"), or superscript digits ("10⁶", "x²"). Not
+# before a slash ("p^3/27", "x^1/2", "3¹/³"), where the power may or may not take in the
+# fraction, so those read as before; not before a decimal point; and not superscripts before
+# a sign, which is an ion's charge ("O²⁻"), or before subscripts, a fraction's ("⁹⁄₁₃").
+_CARET_POWER = re.compile(
+    r"(?<=[^\W_]|[)\]}])\^(?P<minus>[-\u2212])?(?P<n>\d+)(?![/\u2044]|[.,]\d)"
+)
+_RAISED_POWER = re.compile(
+    rf"(?<=[^\W_]|[)\]}}])(?P<minus>\u207b)?(?P<n>[{_SUPERSCRIPT_DIGITS}]+)"
+    r"(?![\u207a\u207b/\u2044\u2080-\u2089]|[.,]\d)"
+)
+_A_POWER = re.compile(rf"\^|[{_SUPERSCRIPT_DIGITS}]")
+# A year right before a raised number, or a year in brackets: "1905¹" or the PDF reader's
+# "1905^1" is a year and its note in a book whose notes are at the back, so it reads as before,
+# a number too many.
+_YEAR_BEFORE_A_POWER = re.compile(r"(?<![\d.,])(?:1\d{3}|20\d{2})[)\]]?$")
+# Where a letter before superscript digits is a word of its own, not a letter of one: after
+# these, "it's¹", "U.S¹" and "e-mail¹" end in a word and its note marker.
+_IN_A_WORD = "'\u2019.-\u2010\u2011"
+
+
+def _can_be_raised(text: str, start: int, digits: str, *, caret: bool, minus: bool) -> bool:
+    """Whether what ends at ``start`` can be raised to the power there: a number ("10⁶"),
+    a closing bracket ("(a + b)²") or a letter, but not a year ("1905¹", "(1905)¹").
+
+    Before "^", which the PDF reader writes only for an exponent, any letter ("cos^2 x"), but
+    a power of one only after a lone letter ("x^1"): after a word, "USA^1", it is a note.
+    Before superscript digits, only a letter on its own ("x²", "2x²"): after a word they are
+    a note marker ("Paris¹"), and so after the pronoun "I" and the "s" of "1990s¹". A minus
+    is never a marker's, so with one, anything is raised ("ms⁻¹", "10⁻⁶")."""
+    if minus:
+        return True
+    if _YEAR_BEFORE_A_POWER.search(text, max(0, start - 6), start) is not None:
+        return False
+    before = text[start - 1]
+    if before.isdecimal() or before in ")]}":
+        return True
+    if not before.isalpha():
+        return False
+    previous = text[start - 2] if start > 1 else ""
+    if caret:
+        return digits != "1" or not previous.isalpha()
+    if previous.isalpha() or (previous and previous in _IN_A_WORD) or before == "I":
+        return False
+    return not (previous.isdecimal() and before in "sd")  # "1990s¹", "the 2d¹"
+
+
+def _power_words(digits: str, minus: bool) -> str:
+    """ "2" -> "squared", "3" -> "cubed", "6" -> "to the power of six"."""
+    if not minus and digits == "2":
+        return "squared"
+    if not minus and digits == "3":
+        return "cubed"
+    return "to the power of " + ("minus " if minus else "") + spoken_number(digits)
+
+
+def _powers(text: str) -> str:
+    """Say a power: "x^2" -> "x squared", "10^6" -> "10 to the power of six", "10⁻⁶" -> "10
+    to the power of minus six", "(a + b)²" -> "(a + b) squared". The power is said in words
+    here, so no later rule reads its number as a date, a fraction or part of a range."""
+    if _A_POWER.search(text) is None:
+        return text  # most paragraphs
+
+    def replace(match: re.Match[str], caret: bool) -> str:
+        minus = match["minus"] is not None
+        digits = match["n"].translate(_FROM_SUPERSCRIPT)
+        if not _can_be_raised(match.string, match.start(), digits, caret=caret, minus=minus):
+            return match.group(0)
+        following = match.string[match.end() : match.end() + 1]
+        space = " " if following.isalnum() or (following and following in _OPENERS) else ""
+        return f" {_power_words(digits, minus)}{space}"
+
+    text = _CARET_POWER.sub(lambda match: replace(match, caret=True), text)
+    return _RAISED_POWER.sub(lambda match: replace(match, caret=False), text)
 
 
 # Numbers in a circle or brackets, or with a full stop, as one character: ① ⑴ ⒈ ❶ ➀ ➊ ⓫ ⓵ ⓿
@@ -2564,19 +2695,27 @@ _AMOUNT_AND_UNIT = re.compile(
 
 # "21 st." or "1 st." is an ordinal with a space in it (as scanned books have), not stone.
 _ORDINAL_ST_BEFORE = re.compile(r"(?<!1)1\s$")
+# Pounds after stone, which make it stone even without its full stop: "9 st 4 lbs", "12st 7lb".
+_POUNDS_AFTER = re.compile(rf"\s*(?:{_NUMBER})(?:\.\d+)?(?:\s?[{_FRACTION_CHARACTERS}])?\s?lbs?\b")
+# A number that takes "st" as an ordinal: "1st", "21st", "101st", but not "11st".
+_TAKES_ST = re.compile(r"(?<!1)1$")
 
 
 def _is_unit(match: re.Match[str]) -> bool:
-    """False for "in" written without its full stop: that is the word "in". "st" is stone only
-    after a space and with its full stop, and not after a number that takes "st" ("21 st.")."""
+    """False for "in" written without its full stop: that is the word "in". "st" is stone
+    after a space and with its full stop ("9 st."), or before a number of pounds ("9 st 4
+    lbs", "12st 7lb"), and never after a number that takes "st" ("21 st.", "the 1st 4 lbs")."""
     unit = match["unit"]
     if unit == "in":
         return bool(match["dot"])
     if unit == "st":
         start = match.start("unit")
         before = match.string[max(0, start - 3) : start]
+        if match["dot"] and before[-1:].isspace() and not _ORDINAL_ST_BEFORE.search(before):
+            return True
         return (
-            bool(match["dot"]) and before[-1:].isspace() and not _ORDINAL_ST_BEFORE.search(before)
+            _POUNDS_AFTER.match(match.string, match.end()) is not None
+            and _TAKES_ST.search(match["amount"]) is None
         )
     return True
 
@@ -2623,6 +2762,8 @@ def _units(text: str) -> str:
 
 
 _STEPS: tuple[Callable[[str], str], ...] = (
+    _powers,  # first, so no other rule reads an exponent's number as something else
+    _section_numeral,  # before "A.D." and the like become words: "IV. A.D. 476"
     _fraction_slashes,
     _grouped_numbers,
     _iso_dates,
@@ -2674,12 +2815,23 @@ CONSUMED_WORDS = EXPANDED_ABBREVIATIONS | frozenset(
     | {unit for unit in _UNITS if unit.isalpha()}
 )  # fmt: skip
 
+# The consumed words the rules above also say in full without a full stop, where no number
+# comes before them: a month before its day ("Sep 11"), a section word before its numeral
+# ("vol ii", "chap 3") and "vs". The safety net lets these go wherever they stand; every other
+# consumed word only right after a number or with its full stop (tomecast.textprep.words_lost).
+BARE_ABBREVIATIONS = frozenset(
+    {a.lower() for a in _MONTH_ABBREVIATIONS}
+    | {keyword for keyword in _KEYWORD_EXPANSIONS if keyword.isalpha()}
+    | {"vs"}
+)
+
 
 class EnglishRules:
     """Text prep for English books."""
 
     language = "en"
     consumed_words = CONSUMED_WORDS
+    bare_abbreviations = BARE_ABBREVIATIONS
 
     def heading(self, text: str) -> str:
         """Prepare a chapter title: a bare numeral becomes a number, a bare year a year

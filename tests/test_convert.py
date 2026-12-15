@@ -445,6 +445,7 @@ class _TextPrepBeforeTheFix:
 
     language = "en"
     consumed_words = EnglishRules.consumed_words
+    bare_abbreviations = EnglishRules.bare_abbreviations
 
     def heading(self, text: str) -> str:
         return EnglishRules().heading(text)

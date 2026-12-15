@@ -404,11 +404,11 @@ def test_mixed_fractions_written_with_a_hyphen(written: str, spoken: str) -> Non
         # ...but not an inverse cosine, an exponent, money, a number grouped with spaces, or
         # before a letter the fraction is stuck to.
         ("cos\u22121 11\u204416", "cos\u2212one eleven sixteenths"),
-        ("sinh^2 1\u20442u", "sinh^two one half u"),
+        ("sinh^2 1\u20442u", "sinh squared one half u"),
         ("$3 1\u20442", "three dollars one half"),
         ("10 000 1\u20442", "ten thousand one half"),
-        ("dx 27 1\u20442x^3 + 1\u20444x^6.", "dx twenty-seven one half x^three + one quarter "
-         "x^six."),
+        ("dx 27 1\u20442x^3 + 1\u20444x^6.", "dx twenty-seven one half x cubed + one quarter x "
+         "to the power of six."),
         ("1\u20442n(n+1) and 4\u20443\u03c0r", "one half n(n+one) and four thirds \u03c0r"),
     ],
 )  # fmt: skip
@@ -417,23 +417,87 @@ def test_a_fraction_with_the_fraction_slash_is_never_a_date(written: str, spoken
     assert "\u2044" not in say(written)
 
 
-# The PDF reader writes an exponent with "^" ("10⁶" as "10^6", "p³/27" as "p^3/27"). eSpeak
-# doesn't say "^", and the numbers read as numbers. One right after "^" starts no date or
-# fraction: "p^3/27" was "p^March twenty-seventh".
+# The PDF reader writes an exponent with "^" ("10\u2076" as "10^6", "p\u00b3/27" as "p^3/27").
+# eSpeak doesn't say "^", so a power is said in words: 2 is "squared", 3 "cubed" and any other
+# number "to the power of". One before a slash reads as before ("p^3/27" is "p^three slash
+# twenty-seven"), and starts no date or fraction: it was "p^March twenty-seventh".
 @pytest.mark.parametrize(
     ("written", "spoken"),
     [
-        ("The flat measured 10^6 square inches", "The flat measured ten^six square inches"),
-        ("if y = x^2 then", "if y = x^two then"),
-        ("AB^2 = AC^2 + BC^2, and (a + b)^2 is", "AB^two = AC^two + BC^two, and (a + b)^two is"),
-        ("d^2y and 3^4 cents", "d^two y and three^four cents"),
+        ("The flat measured 10^6 square inches", "The flat measured ten to the power of six "
+         "square inches"),
+        ("if y = x^2 then", "if y = x squared then"),
+        ("AB^2 = AC^2 + BC^2, and (a + b)^2 is", "AB squared = AC squared + BC squared, and "
+         "(a + b) squared is"),
+        ("d^2y and 3^4 cents", "d squared y and three to the power of four cents"),
         ("R = p^3/27 + q^2/4 is", "R = p^three slash twenty-seven + q^two slash four is"),
         ("the sum is \u03c0^2/6", "the sum is \u03c0^two slash six"),
-        ("x^2 1/2 and x^1/2", "x^two one half and x^one slash two"),
+        ("x^2 1/2 and x^1/2", "x squared one half and x^one slash two"),
     ],
-)
+)  # fmt: skip
 def test_an_exponent_written_with_a_caret_reads_its_numbers(written: str, spoken: str) -> None:
     assert say(written) == spoken
+
+
+def _prepared_and_kept(written: str) -> str:
+    """``written`` through the rules and the safety net, which must keep every word."""
+    prepared = TextPrep.for_language("en").body(written)
+    assert words_lost(written, prepared, english.consumed_words, english.bare_abbreviations) == []
+    return prepared
+
+
+# eSpeak says nothing for "^" or a superscript minus, and reads superscript digits as a number
+# of their own: "x^2" sounded "x two", "10^6 square inches" "ten six square inches", and
+# "10⁻⁶" just "ten". A power is said in words: 2 is "squared", 3 "cubed", and any other
+# number "to the power of".
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        ("Let x^2 be large.", "Let x squared be large."),
+        ("It covers 10^6 square inches.", "It covers ten to the power of six square inches."),
+        ("cos^2 u + sinh^3 u and f^2(x)", "cos squared u + sinh cubed u and f squared (x)"),
+        ("(x + iy)^4 and (x − x^2)^1 dx", "(x + iy) to the power of four and (x − x "
+         "squared) to the power of one dx"),
+        ("For h = 2^0, 2^1, 2^10", "For h = two to the power of zero, two to the power of one, "
+         "two to the power of ten"),
+        ("a size of 10^-6 m", "a size of ten to the power of minus six m"),
+        # Superscript digits after a number, a letter on its own or a closing bracket.
+        ("It was 10⁶ wide.", "It was ten to the power of six wide."),
+        ("x² + y² = r²", "x squared + y squared = r squared"),
+        ("then 2x³, (a + b)² and [x]⁴", "then two x cubed, (a + b) squared and "
+         "[x] to the power of four"),
+        # A superscript minus: eSpeak dropped it and the digits after it.
+        ("a size of 10⁻⁶ m", "a size of ten to the power of minus six m"),
+        ("at 9.8 ms⁻² and s⁻¹", "at nine point eight ms to the power of "
+         "minus two and s to the power of minus one"),
+    ],
+)  # fmt: skip
+def test_a_power_is_said_in_words(written: str, spoken: str) -> None:
+    assert _prepared_and_kept(written) == spoken
+
+
+# What may be a note marker reads as before. A year and its note in a book whose notes are at
+# the back (the trade-off the PDF reader makes, docs/architecture.md section 1): "1905¹"
+# stays "one thousand nine hundred five¹", never "to the power of one". Superscripts after
+# a word are a marker too, and a power of one after a word ("USA^1"). Before a slash, an ion's
+# sign or a fraction's subscripts, and "^" before letters, are left alone as well.
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        ("In 1905¹ the war", "In one thousand nine hundred five¹ the war"),
+        ("In 1905^1 the war", "In nineteen oh five^one the war"),
+        ("the treaty (1905)¹ said", "the treaty (one thousand nine hundred five)¹ said"),
+        ("Paris¹ was", "Paris¹ was"),
+        ("πr² is", "πr² is"),
+        ("as I² said, it's¹ so", "as I² said, it's¹ so"),
+        ("the USA^1 and", "the USA^one and"),
+        ("an O²⁻ ion", "an O²⁻ ion"),
+        ("Average 1 1 3¹/³", "Average one one three¹/³"),
+        ("y^e King and M^{rs} Bennet", "y^e King and M^{rs} Bennet"),
+    ],
+)  # fmt: skip
+def test_a_raised_number_that_may_be_a_note_reads_as_before(written: str, spoken: str) -> None:
+    assert _prepared_and_kept(written) == spoken
 
 
 # A three-digit and a four-digit number joined by a hyphen were always a phone number, so a
@@ -698,6 +762,30 @@ def test_degree_signs_and_primes_are_said(written: str, spoken: str) -> None:
     assert say(written) == spoken
 
 
+# A prime after a letter is read "prime": eSpeak said nothing for it, so "f\u2032(x)" was "f x".
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        ("Then f′(x) grows.", "Then f prime (x) grows."),
+        ("Take f″(x) next.", "Take f double prime (x) next."),
+        ("u^2f″(0) + u^3f‴(0)", "u squared f double prime (zero) + u cubed f triple "
+         "prime (zero)"),
+        ("f′′(x)", "f double prime (x)"),
+        ("so y′ = x tan α, θ′ and x′, y′.", "so y prime = x tan "
+         "α, θ prime and x prime, y prime."),
+        ("Let P′T′ = c, and OQ′ be", "Let P prime T prime = c, and OQ prime be"),
+        # An apostrophe, not a prime: before a letter, after a longer word, or eliding one.
+        ("O′Brien said", "O′Brien said"),
+        ("the boys′ toys", "the boys′ toys"),
+        ("o′ the night", "o′ the night"),
+        ("the angle AB′R", "the angle AB′R"),
+        ("f′′′′(x)", "f′′′′(x)"),
+    ],
+)  # fmt: skip
+def test_a_prime_after_a_letter_is_said(written: str, spoken: str) -> None:
+    assert _prepared_and_kept(written) == spoken
+
+
 _UNSPEAKABLE = "⅐⅑⅒⅕⅖⅗⅘⅙⅚↉①⑳⑴⒇⒈⒛❶➓⓫⓿℃℉"
 
 
@@ -918,7 +1006,7 @@ def test_an_iso_shaped_token_that_is_no_date_is_plain_numbers(written: str, spok
 def _no_word_doubled_or_lost(written: str, prepared: str) -> None:
     words = prepared.lower().split()
     assert [w for w, after in pairwise(words) if w == after] == []
-    assert words_lost(written, prepared, english.consumed_words) == []
+    assert words_lost(written, prepared, english.consumed_words, english.bare_abbreviations) == []
 
 
 # Each of these once came out with a word doubled ("the the twenty-first of May") or added.
@@ -2162,6 +2250,12 @@ def test_latin_and_references(written: str, spoken: str) -> None:
         ("He lost 11 st. in a year.", "He lost eleven stone in a year."),
         ("He came 1st.", "He came first."),
         ("the 21 st. of May", "the twenty-one st. of May"),
+        # ...or without it, before a number of pounds.
+        ("He weighed 9 st 4 lbs and more.", "He weighed nine stone four pounds and more."),
+        ("12st 7lb, 11 st 4½ lbs", "twelve stone seven pounds, eleven stone four and a half "
+         "pounds"),
+        ("the 1st 4 lbs, 21 st 4 lbs", "the first four pounds, twenty-one st four pounds"),
+        ("He was 9 st", "He was nine st"),
         ("10 St. James's Square", "ten Saint James's Square"),
     ],
 )  # fmt: skip
@@ -2366,6 +2460,7 @@ def test_a_rule_that_turns_the_pronoun_i_into_a_number_is_skipped() -> None:
     class EveryI:
         language = "xx"
         consumed_words = english.consumed_words
+        bare_abbreviations = english.bare_abbreviations
 
         def heading(self, text: str) -> str:
             return self.body(text)
@@ -2453,6 +2548,31 @@ def test_the_safety_net_lets_a_lowercase_numeral_go_but_not_a_word() -> None:
     assert words_lost("a mix", "a") == ["mix"]
 
 
+# A numeral that opens a paragraph numbers a section of the running text, as in Gibbon and
+# Mrs Beeton. eSpeak said "roman two".
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        ("II. The second part begins.", "two. The second part begins."),
+        ("XIV. When Augustus resolved", "fourteen. When Augustus resolved"),
+        ("VIII. ADD NOW THE VEGETABLES", "eight. ADD NOW THE VEGETABLES"),
+        ("XXXIX. The last", "thirty-nine. The last"),
+        ("IV. A.D. 476", "four. eh dee four hundred seventy-six"),
+        ("VI. “The quote”", "six. “The quote”"),
+        # Not a lone I (the pronoun) or an initial, not before a small letter, not another
+        # numeral or one that isn't well-formed, and not inside a paragraph.
+        ("I. The first part.", "I. The first part."),
+        ("V. Woolf wrote it.", "V. Woolf wrote it."),
+        ("II. then it", "II. then it"),
+        ("XL. The", "XL. The"),
+        ("IIII. The", "IIII. The"),
+        ("He read II. The end", "He read II. The end"),
+    ],
+)  # fmt: skip
+def test_a_numeral_that_opens_a_paragraph_is_a_number(written: str, spoken: str) -> None:
+    assert _prepared_and_kept(written) == spoken
+
+
 @pytest.mark.parametrize(
     "written",
     [
@@ -2490,6 +2610,7 @@ def test_a_rule_that_turns_a_joined_letter_into_a_number_is_skipped() -> None:
     class EveryLetter:
         language = "xx"
         consumed_words = english.consumed_words
+        bare_abbreviations = english.bare_abbreviations
 
         def heading(self, text: str) -> str:
             return self.body(text)
@@ -2835,6 +2956,7 @@ def test_a_rule_that_would_lose_a_word_is_skipped() -> None:
     class Greedy:
         language = "xx"
         consumed_words: frozenset[str] = frozenset()
+        bare_abbreviations: frozenset[str] = frozenset()
 
         def heading(self, text: str) -> str:
             return self.body(text)
@@ -2850,6 +2972,7 @@ def test_a_rule_that_empties_the_text_is_skipped() -> None:
     class Empties:
         language = "xx"
         consumed_words: frozenset[str] = frozenset()
+        bare_abbreviations: frozenset[str] = frozenset()
 
         def heading(self, text: str) -> str:
             return ""
@@ -2865,6 +2988,7 @@ class _LosesWordsInOneSentence:
 
     language = "xx"
     consumed_words: frozenset[str] = frozenset({"dr"})
+    bare_abbreviations: frozenset[str] = frozenset()
 
     def heading(self, text: str) -> str:
         return self.body(text)
@@ -2905,6 +3029,49 @@ def test_words_lost_names_the_missing_words() -> None:
     assert words_lost("Dr. Who", "Doctor Who", {"dr"}) == []
     assert words_lost("Henry VIII", "Henry the eighth") == []
     assert words_lost("5½ cats", "five and a half cats") == []
+
+
+def test_the_safety_net_counts_a_consumed_word_where_no_rule_reads_it() -> None:
+    """A word the rules may turn into others ("in", "a", "no", "am", "st") may go only right
+    after a number or as an abbreviation with its full stop. Anywhere else it is counted."""
+    consumed, bare = english.consumed_words, english.bare_abbreviations
+    assert words_lost("He came in a hurry at noon", "He came a hurry at noon", consumed) == ["in"]
+    assert words_lost("He came in a hurry", "He came hurry", consumed) == ["in", "a"]
+    assert words_lost("No one am I", "one I", consumed, bare) == ["No", "am"]
+    assert words_lost("a cat and a dog", "a cat and dog", consumed) == ["a"]  # counted
+    # Where a rule reads them, they may go.
+    for written, spoken in [
+        ("5 in. of snow at 5 a.m. on the 1st", "five inches of snow at five eh em on the first"),
+        ("Dr. Smith et al. said", "Doctor Smith and others said"),
+        ("the 1990s and 1990's, 2/3rds", "the nineteen nineties and nineteen nineties, two thirds"),
+        ("at 50 km/h, 9 st 4 lbs", "at fifty kilometres per hour, nine stone four pounds"),
+        ("£3 10s. 6d. and $5bn", "three pounds ten shillings and sixpence and five billion "
+         "dollars"),
+    ]:  # fmt: skip
+        assert words_lost(written, spoken, consumed) == []
+    # The bare abbreviations go wherever they stand.
+    written = "Sep 11, vol ii and Kalila vs Dimnah"
+    spoken = "September eleventh, volume two and Kalila versus Dimnah"
+    assert words_lost(written, spoken, consumed, bare) == []
+    assert words_lost(written, spoken, consumed) == ["Sep", "vol", "vs"]
+
+
+def test_a_rule_that_drops_a_consumed_word_is_skipped() -> None:
+    class DropsIn:
+        """Says "5" as "five", but drops the "in" of "in a hurry", as a broken rule might."""
+
+        language = "xx"
+        consumed_words = english.consumed_words
+        bare_abbreviations = english.bare_abbreviations
+
+        def heading(self, text: str) -> str:
+            return self.body(text)
+
+        def body(self, text: str) -> str:
+            return text.replace("5", "five").replace(" in a", " a")
+
+    prepared = TextPrep(DropsIn()).body("He had 5 cats. He came in a hurry at noon.")
+    assert prepared == "He had five cats. He came in a hurry at noon."
 
 
 # --- TextPrep ---------------------------------------------------------------------------------
