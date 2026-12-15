@@ -34,10 +34,20 @@ def test_the_default_premium_voice_is_uk_george() -> None:
         ("en-GB", "en"), ("de_DE", "de"), ("FR", "fr"), (None, "en"), ("", "en"),
         ("ko", "ko"), ("eng", "en"), ("deu", "de"), ("ger", "de"), ("fre", "fr"),
         ("zho", "zh"), ("jpn", "ja"),
+        # However the book writes it: the same reading as text prep's (language.py).
+        ("English", "en"), (" en", "en"), ("und", "en"), ("mul", "en"), ("German", "de"),
+        ("French", "fr"), ("Chinese", "zh"),
     ],
 )  # fmt: skip
 def test_language_codes(language: str | None, code: str) -> None:
     assert voices.language_code(language) == code
+
+
+@pytest.mark.parametrize("language", ["English", "eng", " en", "und", "en-GB", None])
+def test_english_however_the_book_writes_it_stays_with_no_note(language: str | None) -> None:
+    """Not "No voice speaks english yet" for a book whose language is "English", or "und"."""
+    for voice in ("af_heart", "UK_George"):
+        assert voices.route(voice, language, premium_ok=_never) == voices.Route(voice, "en")
 
 
 def _never() -> bool:
@@ -62,15 +72,59 @@ def test_the_premium_voice_reads_only_languages_it_is_checked_for(language: str)
     assert {"en"} == ming.CHECKED_LANGUAGES
 
 
-@pytest.mark.parametrize("language", ["it", "pt-BR", "hi", "es", "fr", "ja", "zh"])
-def test_kokoros_other_languages_wait_for_its_multilingual_file(language: str) -> None:
-    """No automatic routing to if_sara, pf_dora or hf_alpha yet: just the note."""
+@pytest.mark.parametrize(
+    ("language", "name"),
+    [("it", "Italian"), ("pt-BR", "Portuguese"), ("es", "Spanish"), ("fr", "French")],
+)
+def test_kokoros_other_languages_stay_with_the_chosen_voice_and_say_so(
+    language: str, name: str
+) -> None:
+    """No automatic routing to if_sara, pf_dora or hf_alpha yet: one note, saying what the
+    voice will do with the book. (Their voices work with the pinned model file.)"""
     route = voices.route("af_heart", language, premium_ok=_never)
     assert route.voice == "af_heart"
-    assert route.note is not None
-    assert "larger voice file" in route.note
-    # Japanese needs UniDic and MeCab as well, so its voices aren't offered at all.
-    assert ("dictionary" in route.note) == (language == "ja")
+    code = language[:2]
+    assert route.note == (
+        f"This book's language is {name} ({code}), but the voice af_heart reads American "
+        f"English, so it will read the {name} words with English sounds, and number and date "
+        "rules are English only."
+    )
+
+
+@pytest.mark.parametrize(
+    ("language", "name"), [("zh", "Chinese"), ("hi", "Hindi"), ("ja", "Japanese")]
+)
+def test_a_language_in_another_script_says_the_voice_cant_read_it(language: str, name: str) -> None:
+    route = voices.route("bf_emma", language, premium_ok=_never)
+    assert route.voice == "bf_emma"
+    japanese = (
+        " Kokoro's Japanese voices need a larger voice file and a dictionary that Tomecast "
+        "doesn't download yet."
+    )
+    assert route.note == (
+        f"This book's language is {name} ({language}), but the voice bf_emma reads British "
+        f"English, so it can't read the {name} words: they'd come out as letter names or noise."
+        f"{japanese if language == 'ja' else ''}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("voice", "language"),
+    [("ff_siwis", "fr-CA"), ("zf_xiaobei", "Chinese"), ("hf_alpha", "hin"), ("pf_dora", "pt"),
+     ("ef_dora", "spa"), ("if_sara", "it"), ("bm_george", "en-GB")],
+)  # fmt: skip
+def test_a_voice_in_the_books_language_has_no_note(voice: str, language: str) -> None:
+    assert voices.route(voice, language, premium_ok=_never) == voices.Route(voice, "en")
+
+
+def test_an_english_book_with_a_voice_for_another_language_says_so() -> None:
+    assert voices.route("ff_siwis", "en", premium_ok=_never).note == (
+        "This book's language is English (en), but the voice ff_siwis reads French, so it will "
+        "read the English words with French sounds."
+    )
+    # A book that doesn't say is read as English, with no note here: the command line has
+    # its own, suggesting --language.
+    assert voices.route("ff_siwis", None, premium_ok=_never).note is None
 
 
 @pytest.mark.parametrize("language", ["de", "ko-KR"])

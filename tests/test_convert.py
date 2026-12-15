@@ -22,6 +22,7 @@ from tomecast.convert import (
     ConversionControl,
     ConversionProgress,
     MissingAudioError,
+    UnreadableTextError,
     audio_problem,
     convert_book,
     plan_chunks,
@@ -1025,3 +1026,207 @@ def test_a_book_titled_by_letter_keeps_its_letters_and_loses_no_text() -> None:
 def test_a_numbered_book_says_its_numerals_as_numbers() -> None:
     plan = plan_chunks(_dictionary(numbered=True), 200)
     assert [chunks[0].text for chunks in plan] == ["one", "two", "five", "ten"]
+
+
+# --- The voice check: text the voice can't say is found before anything is voiced ----------
+
+_ANALECTS = (  # 論語 (the Analects), public domain
+    "學而時習之，不亦說乎？有朋自遠方來，不亦樂乎？人不知而不慍，不亦君子乎？",
+    "巧言令色，鮮矣仁！",
+)
+
+
+def _one_chapter(language: str | None, *paragraphs: str, title: str = "Chapter One") -> Book:
+    return Book(title="Test", authors=(), language=language, chapters=(Chapter(title, paragraphs),))
+
+
+def test_a_book_mostly_in_a_script_the_voice_cant_read_is_refused() -> None:
+    book = _one_chapter("zh", *_ANALECTS, title="學而第一")
+
+    with pytest.raises(UnreadableTextError) as error:
+        plan_chunks(book, 200, voice="af_heart")
+
+    assert str(error.value) == (
+        "this book (Chinese, zh) is mostly Chinese characters (Han), but the voice af_heart "
+        "reads American English, so it can't read the words: they'd come out as letter names "
+        "or noise. The Mandarin Chinese voices read it (see `tomecast voices`)."
+    )
+    assert isinstance(error.value, MissingAudioError)  # what the window already catches
+
+
+_MANDARIN = "The Mandarin Chinese voices read it (see `tomecast voices`)."
+
+
+@pytest.mark.parametrize(
+    ("language", "others"),
+    [
+        ("zh", _MANDARIN),
+        # Written in Chinese characters too, but not Chinese: not sent to the Chinese voices.
+        ("ja", "No voice reads Japanese yet."),
+        (None, _MANDARIN),  # it doesn't say: the voices that read the script
+        ("en", _MANDARIN),  # its tag is wrong: English isn't written in Chinese characters
+        ("ko", _MANDARIN),  # no Korean voice, and Korean isn't known here
+    ],
+)
+def test_a_refused_book_is_pointed_to_the_voices_for_its_own_language(
+    language: str | None, others: str
+) -> None:
+    book = _one_chapter(language, *_ANALECTS, title="學而第一")
+
+    with pytest.raises(UnreadableTextError) as error:
+        plan_chunks(book, 200, voice="af_heart")
+
+    assert str(error.value).endswith(f"letter names or noise. {others}")
+
+
+def test_a_premium_voice_is_checked_as_the_english_voice_it_is() -> None:
+    """The premium voice reads only English so far: a book mostly in another script is
+    refused before its 1.8 GB download, and a Greek stretch gets the warning."""
+    with pytest.raises(UnreadableTextError, match="the voice UK_George reads British English"):
+        plan_chunks(_one_chapter(None, *_ANALECTS), 200, voice="UK_George")
+    warnings: list[str] = []
+    book = _one_chapter("en", "As Homer wrote, ἐπὶ οἴνοπα πόντον, it was dark.")
+    plan_chunks(book, 200, voice="US_Emma", warn=warnings.append)
+    assert warnings == [
+        "“Chapter One” has Greek text that the voice US_Emma can't read, so it will come out "
+        "as letter names or noise: “επι οινοπα πόντον”."
+    ]
+
+
+@pytest.mark.parametrize("voice", ["zf_xiaobei", "zm_yunxi", None])
+def test_a_voice_that_reads_the_script_gets_every_character(voice: str | None) -> None:
+    book = _one_chapter("zh", *_ANALECTS, title="學而第一")
+    warnings: list[str] = []
+
+    (chunks,) = plan_chunks(book, 200, voice=voice, warn=warnings.append)
+
+    verify_coverage([book.chapters[0].title, *_ANALECTS], chunks)
+    assert warnings == []
+
+
+def test_a_latin_script_book_in_another_language_loses_no_word() -> None:
+    # A French book with an English voice: read with English sounds (the CLI says so), but
+    # every word is planned, as written.
+    paragraphs = (
+        "Où êtes-vous allés, ô mes amis ? Ça m'a coûté 5,50 € le 14 juillet.",
+        "« Hélas ! » dit-il.",
+    )
+    book = _one_chapter("fr", *paragraphs)
+    warnings: list[str] = []
+
+    (chunks,) = plan_chunks(book, 200, voice="af_heart", warn=warnings.append)
+
+    verify_coverage(["Chapter One", *paragraphs], chunks)
+    spoken = " ".join(chunk.text for chunk in chunks)
+    assert words_lost(" ".join(paragraphs), spoken) == []
+    assert warnings == []
+
+
+def test_stretches_the_voice_cant_read_are_kept_with_a_warning() -> None:
+    quote = "ἐπὶ οἴνοπα πόντον"
+    voiced = "επι οινοπα πόντον"  # the English rules make polytonic Greek plain (marks.folded)
+    book = _one_chapter("en", f"As Homer wrote, {quote}, the sea was dark.",
+                        "The letter α was small.", title="The Sea")  # fmt: skip
+    warnings: list[str] = []
+
+    (chunks,) = plan_chunks(book, 200, voice="af_heart", warn=warnings.append)
+
+    assert warnings == [  # the lone alpha is said by its name, rightly, so it's not counted
+        "Chapter 1, “The Sea”, has Greek text that the voice af_heart can't read, so it will "
+        f"come out as letter names or noise: “{voiced}”."
+    ]
+    assert voiced in chunks[1].text  # kept: the warning is all
+    assert "α" in chunks[2].text
+
+
+def test_without_a_place_to_send_them_the_warnings_are_logged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    book = _one_chapter("en", "He wrote “שָׁלוֹם עֲלֵיכֶם” on the wall, and left.")
+    with caplog.at_level("WARNING", logger="tomecast.convert"):
+        plan_chunks(book, 200, voice="bf_emma")
+    (record,) = caplog.records
+    assert record.levelname == "WARNING"
+    assert "has Hebrew text that the voice bf_emma can't read" in record.getMessage()
+
+
+def test_after_ten_chapters_the_rest_are_counted_in_one_warning() -> None:
+    line = "The old man said ἐπὶ οἴνοπα πόντον and smiled at the sea."
+    book = Book(
+        title="Test",
+        authors=(),
+        language="en",
+        chapters=tuple(Chapter(f"Part {n}", (line,)) for n in range(1, 13)),
+    )
+    warnings: list[str] = []
+
+    plan_chunks(book, 200, voice="af_heart", warn=warnings.append)
+
+    assert len(warnings) == 11
+    assert warnings[0].startswith("Chapter 1, “Part 1”, has Greek text")
+    assert warnings[9].startswith("Chapter 10, “Part 10”, has Greek text")
+    assert warnings[10] == "2 more chapters have text the voice af_heart can't read too."
+
+
+@pytest.mark.parametrize("voice", ["af_heart", "ff_siwis", None])
+def test_a_piece_the_voice_has_no_sound_for_is_refused_by_name(voice: str | None) -> None:
+    # Cherokee: eSpeak NG has no sound for any of it, so Kokoro would get no phonemes and the
+    # book would stop at this piece, hours in.
+    book = _one_chapter("en", "It began.", "ᏣᎳᎩ", "It ended.")
+    with pytest.raises(UnreadableTextError, match=r"nothing to say for c000-p0002-s000-k00 \("):
+        plan_chunks(book, 200, voice=voice)
+
+
+def test_a_piece_with_no_sound_stops_the_conversion_before_any_voicing(tmp_path: Path) -> None:
+    engine = FakeEngine()
+    book = _one_chapter("en", "It began.", "ᏣᎳᎩ", "It ended.")
+    with pytest.raises(UnreadableTextError, match="c000-p0002-s000-k00"):
+        convert_book(book, engine, tmp_path / "book.m4b", workdir=tmp_path / "work")
+    assert engine.texts == []
+    assert not (tmp_path / "book.m4b").exists()
+
+
+@pytest.mark.parametrize(
+    ("language", "voice", "refused"),
+    [
+        ("en", None, False),  # the English rules say "one"
+        ("fr", None, True),  # as written: eSpeak has no sound for ①
+        ("fr", "ff_siwis", True),
+    ],
+)
+def test_a_circled_number_is_said_or_refused(
+    language: str, voice: str | None, refused: bool
+) -> None:
+    book = _one_chapter(language, "It began.", "①", "It ended.")
+    if refused:
+        with pytest.raises(UnreadableTextError, match="c000-p0002-s000-k00"):
+            plan_chunks(book, 200, voice=voice)
+    else:
+        (chunks,) = plan_chunks(book, 200, voice=voice)
+        assert chunks[2].text == "one"
+
+
+def test_the_letters_a_voice_has_no_sound_for_depend_on_its_language() -> None:
+    # Devanagari digits: the Hindi voices say them, the English ones say nothing.
+    hindi = _one_chapter("hi", "भारत १९४७ में स्वतंत्र हुआ।", "१९४७", title="इतिहास")
+    (chunks,) = plan_chunks(hindi, 200, voice="hf_alpha")
+    assert chunks[2].text == "१९४७"
+    with pytest.raises(UnreadableTextError, match="c000-p0002-s000-k00"):
+        plan_chunks(_one_chapter("hi", "It began.", "१९४७"), 200, voice="af_heart")
+
+
+def test_every_rare_chinese_character_is_left_out_by_the_chinese_voices_and_said_so() -> None:
+    """audio.cpp's Chinese G2P knows only U+4E00 to U+9FFF: Extension A, B and on and the
+    compatibility ideographs pass through without a sound. A piece made only of them is
+    refused by its ID, and a chapter with some gets the warning."""
+    with pytest.raises(UnreadableTextError, match="c000-p0003-s000-k00"):
+        plan_chunks(_one_chapter("zh", *_ANALECTS, "\U00020000\U0002a6a5"), 200, voice="zf_xiaobei")
+    warnings: list[str] = []
+    book = _one_chapter("zh", "天\U00020000地，豈﨎也。", title="第一")
+    (chunks,) = plan_chunks(book, 200, voice="zf_xiaobei", warn=warnings.append)
+    verify_coverage(["第一", "天\U00020000地，豈﨎也。"], chunks)  # still in the plan
+    assert warnings == [
+        "Chapter 1, “第一”, has rare Chinese characters (outside the main CJK block) that the "
+        "voice zf_xiaobei has no sound for, so it will be left out: “\U00020000”, and 1 more "
+        "place."
+    ]

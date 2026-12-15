@@ -1362,6 +1362,30 @@ def test_failure_sentences_find_the_cause_and_the_folder(tmp_path: Path) -> None
     )
 
 
+def test_text_the_voice_has_no_sound_for_is_refused_before_voicing(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
+) -> None:
+    # Cherokee: eSpeak NG has no sound for any of it, so this piece would have stopped the
+    # book when its turn came, after everything before it was voiced.
+    pages = [Page("c1.xhtml", "<p>It was a dark night.</p><p>ᏣᎳᎩ</p><p>Then it stopped.</p>")]
+    book = build_epub(tmp_path / "cherokee.epub", pages, toc=[NavPoint("One", "c1.xhtml")])
+    engines = Engines()
+    backend = make_backend(engines)
+    _open(qtbot, backend, book)
+
+    _convert(qtbot, backend)
+
+    assert backend.screen == "voice"
+    assert re.fullmatch(
+        r"The voice has nothing to say for c\d{3}-p0002-s000-k00 \('ᏣᎳᎩ'\): it has no sound "
+        r"for any of its letters\. Add a pronunciation fix for it \(see the README\), or take "
+        r"it out of the book\.",
+        backend.errorMessage,
+    )
+    assert engines.texts == []
+    assert not list(tmp_path.glob("*.m4b"))
+
+
 def test_an_unsupported_system_is_reported(
     qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
 ) -> None:

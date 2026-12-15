@@ -36,6 +36,7 @@ from tomecast.engines.audiocpp import (
     _has_exited,
     _tail,
 )
+from tomecast.language import normalize_language
 from tomecast.manifest import RECOGNISER
 
 FAMILY = "moonshine_asr"  # audio.cpp's name for the recogniser's model family
@@ -58,11 +59,10 @@ def required_assets() -> tuple[Asset, ...]:
 
 
 def language_supported(language: str | None) -> bool:
-    """Whether the recogniser hears ``language`` (a book's code: ``"en"``, ``"en-GB"``...).
-    A book that doesn't say is treated as English, as text prep treats it."""
-    if not language:
-        return True
-    return language.lower().replace("_", "-").split("-")[0] in LANGUAGES
+    """Whether the recogniser hears ``language``, however the book writes it (``"en"``,
+    ``"en-GB"``, ``"eng"``, ``"English"``). A book that doesn't say is treated as English, as
+    text prep treats it."""
+    return (normalize_language(language) or "en") in LANGUAGES
 
 
 class RecogniserServer(KokoroServer):
