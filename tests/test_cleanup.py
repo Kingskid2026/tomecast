@@ -3,6 +3,7 @@ footnotes, and front and back matter."""
 
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,7 @@ from tomecast.book import MARKER_END, MARKER_START, Band, Block, Book, Chapter, 
 from tomecast.chunking import split_sentences
 from tomecast.cleanup import (
     CleanupOptions,
+    Footnotes,
     Matter,
     clean,
     find_matter,
@@ -274,6 +276,23 @@ def test_the_marker_characters_in_a_books_own_text_lose_no_words(
     assert result.removed == ()
 
 
+def test_a_title_with_a_note_over_only_that_note_is_not_a_section_of_notes() -> None:
+    """A part's title with a note on it, and no text of its own, is followed by nothing but
+    that note. Its title is still read when the note is dropped."""
+    part = RawChapter(
+        f"Part One{MARKER_START}1{MARKER_END}",
+        (Block((f"{MARKER_START}1{MARKER_END} A note on the part.",), role=Role.FOOTNOTE),),
+    )
+    story = RawChapter("Chapter 1", (Block(("The story.",)),))
+    book = Book("B", (), None, (), raw=(part, story))
+
+    dropped = clean(book)
+    assert dropped.book.chapters == (Chapter("Part One", ()), Chapter("Chapter 1", ("The story.",)))
+    assert [(r.rule, r.text) for r in dropped.removed] == [("footnotes", "A note on the part.")]
+    at_end = clean(book, CleanupOptions(footnotes="end")).book.chapters
+    assert at_end[0] == Chapter("Part One", ("A note on the part.",))
+
+
 # --- Links and captions ------------------------------------------------------------------------
 
 
@@ -484,6 +503,61 @@ def test_without_numbered_chapters_only_the_opening_and_closing_runs_count() -> 
         ("Index", ("Spring, 3", "Winter, 9", "Haiku, 5")),
     )
     assert find_matter(book) == (Matter.COPYRIGHT, None, None, None, Matter.INDEX)
+
+
+@pytest.mark.parametrize("footnotes", ["drop", "end", "keep"])
+def test_a_sections_footnotes_dont_make_it_front_or_back_matter(footnotes: Footnotes) -> None:
+    """Notes that cite pages read like contents or index lines, and one that says where
+    something was printed reads like a copyright page, but they're notes, not the section."""
+    cited = (
+        _marked("^1^ Boswell, Life of Johnson, vol. ii, p. 41"),
+        _marked("^2^ Gibbon, Decline and Fall, ch. 15, p. 212"),
+        _marked("^3^ First printed in the Gentleman's Magazine, 1791, p. 88"),
+    )
+    noted = (
+        Block((WORDS_200,)),
+        Block((_marked("As the sources say^1^ ^2^ ^3^."),)),
+        *(Block((note,), Role.FOOTNOTE) for note in cited),
+    )
+    raw = (
+        RawChapter("Preface", noted),
+        RawChapter("Chapter 1", (Block((WORDS_200,)),)),
+        RawChapter("Chapter 2", (Block((WORDS_200,)),)),
+        RawChapter("Afterword", noted),
+    )
+    book = Book("B", (), None, (), raw=raw)
+
+    result = clean(book, CleanupOptions(footnotes=footnotes))
+
+    assert result.matter == (None, None, None, None)
+    assert result.kept == [0, 1, 2, 3]
+
+
+@pytest.mark.parametrize("footnotes", ["drop", "end", "keep"])
+def test_lines_a_layout_model_listed_are_judged_without_the_sections_footnotes(
+    footnotes: Footnotes,
+) -> None:
+    """A contents list a layout model marked is still one when its page has long notes, and a
+    note it marked doesn't make the section around it a contents list."""
+    listed = Block(("The Voyage", "The Storm", "The Island", "The Return"), document_index=True)
+    long_note = Block(tuple(f"A long note, line {n}, about the voyage." for n in range(6)))
+    raw = (
+        RawChapter("Before", (listed, dataclasses.replace(long_note, role=Role.FOOTNOTE))),
+        RawChapter(
+            "Opening",
+            (
+                Block((WORDS_200,)),
+                dataclasses.replace(listed, role=Role.FOOTNOTE),
+            ),
+        ),
+        RawChapter("Chapter 1", (Block((WORDS_200,)),)),
+        RawChapter("Chapter 2", (Block((WORDS_200,)),)),
+    )
+    book = Book("B", (), None, (), raw=raw)
+
+    result = clean(book, CleanupOptions(footnotes=footnotes))
+
+    assert result.matter == (Matter.CONTENTS, None, None, None)
 
 
 def test_a_book_that_is_all_front_matter_has_none() -> None:

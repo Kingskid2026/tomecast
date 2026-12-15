@@ -20,7 +20,10 @@ from format_factory import (
     titles_of,
 )
 
+from tomecast.book import MARKER_END, MARKER_START, Block, Role
+from tomecast.cleanup import CleanupOptions, clean
 from tomecast.readers import InvalidEbookError, read_fb2
+from tomecast.readers.fb2 import MAX_DEPTH
 
 
 def _write(tmp_path: Path, data: bytes, name: str = "book.fb2") -> Path:
@@ -88,17 +91,559 @@ def test_inline_markup_poems_and_tables_are_kept_as_text(tmp_path: Path) -> None
     ]
 
 
-def test_the_notes_body_is_skipped(tmp_path: Path) -> None:
-    notes = (
-        '<body name="notes"><section id="n1"><title><p>1</p></title><p>A footnote.</p></section>'
-        "</body>"
+# --- Notes ---------------------------------------------------------------------------------
+
+# Two chapters whose text refers to two notes, as FB2 files do it.
+_NOTED_CHAPTERS = (
+    "<section><title><p>Down the Rabbit-Hole</p></title><p>Alice was beginning to get very "
+    'tired<a l:href="#n1" type="note">[1]</a> of sitting by her sister on the bank.</p></section>'
+    "<section><title><p>The Pool of Tears</p></title><p>Curiouser and curiouser!"
+    '<a l:href="#n2" type="note">2</a> cried Alice.</p></section>'
+)
+_NOTE_1 = "Carroll wrote this for Alice Liddell."
+_NOTE_2 = "She was so much surprised."
+
+
+def _notes_body(name: str = "notes", *, extra: str = "") -> str:
+    return (
+        f'<body name="{name}"><title><p>Notes</p></title>'
+        f'<section id="n1"><title><p>1</p></title><p>{_NOTE_1}</p></section>'
+        f'<section id="n2"><title><p>2</p></title><p>{_NOTE_2}</p></section>{extra}</body>'
     )
-    path = _write(tmp_path, fb2_document(fb2_sections(CHAPTERS[:1]), extra=notes))
+
+
+@pytest.mark.parametrize("body_name", ["notes", "comments", "Notes"])
+def test_note_references_are_markers_and_the_notes_are_footnotes(
+    tmp_path: Path, body_name: str
+) -> None:
+    path = _write(tmp_path, fb2_document(_NOTED_CHAPTERS, extra=_notes_body(body_name)))
 
     book = read_fb2(path)
 
-    assert titles_of(book) == ["Down the Rabbit-Hole"]
-    assert "A footnote." not in str(book)
+    # Each note follows the text of the chapter that refers to it, tagged as a footnote, and
+    # the notes body is never a chapter of its own.
+    assert [(chapter.title, chapter.blocks) for chapter in book.raw] == [
+        (
+            "Down the Rabbit-Hole",
+            (
+                Block(
+                    (
+                        f"Alice was beginning to get very tired{MARKER_START}[1]{MARKER_END} of "
+                        "sitting by her sister on the bank.",
+                    )
+                ),
+                Block((f"{MARKER_START}1{MARKER_END} {_NOTE_1}",), Role.FOOTNOTE),
+            ),
+        ),
+        (
+            "The Pool of Tears",
+            (
+                Block((f"Curiouser and curiouser!{MARKER_START}2{MARKER_END} cried Alice.",)),
+                Block((f"{MARKER_START}2{MARKER_END} {_NOTE_2}",), Role.FOOTNOTE),
+            ),
+        ),
+    ]
+    assert titles_of(book) == ["Down the Rabbit-Hole", "The Pool of Tears"]
+    dropped = clean(book)
+    assert paragraphs_of(dropped.book) == [
+        ["Alice was beginning to get very tired of sitting by her sister on the bank."],
+        ["Curiouser and curiouser! cried Alice."],
+    ]
+    assert [(r.rule, r.text) for r in dropped.removed] == [
+        ("footnote-markers", "[1]"),
+        ("footnotes", _NOTE_1),
+        ("footnote-markers", "2"),
+        ("footnotes", _NOTE_2),
+    ]
+    at_end = clean(book, CleanupOptions(footnotes="end")).book
+    assert paragraphs_of(at_end) == [
+        ["Alice was beginning to get very tired of sitting by her sister on the bank.", _NOTE_1],
+        ["Curiouser and curiouser! cried Alice.", _NOTE_2],
+    ]
+
+
+def test_the_chapters_as_found_keep_every_reference_and_note(tmp_path: Path) -> None:
+    book = read_fb2(_write(tmp_path, fb2_document(_NOTED_CHAPTERS, extra=_notes_body())))
+
+    assert paragraphs_of(book) == [
+        [
+            "Alice was beginning to get very tired[1] of sitting by her sister on the bank.",
+            f"1 {_NOTE_1}",
+        ],
+        ["Curiouser and curiouser!2 cried Alice.", f"2 {_NOTE_2}"],
+    ]
+
+
+def test_a_note_referred_to_twice_is_read_once_after_its_first_chapter(tmp_path: Path) -> None:
+    body = _NOTED_CHAPTERS.replace('href="#n2"', 'href="#n1"')
+
+    book = clean(
+        read_fb2(_write(tmp_path, fb2_document(body, extra=_notes_body()))),
+        CleanupOptions(footnotes="end"),
+    ).book
+
+    assert paragraphs_of(book) == [
+        ["Alice was beginning to get very tired of sitting by her sister on the bank.", _NOTE_1],
+        ["Curiouser and curiouser! cried Alice.", _NOTE_2],  # n2: nothing refers to it
+    ]
+
+
+def test_notes_nothing_refers_to_and_loose_text_go_after_the_last_chapter(
+    tmp_path: Path,
+) -> None:
+    extra = _notes_body(
+        extra=(
+            "<section><title><p>Part Two</p></title>"
+            '<section id="n3"><p>An unreferenced note.</p></section></section>'
+            "<p>A stray paragraph in the notes.</p>"
+        )
+    )
+    body = fb2_sections(CHAPTERS)
+
+    book = read_fb2(_write(tmp_path, fb2_document(body, extra=extra)))
+
+    assert [block.role for block in book.raw[0].blocks] == [Role.BODY, Role.BODY]
+    notes = [b.lines[0] for b in book.raw[-1].blocks if b.role is Role.FOOTNOTE]
+    assert notes == [
+        f"{MARKER_START}1{MARKER_END} {_NOTE_1}",
+        f"{MARKER_START}2{MARKER_END} {_NOTE_2}",
+        f"{MARKER_START}{MARKER_END} An unreferenced note.",
+        # The body's title heads this paragraph too, so it's read with it.
+        f"{MARKER_START}{MARKER_END} Notes",
+        f"{MARKER_START}{MARKER_END} A stray paragraph in the notes.",
+    ]
+    assert "Part Two" not in str(book)  # a heading over nothing but notes isn't note text
+    assert paragraphs_of(clean(book).book) == [[ALICE_1, ALICE_2], [ALICE_3, ISHMAEL]]
+
+
+# A commentary body with text that isn't a note, under headings, and a group of notes.
+_COMMENTARY = (
+    '<body name="comments"><title><p>Commentary</p></title>'
+    "<section><title><p>A Word on the Text</p></title>"
+    "<p>This edition follows the first printing.</p><p>Its spelling is kept.</p></section>"
+    '<section><title><p>Notes to Part One</p></title><section id="n1"><title><p>1</p></title>'
+    f"<p>{_NOTE_1}</p></section></section>"
+    "<section><title><p>On the Map</p></title><p>The map is not reproduced.</p></section></body>"
+)
+_COMMENTARY_TEXT = [
+    "Commentary",
+    "A Word on the Text",
+    "This edition follows the first printing.",
+    "Its spelling is kept.",
+    "On the Map",
+    "The map is not reproduced.",
+]
+
+
+def test_a_heading_over_notes_body_text_that_is_not_a_note_is_read_with_it(
+    tmp_path: Path,
+) -> None:
+    """A titled section without an id in a notes body may hold text, not notes: its title (and
+    the body's, which heads it too) is read with that text, never dropped. A heading over
+    nothing but notes ("Notes to Part One") isn't read."""
+    body = (
+        '<section><title><p>Chapter 1</p></title><p>One.<a l:href="#n1" type="note">1</a></p>'
+        "</section><section><title><p>Chapter 2</p></title><p>Two.</p></section>"
+    )
+    book = read_fb2(_write(tmp_path, fb2_document(body, extra=_COMMENTARY)))
+
+    assert [block.lines for block in book.raw[-1].blocks[1:]] == [
+        (f"{MARKER_START}{MARKER_END} {text}",) for text in _COMMENTARY_TEXT
+    ]
+    assert "Notes to Part One" not in str(book)
+    for read in ("end", "keep"):
+        spoken = clean(book, CleanupOptions(footnotes=read)).book
+        assert paragraphs_of(spoken) == [["One.", _NOTE_1], ["Two.", *_COMMENTARY_TEXT]]
+    dropped = clean(book)
+    assert paragraphs_of(dropped.book) == [["One."], ["Two."]]
+    assert [r.text for r in dropped.removed if r.rule == "footnotes"] == [
+        _NOTE_1,
+        *_COMMENTARY_TEXT,
+    ]
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_notes_grouped_in_a_section_with_an_id_are_each_a_note(
+    tmp_path: Path, linked: bool
+) -> None:
+    """A section that holds notes groups them, even with an id of its own, and even when the
+    text links to it, if it has no text of its own: each note follows the chapter that refers
+    to it, and their labels and the group's title aren't read."""
+    extra = (
+        '<body name="notes"><section id="part1"><title><p>Notes to Part One</p></title>'
+        f'<section id="c1"><title><p>1</p></title><p>{_NOTE_1}</p></section>'
+        f'<section id="c2"><title><p>2</p></title><p>{_NOTE_2}</p></section></section></body>'
+    )
+    see = '<a l:href="#part1">See the notes.</a> ' if linked else ""
+    body = (
+        f'<section><title><p>Chapter 1</p></title><p>{see}One.<a l:href="#c1" type="note">1</a>'
+        '</p></section><section><title><p>Chapter 2</p></title><p>Two.<a l:href="#c2" '
+        'type="note">2</a></p></section><section><title><p>Chapter 3</p></title>'
+        "<p>Three.</p></section>"
+    )
+    one = "See the notes. One." if linked else "One."
+
+    book = read_fb2(_write(tmp_path, fb2_document(body, extra=extra)))
+
+    assert [block.lines for block in book.raw[0].blocks[1:]] == [
+        (f"{MARKER_START}1{MARKER_END} {_NOTE_1}",)
+    ]
+    at_end = clean(book, CleanupOptions(footnotes="end")).book
+    assert paragraphs_of(at_end) == [[one, _NOTE_1], ["Two.", _NOTE_2], ["Three."]]
+    assert "Notes to Part One" not in str(book)
+
+
+def test_a_linked_note_with_text_of_its_own_keeps_the_notes_nested_in_it(tmp_path: Path) -> None:
+    """A long note with sub-notes (a section with an id, text of its own and sections with ids
+    in it) is one note when the text links to it: all of it follows the chapter that links to
+    it, its label and its sub-note's label aren't read, and a link to the sub-note is a
+    reference to it."""
+    extra = (
+        '<body name="notes"><title><p>Notes</p></title>'
+        '<section id="g"><title><p>5</p></title><p>Long note main text.</p>'
+        '<section id="g1"><title><p>5a</p></title><p>Sub note text.</p></section>'
+        "<p>After sub text.</p></section></body>"
+    )
+    body = (
+        '<section><title><p>Chapter 1</p></title><p>One.<a l:href="#g" type="note">[5]</a></p>'
+        '</section><section><title><p>Chapter 2</p></title><p>Two.<a l:href="#g1">5a</a></p>'
+        "</section><section><title><p>Chapter 3</p></title><p>Three.</p></section>"
+    )
+    note = ["Long note main text.", "Sub note text.", "After sub text."]
+
+    book = read_fb2(_write(tmp_path, fb2_document(body, extra=extra)))
+
+    for read in ("end", "keep"):
+        spoken = clean(book, CleanupOptions(footnotes=read)).book
+        assert paragraphs_of(spoken) == [["One.", *note], ["Two."], ["Three."]]
+    dropped = clean(book)
+    assert paragraphs_of(dropped.book) == [["One."], ["Two."], ["Three."]]
+    assert [(r.rule, r.text, r.chapter) for r in dropped.removed] == [
+        ("footnote-markers", "[5]", 0),
+        ("footnotes", note[0], 0),
+        ("footnotes", f"5a {note[1]}", 0),  # the sub-note with its label, as printed
+        ("footnotes", note[2], 0),
+        ("footnote-markers", "5a", 1),
+    ]
+    at_end = clean(book, CleanupOptions(footnotes="end")).removed
+    assert ("footnote-markers", "5a", 0) in [(r.rule, r.text, r.chapter) for r in at_end]
+    assert "Notes" not in [text for chapter in book.chapters for text in chapter.paragraphs]
+
+
+def test_a_part_of_a_note_without_an_id_keeps_its_title(tmp_path: Path) -> None:
+    """Only a sub-note's label is left out of a note: the title of a part of it that isn't a
+    note of its own ("II", "Sources") is read with it."""
+    extra = (
+        '<body name="notes"><section id="n1"><title><p>1</p></title><p>First part.</p>'
+        "<section><title><p>II</p></title><p>Second part.</p></section>"
+        "<section><title><p>Sources</p></title><p>Third part.</p></section></section></body>"
+    )
+    body = '<section><title><p>T</p></title><p>Text.<a l:href="#n1" type="note">1</a></p></section>'
+
+    book = read_fb2(_write(tmp_path, fb2_document(body, extra=extra)))
+
+    spoken = clean(book, CleanupOptions(footnotes="end")).book
+    assert paragraphs_of(spoken) == [
+        ["Text.", "First part.", "II", "Second part.", "Sources", "Third part."]
+    ]
+
+
+def test_a_note_keeps_its_paragraphs_and_its_leading_numbers(tmp_path: Path) -> None:
+    extra = (
+        '<body name="notes"><section id="n1"><title><p>1</p></title>'
+        "<p>1865 was the year it came out.</p><p>12 copies were printed first.</p></section>"
+        '<section id="n2"><p>2. A note without a title.</p></section>'
+        '<section id="n3"><title><p>1866 brought a second printing.</p></title></section></body>'
+    )
+    body = (
+        '<section><title><p>T</p></title><p>One<a l:href="#n1" type="note">1</a>, two'
+        '<a l:href="#n2" type="note">2</a> and three<a l:href="#n3" type="note">3</a>.</p>'
+        "</section>"
+    )
+
+    book = clean(
+        read_fb2(_write(tmp_path, fb2_document(body, extra=extra))),
+        CleanupOptions(footnotes="end"),
+    ).book
+
+    assert paragraphs_of(book) == [
+        [
+            "One, two and three.",
+            "1865 was the year it came out.",
+            "12 copies were printed first.",
+            "2. A note without a title.",
+            "1866 brought a second printing.",  # all of this note is its title
+        ]
+    ]
+
+
+# A glossary-style note, titled in words rather than with a label.
+_TITLED_NOTE = (
+    '<body name="comments"><section id="c1"><title><p>On the Voyage to Lisbon</p></title>'
+    "<p>Fielding sailed in 1754.</p></section>"
+    '<section id="c2"><title><p>[2]</p></title><p>He died at Lisbon.</p></section></body>'
+)
+_TITLED_NOTE_TEXT = (
+    '<section><title><p>T</p></title><p>He sailed.<a l:href="#c1" type="note">{1}</a> '
+    'Then rest.<a l:href="#c2" type="note">[2]</a></p></section>'
+)
+
+
+def test_a_note_titled_in_words_keeps_its_title_as_its_first_paragraph(tmp_path: Path) -> None:
+    """Only a title that's a label ("1", "[2]", "*") is the note's label, left out with it;
+    a title in words is the note's first paragraph, read at chapter end or logged."""
+    book = read_fb2(_write(tmp_path, fb2_document(_TITLED_NOTE_TEXT, extra=_TITLED_NOTE)))
+
+    assert [block.lines for block in book.raw[0].blocks[1:]] == [
+        (f"{MARKER_START}{MARKER_END} On the Voyage to Lisbon",),
+        (f"{MARKER_START}{MARKER_END} Fielding sailed in 1754.",),
+        (f"{MARKER_START}[2]{MARKER_END} He died at Lisbon.",),
+    ]
+    note = ["On the Voyage to Lisbon", "Fielding sailed in 1754.", "He died at Lisbon."]
+    at_end = clean(book, CleanupOptions(footnotes="end"))
+    assert paragraphs_of(at_end.book) == [["He sailed. Then rest.", *note]]
+    kept = clean(book, CleanupOptions(footnotes="keep"))
+    assert paragraphs_of(kept.book) == [["He sailed. Then rest.", *note]]
+    dropped = clean(book)
+    assert paragraphs_of(dropped.book) == [["He sailed. Then rest."]]
+    assert [r.text for r in dropped.removed if r.rule == "footnotes"] == note
+    # Only the labels come out as markers: never the title, and never an empty marker.
+    for result in (at_end, kept, dropped):
+        markers = [r.text for r in result.removed if r.rule == "footnote-markers"]
+        assert markers == (["{1}", "[2]", "[2]"] if result is kept else ["{1}", "[2]"])
+
+
+def test_a_link_to_a_note_without_its_type_is_a_reference_if_its_text_is_a_label(
+    tmp_path: Path,
+) -> None:
+    body = (
+        '<section><title><p>T</p></title><p>Alice<a l:href="#n1">*</a> saw '
+        '<a l:href="#n2">the White Rabbit, as the note says</a>.</p></section>'
+    )
+
+    book = read_fb2(_write(tmp_path, fb2_document(body, extra=_notes_body())))
+
+    assert book.raw[0].blocks[0].lines == (
+        f"Alice{MARKER_START}*{MARKER_END} saw the White Rabbit, as the note says.",
+    )
+    assert paragraphs_of(clean(book).book) == [["Alice saw the White Rabbit, as the note says."]]
+
+
+@pytest.mark.parametrize(
+    "label",
+    ["1", "[12]", "(3)", "{4}", "*", "**", "*)", "\u2020", "\u00b9", "3a", "[xii]", "a)", "[a]"],
+)
+@pytest.mark.parametrize("typed", [True, False])
+def test_a_label_that_links_to_a_note_is_a_reference(
+    tmp_path: Path, label: str, typed: bool
+) -> None:
+    kind = ' type="note"' if typed else ""
+    body = (
+        f'<section><title><p>T</p></title><p>Alice<a l:href="#n1"{kind}>{label}</a> was '
+        "tired.</p></section>"
+    )
+
+    book = read_fb2(_write(tmp_path, fb2_document(body, extra=_notes_body())))
+
+    assert book.raw[0].blocks[0].lines == (f"Alice{MARKER_START}{label}{MARKER_END} was tired.",)
+    assert paragraphs_of(clean(book).book) == [["Alice was tired."]]
+
+
+@pytest.mark.parametrize("label", ["1865", "a", "I", "I.", "iv", "xii"])
+@pytest.mark.parametrize("typed", [True, False])
+@pytest.mark.parametrize("note", ["same label", "no label", "other label", "missing"])
+def test_a_bare_year_or_letter_is_a_reference_only_if_its_note_says_so(
+    tmp_path: Path, label: str, typed: bool, note: str
+) -> None:
+    """Text that could be a year or a word in the sentence ("1865", "a", "I") is a reference
+    only if the note it links to has that label, or has none and the link says it's a note
+    (``type="note"``). If the note's label is another one ("15"), or there's no such note, the
+    text is read, never cut from its sentence."""
+    kind = ' type="note"' if typed else ""
+    target = "n9" if note == "missing" else "n1"
+    title = {"same label": label, "other label": "15"}.get(note)
+    heading = f"<title><p>{title}</p></title>" if title else ""
+    extra = f'<body name="notes"><section id="n1">{heading}<p>{_NOTE_1}</p></section></body>'
+    body = (
+        f'<section><title><p>T</p></title><p>A year <a l:href="#{target}"{kind}>{label}</a> '
+        "passed.</p></section>"
+    )
+
+    book = read_fb2(_write(tmp_path, fb2_document(body, extra=extra)))
+
+    result = clean(book)
+    if note == "same label" or (note == "no label" and typed):
+        assert book.raw[0].blocks[0].lines == (f"A year {MARKER_START}{label}{MARKER_END} passed.",)
+        assert paragraphs_of(result.book) == [["A year passed."]]
+        assert ("footnote-markers", label) in [(r.rule, r.text) for r in result.removed]
+    else:
+        assert book.raw[0].blocks[0].lines == (f"A year {label} passed.",)
+        assert paragraphs_of(result.book) == [[f"A year {label} passed."]]
+        assert "footnote-markers" not in {removal.rule for removal in result.removed}
+    # Either way, the note goes after the chapter, without its label.
+    at_end = clean(book, CleanupOptions(footnotes="end")).book
+    assert paragraphs_of(at_end)[0][1:] == [_NOTE_1]
+
+
+@pytest.mark.parametrize(
+    ("link", "words"),
+    [
+        ('<a l:href="#n1">Paris</a>', "Paris"),  # a glossary-style link, without the type
+        ('<a l:href="#n1">mix</a>', "mix"),  # made of roman numeral letters, but a word
+        ('<a l:href="#n1" type="note">the remarks on the voyage</a>', "the remarks on the voyage"),
+        ('<a l:href="#n1" type="note"><emphasis>Note</emphasis> one</a>', "Note one"),
+    ],
+)
+def test_words_that_link_to_a_note_are_read_as_part_of_their_sentence(
+    tmp_path: Path, link: str, words: str
+) -> None:
+    body = (
+        f"<section><title><p>Chapter One</p></title><p>They went to {link} in May.</p></section>"
+        "<section><title><p>Chapter Two</p></title><p>They came home.</p></section>"
+    )
+
+    book = read_fb2(_write(tmp_path, fb2_document(body, extra=_notes_body())))
+
+    sentence = f"They went to {words} in May."
+    assert book.raw[0].blocks[0].lines == (sentence,)
+    assert paragraphs_of(clean(book).book) == [[sentence], ["They came home."]]
+    # The note still goes after the chapter that links to it, not after the last one.
+    assert paragraphs_of(clean(book, CleanupOptions(footnotes="end")).book) == [
+        [sentence, _NOTE_1],
+        ["They came home.", _NOTE_2],
+    ]
+
+
+# A note that cites a source by page, as scholarly notes do: a line that ends in a number, as
+# a contents or index line does.
+_CITATIONS = (
+    "Boswell, Life of Johnson, vol. ii, p. 41",
+    "Gibbon, Decline and Fall, ch. 15, p. 212",
+    "First printed in the Gentleman's Magazine, 1791, p. 88",
+)
+
+
+def test_notes_that_cite_pages_dont_make_a_chapter_front_or_back_matter(tmp_path: Path) -> None:
+    """A preface and an afterword with three cited notes each are read, not skipped as a
+    contents page or an index (or, with their notes read, as a copyright page)."""
+    sizes = {"Preface": 300, "Chapter 1": 400, "Chapter 2": 400, "Chapter 3": 400}
+    sizes["Afterword"] = 200
+    noted = {"Preface": "p", "Afterword": "a"}
+    text = {
+        title: f"The {title.lower()} goes on about the long road north and its people. "
+        * (words // 13)
+        for title, words in sizes.items()
+    }
+    refs = "".join(
+        f'As the source says<a l:href="#{{}}{i}" type="note">{i}</a>. ' for i in (1, 2, 3)
+    )
+    body = "".join(
+        f"<section><title><p>{title}</p></title><p>{text[title]}</p>"
+        + (f"<p>{refs.replace('{}', noted[title])}</p>" if title in noted else "")
+        + "</section>"
+        for title in sizes
+    )
+    notes = "".join(
+        f'<section id="{prefix}{i}"><title><p>{i}</p></title><p>{citation}</p></section>'
+        for prefix in "pa"
+        for i, citation in enumerate(_CITATIONS, start=1)
+    )
+    book = read_fb2(
+        _write(tmp_path, fb2_document(body, extra=f'<body name="notes">{notes}</body>'))
+    )
+    said = "As the source says. As the source says. As the source says."
+    expected = {
+        title: [text[title].strip()] + ([said] if title in noted else []) for title in sizes
+    }
+
+    dropped = clean(book)
+    at_end = clean(book, CleanupOptions(footnotes="end"))
+
+    for result in (dropped, at_end):
+        assert titles_of(result.book) == list(sizes)
+        assert result.matter == (None,) * 5
+        assert result.kept == [0, 1, 2, 3, 4]
+    assert paragraphs_of(dropped.book) == list(expected.values())
+    assert paragraphs_of(at_end.book) == [
+        expected[title] + (list(_CITATIONS) if title in noted else []) for title in sizes
+    ]
+
+
+def test_a_reference_in_a_title_is_a_marker_too(tmp_path: Path) -> None:
+    body = (
+        '<section><title><p>Chapter One<a l:href="#n1" type="note">1</a></p></title>'
+        "<p>Text.</p></section>"
+    )
+
+    book = read_fb2(_write(tmp_path, fb2_document(body, extra=_notes_body())))
+
+    assert book.raw[0].title == f"Chapter One{MARKER_START}1{MARKER_END}"
+    cleaned = clean(book, CleanupOptions(footnotes="end")).book
+    assert titles_of(cleaned) == ["Chapter One"]
+    assert paragraphs_of(cleaned) == [["Text.", _NOTE_1, _NOTE_2]]
+
+
+def test_a_title_with_a_note_over_no_text_is_still_read(tmp_path: Path) -> None:
+    """A part's title with a note on it heads a chapter with no text of its own, so the note
+    is all that follows it. That isn't a section of notes: the title is read whatever the
+    footnote switch says."""
+    body = (
+        '<section><title><p>Part One<a l:href="#n1" type="note">1</a></p></title>'
+        "<section><title><p>Chapter 1</p></title><p>One.</p></section></section>"
+        '<section><title><p>Chapter 2</p></title><p>Two.<a l:href="#n2" type="note">2</a></p>'
+        "</section>"
+    )
+
+    book = read_fb2(_write(tmp_path, fb2_document(body, extra=_notes_body())))
+
+    dropped = clean(book)
+    assert titles_of(dropped.book) == ["Part One", "Chapter 1", "Chapter 2"]
+    assert paragraphs_of(dropped.book) == [[], ["One."], ["Two."]]
+    assert [(r.rule, r.text) for r in dropped.removed] == [
+        ("footnotes", _NOTE_1),  # not the title, "Part One"
+        ("footnote-markers", "2"),
+        ("footnotes", _NOTE_2),
+    ]
+    at_end = clean(book, CleanupOptions(footnotes="end")).book
+    assert titles_of(at_end) == ["Part One", "Chapter 1", "Chapter 2"]
+    assert paragraphs_of(at_end) == [[_NOTE_1], ["One."], ["Two.", _NOTE_2]]
+
+
+def test_notes_nothing_refers_to_go_before_a_closing_title_with_no_text(tmp_path: Path) -> None:
+    """Notes nothing links to go after the text of the last chapter that has text, so a
+    closing title ("The End") stays a chapter of its own and is read with each switch."""
+    body = fb2_sections(CHAPTERS) + "<section><title><p>The End</p></title></section>"
+
+    book = read_fb2(_write(tmp_path, fb2_document(body, extra=_notes_body())))
+
+    for read in ("drop", "end", "keep"):
+        spoken = clean(book, CleanupOptions(footnotes=read)).book
+        notes = [_NOTE_1, _NOTE_2] if read != "drop" else []
+        assert titles_of(spoken) == [*titles_of(book)[:2], "The End"]
+        assert paragraphs_of(spoken) == [[ALICE_1, ALICE_2], [ALICE_3, ISHMAEL, *notes], []]
+    dropped = clean(book).removed
+    assert [(r.rule, r.text, r.chapter) for r in dropped] == [
+        ("footnotes", _NOTE_1, 1),
+        ("footnotes", _NOTE_2, 1),
+    ]
+
+
+def test_no_text_of_the_book_or_its_notes_is_lost(tmp_path: Path) -> None:
+    """Every sentence of the text is spoken; every note is read at chapter end, or logged."""
+    body = fb2_sections(CHAPTERS).replace("</p>", '<a l:href="#n1" type="note">[1]</a></p>', 1)
+    path = _write(tmp_path, fb2_document(body, extra=_notes_body("comments")))
+    book = read_fb2(path)
+    source = set(sentences_of(expected_source_text()))
+    notes = set(sentences_of([_NOTE_1, _NOTE_2]))
+
+    dropped = clean(book)
+    at_end = clean(book, CleanupOptions(footnotes="end"))
+
+    assert not source - spoken_sentences(dropped.book)
+    assert not (source | notes) - spoken_sentences(at_end.book)
+    logged = [r.text for r in dropped.removed if r.rule == "footnotes"]
+    assert not notes - set(sentences_of(logged))
+    assert spoken_sentences(dropped.book).isdisjoint(notes)
 
 
 def test_metadata_comes_from_title_info(tmp_path: Path) -> None:
@@ -248,3 +793,33 @@ def test_a_file_too_large_to_read_safely_is_refused(
 
     with pytest.raises(InvalidEbookError, match="too large"):
         read_fb2(path)
+
+
+def test_a_picture_larger_than_a_parser_text_limit_does_not_stop_the_book(
+    tmp_path: Path,
+) -> None:
+    # libxml2 normally refuses a single text over 10 MB, and a picture is one base64 text.
+    cover = png(2, 2) + bytes(9 * 1024 * 1024)
+    data = fb2_document(fb2_sections(CHAPTERS), cover=cover)
+    assert len(data) > 12_000_000
+
+    book = read_fb2(_write(tmp_path, data))
+
+    assert paragraphs_of(book) == [[ALICE_1, ALICE_2], [ALICE_3, ISHMAEL]]
+    assert book.cover is not None
+    assert book.cover.data == cover
+
+
+def test_a_file_nested_too_deeply_is_refused(tmp_path: Path) -> None:
+    deep = MAX_DEPTH + 10
+    body = "<section>" * deep + "<p>Deep.</p>" + "</section>" * deep
+
+    with pytest.raises(InvalidEbookError, match="nested more than 256 levels"):
+        read_fb2(_write(tmp_path, fb2_document(body)))
+
+
+def test_a_file_nested_deeply_but_within_the_limit_is_read(tmp_path: Path) -> None:
+    deep = MAX_DEPTH - 10
+    body = "<section>" * deep + "<p>Deep.</p>" + "</section>" * deep
+
+    assert paragraphs_of(read_fb2(_write(tmp_path, fb2_document(body)))) == [["Deep."]]

@@ -1171,6 +1171,45 @@ def test_note_references_are_not_read_and_endnotes_follow_the_footnotes_switch(
     assert spoken(book, "end") == ["Mending Wall", WALL, "Endnotes", "First published in 1914."]
 
 
+def test_endnotes_that_cite_pages_are_not_taken_for_back_matter(tmp_path: Path) -> None:
+    """Notes that end in page numbers read like index lines, and one that says where something
+    was first printed like a copyright page, but a section's notes never make it front or back
+    matter: read at the end, an endnotes section after the last chapter is read, not skipped."""
+    cited = [
+        "Boswell, Life of Johnson, vol. ii, p. 41",
+        "Gibbon, Decline and Fall, ch. 15, p. 212",
+        "First printed in the Gentleman's Magazine, 1791, p. 88",
+    ]
+    refs = "".join(
+        f'<a href="endnotes.xhtml#note-{n}" epub:type="noteref">{n}</a>' for n in (1, 2, 3)
+    )
+    pages = [
+        Page("one.xhtml", f"<h2>Chapter 1</h2><p>{ALICE_1}{refs}</p>"),
+        Page("two.xhtml", f"<h2>Chapter 2</h2><p>{ALICE_2}</p>"),
+        Page(
+            "endnotes.xhtml",
+            '<section epub:type="endnotes"><h2>Endnotes</h2><ol>'
+            + "".join(
+                f'<li id="note-{n}" epub:type="endnote"><p>{text}</p></li>'
+                for n, text in enumerate(cited, 1)
+            )
+            + "</ol></section>",
+        ),
+    ]
+    toc = [
+        NavPoint("Chapter 1", "one.xhtml"),
+        NavPoint("Chapter 2", "two.xhtml"),
+        NavPoint("Endnotes", "endnotes.xhtml"),
+    ]
+
+    book = read_epub(build_epub(tmp_path / "book.epub", pages, toc=toc))
+
+    for footnotes in ("end", "keep"):
+        result = clean(book, CleanupOptions(footnotes=footnotes))
+        assert result.matter == (None, None, None)
+    assert spoken(book, "end") == ["Chapter 1", ALICE_1, "Chapter 2", ALICE_2, "Endnotes", *cited]
+
+
 def test_footnotes_in_asides_are_read_at_the_chapter_end_or_dropped(tmp_path: Path) -> None:
     body = f"""
         <p>{STANG.replace("stang,", 'stang,<a href="#n1" role="doc-noteref"><sup>1</sup></a>')}</p>
