@@ -54,23 +54,43 @@ class CoverageError(RuntimeError):
     """Raised when chunks don't contain exactly the text they were made from."""
 
 
-# Words that end in a period without ending the sentence.
+# Words that end in a period without ending the sentence (compared in lowercase). Text prep
+# expands some of these before chunking; the rest are read as written.
 ABBREVIATIONS = frozenset(
     {
         "mr", "mrs", "ms", "mx", "dr", "st", "jr", "sr", "prof", "rev", "gen", "col",
         "capt", "lt", "sgt", "gov", "sen", "rep", "hon", "mt", "ft", "ave", "blvd", "rd",
+        "messrs", "mme", "mmes", "mlle", "mlles",
+        "wm", "geo", "chas", "thos", "jas", "jno", "jos", "robt", "benj", "saml", "edw",
         "no", "nos", "vol", "vols", "ch", "chap", "fig", "figs", "p", "pp", "ed", "eds",
-        "vs", "etc", "e.g", "i.e", "cf", "al", "approx", "dept", "est", "inc", "ltd", "co",
+        "vs", "v", "etc", "e.g", "i.e", "cf", "viz", "ibid", "al", "approx", "dept", "est",
+        "inc", "ltd", "co", "u.s",
         "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
     }
 )  # fmt: skip
+# Abbreviations that only count in capitals: "MM. Dupont and Durand" (Messieurs), not "5 mm."
+_CAPITAL_ABBREVIATIONS = frozenset({"MM"})
+# Capital letters joined by full stops, like "U.S", "U.S.A" or "J.R.R": an initialism.
+_INITIALISM = re.compile(r"(?:[^\W\d_]\.)+[^\W\d_]")
 
 # Curly quotes and dashes are written as escapes so they can't be confused with ASCII ones.
 _CLOSING_PUNCTUATION = "\"'\u201d\u2019)]\u00bb"  # closing quotes and brackets
 _OPENING_PUNCTUATION = "\"'\u201c\u2018([\u00ab"  # opening quotes and brackets
 _DASHES = "\u2014\u2013"  # em dash, en dash
-# Sentence ends that need a space after them: . ! ? the ellipsis, and Hindi's danda.
-_SENTENCE_END = re.compile(f"[.!?\u2026\u0964]+[{re.escape(_CLOSING_PUNCTUATION)}]*(?=\\s)")
+# Marks that end a sentence: . ! ? the ellipsis, and Hindi's danda.
+_END_MARKS = ".!?\u2026\u0964"
+# A sentence end: its marks and closing quotes or brackets, then a space (or the end of the
+# text). Marks and closing quotes set apart by spaces belong to it too, as long as nothing
+# else is between the spaces: the dots of a spaced ellipsis ("He paused . . . and"), and the
+# outer quote of a nested pair, which Standard Ebooks set apart with a hair space that the
+# readers turn into a plain one ("you call \u2018strategy.\u2019 \u201d").
+_SENTENCE_END = re.compile(
+    f"[{_END_MARKS}]+[{re.escape(_CLOSING_PUNCTUATION)}]*"
+    f"(?: [{_END_MARKS}{re.escape(_CLOSING_PUNCTUATION)}]+(?=\\s|$))*"
+    "(?=\\s|$)"
+)
+# A letter or digit: what str.isalnum() accepts (a word character that isn't "_").
+_LETTER_OR_DIGIT = re.compile(r"[^\W_]")
 # Chinese and Japanese sentence ends (fullwidth full stop, ! and ?), with no space after them.
 _CJK_CLOSING = "\u300d\u300f\u201d\u2019\uff09"  # closing brackets and quotes
 _CJK_SENTENCE_END = re.compile(f"[\u3002\uff01\uff1f]+[{_CJK_CLOSING}]*")
@@ -93,9 +113,13 @@ def split_sentences(paragraph: str) -> list[str]:
 
     The input is whitespace-normalized first. A sentence ends at ``.``, ``!``, ``?``, ``…`` or
     ``।`` (plus any closing quotes or brackets) followed by a space, unless the period belongs
-    to an abbreviation or an initial, or the next word starts with a lowercase letter (as in
-    ``"Stop!" she cried.``). Chinese and Japanese sentences end at the fullwidth full stop,
-    exclamation mark or question mark, with or without a space.
+    to an abbreviation, an initial or an initialism (``U.S.``), or the next word starts with a
+    lowercase letter (as in ``"Stop!" she cried.``). Marks and closing quotes set apart by a
+    space stay with the sentence: a spaced ellipsis (``. . .``) is one mark, and the outer
+    quote of a nested pair, set apart from the inner one, closes the same sentence. A sentence
+    end before any letter or digit, like the ``…`` that opens ``… He paused``, starts the next
+    sentence instead of ending one. Chinese and Japanese sentences end at the fullwidth full
+    stop, exclamation mark or question mark, with or without a space.
     """
     text = normalize_whitespace(paragraph)
     if not text:
@@ -103,7 +127,9 @@ def split_sentences(paragraph: str) -> list[str]:
 
     # Each boundary is (end of sentence, characters to skip after it: the space, if any).
     boundaries = {
-        (match.end(), 1) for match in _SENTENCE_END.finditer(text) if _ends_sentence(text, match)
+        (match.end(), 1)
+        for match in _SENTENCE_END.finditer(text)
+        if match.end() < len(text) and _ends_sentence(text, match)
     }
     for match in _CJK_SENTENCE_END.finditer(text):
         end = match.end()
@@ -116,27 +142,37 @@ def split_sentences(paragraph: str) -> list[str]:
 
     sentences: list[str] = []
     start = 0
+    word = _first_letter_or_digit(text, start)
     for end, skip in sorted(boundaries):
-        if end > start:
+        # A sentence says something: marks before any word ("… He paused") start the next one.
+        if end > word:
             sentences.append(text[start:end])
             start = end + skip
+            word = _first_letter_or_digit(text, start)
     if start < len(text):
         sentences.append(text[start:])  # the trailing fragment is always kept
     return sentences
 
 
 def _ends_sentence(text: str, match: re.Match[str]) -> bool:
-    punctuation = match.group().rstrip(_CLOSING_PUNCTUATION)
     following = text[match.end() + 1 :].lstrip(_OPENING_PUNCTUATION)
     if following[:1].islower():
         return False
-    if punctuation != ".":
-        return True
+    marks = "".join(character for character in match.group() if character in _END_MARKS)
+    if marks != ".":
+        return True  # ! ? … or several marks, such as a spaced ellipsis ". . . ."
     word = text[: match.start()].rsplit(" ", 1)[-1].lstrip(_OPENING_PUNCTUATION)
-    if word.lower() in ABBREVIATIONS:
+    if word.lower() in ABBREVIATIONS or word in _CAPITAL_ABBREVIATIONS:
         return False
-    # A single capital letter followed by a period is an initial: "J. R. R. Tolkien".
-    return not (len(word) == 1 and word.isupper())
+    # A capital letter followed by a period is an initial ("J. R. R. Tolkien"), and so are
+    # capitals joined by periods ("the U.S. Army", "J.R.R. Tolkien").
+    return not (word.isupper() and (len(word) == 1 or _INITIALISM.fullmatch(word) is not None))
+
+
+def _first_letter_or_digit(text: str, start: int) -> int:
+    """The index of the first letter or digit at or after ``start``, or ``len(text)``."""
+    match = _LETTER_OR_DIGIT.search(text, start)
+    return match.start() if match else len(text)
 
 
 def split_long(sentence: str, max_chars: int) -> list[str]:

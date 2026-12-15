@@ -7,10 +7,12 @@ from tomecast.chunking import (
     Chunk,
     CoverageError,
     chunk_paragraphs,
+    normalize_whitespace,
     split_long,
     split_sentences,
     verify_coverage,
 )
+from tomecast.textprep import TextPrep
 
 
 @pytest.mark.parametrize(
@@ -172,3 +174,154 @@ def test_random_mixed_script_text_is_always_fully_covered() -> None:
 )
 def test_cjk_sentence_ends_that_continue_are_not_split(paragraph: str, expected: list[str]) -> None:
     assert split_sentences(paragraph) == expected
+
+
+# --- Sentence ends: spaced ellipses, nested quotes, abbreviations --------------------------
+
+
+def _chunk_texts(paragraph: str) -> list[str]:
+    """Chunk one paragraph and check that nothing was lost and every chunk has words."""
+    chunks = chunk_paragraphs(0, [paragraph], max_chars=200)
+    verify_coverage([paragraph], chunks)
+    assert all(chunk.speakable for chunk in chunks)  # no chunk becomes a scene-break silence
+    return [chunk.text for chunk in chunks]
+
+
+def test_a_spaced_ellipsis_stays_inside_its_sentence() -> None:
+    # Each dot used to be a chunk of its own: 0.8 s of scene-break silence plus a sentence gap.
+    assert _chunk_texts("… He paused . . . and then spoke.") == [
+        "… He paused . . . and then spoke."
+    ]
+
+
+def test_a_sentence_ending_in_a_four_dot_ellipsis_ends_once() -> None:
+    # Around the World in Eighty Days (Project Gutenberg #103), chapter 36.
+    paragraph = (
+        "while he, Passepartout. . . . This thought haunted him, and he never ceased cursing "
+        "his miserable folly."
+    )
+    assert _chunk_texts(paragraph) == [
+        "while he, Passepartout. . . .",
+        "This thought haunted him, and he never ceased cursing his miserable folly.",
+    ]
+
+
+def test_a_paragraph_of_dots_is_one_scene_break() -> None:
+    chunks = chunk_paragraphs(0, [". . . . ."], max_chars=200)
+    assert [(c.text, c.speakable) for c in chunks] == [(". . . . .", False)]
+
+
+@pytest.mark.parametrize(
+    ("paragraph", "expected"),
+    [
+        ("He paused . . . and then spoke.", ["He paused . . . and then spoke."]),
+        ("Well . . . I see. Fine.", ["Well . . .", "I see.", "Fine."]),
+        ("“It is the country of jet . . .” he said.",
+         ["“It is the country of jet . . .” he said."]),
+        ("“Madame! . . . You know! . . . more!”",
+         ["“Madame! . . .", "You know! . . . more!”"]),
+        ("Saltpetre . . . . . . twelve ounces. Sulphur . . . . . . two ounces.",
+         ["Saltpetre . . . . . . twelve ounces.", "Sulphur . . . . . . two ounces."]),
+        ("… And so it ended.", ["… And so it ended."]),
+        ("? Why is there a baby? Or is it born?", ["? Why is there a baby?", "Or is it born?"]),
+    ],
+)  # fmt: skip
+def test_spaced_ellipses_and_stray_marks(paragraph: str, expected: list[str]) -> None:
+    assert split_sentences(paragraph) == expected
+
+
+def test_a_quote_closing_a_nested_quote_stays_with_its_sentence() -> None:
+    # Standard Ebooks put a hair space between nested closing quotes; the readers make it a
+    # plain space. The outer quote used to start the next sentence, or be a chunk of its own.
+    assert _chunk_texts("‘strategy.’ ” Then he left.") == [
+        "‘strategy.’ ”",
+        "Then he left.",
+    ]
+
+
+HAIR_SPACE, THIN_SPACE, NARROW_NO_BREAK_SPACE = "\u200a", "\u2009", "\u202f"
+
+
+@pytest.mark.parametrize("space", [HAIR_SPACE, THIN_SPACE, NARROW_NO_BREAK_SPACE, " "])
+def test_nested_closing_quotes_set_apart_by_any_space_end_one_sentence(space: str) -> None:
+    # War and Peace (Standard Ebooks), the source of 34 letterless chunks: "”", "!”" and "?”".
+    paragraph = (
+        "“Tell me how the Germans have taught you to fight Bonaparte by this new science "
+        f"you call ‘strategy.’{space}”"
+    )
+    assert split_sentences(paragraph) == [normalize_whitespace(paragraph)]
+    assert split_sentences(f"“Oh, my bower{space}…{space}!” Natasha wept.") == [
+        "“Oh, my bower … !”",
+        "Natasha wept.",
+    ]
+    assert split_sentences(f"“What baby{space}…{space}? Why is it there?”") == [
+        "“What baby … ?",
+        "Why is it there?”",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("paragraph", "expected"),
+    [
+        # French sets guillemets and ! ? : ; apart with a narrow no-break space.
+        ("Il dit\u202f: «\u202fVa-t’en.\u202f» Puis il partit.",
+         ["Il dit : « Va-t’en. »", "Puis il partit."]),
+        ("Il a dit «\u202fNon\u202f!\u202f» et il est parti.",
+         ["Il a dit « Non ! » et il est parti."]),
+        ("See page 4. ) Then go on.", ["See page 4. )", "Then go on."]),
+        ('He said "Go." "Stop." Then he left.', ['He said "Go."', '"Stop."', "Then he left."]),
+    ],
+)  # fmt: skip
+def test_closing_marks_after_a_space_belong_to_the_sentence_before(
+    paragraph: str, expected: list[str]
+) -> None:
+    assert split_sentences(paragraph) == expected
+
+
+def test_abbreviations_that_text_prep_leaves_alone_dont_end_a_sentence() -> None:
+    paragraph = "Messrs. Smith and Jones met Mme. Bovary in the U.S. Army camp; Smith v. Jones."
+    assert _chunk_texts(paragraph) == [paragraph]
+    prepared = TextPrep.for_language("en").body(paragraph)
+    assert split_sentences(prepared) == [prepared]
+
+
+@pytest.mark.parametrize(
+    "paragraph",
+    [
+        "Mlle. Bourienne came in.",
+        "MM. Lund and Clausen found the bones.",
+        "Wm. Blair, Geo. Clymer, Chas. Lamb, Thos. Hardy, Jas. Boswell and Jno. Doe signed.",
+        "Robt. Morris, Benj. Franklin, Saml. Johnson and Edw. Rutledge signed.",
+        "It was the same, viz. Rome; cf. Gibbon; Ibid. Page four.",
+        "When on board H.M.S. Beagle, as naturalist.",
+        "J.R.R. Tolkien wrote it.",
+    ],
+)
+def test_more_abbreviations_and_initialisms(paragraph: str) -> None:
+    assert split_sentences(paragraph) == [paragraph]
+
+
+def test_lowercase_mm_is_still_a_sentence_end() -> None:
+    # "MM." is Messieurs; "mm." is millimetres, which can end a sentence.
+    assert split_sentences("It is 5 mm. The end.") == ["It is 5 mm.", "The end."]
+    assert split_sentences("Ask MM. Dupont and Durand.") == ["Ask MM. Dupont and Durand."]
+
+
+def test_random_punctuation_never_makes_a_sentence_without_words() -> None:
+    rng = random.Random(4321)
+    pieces = [
+        "word", "Word", "end.", "End!", "why?", "so…", "…", ".", ". . .", ". . . .",
+        "”", "!”", "?”", "’", "‘quote.’", "“Said.”", ")",
+        "U.S.", "Messrs.", "Mme.", "v.", "J.", "x" * 30, "1984.",
+    ]  # fmt: skip
+    spaces = [" ", " ", " ", HAIR_SPACE, THIN_SPACE, NARROW_NO_BREAK_SPACE, "\u00a0"]
+    for _ in range(500):
+        words = [rng.choice(pieces) for _ in range(rng.randint(1, 60))]
+        paragraph = "".join(word + rng.choice(spaces) for word in words)
+        sentences = split_sentences(paragraph)
+        assert " ".join(sentences) == normalize_whitespace(paragraph)
+        if any(character.isalnum() for character in paragraph):
+            # Every piece above has words or is only marks that join the sentence before.
+            assert all(any(c.isalnum() for c in sentence) for sentence in sentences), sentences
+        chunks = chunk_paragraphs(0, [paragraph], max_chars=rng.randint(20, 200))
+        verify_coverage([paragraph], chunks)
