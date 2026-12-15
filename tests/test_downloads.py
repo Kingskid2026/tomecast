@@ -1,21 +1,24 @@
 import contextlib
 import dataclasses
+import errno
 import hashlib
 import http.client
 import io
 import json
 import os
+import re
 import shutil
 import socket
 import tarfile
 import threading
 import time
+import types
 import urllib.parse
 import urllib.request
 import zipfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Literal
+from typing import IO, Any, Literal
 
 import pytest
 
@@ -23,10 +26,12 @@ from tomecast import __version__, downloads
 from tomecast.downloads import (
     FAILURE_DAYS,
     UPDATE_FAILED_NOTE,
+    UPDATE_NO_SPACE_NOTE,
     UPDATE_NOT_DOWNLOADED_NOTE,
     Asset,
     Cancelled,
     CheckResult,
+    DiskFull,
     DownloadDeclined,
     DownloadError,
     Inconclusive,
@@ -1029,6 +1034,8 @@ def test_a_download_cut_off_mid_way_keeps_the_old_build(
     prepare([old], root, check=Check())
 
     class CutOff(io.BytesIO):
+        headers = http.client.HTTPMessage()  # no Content-Length, as with chunked encoding
+
         def read(self, size: int | None = -1) -> bytes:
             raise http.client.IncompleteRead(b"part", 100)
 
@@ -1506,6 +1513,7 @@ class _Trickle:
 
     def __init__(self, data: bytes, first: int) -> None:
         self._data, self._first = data, first
+        self.headers = {"Content-Length": str(len(data))}
         self.rest = threading.Event()
         self._closed = False
         self._reader, writer = socket.socketpair()
@@ -1576,3 +1584,253 @@ def test_a_slow_download_can_be_stopped_before_a_whole_block_arrives(
 
     assert time.monotonic() - started < 5
     assert not (tmp_path / "data" / asset.path).exists()
+
+
+# --- The pinned size, and free space ------------------------------------------------------
+
+
+def test_a_download_bigger_than_its_pinned_size_is_refused_before_it_is_read(
+    tmp_path: Path,
+) -> None:
+    """A server, a redirect or a captive portal that serves something bigger than the pin is
+    stopped by its Content-Length, before a byte of it is written (file:// URLs give one too)."""
+    source = tmp_path / "big.bin"
+    source.write_bytes(b"y" * 20_000)
+    pinned = hashlib.sha256(b"x" * 1000).hexdigest()
+    asset = Asset("test model", source.as_uri(), pinned, 1000, "models/test.bin")
+    root = tmp_path / "data"
+    seen: list[tuple[int, int]] = []
+
+    with pytest.raises(DownloadError, match="is 20,000 bytes, not the expected 1,000 bytes"):
+        ensure(asset, root, lambda done, total: seen.append((done, total)))
+
+    assert seen == []  # nothing was written, so the progress never moved (or passed 100%)
+    assert list((root / "models").iterdir()) == []
+
+
+class _Endless:
+    """A server that sends no Content-Length and never stops."""
+
+    headers = http.client.HTTPMessage()
+
+    def __init__(self) -> None:
+        self.sent = 0
+
+    def __enter__(self) -> "_Endless":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        pass
+
+    def read1(self, size: int = -1) -> bytes:
+        if self.sent > 100_000_000:
+            raise AssertionError("the download was never stopped")
+        size = 64 * 1024 if size < 0 else size
+        self.sent += size
+        return b"z" * size
+
+
+def test_a_download_that_never_ends_is_stopped_at_its_pinned_size(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server = _Endless()
+    monkeypatch.setattr("urllib.request.urlopen", lambda *a, **k: server)
+    size = 200_000  # a few blocks
+    asset = Asset("test model", "https://example.invalid/m.bin", "0" * 64, size, "models/m.bin")
+    root = tmp_path / "data"
+    seen: list[tuple[int, int]] = []
+
+    with pytest.raises(DownloadError, match="bigger than the expected 200,000 bytes"):
+        ensure(asset, root, lambda done, total: seen.append((done, total)))
+
+    assert server.sent <= size + 1  # it took at most one byte past the pin, and stopped
+    assert seen  # some of it was written: never more than the pin...
+    assert all(done <= total == size for done, total in seen)  # ...so never past 100%
+    assert list((root / "models").iterdir()) == []  # and the temporary file is gone
+
+
+def _free_space(monkeypatch: pytest.MonkeyPatch, free: int) -> None:
+    """Every disk reports ``free`` bytes free."""
+
+    def usage(path: object) -> types.SimpleNamespace:
+        return types.SimpleNamespace(total=10**12, used=10**12 - free, free=free)
+
+    monkeypatch.setattr("shutil.disk_usage", usage)
+
+
+def _no_downloads(monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(*args: object, **kwargs: object) -> object:
+        raise AssertionError("a download was started")
+
+    monkeypatch.setattr("urllib.request.urlopen", refuse)
+
+
+def test_too_little_free_space_stops_before_anything_is_downloaded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The check counts what the downloads take once installed (an archive's extracted build,
+    not its download size), so a disk with room for the downloads alone is still too small."""
+    root = tmp_path / "data"
+    engine = _build(tmp_path, "v1", installed_size=3_000_000)
+    model_source = tmp_path / "model.bin"
+    model_source.write_bytes(b"w" * 1_000_000)
+    model = _file_asset(model_source)
+    _free_space(monkeypatch, 20_000_000)  # far more than the two downloads
+    _no_downloads(monkeypatch)
+
+    with pytest.raises(DiskFull) as raised:
+        prepare([engine, model], root, check=Check())
+
+    assert str(raised.value) == (
+        f"Tomecast needs about 21 MB free in {root} for these downloads, and that disk has "
+        "20 MB free."
+    )
+    assert sorted(path.name for path in root.iterdir()) == [".install.lock", "installed.json"]
+
+
+def test_the_free_space_needed_covers_the_biggest_archive_beside_its_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An archive is downloaded into the same temporary folder it's extracted in, so for a
+    moment both are there."""
+    root = tmp_path / "data"
+    engine = _build(tmp_path, "v1", installed_size=3_000_000)
+    installed_alone = engine.installed_size + downloads._SPACE_MARGIN
+
+    _free_space(monkeypatch, installed_alone + engine.size - 1)
+    with pytest.raises(DiskFull):
+        prepare([engine], root, check=Check())
+
+    _free_space(monkeypatch, installed_alone + engine.size)
+    prepare([engine], root, check=Check())
+    assert _version(root, engine) == "v1"
+
+
+def test_an_update_with_too_little_free_space_keeps_the_old_build_and_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "data"
+    old, new = _build(tmp_path, "v1"), _build(tmp_path, "v2", installed_size=50_000_000)
+    prepare([old], root, check=Check())
+    _free_space(monkeypatch, 40_000_000)
+    _no_downloads(monkeypatch)
+
+    prepared = prepare([new], root, check=Check())
+
+    assert prepared.notes == (UPDATE_NO_SPACE_NOTE,)
+    assert prepared.held_back == (new,)
+    assert _version(root, new) == "v1"
+
+
+def test_with_too_little_free_space_for_everything_an_update_waits_and_the_rest_comes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "data"
+    old, new = _build(tmp_path, "v1"), _build(tmp_path, "v2", installed_size=50_000_000)
+    prepare([old], root, check=Check())
+    model_source = tmp_path / "model.bin"
+    model_source.write_bytes(b"w" * 1000)
+    model = _file_asset(model_source)
+    _free_space(monkeypatch, 40_000_000)  # room for the model, not for the update
+
+    prepared = prepare([new, model], root, check=Check())
+
+    assert prepared.notes == (UPDATE_NO_SPACE_NOTE,)
+    assert prepared.held_back == (new,)
+    assert _version(root, new) == "v1"
+    assert is_installed(model, root)
+
+
+def test_the_free_space_check_counts_each_disk_on_its_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A models folder linked to another disk (from a home folder that's nearly full) is
+    checked on that disk, and a disk Tomecast can't ask about isn't checked."""
+    root = tmp_path / "data"
+    engine = _build(tmp_path, "v1", installed_size=3_000_000)
+    model_source = tmp_path / "model.bin"
+    model_source.write_bytes(b"w" * 1000)
+    model = dataclasses.replace(_file_asset(model_source), installed_size=10_000_000)
+    (root / "models").mkdir(parents=True)
+    real_stat = Path.stat
+    models_free: int | None = 5_000_000
+
+    def stat(self: Path, **kwargs: Any) -> os.stat_result:
+        result = real_stat(self, **kwargs)
+        if self == root / "models":  # as if it were another disk
+            return os.stat_result((*result[:2], result.st_dev + 1, *result[3:]))
+        return result
+
+    def usage(path: object) -> types.SimpleNamespace:
+        free = models_free if Path(str(path)) == root / "models" else 25_000_000
+        if free is None:
+            raise OSError(errno.EACCES, "Permission denied")
+        return types.SimpleNamespace(total=10**12, used=10**12 - free, free=free)
+
+    monkeypatch.setattr(Path, "stat", stat)
+    monkeypatch.setattr("shutil.disk_usage", usage)
+
+    with pytest.raises(DiskFull, match=f"free in {re.escape(str(root / 'models'))} for these"):
+        prepare([engine, model], root, check=Check())
+
+    models_free = None  # can't be asked: not checked. Together they wouldn't fit in 25 MB.
+    prepare([engine, model], root, check=Check())
+
+    assert _version(root, engine) == "v1" and is_installed(model, root)
+
+
+class _FullDisk(io.BytesIO):
+    def write(self, data: object) -> int:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+
+@pytest.mark.parametrize("where", ["download", "extraction"])
+def test_a_disk_that_fills_up_while_installing_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    """Not "couldn't download": the network is fine, the disk is full."""
+    root = tmp_path / "data"
+    asset = _build(tmp_path, "v1")
+    if where == "download":
+        real_open = Path.open
+
+        def open_(self: Path, mode: str = "r", *args: Any, **kwargs: Any) -> IO[Any]:
+            if self.name == "download" and "w" in mode:
+                return _FullDisk()
+            return real_open(self, mode, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", open_)
+    else:
+
+        def extract(self: tarfile.TarFile, *args: object, **kwargs: object) -> None:
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(tarfile.TarFile, "extractall", extract)
+
+    with pytest.raises(DiskFull) as raised:
+        ensure(asset, root)
+
+    assert str(raised.value) == (
+        f"the disk holding {root} is full, so test engine couldn't be saved. Free up some "
+        "space, then try again."
+    )
+    assert build_sha256(build_folder(asset, root)) is None
+    assert not any((root / "engines").glob(".download-*"))
+
+
+def test_an_update_that_fills_the_disk_keeps_the_old_build_and_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "data"
+    old, new = _build(tmp_path, "v1"), _build(tmp_path, "v2")
+    prepare([old], root, check=Check())
+
+    def extract(self: tarfile.TarFile, *args: object, **kwargs: object) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(tarfile.TarFile, "extractall", extract)
+
+    prepared = prepare([new], root, check=Check())
+
+    assert prepared.notes == (UPDATE_NO_SPACE_NOTE,)
+    assert _version(root, new) == "v1"

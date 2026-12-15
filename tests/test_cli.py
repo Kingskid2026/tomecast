@@ -3,6 +3,7 @@ import dataclasses
 import errno
 import fcntl
 import hashlib
+import http.client
 import io
 import json
 import math
@@ -1148,7 +1149,7 @@ def test_download_progress_still_updates_its_line(monkeypatch: pytest.MonkeyPatc
     terminal = _Terminal()
     monkeypatch.setattr("sys.stderr", terminal)
     with cli._terminal_output():
-        show = cli._download_printer(_a_model(), 1, 1)
+        show = cli._DownloadPrinter()(_a_model(), 1, 1)
         show(95_000_000, 190_000_000)
         show(190_000_000, 190_000_000)
 
@@ -1426,6 +1427,68 @@ def test_nothing_is_asked_when_the_output_goes_to_a_file(
     assert cli.main(["convert", str(_epub(tmp_path))]) == 1
 
     assert "--yes" in capsys.readouterr().err
+
+
+def test_the_download_question_says_how_much_disk_space_the_downloads_take(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An engine unpacks to more than it downloads, so the total gives both."""
+    engine = Asset(
+        "audio.cpp voice engine (CPU)", "https://example.invalid/e.tar.gz", "0" * 64,
+        33_000_000, "engines/engine", archive="tar.gz", installed_size=81_000_000,
+    )  # fmt: skip
+    monkeypatch.setattr(audiocpp, "required_assets", lambda use_gpu: (engine, _a_model()))
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+
+    assert cli.main(["convert", str(_epub(tmp_path))]) == 1
+
+    assert (
+        f"Total: 223 MB to download, about 271 MB on disk, saved in {tmp_path / 'data'}\n"
+    ) in capsys.readouterr().out
+
+
+class _CutShort(io.BytesIO):
+    """A download that ends partway, with no Content-Length to say so first."""
+
+    headers = http.client.HTTPMessage()
+
+
+def test_a_download_that_fails_partway_leaves_the_error_on_its_own_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    data = b"w" * 2_000_000
+    model = Asset(
+        "test voice model", "https://example.invalid/m.gguf", hashlib.sha256(data).hexdigest(),
+        len(data), "models/m.gguf",
+    )  # fmt: skip
+    monkeypatch.setattr(audiocpp, "required_assets", lambda use_gpu: (model,))
+    monkeypatch.setattr("urllib.request.urlopen", lambda *a, **k: _CutShort(data[:1_000_000]))
+
+    assert cli.main(["convert", str(_epub(tmp_path)), "--yes"]) == 1
+
+    err = capsys.readouterr().err
+    assert (
+        "\r  Downloading test voice model: 50% of 2 MB\n"
+        "tomecast: error: test voice model failed its checksum check"
+    ) in err
+
+
+def test_an_update_whose_download_fails_partway_ends_its_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The run goes on with the build in use, so what it prints next mustn't join the line."""
+    asset, legacy = _engine_update(tmp_path)
+    blob = (tmp_path / "new-engine.tar.gz").read_bytes()
+    monkeypatch.setattr(audiocpp, "required_assets", lambda use_gpu: (asset,))
+    monkeypatch.setattr("urllib.request.urlopen", lambda *a, **k: _CutShort(blob[:100]))
+
+    assert cli.main(["convert", str(_epub(tmp_path)), "--yes"]) == 0
+
+    out, err = capsys.readouterr()
+    assert "Note: The voice engine update couldn't be downloaded" in out
+    line = f"\r  Downloading audio.cpp voice engine (CPU): {100 * 100 // len(blob)}% of 0 MB"
+    assert f"{line}\n" in err
+    assert build_in_use(asset, tmp_path / "data") == legacy
 
 
 def test_waiting_for_another_tomecast_says_so(

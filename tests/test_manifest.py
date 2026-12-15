@@ -54,3 +54,15 @@ def test_llamacpp_builds_are_opt_in_and_not_downloaded_by_default() -> None:
 def test_llamacpp_build_tag_matches_the_version() -> None:
     assert re.fullmatch(r"llamacpp-v\d+\.\d+\.\d+-tc\d+", LLAMACPP_BUILD)
     assert LLAMACPP_BUILD.startswith(f"llamacpp-v{manifest.LLAMACPP_VERSION}-")
+
+
+def test_every_pin_says_how_much_space_it_takes_once_installed() -> None:
+    """The free-space check before downloading adds these up. An archive's is its extracted
+    build, measured once from the pinned archive, and always bigger than the download; a
+    file takes its download size."""
+    for asset in _every_pin():
+        assert asset.installed_size >= asset.size, asset.name
+        if asset.archive:
+            assert asset.installed_size > asset.size, f"{asset.name}: pin installed_size"
+        else:
+            assert asset.installed_size == asset.size, asset.name

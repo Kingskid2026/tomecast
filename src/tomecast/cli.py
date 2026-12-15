@@ -1196,9 +1196,11 @@ def _prepare(
     """Download what a run needs (after asking), and switch to new engine builds only once
     they pass their self-check. Prints a note when an update was kept back. ``take_over``
     (``tomecast scan``) checks this Tomecast's own builds even where a newer one chose."""
+    printer = _DownloadPrinter()
 
     def consent(missing: Sequence[Asset], updates: bool) -> bool:
         total = sum(asset.size for asset in missing)
+        on_disk = sum(asset.installed_size for asset in missing)
         print(
             "Tomecast has an update to download:"
             if updates
@@ -1206,7 +1208,10 @@ def _prepare(
         )
         for asset in missing:
             print(f"  • {asset.name} ({_megabytes(asset.size)})")
-        print(f"Total: {_megabytes(total)}, saved in {root}")
+        print(
+            f"Total: {_megabytes(total)} to download, about {_megabytes(on_disk)} on disk, "
+            f"saved in {root}"
+        )
         if premium := voices.premium_note(missing):
             print(premium)
         if assume_yes:
@@ -1234,6 +1239,7 @@ def _prepare(
         raise CliError("nothing was downloaded, so the book can't be converted")
 
     def checking() -> None:
+        printer.end_line()
         print("Checking the new voice engine on this computer (a few seconds)…")
 
     try:
@@ -1242,13 +1248,15 @@ def _prepare(
             voice,
             use_gpu,
             consent=consent,
-            on_download=_download_printer,
+            on_download=printer,
             on_check=checking,
             take_over=take_over,
             on_wait=_waiting_for_install,
         )
     except DownloadError as error:
+        printer.end_line()  # a download stopped partway: the error goes on a line of its own
         raise CliError(str(error)) from error
+    printer.end_line()  # an update whose download stopped partway, which a note explains
     for note in prepared.notes:
         print(f"Note: {note}")
     return prepared
@@ -1258,24 +1266,38 @@ def _waiting_for_install() -> None:
     print("Waiting for another Tomecast to finish installing…", flush=True)
 
 
-def _download_printer(asset: Asset, number: int, count: int) -> ProgressCallback:
-    stream: TextIO = sys.stderr
-    finished = False
-    shown = -1
+class _DownloadPrinter:
+    """Shows each download's progress on one updating line, on stderr. A download that stops
+    partway leaves its line open: :meth:`end_line` ends it, so what comes next (the error, a
+    note, the next download) starts on a line of its own."""
 
-    def show(done: int, total: int) -> None:
-        nonlocal finished, shown
-        percent = 100 * done // total if total else 100
-        if percent == shown:
-            return  # progress comes in small pieces; the line changes once per percent
-        shown = percent
-        stream.write(f"\r  Downloading {asset.name}: {percent}% of {_megabytes(total)}")
-        if done >= total and not finished:
-            finished = True
-            stream.write("\n")
-        stream.flush()
+    def __init__(self) -> None:
+        self._open: TextIO | None = None  # the stream with a line left open
 
-    return show
+    def __call__(self, asset: Asset, number: int, count: int) -> ProgressCallback:
+        self.end_line()
+        stream: TextIO = sys.stderr
+        shown = -1
+
+        def show(done: int, total: int) -> None:
+            nonlocal shown
+            percent = 100 * done // total if total else 100
+            if percent == shown:
+                return  # progress comes in small pieces; the line changes once per percent
+            shown = percent
+            stream.write(f"\r  Downloading {asset.name}: {percent}% of {_megabytes(total)}")
+            self._open = stream
+            if done >= total:
+                self.end_line()
+            stream.flush()
+
+        return show
+
+    def end_line(self) -> None:
+        if self._open is not None:
+            self._open.write("\n")
+            self._open.flush()
+            self._open = None
 
 
 class _ProgressPrinter:

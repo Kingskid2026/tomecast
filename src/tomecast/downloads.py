@@ -2,8 +2,9 @@
 switch to new engine builds only once they have worked on this computer.
 
 Nothing is ever used unless its SHA-256 matches the value pinned in :mod:`tomecast.manifest`.
-Downloads are written to a temporary file and only moved into place once verified, and
-archives are extracted with path checks so a malicious archive can't write outside its folder.
+Downloads are written to a temporary file, never past their pinned size, and only moved into
+place once verified, and archives are extracted with path checks so a malicious archive can't
+write outside its folder. :func:`prepare` checks that the disk has room for them first.
 
 There are two kinds of asset:
 
@@ -29,6 +30,7 @@ the new build has passed its check.
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import http.client
 import json
@@ -60,6 +62,11 @@ _STATE = "installed.json"
 _LOCK = ".install.lock"
 _TEMP_PREFIX = ".download-"
 _BUILD_NAME_LENGTH = 12  # hex digits of the SHA-256 in a build folder's name
+# Free space left over after the downloads, besides what they take: the markers,
+# installed.json, and the folders' own blocks.
+_SPACE_MARGIN = 16 * 1024 * 1024
+# What a full disk (or a used-up quota) raises, wherever it happens while installing.
+_DISK_FULL = frozenset({errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)})
 _LOCK_POLL = 0.2  # seconds between tries for the install lock
 # A build that failed its check (or a real run) is tried again after this long, by a newer
 # Tomecast, or after `tomecast scan`: a busy or misbehaving computer shouldn't block an update
@@ -72,6 +79,10 @@ UPDATE_FAILED_NOTE = (
 )
 UPDATE_NOT_DOWNLOADED_NOTE = (
     "The voice engine update couldn't be downloaded, so Tomecast kept using the previous version."
+)
+UPDATE_NO_SPACE_NOTE = (
+    "The disk doesn't have enough free space for the voice engine update, so Tomecast kept "
+    "using the previous version."
 )
 
 
@@ -90,6 +101,11 @@ class DownloadError(RuntimeError):
 
 class DownloadDeclined(DownloadError):
     """The user said no to downloads that a run can't do without."""
+
+
+class DiskFull(DownloadError):
+    """The disk holding the data folder hasn't room for the downloads, so nothing was
+    downloaded, or it filled up while one was installed, which then wasn't used."""
 
 
 class Cancelled(Exception):
@@ -117,6 +133,13 @@ class Asset:
     # What stays the same across versions ("audiocpp-vulkan"), naming its record in
     # installed.json. Empty: the path.
     id: str = ""
+    # Bytes it takes on disk once installed, for the free-space check. An archive's is its
+    # extracted build, pinned in the manifest. A file takes its download size (the default).
+    installed_size: int = 0
+
+    def __post_init__(self) -> None:
+        if not self.installed_size:
+            object.__setattr__(self, "installed_size", self.size)
 
     @property
     def slot(self) -> str:
@@ -341,8 +364,20 @@ def ensure(asset: Asset, root: Path, progress: ProgressCallback | None = None) -
     self-check. Nothing in use is ever removed or overwritten here.
 
     This doesn't lock the data folder: :func:`prepare` does. Use it alone only where one
-    process installs (tests, CI).
+    process installs (tests, CI). A disk that fills up raises :class:`DiskFull`.
     """
+    try:
+        return _ensure(asset, root, progress)
+    except OSError as error:
+        if error.errno not in _DISK_FULL:
+            raise
+        raise DiskFull(
+            f"the disk holding {root} is full, so {asset.name} couldn't be saved. "
+            "Free up some space, then try again."
+        ) from error
+
+
+def _ensure(asset: Asset, root: Path, progress: ProgressCallback | None) -> Path:
     if not asset.archive:
         target = root / asset.path
         if is_installed(asset, root):
@@ -477,14 +512,26 @@ def _install(
     notes: list[str] = []
     held_back = list(declined)
     switched: list[Asset] = []
+    try:
+        _check_space(downloads, root)
+    except DiskFull:
+        # Updates can wait (the run goes on with the builds in use); the rest can't.
+        updates = [asset for asset in downloads if _is_update(asset, root)]
+        if not updates:
+            raise
+        notes.append(UPDATE_NO_SPACE_NOTE)
+        held_back += updates
+        downloads = [asset for asset in downloads if asset not in updates]
+        _check_space(downloads, root)
     for number, asset in enumerate(downloads, start=1):
         progress = on_download(asset, number, len(downloads)) if on_download else None
         try:
             ensure(asset, root, progress)
-        except DownloadError:
+        except DownloadError as error:
             if not _is_update(asset, root):
                 raise
-            notes.append(UPDATE_NOT_DOWNLOADED_NOTE)
+            full = isinstance(error, DiskFull)
+            notes.append(UPDATE_NO_SPACE_NOTE if full else UPDATE_NOT_DOWNLOADED_NOTE)
             held_back.append(asset)
     waiting = [a for a in assets if waiting_check(a, root, take_over=take_over)]
     if waiting:
@@ -661,6 +708,33 @@ def _run_check(
     if result is not None and cancelled is not None and cancelled():
         raise Cancelled  # it failed because it was stopped: that says nothing about the build
     return result
+
+
+def _check_space(assets: Sequence[Asset], root: Path) -> None:
+    """Raise :class:`DiskFull` unless each disk that ``assets`` go on has room for them: each
+    one as installed, plus the biggest archive's download (kept beside its extracted build
+    until that is in place), plus a margin. A disk whose free space can't be read isn't
+    checked: the download then fails, as before, only if the disk fills up."""
+    groups: dict[int, tuple[Path, list[Asset]]] = {}
+    for asset in assets:
+        folder = (root / asset.path).parent  # where its temporary folder goes
+        while not folder.exists() and folder != folder.parent:
+            folder = folder.parent
+        with contextlib.suppress(OSError):
+            groups.setdefault(folder.stat().st_dev, (folder, []))[1].append(asset)
+    for device, (folder, group) in groups.items():
+        temporary = max((asset.size for asset in group if asset.archive), default=0)
+        needed = sum(asset.installed_size for asset in group) + temporary + _SPACE_MARGIN
+        try:
+            free = shutil.disk_usage(folder).free
+            where = root if root.stat().st_dev == device else folder
+        except OSError:
+            continue
+        if free < needed:
+            raise DiskFull(
+                f"Tomecast needs about {_megabytes(needed)} free in {where} for these "
+                f"downloads, and that disk has {_megabytes(free)} free."
+            )
 
 
 def _is_update(asset: Asset, root: Path) -> bool:
@@ -1005,6 +1079,9 @@ def _locked(
 
 
 def _download(asset: Asset, destination: Path, progress: ProgressCallback | None) -> None:
+    """Download ``asset`` to ``destination``, checking it against its pinned size and
+    SHA-256. It never writes more than the pinned size: a server (or a captive portal) that
+    sends a different file, or one that never ends, is stopped before it fills the disk."""
     if not asset.url.startswith(("https://", "file://")):
         raise DownloadError(f"refusing to download {asset.name} over an insecure URL")
     request = urllib.request.Request(asset.url, headers={"User-Agent": f"tomecast/{__version__}"})
@@ -1012,15 +1089,29 @@ def _download(asset: Asset, destination: Path, progress: ProgressCallback | None
     done = 0
     try:
         with urllib.request.urlopen(request, timeout=60) as response, destination.open("wb") as f:
+            length = response.headers.get("Content-Length", "").strip()
+            if length.isdigit() and int(length) != asset.size:
+                raise DownloadError(
+                    f"{asset.name} at {asset.url} is {_megabytes(int(length))}, not the "
+                    f"expected {_megabytes(asset.size)}, so it was not downloaded"
+                )
             # read1 returns what has arrived (read(n) waits for all n bytes), so a slow
-            # connection still reports progress, and the reporter can stop the download.
-            while block := response.read1(_DOWNLOAD_READ):
+            # connection still reports progress, and the reporter can stop the download. It
+            # asks for at most one byte past the pinned size, which is enough to stop there.
+            while block := response.read1(min(_DOWNLOAD_READ, asset.size - done + 1)):
+                if done + len(block) > asset.size:
+                    raise DownloadError(
+                        f"the download of {asset.name} was bigger than the expected "
+                        f"{_megabytes(asset.size)}, so it was not used"
+                    )
                 f.write(block)
                 digest.update(block)
                 done += len(block)
                 if progress:
                     progress(done, asset.size)
     except (OSError, http.client.HTTPException) as error:  # e.g. IncompleteRead
+        if isinstance(error, OSError) and error.errno in _DISK_FULL:
+            raise  # ensure() says the disk is full, not that the download failed
         raise DownloadError(
             f"couldn't download {asset.name} from {asset.url}: {error}", asset_name=asset.name
         ) from error
@@ -1042,6 +1133,8 @@ def _safe_extract_tar(archive: Path, destination: Path) -> None:
             # and device files.
             tar.extractall(destination, filter="data")
     except (tarfile.TarError, OSError) as error:
+        if isinstance(error, OSError) and error.errno in _DISK_FULL:
+            raise  # ensure() says the disk is full
         raise DownloadError(f"couldn't extract {archive.name}: {error}") from error
 
 
@@ -1056,7 +1149,13 @@ def _safe_extract_zip(archive: Path, destination: Path) -> None:
                     raise DownloadError(f"couldn't extract {archive.name}: unsafe path {name!r}")
             zf.extractall(destination)
     except (zipfile.BadZipFile, OSError) as error:
+        if isinstance(error, OSError) and error.errno in _DISK_FULL:
+            raise  # ensure() says the disk is full
         raise DownloadError(f"couldn't extract {archive.name}: {error}") from error
+
+
+def _megabytes(size: int) -> str:
+    return f"{size / 1_000_000:,.0f} MB" if size >= 1_000_000 else f"{size:,} bytes"
 
 
 def _sha256_of(path: Path) -> str:

@@ -1831,11 +1831,12 @@ def test_download_note_says_what_start_will_download(
 def test_download_note_clears_after_the_downloads_finish(
     qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
 ) -> None:
-    asset = _test_asset(tmp_path, "model.bin", b"model weights", size=80_000_000)
+    # Its real size: a download that isn't the pinned size is refused.
+    asset = _test_asset(tmp_path, "model.bin", b"w" * 2_000_000)
     backend = make_backend(assets=(asset,))
     _open(qtbot, backend, _short_book(tmp_path))
     backend.goTo("voice")
-    assert backend.downloadNote == "STARTING DOWNLOADS THE VOICE ONCE · 80 MB"
+    assert backend.downloadNote == "STARTING DOWNLOADS THE VOICE ONCE · 2 MB"
     notes: list[str] = []
     backend.downloadNoteChanged.connect(lambda: notes.append(backend.downloadNote))
 
@@ -1852,7 +1853,7 @@ def test_download_note_is_back_after_a_failed_download(
     qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
 ) -> None:
     asset = _test_asset(tmp_path, "model.bin", b"model weights", size=2_000_000)
-    (tmp_path / "source" / "model.bin").write_bytes(b"changed on the server")  # bad checksum
+    (tmp_path / "source" / "model.bin").write_bytes(b"changed on the server")  # not the pinned file
     backend = make_backend(assets=(asset,))
     _open(qtbot, backend, _short_book(tmp_path))
     backend.goTo("voice")
