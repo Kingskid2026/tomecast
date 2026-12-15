@@ -54,19 +54,28 @@ from tomecast.hardware import GpuDevice, list_devices, pick_device
 WORDS_PER_MINUTE = 158
 
 _SPEEDS = "speeds.json"
-# From Alice's Adventures in Wonderland (1865, public domain). The first sentence and a first
-# pass through the sample warm the engine up and aren't timed; a second pass through the
-# sample, about 15 s of audio, is. A new engine's first requests set things up: on a graphics
-# card, the driver compiles the engine's shaders the first time each one is used, and each
-# new length of text can need new ones. With a cold shader cache (the first run on a card),
-# the first pass on the NVIDIA card here was voiced at 1.6x real time and the second at 15x
-# (#68), so the second pass is the one timed.
+# From Alice's Adventures in Wonderland (1865, public domain). The first sentence warms the
+# engine up and isn't timed; then each pass through the sample (about 15 s of audio) is. A new
+# engine's first requests set things up: on a graphics card, the driver compiles the engine's
+# shaders the first time each one is used, and each new length of text can need new ones.
+# With a cold shader cache (the first run on a card), the first pass on the NVIDIA card here
+# was voiced at 1.5 to 1.8x real time and the second at 15 to 19x (#68, #110), so a first
+# pass is never the speed on its own: see :func:`measure`.
 WARM_UP = "Alice was beginning to get very tired of sitting by her sister on the bank."
 SAMPLE = (
     "So she was considering in her own mind, as well as she could, whether the pleasure of "
     "making a daisy-chain would be worth the trouble of getting up and picking the daisies.",
     "Suddenly a White Rabbit with pink eyes ran close by her.",
 )
+# On a graphics card, a pass at least this many times as fast as the one before it means the
+# card was still setting up during that one, so another pass is timed. With a cold shader
+# cache, the NVIDIA card's second pass was 9 to 11x as fast as its first; back-to-back passes
+# of a warm card differed by 1.2x at most, with the load average at 15 to 20 (#110). A CPU
+# has nothing to compile, and its passes can differ by more than this when other programs'
+# work comes and goes (2.6x at a load average of 24), so it always stops after two.
+STILL_SPEEDING_UP = 2.0
+# Timed passes through the sample at most: two, unless a card is still speeding up.
+MAX_PASSES = 4
 
 
 class Tunable(Protocol):
@@ -125,13 +134,20 @@ def make_minutes(
 
 def measure(engine: Tunable) -> float:
     """Voice the sample on ``engine`` (already started) and return how many times real time
-    it voices. The warm-up sentence and a first pass through the sample aren't timed (see
-    :data:`WARM_UP`); a second pass is. Takes about 7 s on a CPU and 2 to 3 s on a graphics
-    card (longer the first time on a card). Uses the default voice at speed 1.0, and puts the
-    engine's own voice and speed back afterwards: the voice only if the engine is still using
-    the one the test gave it. If the engine changed voice itself partway (Kokoro took over from
-    the premium voice when the card failed), the new voice is its own, and the premium voice's
-    name would be no use to Kokoro.
+    it voices. After the warm-up sentence (see :data:`WARM_UP`), which isn't timed, each pass
+    through the sample is, and the faster of the last two passes is the speed. On a graphics
+    card, passes go on until one is less than :data:`STILL_SPEEDING_UP` times as fast as the
+    one before it (at most :data:`MAX_PASSES`), so a pass the card spent compiling shaders
+    (a cold shader cache) is followed by two that didn't, and is never the speed. Anything
+    else that slows a pass, such as another program's work, only makes it slower, so the
+    faster of two passes is the closer to the engine's own speed. The CPU always takes two
+    passes (about 7 s at 4.6x), as does a card whose shaders are compiled (2 to 3 s); a cold
+    card takes a third (about 30 s in all, almost all of it the warm-up sentence).
+
+    Uses the default voice at speed 1.0, and puts the engine's own voice and speed back
+    afterwards: the voice only if the engine is still using the one the test gave it. If the
+    engine changed voice itself partway (Kokoro took over from the premium voice when the card
+    failed), the new voice is its own, and the premium voice's name would be no use to Kokoro.
 
     Raises:
         EngineError: if the engine fails, or made no audio.
@@ -141,22 +157,34 @@ def measure(engine: Tunable) -> float:
     testing = getattr(engine, "default_voice", DEFAULT_VOICE)
     engine.voice, engine.speed = testing, 1.0
     try:
-        with tempfile.TemporaryDirectory(prefix="tomecast-speed-") as folder:
-            for index, text in enumerate((WARM_UP, *SAMPLE)):
-                engine.synthesize(text, Path(folder) / f"warm-up-{index}.wav")
-            audio = 0.0
-            started = time.monotonic()
-            for index, text in enumerate(SAMPLE):
-                wav = Path(folder) / f"{index}.wav"
-                engine.synthesize(text, wav)
-                audio += wav_info(wav).seconds
-            taken = time.monotonic() - started
+        with tempfile.TemporaryDirectory(prefix="tomecast-speed-") as tmp:
+            folder = Path(tmp)
+            engine.synthesize(WARM_UP, folder / "warm-up.wav")
+            passes = [_timed_pass(engine, folder)]
+            while len(passes) < MAX_PASSES:
+                passes.append(_timed_pass(engine, folder))
+                if getattr(engine, "backend", "") == "cpu":
+                    break  # nothing to compile on a CPU (see STILL_SPEEDING_UP)
+                if passes[-1] < STILL_SPEEDING_UP * passes[-2]:
+                    break  # the card has settled
     except (OSError, wave.Error, EOFError) as error:
         raise EngineError(f"the speed test failed: {error}") from error
     finally:
         if engine.voice == testing:  # else the engine changed voice itself (see above)
             engine.voice = voice
         engine.speed = speed
+    return max(passes[-2:])
+
+
+def _timed_pass(engine: Tunable, folder: Path) -> float:
+    """Voice the sample once on ``engine`` and return how many times real time that was."""
+    audio = 0.0
+    started = time.monotonic()
+    for index, text in enumerate(SAMPLE):
+        wav = folder / f"{index}.wav"
+        engine.synthesize(text, wav)
+        audio += wav_info(wav).seconds
+    taken = time.monotonic() - started
     if audio <= 0 or taken <= 0:
         raise EngineError("the speed test made no audio")
     return audio / taken

@@ -20,6 +20,9 @@ with it) change how it behaves:
                           logging this instead after a restart; ``FAKE_DIE_STARTS``: only in
                           the first this many starts)
 ``FAKE_DELAY``            seconds each request takes
+``FAKE_FIRST_DELAY``      on the Vulkan backend, seconds a text takes the first time this server
+                          voices it: a graphics card whose driver hasn't compiled the engine's
+                          shaders yet (an empty shader cache, #110)
 ``FAKE_START_DELAY``      seconds before it starts serving (a slow first start)
 ``FAKE_OOM_VULKAN_AFTER`` on the Vulkan backend, requests after this many log ggml's lines and
                           fail with HTTP 500, and the server stays up: what Kokoro did when the
@@ -204,6 +207,7 @@ FAKE_SERVER = textwrap.dedent(
         return buf.getvalue()
 
     REQUESTS = [0]
+    SEEN = set()  # the texts this server has voiced (FAKE_FIRST_DELAY)
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -301,6 +305,9 @@ FAKE_SERVER = textwrap.dedent(
                 log.write(json.dumps({"event": "lost", "body": body}) + "\\n")
                 log.flush()
                 return self.fail(LOST_REPLY)
+            if config["backend"] == "vulkan" and text not in SEEN:
+                time.sleep(float(os.environ.get("FAKE_FIRST_DELAY", "0")))  # compiling
+            SEEN.add(text)
             log.write(json.dumps(
                 {"event": "voiced", "body": body, "backend": config["backend"], "model": MODEL})
                 + "\\n")

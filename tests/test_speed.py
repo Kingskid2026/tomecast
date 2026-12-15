@@ -50,22 +50,29 @@ class FakeClock:
 
 
 class TimedEngine:
-    """A voice that makes one second of audio per sentence and takes ``seconds`` to do it on
-    ``clock``. The first time it sees a text it takes ``first_time`` instead, as a new engine
-    on a graphics card does: its driver compiles the shaders a new length of text needs."""
+    """A voice on a graphics card that makes one second of audio per sentence and takes
+    ``seconds`` to do it on ``clock``. With ``first_time``, the first time it sees a text it
+    takes that long instead, as a card with a cold shader cache does: its driver compiles the
+    shaders a new length of text needs. Without it, the shaders are already compiled."""
 
-    def __init__(self, seconds: float, clock: FakeClock, first_time: float = 0.3) -> None:
+    backend = "vulkan"
+
+    def __init__(self, seconds: float, clock: FakeClock, first_time: float | None = None) -> None:
         self.voice = "bf_emma"
         self.speed = 1.25
         self.seconds = seconds
         self.clock = clock
-        self.first_time = first_time
+        self.first_time = seconds if first_time is None else first_time
         self.asked: list[tuple[str, str, float]] = []
 
-    def synthesize(self, text: str, output: Path) -> None:
+    def took(self, text: str) -> float:
+        """How long voicing ``text`` takes now (before it's added to ``asked``)."""
         seen = any(text == asked for asked, _, _ in self.asked)
+        return self.seconds if seen else self.first_time
+
+    def synthesize(self, text: str, output: Path) -> None:
+        self.clock.now += self.took(text)
         self.asked.append((text, self.voice, self.speed))
-        self.clock.now += self.seconds if seen else self.first_time
         with wave.open(str(output), "wb") as wav:
             wav.setnchannels(1)
             wav.setsampwidth(2)
@@ -73,6 +80,17 @@ class TimedEngine:
             wav.writeframes(
                 b"".join(struct.pack("<h", int(8000 * math.sin(i / 9))) for i in range(24000))
             )
+
+
+class ScheduledEngine(TimedEngine):
+    """A :class:`TimedEngine` whose requests take ``times`` in turn (the warm-up first)."""
+
+    def __init__(self, times: list[float], clock: FakeClock) -> None:
+        super().__init__(0.05, clock)
+        self.times = iter(times)
+
+    def took(self, text: str) -> float:
+        return next(self.times)
 
 
 def test_the_speed_test_divides_audio_by_time_and_leaves_out_the_warm_up(
@@ -88,6 +106,8 @@ def test_the_speed_test_divides_audio_by_time_and_leaves_out_the_warm_up(
     # engine's, so a busy computer (which once made it 9.7x) can't change it.
     assert len(SAMPLE) == 2
     assert speedup == pytest.approx(20.0)
+    # A card whose shaders are compiled costs what it did before #110: the warm-up and two
+    # passes through the sample.
     assert [text for text, _, _ in engine.asked] == [WARM_UP, *SAMPLE, *SAMPLE]
     assert {(voice, speed) for _, voice, speed in engine.asked} == {("af_heart", 1.0)}
     assert (engine.voice, engine.speed) == ("bf_emma", 1.25)  # put back afterwards
@@ -99,13 +119,80 @@ def test_a_new_engines_first_use_of_each_sentence_isnt_timed(
     # #68: the first speed test on a graphics card stored 0.8x, and `tomecast scan` measured
     # 7.3x a few minutes later. A warm-up sentence isn't enough: each new length of text can
     # need shaders the driver hasn't compiled yet. Here every first use of a text takes 2 s
-    # (a cold card) and every later one 0.05 s. Timing the first pass through the sample
-    # would give 0.5x; the second pass gives the card's real speed.
+    # (a cold card) and every later one 0.05 s. The first pass through the sample runs at
+    # 0.5x and the second at 20x: still speeding up, so a third pass is timed, which agrees.
     clock = FakeClock()
     monkeypatch.setattr(speed_module, "time", clock)
     engine = TimedEngine(seconds=0.05, clock=clock, first_time=2.0)
 
     assert measure(engine) == pytest.approx(20.0)
+    assert [text for text, _, _ in engine.asked] == [WARM_UP, *SAMPLE, *SAMPLE, *SAMPLE]
+
+
+def test_a_slow_first_pass_is_never_the_speed(monkeypatch: pytest.MonkeyPatch) -> None:
+    # #110: a pass the card spent compiling shaders read 1.9x, against 13 to 17x warm. Here
+    # the first pass is slow for no reason the test can see (no new text): it's followed by
+    # a much faster one, so it isn't what's kept, and nor is it if it's only a bit slower.
+    clock = FakeClock()
+    monkeypatch.setattr(speed_module, "time", clock)
+    cold = ScheduledEngine([0.5, 1.0, 1.0, 0.05, 0.05, 0.05, 0.05], clock)
+    assert measure(cold) == pytest.approx(20.0)
+    assert len(cold.asked) == 7  # the warm-up and three passes
+
+    a_bit_slower = ScheduledEngine([0.5, 0.08, 0.08, 0.05, 0.05], clock)
+    assert measure(a_bit_slower) == pytest.approx(20.0)
+    assert len(a_bit_slower.asked) == 5  # settled after two passes
+
+
+def test_the_cpu_always_takes_two_passes(monkeypatch: pytest.MonkeyPatch) -> None:
+    # #110: the CPU compiles nothing, so its speed test costs what it did: the warm-up and two
+    # passes, even when other programs' work makes the second much faster than the first
+    # (2.6x, at a load average of 24). The faster is kept.
+    clock = FakeClock()
+    monkeypatch.setattr(speed_module, "time", clock)
+    engine = ScheduledEngine([0.5, 0.5, 0.5, 0.05, 0.05], clock)
+    engine.backend = "cpu"
+
+    assert measure(engine) == pytest.approx(20.0)
+    assert [text for text, _, _ in engine.asked] == [WARM_UP, *SAMPLE, *SAMPLE]
+
+
+def test_a_pass_slowed_by_other_work_isnt_the_speed(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Another program's work only ever slows a pass down, so of two settled passes the faster
+    # is the closer to the engine's own speed.
+    clock = FakeClock()
+    monkeypatch.setattr(speed_module, "time", clock)
+    engine = ScheduledEngine([0.05, 0.05, 0.05, 0.08, 0.08], clock)
+
+    assert measure(engine) == pytest.approx(20.0)
+    assert len(engine.asked) == 5
+
+
+def test_an_engine_still_speeding_up_is_timed_until_it_settles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The second pass is still four times as fast as the first, so it may still have been
+    # setting up too: the third pass (five times as fast again) says it was, and the fourth
+    # agrees with the third.
+    clock = FakeClock()
+    monkeypatch.setattr(speed_module, "time", clock)
+    engine = ScheduledEngine([2.0, 1.0, 1.0, 0.25, 0.25, 0.05, 0.05, 0.05, 0.05], clock)
+
+    assert measure(engine) == pytest.approx(20.0)
+    assert len(engine.asked) == 9
+
+
+def test_the_speed_test_stops_after_four_passes(monkeypatch: pytest.MonkeyPatch) -> None:
+    # An engine that never settles (each pass three times as fast as the one before) isn't
+    # timed for ever: after four passes the faster of the last two is the speed.
+    clock = FakeClock()
+    monkeypatch.setattr(speed_module, "time", clock)
+    times = [1.0] + [seconds for seconds in (1.0, 1 / 3, 1 / 9, 1 / 27) for _ in SAMPLE]
+    engine = ScheduledEngine([*times, 1 / 81, 1 / 81], clock)
+
+    assert speed_module.MAX_PASSES == 4
+    assert measure(engine) == pytest.approx(27.0)
+    assert len(engine.asked) == 1 + 4 * len(SAMPLE)
 
 
 def test_the_speed_test_keeps_a_voice_the_engine_changed_to_itself(
@@ -291,6 +378,89 @@ def test_engine_speed_never_stops_a_conversion(tmp_path: Path, installed: Path) 
     with KokoroServer(installed, startup_timeout=20) as engine:
         engine.close()  # the engine is gone: the speed test fails
         assert engine_speed(installed, engine) is None
+
+
+# --- A cold shader cache (#110) ----------------------------------------------------------------
+
+# How long the fake engine's cold card takes over a text the first time it voices it.
+COMPILING = 1.0
+
+
+def _fastest_cold_pass() -> float:
+    """The fastest a pass through the sample could be on the fake engine's cold card, where each
+    sentence takes :data:`COMPILING` the first time (it voices ``len(text) / 15`` s of audio)."""
+    return sum(len(text) / 15 for text in SAMPLE) / (COMPILING * len(SAMPLE))
+
+
+def test_the_window_remembers_a_cold_cards_warm_speed(
+    tmp_path: Path, installed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # #110: the card's first speed test, with the driver's shader cache empty, read 1.9x against
+    # 13 to 17x warm, and that number was remembered for the build. The window's start-up
+    # probe now remembers a speed no pass that paid for compiling could reach.
+    monkeypatch.setenv("FAKE_DEVICES", DEVICES)
+    monkeypatch.setenv("FAKE_FIRST_DELAY", str(COMPILING))
+
+    found = probe(installed, gpu=True)
+
+    assert found.gpu is not None and found.gpu > _fastest_cold_pass()
+    on_card = speed_key(build_folder(AUDIOCPP_VULKAN, installed), backend="vulkan",
+                        gpu_description=NVIDIA, threads=audiocpp.default_threads())  # fmt: skip
+    assert known_speed(installed, on_card) == found.gpu
+    # The CPU has no shaders to compile: measured as before, with the warm-up and two passes.
+    assert found.cpu is not None
+    events = [json.loads(line) for line in (tmp_path / "fake.log").read_text().splitlines()]
+    voiced = [e for e in events if e["event"] == "voiced"]
+    assert [e["body"]["input"] for e in voiced if e["backend"] == "cpu"] == [
+        WARM_UP,
+        *SAMPLE,
+        *SAMPLE,
+    ]
+
+
+def test_the_command_line_remembers_a_cold_cards_warm_speed(
+    tmp_path: Path, installed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The command line measures on the engine it has just started for the book.
+    monkeypatch.setenv("FAKE_FIRST_DELAY", str(COMPILING))
+    with KokoroServer(installed, backend="vulkan", device=0, startup_timeout=20) as engine:
+        speedup = engine_speed(installed, engine)
+        key = speed_module._key_of(engine)
+
+    assert speedup is not None and speedup > _fastest_cold_pass()
+    assert "/vulkan/" in key and known_speed(installed, key) == speedup
+
+
+def test_the_premium_voices_speed_is_its_warm_one_under_its_own_tag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The premium voice measures with its own default voice and files its speed under its
+    # speed_tag (its flow steps); a cold first pass is no more what's kept for it than for
+    # Kokoro.
+    class Premium(TimedEngine):
+        MODEL_ID = "ming"
+        speed_tag = "ming/flow=5-uniform"
+        default_voice = "US_James"
+        gpu_description = NVIDIA
+        threads = 8
+
+        def __init__(self, clock: FakeClock, build: Path) -> None:
+            super().__init__(0.5, clock, first_time=20.0)
+            self.executable = build / "audiocpp_server"
+
+    clock = FakeClock()
+    monkeypatch.setattr(speed_module, "time", clock)
+    build = tmp_path / "build"
+    build.mkdir()
+    (build / ".tomecast-sha256").write_text("c" * 64)
+    engine = Premium(clock, build)
+
+    speedup = engine_speed(tmp_path / "data", engine)  # type: ignore[arg-type]
+
+    assert speedup == pytest.approx(2.0)  # 1 s of audio per 0.5 s, not 1 s per 20 s
+    key = speed_key(build, backend="vulkan", gpu_description=NVIDIA, threads=8)
+    assert known_speed(tmp_path / "data", f"{key}/ming/flow=5-uniform") == speedup
+    assert {voice for _, voice, _ in engine.asked} == {"US_James"}
 
 
 def test_the_estimates() -> None:
