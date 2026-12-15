@@ -7,12 +7,16 @@ it). It needs no eSpeak. Everything else is Kokoro's: the same server, chunk siz
 IDs, crash restarts, graphics-card choice and CPU fallback (:class:`AutoMing` is an
 :class:`~tomecast.engines.audiocpp.AutoKokoro`), and the same packaging, at 44.1 kHz.
 
-Facts this module relies on, checked against audio.cpp v0.9.4 (``local/ming-test/report.md``):
+Facts this module relies on, found on audio.cpp v0.9.4 (``local/ming-test/report.md``). On
+the pinned build, audiocpp-v0.9.8-tc1, the request, the voices, the speed and the output were
+checked again (2026-12-15), and the real runs saw it skip words as before. The piece size
+wasn't measured again.
 
 * the model's family is ``ming3_tts``; a request is ``{"model": "ming", "input": ...,
   "response_format": "wav", "options": {"template_name": "ip", "voice_id": ..., "language":
-  ..., "seed": ...}}``. A top-level ``speed`` (even 1.0) is an HTTP 500, and a top-level
-  ``voice`` is ignored, so neither is sent;
+  ..., "seed": ...}}``. A top-level ``speed`` (even 1.0) is an HTTP 500 ("unsupported Ming
+  IP control: speed"), and a top-level ``voice`` is ignored (the audio is the same, byte for
+  byte), so neither is sent;
 * unknown voice ids are accepted silently, so the voice is checked here;
 * there's no speed of its own: all of it is the packager's pitch-preserving ``atempo``, which
   goes up to 2.0;
@@ -21,7 +25,9 @@ Facts this module relies on, checked against audio.cpp v0.9.4 (``local/ming-test
 * output is 44.1 kHz mono 16-bit;
 * **it skips words** in about 1-2% of text (whole repeated phrases, mostly), the same words
   whatever the seed, guidance or thread count, and audio that's merely shorter isn't caught
-  by :func:`~tomecast.convert.audio_problem`. So the engine asks for the listen-back check
+  by :func:`~tomecast.convert.audio_problem`. (On 0.9.8-tc1, the listen-back check's
+  recogniser counted 2-3% of the words in 20 chunks of *Alice* left out, with 5 flow steps
+  and with 10.) So the engine asks for the listen-back check
   (:attr:`MingServer.listen_back`; :mod:`tomecast.listen_back` runs it from the conversion
   loop, never from inside the engine): a speech recogniser hears every chunk, a failing one
   is voiced again with a new seed, then in smaller pieces, and if nothing fixes it, the

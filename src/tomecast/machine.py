@@ -44,7 +44,8 @@ LOW_MEMORY_BYTES = 6 * 2**30
 # Less free memory than this before voicing gets a warning: the voice's peak, plus about 200 MB
 # for packaging with ffmpeg and for the system, which otherwise starts swapping.
 MIN_FREE_BYTES = 2_000_000_000
-# The premium voice (Ming Q8_0) took about 1.45 GB of graphics memory on audio.cpp 0.9.4. It's
+# The premium voice (Ming Q8_0) took about 1.45 GB of graphics memory on audio.cpp 0.9.4, and
+# 1.44-1.45 GB on the pinned 0.9.8-tc1 build (2026-12-15, with 5 flow steps and with 10). It's
 # recommended on a card with at least this much in all ("NVIDIA or AMD graphics, 4 GB+") and
 # at least this much free when the scan looks; otherwise the card would run out mid-book.
 PREMIUM_MIN_GPU_BYTES = 4 * 2**30
