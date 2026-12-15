@@ -221,8 +221,10 @@ _MONTH_FIRST = re.compile(
     rf"\b(?P<month>{_MONTH_FULL}|(?:{_MONTH_SHORT})\b\.?)\s+(?P<day>\d{{1,2}})"
     rf"(?:st|nd|rd|th)?\b(?![:\d]|[.,]\d)(?:,?\s+(?P<year>\d{{4}})\b(?![,.]\d))?"
 )
+# Older books put a comma between them: "In July, 1776".
 _MONTH_YEAR = re.compile(
-    rf"\b(?P<month>{_MONTH_FULL}|(?:{_MONTH_SHORT})\b\.?)\s+(?P<year>\d{{4}})\b"
+    rf"\b(?P<month>{_MONTH_FULL}|(?:{_MONTH_SHORT})\b\.?)(?P<gap>,?\s+)(?P<year>\d{{4}})\b"
+    r"(?![,.]\d)"
 )
 # Days listed before the last one: "2nd, 3rd and 4th May", "2 or 3 May", "3-4 May". At most
 # six, so a long run of small numbers (an index, a table) costs the same at every number.
@@ -231,7 +233,7 @@ _DAY_SEPARATOR = r"\s*,\s*(?:(?:and|or|&)\s+)?|\s+(?:and|or|&)\s+|\s?[-\u2013]\s
 _DAY_FIRST = re.compile(
     rf"{_NOT_AFTER}(?P<days>(?:{_LISTED_DAY}(?:{_DAY_SEPARATOR})){{0,6}})"
     rf"(?P<day>\d{{1,2}})(?P<suffix>st|nd|rd|th)?(?:\s+of)?\s+"
-    rf"(?P<month>{_MONTH_FULL}|(?:{_MONTH_SHORT})\.)(?:,?\s+(?P<year>\d{{4}})\b(?![,.]\d))?"
+    rf"(?P<month>{_MONTH_FULL}|(?:{_MONTH_SHORT})\b\.?)(?:,?\s+(?P<year>\d{{4}})\b(?![,.]\d))?"
 )
 _DAY_LIST_ITEM = re.compile(r"(\d{1,2}(?:st|nd|rd|th)?)")
 _FIRST_LISTED_DAY = re.compile(r"\d{1,2}(?:st|nd|rd|th)?\D*")  # the day and its separator
@@ -302,7 +304,8 @@ def _iso_dates(text: str) -> str:
     def replace(match: re.Match[str]) -> str:
         y, m, d = (int(g) for g in match.groups())
         if not (1 <= m <= 12 and _valid_day(d)):
-            return match.group(0)
+            # No date, so plain numbers: in "2020-13-45", "13-45" is no range.
+            return ", ".join(spoken_number(group) for group in match.groups())
         return f"{MONTHS[m - 1]} {ordinal(d)}, {year(y)}"
 
     return _ISO_DATE.sub(replace, text)
@@ -318,13 +321,18 @@ def _dates(text: str) -> str:
         return spoken + (f", {_year_text(match['year'])}" if match["year"] else "")
 
     def month_year(match: re.Match[str]) -> str:
+        if _next_word(match.string, match.end()) in _QUANTITY_WORDS:
+            return match.group(0)  # "In May, 1500 men marched": a count
         month = MONTHS[_month_number(match["month"]) - 1]
-        return f"{month} {_year_text(match['year'])}"
+        gap = ", " if "," in match["gap"] else " "
+        return f"{month}{gap}{_year_text(match['year'])}"
 
     def day_first(match: re.Match[str]) -> str:
         day = int(match["day"])
         if not _valid_day(day):
             return match.group(0)
+        if match["month"] in _MONTH_ABBREVIATIONS and not match["year"]:
+            return match.group(0)  # a short month needs its full stop or a year: "1 Jan 1900"
         kept, days, start = "", match["days"], match.start()
         first = _FIRST_LISTED_DAY.match(days)
         if first and _MONTH_BEFORE.search(match.string, max(0, start - 20), start):
@@ -340,7 +348,11 @@ def _dates(text: str) -> str:
         # and "every 4th of July" already have their article.
         if not _has_determiner(match.string, start):
             spoken = "the " + spoken
-        return kept + spoken + (f", {_year_text(match['year'])}" if match["year"] else "")
+        if match["year"]:
+            return kept + spoken + f", {_year_text(match['year'])}"
+        if match["month"].endswith("."):  # "3 Jan. The next day": the full stop ends it too
+            return kept + spoken + _sentence_end_period(match.string, match.end())
+        return kept + spoken
 
     text = _DAY_FIRST.sub(day_first, text)
     text = _MONTH_FIRST.sub(month_first, text)
@@ -357,7 +369,7 @@ _CLOCK_WITH_MERIDIEM = re.compile(
     r"\s?(?P<ap>[ap])\.?\s?m\b(?P<dot>\.?)",
     re.I,
 )
-_CLOCK = re.compile(r"(?<![\w:.])(?P<h>[01]?\d|2[0-3]):(?P<m>[0-5]\d)(?![\w:]|\.\d)")
+_CLOCK = re.compile(r"(?<![\w:.])(?P<h>[01]?\d|2[0-3]|24(?=:00)):(?P<m>[0-5]\d)(?![\w:]|\.\d)")
 # Without "p.m.", "8.45" is only a time where the words around it say so: "at 8.45", "9.30 in
 # the morning". Anywhere else it is a decimal. A range or list of them ("at 8.45 or 9.00",
 # "at 5.25 to 5.50 per barrel", "8.45-9.30", "at 8.45, 9.30 and 10.15") is decided as one, by
@@ -1724,6 +1736,11 @@ def _roman_numerals(text: str) -> str:
     return _AFTER_NAME.sub(after_name, text)
 
 
+# A title that is only a year, from 1000 to 2099, as in a diary or a history: "1914". (In a
+# book whose sections are numbered, it is a number: see :func:`tomecast.textprep.titled_by_number`.)
+_YEAR_HEADING = re.compile(r"(?P<lead>\s*)(?P<y>1\d{3}|20\d{2})(?P<rest>\s*)")
+
+
 def _roman_heading(text: str) -> str:
     """A heading that is just a numeral ("XIV", "XIV. The Return") starts with the number.
 
@@ -1761,11 +1778,52 @@ _YEAR_BEFORE = frozenset(
 )
 _YEAR_AFTER_OF = frozenset(
     (
-        "war panic summer winter spring autumn fall class treaty battle revolution edict act year"
+        "war panic summer winter spring autumn fall class treaty battle revolution edict act year "
+        "election elections census edition editions campaign compromise rebellion uprising "
+        "riots plague famine earthquake exhibition exposition armistice"
     ).split()
 )
 _YEAR_LINKS = frozenset({"to", "and", "through", "until", "till", "or", "\u2013", "-"})
-_ERA_AFTER = re.compile(r"\s*(?:B\.?C\.?E?|A\.?D\.?|C\.?E\.?|BCE|CE|AD|BC)\b")
+# An era after the year, or AD before it ("A.D. 1066", "AD 1066"). By now the Latin step has
+# said "B.C." and "A.D." as letters ("bee see", "ay dee" or "eh dee").
+_ERA_AFTER = re.compile(
+    r"\s*(?:B\.?C\.?E?|A\.?D\.?|C\.?E\.?|BCE|CE|AD|BC|bee see|(?:ay|eh) dee|see ee)\b"
+)
+_ERA_BEFORE = re.compile(r"(?:\bA\.?D\b\.?|\b(?:ay|eh) dee|\b(?i:anno\s+domini))\s*$")
+# A title page's year, with or without a comma: "Copyright 1894", "Copyright, 1894, by",
+# "Published 1894", "Dated 1850", "© 1894" (\u00a9 is the copyright sign).
+_PUBLISHED_BEFORE = re.compile(
+    r"(?:\b(?i:copyright(?:ed)?|published|dated)\b[\s,:]*(?:(?:\u00a9|\([Cc]\))\s*)?|\u00a9\s*)$"
+)
+# A dateline that closes a letter or a preface: "London, 1888." A capitalised word and a
+# comma before the year, and nothing but a full stop or a closing bracket after it.
+_DATELINE_BEFORE = re.compile(r"(?<![^\W\d_])[A-Z][^\W\d_]*\.?,\s*$")
+_DATELINE_AFTER = re.compile(rf"[.\s{re.escape(_CLOSERS)}]*")
+_A_NUMBER = re.compile(r"\d")
+# After "the", a year names the one thing after it ("the 1860 election", "In the 1914 war"),
+# while a count comes before more than one ("the 1500 horses") or before words like these
+# ("the 1500 who stayed", "the 1500 or so"). Only before a lowercase word: in an index,
+# "Almond, the 1219 Bitter 1220" are page numbers.
+_THE_BEFORE = re.compile(r"\b(?i:the)\s+$")
+_NOT_NAMED_BY_A_YEAR = _NOT_A_NOUN | frozenset(
+    (
+        "who whom whose which what we you they he she i had have has did do will would could "
+        "should may might must can shall more odd strong head horse foot infantry cavalry "
+        "wounded remaining left missing"
+    ).split()
+)
+# Words for more than one thing without an "s", which a count comes before too: "the 1234
+# sheep", "In 1850, 1900 cattle died".
+_PLURAL_WITHOUT_S = frozenset(
+    "sheep deer swine cattle kine oxen geese mice lice teeth brethren poultry livestock".split()
+)
+# Words that end in "s" but are no plural: "Copyright 1894 was renewed", "In 1860, 1861 has".
+_NOT_PLURAL = frozenset(
+    (
+        "as has was his its does goes says yes hers ours yours theirs always perhaps towards "
+        "afterwards besides sometimes whereas"
+    ).split()
+)
 _NEXT_WORD = re.compile(r"\s+([^\W\d_]+)")
 _PHONE = re.compile(
     r"(?<![\w-])(?:\+?1[-. ])?(?:\(\d{3}\)\s?|\d{3}[-. ])\d{3}[-. ]\d{4}(?![\w-])"
@@ -1915,13 +1973,50 @@ def _next_word(text: str, end: int) -> str:
     return found.group(1).lower() if found else ""
 
 
-def _is_year_context(text: str, match: re.Match[str]) -> bool:
-    before = text[: match.start()]
-    previous = _before_word(text, match.start())
-    spaced = before.endswith(" ") or not before
-    if _next_word(text, match.end()) in _QUANTITY_WORDS:
+def _is_plural(word: str) -> bool:
+    """True for "horses", "articles" and "sheep", which a count comes before; not "census",
+    "crisis" or "was"."""
+    if word in _PLURAL_WITHOUT_S:
+        return True
+    return word.endswith("s") and not word.endswith(("ss", "us", "is")) and word not in _NOT_PLURAL
+
+
+def _names_the_next_word(text: str, match: re.Match[str]) -> bool:
+    """True for "the 1860 election": after "the", before one thing, in lowercase."""
+    start = match.start()
+    if _THE_BEFORE.search(text, max(0, start - 10), start) is None:
         return False
-    if _ERA_AFTER.match(text, match.end()):
+    found = _NEXT_WORD.match(text, match.end())
+    word = found.group(1) if found else ""
+    return word.islower() and not _is_plural(word) and word not in _NOT_NAMED_BY_A_YEAR
+
+
+def _is_dateline(text: str, match: re.Match[str]) -> bool:
+    """True for "London, 1888." closing a letter or a preface: the year ends the paragraph,
+    after a capitalised word and a comma, and it is the paragraph's only number (an index's
+    "Zest, 1234" ends a run of page numbers)."""
+    start = match.start()
+    return (
+        _DATELINE_BEFORE.search(text, max(0, start - 40), start) is not None
+        and _DATELINE_AFTER.fullmatch(text, match.end()) is not None
+        and _A_NUMBER.search(text, 0, start) is None
+    )
+
+
+def _is_year_context(text: str, match: re.Match[str]) -> bool:
+    start, end = match.start(), match.end()
+    # Only a little way back, so a paragraph full of numbers (an index) takes time in
+    # proportion to its length.
+    before = text[max(0, start - 40) : start]
+    previous = _before_word(before, len(before))
+    spaced = before.endswith(" ") or start == 0
+    if _next_word(text, end) in _QUANTITY_WORDS:
+        return False
+    if _ERA_AFTER.match(text, end) or _ERA_BEFORE.search(text, max(0, start - 20), start):
+        return True
+    if _PUBLISHED_BEFORE.search(text, max(0, start - 30), start):
+        return not _is_plural(_next_word(text, end))  # but "He published 1236 articles"
+    if _is_dateline(text, match) or _names_the_next_word(text, match):
         return True
     if not spaced:
         return False
@@ -1929,6 +2024,22 @@ def _is_year_context(text: str, match: re.Match[str]) -> bool:
         return True
     of_context = re.search(r"([^\W\d_]+)\s+of\s*$", before)
     return bool(of_context and of_context.group(1).lower() in _YEAR_AFTER_OF)
+
+
+def _linked_year(text: str, match: re.Match[str], last_end: int, last_year: int) -> bool:
+    """True if the year at ``match`` is linked to the year before it, which ended at
+    ``last_end``: "1914 and 1918", "1860, 1861, and 1872". A comma alone links only a later
+    year that counts nothing, so "in 1860, 1500 horses", "in 1860, 1870 men" and "In 1850,
+    1900 sheep" are counts."""
+    if match.start() - last_end > 12:
+        return False
+    between = text[last_end : match.start()]
+    words = between.replace(",", " ").split()
+    if words:
+        return len(words) == 1 and words[0].lower() in _YEAR_LINKS
+    next_word = _next_word(text, match.end())
+    counted = next_word in _QUANTITY_WORDS or _is_plural(next_word)
+    return "," in between and int(match["y"]) > last_year and not counted
 
 
 def _years(text: str) -> str:
@@ -1950,19 +2061,18 @@ def _years(text: str) -> str:
 
     text = _YEAR_RANGE.sub(year_range, text)
 
-    # Single years, left to right: the second year of "between 1914 and 1918" counts too.
+    # Single years, left to right: the second year of "between 1914 and 1918" counts too, and
+    # so does every later year of "in 1860, 1861, and 1872".
     pieces: list[str] = []
     cursor = 0
-    last_year_end = -1
+    last_year_end, last_year = -1, 0
     for match in _YEAR.finditer(text):
-        linked = last_year_end >= 0 and (
-            text[last_year_end : match.start()].strip().lower() in _YEAR_LINKS
-        )
+        linked = last_year_end >= 0 and _linked_year(text, match, last_year_end, last_year)
         if linked or _is_year_context(text, match):
             pieces.append(text[cursor : match.start()])
             pieces.append(year(int(match["y"])))
             cursor = match.end()
-            last_year_end = match.end()
+            last_year_end, last_year = match.end(), int(match["y"])
     pieces.append(text[cursor:])
     return "".join(pieces)
 
@@ -2157,6 +2267,9 @@ def _ranges(text: str) -> str:
         first, second = match["a"], match["b"]
         if first.startswith("0") or second.startswith("0"):
             return match.group(0)
+        start, end, string = match.start(), match.end(), match.string
+        if _DASH_BEFORE.search(string, max(0, start - 4), start) or _DASH_AFTER.match(string, end):
+            return match.group(0)  # "1-2-3" is no range: its numbers are said one by one
         if int(first.replace(",", "")) >= int(second.replace(",", "")):
             return match.group(0)
         return f"{spoken_number(first)} to {spoken_number(second)}"
@@ -2273,6 +2386,34 @@ def _grouped_numbers(text: str) -> str:
         return re.sub(rf"[ {_GROUP_SPACES}]", ",", number)
 
     return _SPACE_GROUPED.sub(replace, text)
+
+
+# Three or more numbers joined by full stops. With three digits in every group after the first
+# they are thousands, grouped the European way ("1.000.000" -> "one million"); otherwise a
+# version or a section number, said with "point" ("2.3.4" -> "two point three point four").
+# Four numbers from 0 to 255 with no leading zero are a network address, said with "point"
+# too ("192.168.100.200"): a group of thousands is "000" or "050" as often as not.
+_DOTTED_CHAIN = re.compile(rf"{_NOT_AFTER}\d+(?:\.\d+){{2,}}(?![\w]|[.,]\d)")
+_ADDRESS_PART = re.compile(r"0|[1-9]\d{0,2}")
+
+
+def _is_network_address(groups: list[str]) -> bool:
+    return len(groups) == 4 and all(
+        _ADDRESS_PART.fullmatch(group) and int(group) <= 255 for group in groups
+    )
+
+
+def _dotted_numbers(text: str) -> str:
+    """ "Version 2.3.4" -> "Version two point three point four", "1.000.000" -> "one million"."""
+
+    def replace(match: re.Match[str]) -> str:
+        groups = match.group(0).split(".")
+        thousands = len(groups[0]) <= 3 and all(len(group) == 3 for group in groups[1:])
+        if thousands and not _is_network_address(groups):
+            return spoken_number(",".join(groups))
+        return " point ".join(spoken_number(group) for group in groups)
+
+    return _DOTTED_CHAIN.sub(replace, text)
 
 
 _DEGREE_SIGNS = {"\u2103": "degrees Celsius", "\u2109": "degrees Fahrenheit"}  # ℃ ℉
@@ -2467,6 +2608,7 @@ _STEPS: tuple[Callable[[str], str], ...] = (
     _phone_numbers,
     _enclosed_numbers,
     _ranges,
+    _dotted_numbers,
     _numbers,
 )
 
@@ -2502,7 +2644,11 @@ class EnglishRules:
     consumed_words = CONSUMED_WORDS
 
     def heading(self, text: str) -> str:
-        """Prepare a chapter title: a bare numeral becomes a number, then the usual rules."""
+        """Prepare a chapter title: a bare numeral becomes a number, a bare year a year
+        ("1914"), then the usual rules."""
+        year_only = _YEAR_HEADING.fullmatch(text)
+        if year_only is not None:
+            return f"{year_only['lead']}{year(int(year_only['y']))}{year_only['rest']}"
         return self.body(_roman_heading(text))
 
     def body(self, text: str) -> str:
