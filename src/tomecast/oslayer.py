@@ -12,7 +12,7 @@ library.
   dies (``PR_SET_PDEATHSIG`` on Linux, a Job Object that kills its processes when closed on
   Windows).
 * :func:`data_dir` and :func:`config_dir`: where Tomecast keeps its files (XDG on Linux,
-  ``%LOCALAPPDATA%`` on Windows).
+  ``%LOCALAPPDATA%`` and ``%APPDATA%`` on Windows).
 * :func:`stop_signals` and :func:`on_signals`: the signals that ask Tomecast to stop tidily.
 
 The module is named ``oslayer`` rather than ``platform`` so it never shadows the standard
@@ -60,15 +60,18 @@ def data_dir() -> Path:
 
 
 def config_dir() -> Path:
-    """Where the window's settings live.
+    """The folder that holds the window's settings file.
 
-    Linux: ``$XDG_CONFIG_HOME/Tomecast``, or ``~/.config/Tomecast``: the folder ``QSettings``
-    already uses (organization "Tomecast"), so nothing moves. Windows:
-    ``%LOCALAPPDATA%\\Tomecast\\config``. ``QSettings`` uses the registry on Windows unless
-    it's told to use an INI file; which one Tomecast uses there is still to be decided (#39).
+    The settings are always a file, never the Windows registry (#39).
+
+    Linux: ``$XDG_CONFIG_HOME/Tomecast``, or ``~/.config/Tomecast``. ``QSettings`` already
+    keeps ``Tomecast.conf`` there (organization "Tomecast"), so nothing moves. Windows:
+    ``%APPDATA%\\Tomecast``, or ``~\\AppData\\Roaming\\Tomecast``, with the settings in
+    ``Tomecast.ini``. That's where Qt keeps INI settings on Windows, and
+    :func:`tomecast.gui.settings.use_settings_file` points ``QSettings`` at it.
     """
     if sys.platform == "win32":
-        return Path(local_app_data(os.environ, Path.home, Path)) / "Tomecast" / "config"
+        return Path(roaming_app_data(os.environ, Path.home, Path)) / "Tomecast"
     return Path(xdg_config_home(os.environ, Path.home, Path)) / "Tomecast"
 
 
@@ -109,6 +112,17 @@ def local_app_data(
     if configured and path(configured).is_absolute():
         return path(configured)
     return home() / "AppData" / "Local"
+
+
+def roaming_app_data(
+    environ: Mapping[str, str], home: HomeFolder, path: type[PurePath] = Path
+) -> PurePath:
+    """``%APPDATA%`` if it's an absolute path, or ``~\\AppData\\Roaming`` (``home()`` is
+    only called then)."""
+    configured = environ.get("APPDATA")
+    if configured and path(configured).is_absolute():
+        return path(configured)
+    return home() / "AppData" / "Roaming"
 
 
 # --- File locks -----------------------------------------------------------------------------

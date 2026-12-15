@@ -46,12 +46,13 @@ def test_config_dir_is_where_qsettings_keeps_the_window_settings(
 
 
 @windows_only
-def test_windows_folders_are_under_local_app_data(
+def test_windows_folders_are_under_app_data(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
-    assert oslayer.data_dir() == tmp_path / "Tomecast"
-    assert oslayer.config_dir() == tmp_path / "Tomecast" / "config"
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "Local"))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "Roaming"))
+    assert oslayer.data_dir() == tmp_path / "Local" / "Tomecast"
+    assert oslayer.config_dir() == tmp_path / "Roaming" / "Tomecast"  # Tomecast.ini, as Qt does
 
 
 def test_xdg_data_home_keeps_any_value_it_is_given() -> None:
@@ -91,6 +92,19 @@ def test_local_app_data_falls_back_to_the_profile_folder() -> None:
     assert app_data({"LOCALAPPDATA": "Local"}) == home / "AppData" / "Local"
 
 
+def test_roaming_app_data_falls_back_to_the_profile_folder() -> None:
+    home = PureWindowsPath(r"C:\Users\Reader")
+    roaming = PureWindowsPath(r"D:\Profiles\Reader\AppData\Roaming")
+
+    def app_data(environ: dict[str, str]) -> PurePath:
+        return oslayer.roaming_app_data(environ, lambda: home, PureWindowsPath)
+
+    assert app_data({"APPDATA": str(roaming)}) == roaming
+    assert app_data({}) == home / "AppData" / "Roaming"
+    assert app_data({"APPDATA": ""}) == home / "AppData" / "Roaming"
+    assert app_data({"APPDATA": "Roaming"}) == home / "AppData" / "Roaming"
+
+
 def test_the_folders_need_no_home_folder_when_the_variables_are_set(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -101,7 +115,7 @@ def test_the_folders_need_no_home_folder_when_the_variables_are_set(
         raise RuntimeError("Could not determine home directory.")
 
     monkeypatch.setattr(Path, "home", no_home)
-    for name in ("XDG_DATA_HOME", "XDG_CONFIG_HOME", "LOCALAPPDATA"):
+    for name in ("XDG_DATA_HOME", "XDG_CONFIG_HOME", "LOCALAPPDATA", "APPDATA"):
         monkeypatch.setenv(name, str(tmp_path))
     assert oslayer.data_dir().parent == tmp_path
     assert tmp_path in oslayer.config_dir().parents
