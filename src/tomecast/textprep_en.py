@@ -1784,13 +1784,14 @@ _PHONE_BEFORE = re.compile(
     r"{0,3}[\s:,#()]*$"
 )
 # The space between a whole number and its fraction can be a hyphen, as Project Gutenberg
-# often writes them: "1-1/2 oz." is "one and a half".
+# often writes them: "1-1/2 oz." is "one and a half". A number right after "^" is an exponent
+# ("p^3/27" is p cubed over 27, as the PDF reader writes p³/27), so it starts no fraction.
 _MIXED_FRACTION = re.compile(
-    r"(?<![\w./])(?P<w>\d+)[\s-](?P<n>\d+)/(?P<d>\d+)(?P<suffix>(?:st|nd|rd|th)s?)?"
+    r"(?<![\w./^])(?P<w>\d+)[\s-](?P<n>\d+)/(?P<d>\d+)(?P<suffix>(?:st|nd|rd|th)s?)?"
     r"(?![\w/]|\.\d)"
 )
 _FRACTION = re.compile(
-    r"(?<![\w./])(?P<n>\d+)/(?P<d>\d+)(?P<suffix>(?:st|nd|rd|th)s?)?(?![\w/]|\.\d)"
+    r"(?<![\w./^])(?P<n>\d+)/(?P<d>\d+)(?P<suffix>(?:st|nd|rd|th)s?)?(?![\w/]|\.\d)"
 )
 # Denominators up to this are fractions wherever they are: "3/4", "5/8". Bigger ones, up to
 # _MAX_DENOMINATOR, also make dates (5/12 is May 12th too), so they need context
@@ -1849,6 +1850,19 @@ _VULGAR_CHARACTERS = "".join(_VULGAR)
 _VULGAR_FRACTION = re.compile(
     rf"(?:(?<![\w.,/])(?P<w>{_NUMBER})\s?)?(?P<f>[{_VULGAR_CHARACTERS}])"
     r"(?:(?:st|nd|rd|th)s?(?!\w))?"
+)
+# A fraction written with the fraction slash (U+2044), "3⁄2" or "11⁄16": the PDF reader writes
+# a stacked fraction that way, and so do some ebooks. That slash only ever makes a fraction,
+# so it is one whatever its numbers, never a date: "x = 3⁄2" is "three halves", not "March
+# second". A whole number and a space before it make a mixed number ("3 1⁄2"), unless it is
+# part of a bigger number ("10 000"), an amount of money ("$3", left to the money rule), an
+# exponent ("x^2 1⁄2") or after a letter and a minus ("cos-1 11⁄16", an inverse cosine), or
+# the fraction is stuck to a letter ("27 1⁄2x³", half of x cubed). An ordinal ending after it
+# is dropped, even after a space ("1⁄30 th").
+_FRACTION_SLASH = re.compile(
+    r"(?:(?<![\w.,/\u2044^$£€¥])(?<!\d[ \u00a0])(?<![^\W\d_][-\u2212])"
+    r"(?P<w>\d+)[ \u00a0](?=\d+\u2044\d+(?![^\W\d_]|\u2044)))?"
+    r"(?<![\d.,\u2044])(?P<n>\d+)\u2044(?P<d>\d+)(?:\s?(?:st|nd|rd|th)s?(?!\w))?"
 )
 _SLASHED = re.compile(r"(?<![\w/.$])(?P<a>\d+)/(?P<b>\d+)(?:/(?P<c>\d+))?(?![\w/]|\.\d)")
 _RANGE = re.compile(
@@ -2030,6 +2044,34 @@ def _apart(text: str, start: int, end: int, spoken: str) -> str:
     return spoken
 
 
+def _fraction_slashes(text: str) -> str:
+    """Fractions written with the fraction slash, in words: "3⁄2" is "three halves", "11⁄16"
+    "eleven sixteenths", "1⁄30" "one thirtieth" and "3 1⁄2" "three and a half". With a
+    denominator of 0, 1 or more than 100 (but 1000), or a numerator of 10 or more that is
+    bigger than it, "over" reads better: "355⁄113" is "three hundred fifty-five over one
+    hundred thirteen", "200⁄4" "two hundred over four". This runs first, so no other rule
+    reads part of one as something else (a date, a year, a number grouped with spaces)."""
+
+    def replace(match: re.Match[str]) -> str:
+        numerator, denominator = int(match["n"]), int(match["d"])
+        if (
+            denominator < 2
+            or (denominator > 100 and denominator not in _DECIMAL_DENOMINATORS)
+            or numerator >= max(10, denominator + 1)
+        ):
+            spoken = f"{spoken_number(match['n'])} over {spoken_number(match['d'])}"
+        else:
+            spoken = _fraction_words(numerator, denominator)
+        if match["w"] and 0 < numerator < denominator:
+            joined = "a half" if (numerator, denominator) == (1, 2) else spoken
+            spoken = f"{spoken_number(match['w'])} and {joined}"
+        elif match["w"]:
+            spoken = f"{spoken_number(match['w'])} {spoken}"
+        return _apart(match.string, match.start(), match.end(), spoken)
+
+    return _FRACTION_SLASH.sub(replace, text)
+
+
 def _fractions(text: str) -> str:
     def vulgar(match: re.Match[str]) -> str:
         numerator, denominator = _VULGAR[match["f"]]
@@ -2069,12 +2111,20 @@ def _fractions(text: str) -> str:
 
 
 def _slashed_numbers(text: str) -> str:
-    """12/25 and 12/25/2020 are dates (month first); any other ``a/b`` says "a slash b"."""
+    """12/25 and 12/25/2020 are dates (month first); any other ``a/b`` says "a slash b", and
+    so does one after "^" ("p^3/27", p cubed over 27)."""
 
     def replace(match: re.Match[str]) -> str:
         first, second, third = match["a"], match["b"], match["c"]
         month, day = int(first), int(second)
-        is_date = len(first) <= 2 and len(second) <= 2 and 1 <= month <= 12 and _valid_day(day)
+        exponent = match.string[match.start() - 1 : match.start()] == "^"
+        is_date = (
+            not exponent
+            and len(first) <= 2
+            and len(second) <= 2
+            and 1 <= month <= 12
+            and _valid_day(day)
+        )
         if is_date and third is None:
             return f"{MONTHS[month - 1]} {ordinal(day)}"
         if is_date and third is not None and len(third) == 4:
@@ -2394,6 +2444,7 @@ def _units(text: str) -> str:
 
 
 _STEPS: tuple[Callable[[str], str], ...] = (
+    _fraction_slashes,
     _grouped_numbers,
     _iso_dates,
     _dates,

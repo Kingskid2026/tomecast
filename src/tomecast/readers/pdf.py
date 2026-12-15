@@ -7,18 +7,24 @@ the book from where the characters are:
    together. A wide gap (a column gutter) starts a new segment. A ligature glyph (ﬁ, ﬄ) is one
    character holding all its letters, so it never cuts its word in two. A character beyond
    U+FFFF, which PDFium gives in two halves, is put back together, and an accent drawn as a
-   glyph of its own goes on its letter.
+   glyph of its own goes on its letter. TeX's prime, which reads "0" from its symbol font
+   with no Unicode map, becomes a prime (U+2032), two of them side by side a double prime
+   (U+2033), and that font's circle raised right after a digit a degree sign ("45°").
 2. **Bands:** a short line on its own at the very top or bottom of a page (a running header,
    a footer, a page number) is kept apart, so cleanup can decide whether it's page furniture.
 3. **Columns:** if the page's narrow segments leave a clear vertical gap down the middle, the
    page has two columns. Lines that cross the gap (a title over both columns) split the page
    into bands that are read in turn; within a two-column band the left column comes first.
 4. **Lines → blocks:** lines are grouped into blocks (paragraphs) by size changes, wide gaps
-   and indents. Small raised characters ("Della¹") are footnote markers and get wrapped in
-   :data:`~tomecast.book.MARKER_START` and :data:`~tomecast.book.MARKER_END`.
-5. **Roles:** small text at the foot of a page that starts with a marker is a footnote; text
-   noticeably larger than the body is a heading; rows of three or more aligned cells are a
-   table.
+   and indents. Small raised characters ("Della¹", "Della[1]") are footnote markers and get
+   wrapped in :data:`~tomecast.book.MARKER_START` and :data:`~tomecast.book.MARKER_END`,
+   unless they are an exponent ("10⁶" reads "10^6"), the top of a stacked fraction ("8⁄9",
+   with the fraction slash, which text prep always reads as a fraction), or a label in round
+   brackets ("f⁽ᵏ⁾(x)" reads "f(k)(x)").
+5. **Roles:** small text at the foot of a page is a footnote if it shows it: it starts with a
+   raised marker, or with a plain label ("1. ") that a raised marker in the page's text or a
+   rule drawn above it confirms. Text noticeably larger than the body is a heading; rows of
+   three or more aligned cells are a table.
 6. **Chapters** come from the PDF's bookmarks (its outline) when it has them. A "Contents"
    heading partway through a bookmarked section starts a section of its own, which ends
    after its last entry when other text follows on the same page, or at the first page
@@ -86,6 +92,8 @@ BAND_GAP_EMS = 1.8  # ...with at least this much space between them and the text
 HEADING_RATIO = 1.15  # text this much larger than the body is a heading
 CHAPTER_RATIO = 1.25  # and this much larger starts a chapter
 FOOTNOTE_RATIO = 0.9  # footnotes are set smaller than the body
+RULE_THICKNESS = 2.0  # points: a path this thin and at least 3 ems wide is a rule
+RULE_REACH_EMS = 4.0  # with no text over a footnote, its rule is at most this far above it
 FRONT_PAGE_WORDS = 150  # pages this short before the first chapter are sections of their own
 COVER_IMAGE_SHARE = 0.5  # the first page is the cover if pictures fill this much of it
 COVER_WIDTH = 600  # pixels
@@ -152,10 +160,54 @@ _DOTLESS = {"\u0131": "i", "\u0237": "j"}  # TeX puts an accent on a dotless i o
 _ACCENT_OVERLAP = 0.5  # an accent is over a letter if this much of its ink is
 _WORD_GAP_EMS = 0.25  # a wider gap between two glyphs' ink is a space...
 _PEN_GAP_EMS = 0.05  # ...unless the second starts this close to where the first's width ends
-_MARKER_TEXT = re.compile(r"^(?:[0-9*\u2020\u2021\u00a7\u00b6\u2016#,]+|[a-z])$")
-_NOTE_START = re.compile(
-    rf"^\s*(?:{MARKER_START}|(?:\d{{1,3}}|[*\u2020\u2021\u00a7\u00b6]+)[.)]?\s)"
+# Footnote markers: small raised digits or symbols, a list of them ("1,2") or a letter, alone
+# or in square brackets, as browsers print Wikisource and Wikipedia ("Della[1]"). Not in round
+# brackets: raised "(k)", "(n)" and "(13)" are a formula's labels ("f⁽ᵏ⁾(x)", "a⁽¹³⁾"), and
+# stay text.
+_MARKER_BODY = r"[0-9*\u2020\u2021\u00a7\u00b6\u2016#,]+|[a-z]"
+_MARKER_TEXT = re.compile(rf"^(?:{_MARKER_BODY}|\[(?:{_MARKER_BODY})\])$")
+# TeX's symbol font (Computer Modern's CMSY, and its bold CMBSY) has the prime (U+2032) at
+# the code of "0". Embedded with no ToUnicode map, as in many TeX books, PDFium reads f prime
+# of x as "f0(x)", the 0 raised like an exponent. The font's name tells the prime from a real
+# zero, whose raised "x⁰" is set in a text font (CMR).
+_TEX_SYMBOL_FONT = re.compile(r"(?:^|\+)CMB?SY\d")
+_PRIME = "\u2032"
+# The same font's other glyphs that are read by what comes before them (see _tex_symbol):
+# the prime, as "0" or as a prime, and the circle TeX raises for a degree ("45^\circ"),
+# which PDFium reads as a white bullet (U+25E6) with no ToUnicode map, or as a ring
+# operator (U+2218) with one.
+_TEX_SYMBOL_CODES = frozenset({0x30, 0x2032, 0x25E6, 0x2218})
+_TEX_CIRCLES = ("\u25e6", "\u2218")
+_DEGREE = "\u00b0"
+_MORE_PRIMES = {_PRIME: "\u2033", "\u2033": "\u2034"}  # a prime after them: \u2033, then \u2034
+_MARKER = re.compile(f"{MARKER_START}([^{MARKER_END}]*){MARKER_END}")
+# Around a raised number that could be a footnote marker or an exponent ("x² then", "1905¹
+# and"), until the page shows which: a marker if one of its notes has that label, else an
+# exponent. In the private-use area like the marker brackets, and never left in a line.
+_MAYBE_START = "\ue002"
+_MAYBE_END = "\ue003"
+_MAYBE = re.compile(f"{_MAYBE_START}([^{_MAYBE_END}]*){_MAYBE_END}")
+# Between the top and bottom of a stacked fraction: the fraction slash (U+2044), not "/".
+# Text prep reads "3/2" or "11/16" as a date (March 2nd, November 16th) where it can be one,
+# but always reads "3⁄2" as a fraction ("three halves").
+FRACTION_SLASH = "\u2044"
+# Signs after which a raised number is an exponent: equals, plus, minus, times, divided by,
+# less and greater than, plus or minus, not equal, approximately, identical, similar.
+_OPERATORS = frozenset(
+    "=+\u2212\u00d7\u00b7\u00f7/<>\u2264\u2265\u00b1\u2213\u2260\u2248\u2261\u223c"
 )
+_FUNCTIONS = frozenset(
+    ("sin", "cos", "tan", "cot", "sec", "csc", "sinh", "cosh", "tanh", "coth", "sech", "csch",
+     "arcsin", "arccos", "arctan", "log", "ln", "exp")
+)  # fmt: skip
+_TRAILING_LETTERS = re.compile(r"[^\W\d_]+$")
+# A footnote's label: a raised marker, or a plain number or symbol ("1.", "12)", "*").
+_RAISED_LABEL = re.compile(rf"^\s*{MARKER_START}([^{MARKER_END}]*){MARKER_END}")
+_PLAIN_LABEL = re.compile(r"^\s*(\d{1,3}|[*\u2020\u2021\u00a7\u00b6]+)[.)]?\s")
+# A block that starts with either label. The AI layout pass (readers/pdf_layout.py) uses it for
+# the footnotes its model finds: a note without a label carries on the one before it.
+_NOTE_START = re.compile(f"{_RAISED_LABEL.pattern}|{_PLAIN_LABEL.pattern}")
+_WORD = re.compile(r"[^\W\d_]{2}")
 _SENTENCE_END = re.compile(r"[.!?\u2026:][\"'\u201d\u2019)\]]*$")
 # A line of a contents page ends in a page number: "Down the Rabbit-Hole . . . . 1", "Preface xi".
 _CONTENTS_LINE = re.compile(r"[^\W\d_].*?(?:\.\s*\.|\s)\s*(?:\d{1,4}|[ivxlc]{1,6})\s*$", re.I)
@@ -374,6 +426,11 @@ def _page_chars(textpage: Any, *, private: list[str] | None = None) -> tuple[lis
             space = True
             continue
         text = "-" if code in _HYPHEN_CODES else _character(code)
+        tex = code in _TEX_SYMBOL_CODES and bool(
+            _TEX_SYMBOL_FONT.search(_font_name(textpage, index))
+        )
+        if tex and code == 0x30:
+            text = _PRIME
         if not text or text.isspace():
             space = True
             continue
@@ -404,31 +461,57 @@ def _page_chars(textpage: Any, *, private: list[str] | None = None) -> tuple[lis
         pen_x1 = None
         if pdfium_c.FPDFText_GetLooseCharBox(textpage, index, loose):
             pen_x1 = float(loose.right)
-        chars.append(
-            _Char(
-                text,
-                left.value,
-                right.value,
-                origin_y.value,
-                size,
-                space_before=space,
-                pen_x0=origin_x.value,
-                pen_x1=pen_x1,
-            )
+        char = _Char(
+            text,
+            left.value,
+            right.value,
+            origin_y.value,
+            size,
+            space_before=space,
+            pen_x0=origin_x.value,
+            pen_x1=pen_x1,
         )
+        if not (tex and chars and _tex_symbol(chars[-1], char)):
+            chars.append(char)
         space = False
     return _combine_accents(chars), sideways
+
+
+def _tex_symbol(previous: _Char, char: _Char) -> bool:
+    """Read a glyph from TeX's symbol font by the character just before it, with no space
+    between. Returns True if ``char`` joined ``previous``, so it isn't a character of its own.
+
+    TeX sets seconds as two primes side by side ("0^{\\prime\\prime}"), and text prep reads a
+    prime after a number as feet, but a double prime as inches, or as seconds after degrees
+    and minutes. So two primes that touch become one double prime (U+2033), and a third
+    makes a triple prime (U+2034): "23°17\u20320\u2032\u2032" reads "23°17\u20320\u2033".
+    TeX's degree is a small circle raised after the number ("45^\\circ"), which reads as a
+    white bullet or a ring operator (see :data:`_TEX_CIRCLES`). Raised right after a digit,
+    it becomes a degree sign, so "23\u25e617\u2032" reads as degrees and minutes, not as "23"
+    and a circle and 17 feet. Anywhere else (a bullet, "f \u2218 g") it stays as it is.
+    """
+    if char.space_before or _gap(previous, char):
+        return False
+    level = abs(char.baseline - previous.baseline) < 0.2 * char.size
+    if char.text == _PRIME and previous.text in _MORE_PRIMES and level:
+        previous.text = _MORE_PRIMES[previous.text]
+        previous.x1 = max(previous.x1, char.x1)
+        previous.pen_x1 = char.pen_x1
+        return True
+    rise = char.baseline - previous.baseline
+    if (
+        char.text in _TEX_CIRCLES
+        and previous.text[-1:].isdigit()
+        and 0.15 * previous.size <= rise <= previous.size
+    ):
+        char.text = _DEGREE
+    return False
 
 
 def _is_icon_font(textpage: Any, index: int) -> bool:
     """Whether a character is drawn in an icon font (Font Awesome, Bootstrap Icons...), going
     by the font's name, so its private-use code points are icons (see :data:`_ICON_FONT`)."""
-    length = int(pdfium_c.FPDFText_GetFontInfo(textpage, index, None, 0, None))
-    if length <= 0:
-        return False
-    buffer = ctypes.create_string_buffer(length)
-    pdfium_c.FPDFText_GetFontInfo(textpage, index, buffer, length, None)
-    name = re.sub(r"^[A-Z]{6}\+", "", buffer.value.decode("latin-1"))  # a subset: "ABCDEF+"
+    name = re.sub(r"^[A-Z]{6}\+", "", _font_name(textpage, index))  # a subset: "ABCDEF+"
     return _ICON_FONT.search(re.sub(r"[^a-z]", "", name.lower())) is not None
 
 
@@ -522,6 +605,16 @@ def _next_to(char: _Char, following: _Char) -> bool:
         and following.x0 >= char.x0
         and not _gap(char, following)
     )
+
+
+def _font_name(textpage: Any, index: int) -> str:
+    """The name of the font a character is set in ("CMSY8", "ABCDEF+CMR10"), or ""."""
+    length = int(pdfium_c.FPDFText_GetFontInfo(textpage, index, None, 0, None))
+    if length <= 0:
+        return ""
+    buffer = ctypes.create_string_buffer(length)
+    pdfium_c.FPDFText_GetFontInfo(textpage, index, buffer, length, None)
+    return buffer.value.decode("latin-1")
 
 
 def _same_glyph(here: Sequence[float], place: Sequence[float]) -> bool:
@@ -638,51 +731,136 @@ def _make_line(segments: list[_Segment]) -> _Line:
 
 
 def _line_text(segments: Sequence[_Segment], size: float, baseline: float) -> str:
-    """The line's text, with spaces where the PDF has them (or leaves a gap), and footnote
-    markers (small raised digits and symbols) wrapped in marker brackets.
+    """The line's text, with spaces where the PDF has them (or leaves a gap).
 
     A wide gap between two glyphs' ink is a space (see :func:`_gap`), unless the second glyph
     starts right where the first one's width ends: then the gap is inside the glyphs' own
     cells, as in monospaced text, where a narrow glyph sits in the middle of a wide cell
     ("http: //pglaf . org").
+
+    Small raised characters are footnote markers ("Della¹"), wrapped in marker brackets, or
+    a number's exponent ("10⁶" reads "10^6", see :func:`_raised`), or the top of a stacked
+    fraction (an 8 over a 9 reads "8⁄9", with :data:`FRACTION_SLASH`).
     """
-    pieces: list[tuple[str, bool]] = []  # (text, raised and small)
+    chars: list[_Char] = []
+    spaced: list[bool] = []  # whether a space comes before each character
     previous: _Char | None = None
     for number, segment in enumerate(segments):
         for char in segment.chars:
-            spaced = previous is not None and (
+            spaced.append(previous is not None and (
                 char.space_before or _gap(previous, char) or (
                     number > 0 and char is segment.chars[0]
                 )
-            )  # fmt: skip
-            raised = char.size <= 0.8 * size and char.baseline >= baseline + 0.15 * size
-            if spaced:
-                pieces.append((" ", False))
-            pieces.append((char.text, raised))
+            ))  # fmt: skip
+            chars.append(char)
             previous = char
-    text: list[str] = []
-    run: list[str] = []
 
-    def flush_run() -> None:
-        if not run:
-            return
-        marker = "".join(run)
-        if _MARKER_TEXT.match(marker) and not (
-            marker.isalpha() and text and text[-1][-1:].isdigit()
-        ):
-            text.append(f"{MARKER_START}{marker}{MARKER_END}")
-        else:
-            text.append(marker)
-        run.clear()
+    def raised(char: _Char) -> bool:
+        return char.size <= 0.8 * size and char.baseline >= baseline + 0.15 * size
 
-    for piece, raised in pieces:
-        if raised:
-            run.append(piece)
+    text = ""
+    index = 0
+    while index < len(chars):
+        space = " " if spaced[index] else ""
+        if not raised(chars[index]):
+            text += space + chars[index].text
+            index += 1
+            continue
+        end = index + 1  # a run of raised characters, with no space in it
+        while end < len(chars) and raised(chars[end]) and not spaced[end]:
+            end += 1
+        run = "".join(char.text for char in chars[index:end])
+        attached = bool(text) and not space
+        bottom = _denominator(chars, spaced, index, end, size)
+        if bottom is not None and not (attached and not text[-1].isdigit()):
+            # A stacked fraction, apart from a whole number before it ("3 1⁄2").
+            digits, end = bottom
+            text += (space or (" " if attached else "")) + f"{run}{FRACTION_SLASH}{digits}"
         else:
-            flush_run()
-            text.append(piece)
-    flush_run()
-    return "".join(text).strip()
+            after = chars[end].text[:1] if end < len(chars) else ""
+            # A subscript stacked under the run ("x₁²") touches it, whatever the gap says.
+            after_spaced = end < len(chars) and spaced[end] and chars[end].x0 >= chars[end - 1].x1
+            text += space + _raised(run, text if attached else "", after, after_spaced)
+        index = end
+    return text.strip()
+
+
+def _denominator(
+    chars: Sequence[_Char], spaced: Sequence[bool], start: int, end: int, size: float
+) -> tuple[str, int] | None:
+    """The bottom of a stacked fraction whose top is the raised digits ``chars[start:end]``:
+    small digits right after them, set lower and under them. Returns the digits and the index
+    after them, or None."""
+    top = chars[start:end]
+    if not all(char.text.isdigit() for char in top):
+        return None
+    left, right = min(char.x0 for char in top), max(char.x1 for char in top)
+    height = min(char.baseline - 0.3 * char.size for char in top)
+    stop = end
+    while (
+        stop < len(chars)
+        and chars[stop].text.isdigit()
+        and chars[stop].size <= 0.8 * size
+        and chars[stop].baseline <= height
+        and (stop == end or not spaced[stop])
+    ):
+        stop += 1
+    below = chars[end:stop]
+    if not below or min(c.x0 for c in below) >= right or max(c.x1 for c in below) <= left:
+        return None
+    return "".join(char.text for char in below), stop
+
+
+def _raised(run: str, before: str, after: str, after_spaced: bool) -> str:
+    """The text for a run of small raised characters: a footnote marker (in marker brackets),
+    an exponent ("^6"), or plain text (the "th" of "4th", the "(k)" of "f⁽ᵏ⁾", a prime).
+
+    ``before`` is the line's text up to the run if the run touches it ("" after a space),
+    ``after`` the next character ("" at the line's end), and ``after_spaced`` whether a space
+    comes first. A number raised right after a number, a closing bracket or a letter is an
+    exponent when a sign follows ("x² + 1", "10⁶ = 1,000,000"), when it is stuck to what
+    follows ("d²y", "πr²h", "f²(x)", a number), or when no note could have its number (0,
+    "02", four digits or more). After a formula ("10", "x", "2x", "AB", "πr", "cos", "(a +
+    b)") with words, punctuation or a spaced number next ("10⁶ square inches", "x² then",
+    "1885¹ 30 years"), only the page can tell: the run is left for :func:`_settle_raised`.
+    Anywhere else, it's a footnote marker ("Paris¹ 30 years").
+    """
+    if not _MARKER_TEXT.match(run):
+        return run
+    if run.isalpha():  # a letter: a marker after a word, but not after a number ("2a")
+        return run if before[-1:].isdigit() else f"{MARKER_START}{run}{MARKER_END}"
+    implausible = run.isdigit() and (run.startswith("0") or len(run) > 3)
+    token = before.rsplit(" ", 1)[-1]
+    if not run.isdigit() or not token or not (token[-1].isalnum() or token[-1] in ")]}"):
+        # Symbols, a list ("1,2"), a number in brackets ("[1]"), or a number after a space
+        # or a punctuation mark ("Christmas.¹").
+        return run if implausible else f"{MARKER_START}{run}{MARKER_END}"
+    formula = _is_formula(token)
+    sign = after in _OPERATORS
+    # A number after it counts only with no space between: "Paris¹ 30 years" is a marker.
+    stuck = not after_spaced and (after.isalnum() or after in ("(", "[", "-"))
+    if implausible or sign or stuck:
+        return f"^{run}"
+    if formula:
+        return f"{_MAYBE_START}{run}{_MAYBE_END}"
+    return f"{MARKER_START}{run}{MARKER_END}"
+
+
+def _is_formula(token: str) -> bool:
+    """Whether a word can be raised to a power: a number, something in brackets, a lone
+    letter ("x", "2x", "y=x"), two or three capitals naming points ("AB", "2AC"), up to three
+    letters with a Greek one ("πr"), or a function ("cos"). The word "I" is a word ("I¹
+    watched"), not a formula."""
+    if token[-1].isdigit() or token[-1] in ")]}":
+        return True
+    letters = _TRAILING_LETTERS.search(token)
+    if letters is None:
+        return False
+    word = letters.group(0)
+    if word == "I" and not any(char.isalnum() for char in token[: letters.start()]):
+        return False
+    greek = any("\u0370" <= letter <= "\u03ff" for letter in word)
+    return len(word) == 1 or (len(word) <= 3 and (word.isupper() or greek)) or word in _FUNCTIONS
 
 
 def _gap(previous: _Char, char: _Char) -> bool:
@@ -740,7 +918,17 @@ class _Page:
     picture_share: float
     sizes: Counter[float]
     mostly_private: bool = False  # most of its text is in private-use characters, unread
+    rules: tuple[_Rule, ...] = ()  # thin horizontal lines drawn on it
     labelled: bool = False  # laid out by the AI pass (``PageLayout``), not by the rules
+
+
+@dataclass(frozen=True, slots=True)
+class _Rule:
+    """A thin horizontal line drawn on a page, like the short rule over its footnotes."""
+
+    x0: float
+    x1: float
+    y: float
 
 
 def _read_page(page: Any, index: int, layout: PageLayout | None = None) -> _Page:
@@ -764,11 +952,25 @@ def _read_page(page: Any, index: int, layout: PageLayout | None = None) -> _Page
         blocks=blocks,
         chars=len(chars),
         sideways=sideways,
+        rules=_rules(page) if chars and not labelled else (),
         picture_share=_picture_share(page, width, height) if len(chars) < 200 else 0.0,
         sizes=sizes,
         mostly_private=len(private) >= _PRIVATE_NOTE_MIN and len(private) > readable,
         labelled=labelled,
     )
+
+
+def _rules(page: Any) -> tuple[_Rule, ...]:
+    """The page's rules: paths (lines or filled boxes) at most 2 points tall and 10 wide."""
+    rules: list[_Rule] = []
+    for path in page.get_objects(filter=(pdfium_c.FPDF_PAGEOBJ_PATH,), max_depth=3):
+        try:
+            left, bottom, right, top = (float(value) for value in path.get_bounds())
+        except pdfium.PdfiumError:
+            continue  # a path with no extent
+        if top - bottom <= RULE_THICKNESS and right - left >= 5 * RULE_THICKNESS:
+            rules.append(_Rule(left, right, (bottom + top) / 2))
+    return tuple(rules)
 
 
 def _picture_share(page: Any, width: float, height: float) -> float:
@@ -1048,6 +1250,7 @@ def _classify(pages: Sequence[_Page], body: float) -> list[_PageBlock]:
         for block in page.blocks:
             if block.role is Role.BODY and _is_heading(block, body):
                 block.role = Role.HEADING
+        _settle_raised(page)
         result.extend(page.blocks)
     return result
 
@@ -1061,31 +1264,171 @@ def _is_heading(block: _PageBlock, body: float) -> bool:
 
 
 def _mark_footnotes(page: _Page, body: float, unfinished: bool) -> bool:
-    """Mark the small blocks at the foot of each column that start with a marker as
-    footnotes. Returns whether the page's last footnote runs on to the next page."""
+    """Mark the footnotes at the foot of each column. Returns whether the page's last
+    footnote runs on to the next page.
+
+    The foot of a column is its last blocks in small type, in the lower half of the page.
+    Textbooks set exercises and worked examples that way too, so the notes only start at the
+    first block that shows it is one: it starts with a raised marker ("¹ Della is…"), or with
+    a plain label ("1. ", "* ") that a raised marker with the same label elsewhere on the page
+    or a rule drawn over the block confirms (or a raised number that may be an exponent, with
+    more evidence: see :func:`_first_note`). After a page whose last note didn't end, a block
+    without a label carries that note on if a rule is drawn over it, or if it opens the foot
+    and starts in lowercase (mid-sentence). Every block after the first note is a note too.
+    """
     last_note: _PageBlock | None = None
     units: dict[int, list[_PageBlock]] = {}
     for block in page.blocks:
         if block.band is None and block.role is Role.BODY:
             units.setdefault(block.unit, []).append(block)
-    for blocks in units.values():
-        foot: list[_PageBlock] = []
+    feet: dict[int, list[_PageBlock]] = {}
+    for unit, blocks in units.items():
+        size = 0
         for block in reversed(blocks):
             if block.size > FOOTNOTE_RATIO * body or block.top > 0.5 * page.height:
                 break
-            foot.insert(0, block)
-        while foot and not (_NOTE_START.match(foot[0].lines[0].text) or unfinished):
-            foot.pop(0)
-        for block in foot:
+            size += 1
+        feet[unit] = blocks[len(blocks) - size :]
+    in_feet = {id(block) for foot in feet.values() for block in foot}
+    text = [line.text for block in page.blocks if id(block) not in in_feet for line in block.lines]
+    # The raised markers in the page's text whose notes aren't labelled with a raised marker,
+    # and the raised numbers that may be markers or exponents ("1905¹ and", see _raised).
+    raised_labels = {
+        label[0]
+        for foot in feet.values()
+        for block in foot
+        if (label := _note_label(block)) is not None and label[1]
+    }
+    markers = {
+        key for line in text for match in _MARKER.finditer(line) for key in _marker_keys(match[1])
+    } - raised_labels
+    maybes = {match[1] for line in text for match in _MAYBE.finditer(line)} - raised_labels
+    for unit, blocks in units.items():
+        foot = feet[unit]
+        left = min(line.x0 for block in blocks for line in block.lines)
+        above = blocks[-len(foot) - 1].lines[-1] if foot and len(foot) < len(blocks) else None
+        first = _first_note(foot, above, left, page.rules, (markers, maybes), unfinished)
+        for block in foot[first:]:
             block.role = Role.FOOTNOTE
             # A note without its own label carries on the one before it (maybe from the
             # previous page).
-            block.continues = not _NOTE_START.match(block.lines[0].text)
+            block.continues = _note_label(block) is None
             last_note = block
         unfinished = False
     if last_note is None:
         return False
     return not _SENTENCE_END.search(last_note.lines[-1].text.rstrip())
+
+
+def _first_note(
+    foot: Sequence[_PageBlock],
+    above: _Line | None,
+    left: float,
+    rules: Sequence[_Rule],
+    raised: tuple[set[str], set[str]],
+    unfinished: bool,
+) -> int:
+    """Where the notes start in a column's ``foot`` (its length if nowhere); see
+    :func:`_mark_footnotes`. ``above`` is the column's line just over the foot, and
+    ``raised`` the labels of the page's raised markers and of its raised numbers that may be
+    markers or exponents.
+
+    A raised number that may be an exponent ("1905¹ and", but also "AB² is") is weaker
+    evidence than a marker, so it confirms a plain label only if every label from there to
+    the foot's end has a raised marker or number in the text too: "1 Annalen…" under
+    "1905¹ and" is a note, but exercises "1.", "2.", "3." under "AB² is" stay text.
+    """
+    markers, maybes = raised
+
+    def ruled(index: int) -> bool:
+        over = foot[index - 1].lines[-1] if index else above
+        return _ruled(foot[index], over, left, rules)
+
+    def pointed_at(label: tuple[str, bool] | None) -> bool:
+        return label is None or label[1] or label[0] in markers or label[0] in maybes
+
+    def is_note(index: int) -> bool:
+        label = _note_label(foot[index])
+        if label is None:
+            return False
+        if label[1] or label[0] in markers or ruled(index):
+            return True
+        return label[0] in maybes and all(pointed_at(_note_label(b)) for b in foot[index:])
+
+    for index, block in enumerate(foot):
+        if _note_label(block) is not None:
+            if is_note(index):
+                return index
+        elif unfinished and (
+            ruled(index) or (index == 0 and _first_letter_is_lowercase(block.lines[0].text))
+        ):
+            return index
+    return len(foot)
+
+
+def _note_label(block: _PageBlock) -> tuple[str, bool] | None:
+    """The label a block starts with, if it could be a footnote's, and whether it's raised:
+    ("1", True) for "¹ Della is…", ("1", False) for "1. Della is…". A plain number or symbol
+    only counts before words: "2 2 2" is a row of a formula's exponents."""
+    text = block.lines[0].text
+    raised = _RAISED_LABEL.match(text)
+    if raised:
+        keys = _marker_keys(raised.group(1))
+        return (keys[0] if len(keys) == 1 else raised.group(1)), True
+    plain = _PLAIN_LABEL.match(text)
+    if plain is None or not _WORD.search(text, plain.end()):
+        return None
+    return plain.group(1), False
+
+
+def _marker_keys(marker: str) -> list[str]:
+    """The labels a marker points at: "1" for "1" and "[1]", "1" and "2" for "1,2"."""
+    return [key for key in marker.strip("[]").split(",") if key]
+
+
+def _ruled(block: _PageBlock, above: _Line | None, left: float, rules: Sequence[_Rule]) -> bool:
+    """Whether a rule is drawn between ``block`` and the line ``above`` it, starting at the
+    column's ``left`` edge and at least 3 ems long: the rule that sets footnotes apart.
+    Underlines (just under a line) and fraction bars (inside a formula) don't count. With no
+    line above it in its column, the rule must be close over it (within ``RULE_REACH_EMS``
+    of its first baseline): the rule under a running head, high above, sets off no notes."""
+    first = block.lines[0]
+    low = first.baseline + 0.7 * first.size
+    if above is not None:
+        high = above.baseline - 0.3 * above.size
+    else:
+        high = first.baseline + RULE_REACH_EMS * first.size
+    return any(
+        low <= rule.y <= high and rule.x0 <= left + first.size and rule.x1 >= left + 3 * first.size
+        for rule in rules
+    )
+
+
+def _settle_raised(page: _Page) -> None:
+    """Decide the page's raised numbers that could be footnote markers or exponents ("x²
+    then", "1905¹ and"): markers if one of the page's notes has that label and no marker in
+    its text points at that note already, else exponents."""
+    labels = {
+        label[0]
+        for block in page.blocks
+        if block.role is Role.FOOTNOTE and (label := _note_label(block)) is not None
+    } - {
+        key
+        for block in page.blocks
+        if block.role is not Role.FOOTNOTE
+        for line in block.lines
+        for match in _MARKER.finditer(line.text)
+        for key in _marker_keys(match.group(1))
+    }
+
+    def settle(match: re.Match[str]) -> str:
+        run = match.group(1)
+        return f"{MARKER_START}{run}{MARKER_END}" if run in labels else f"^{run}"
+
+    for block in page.blocks:
+        for line in block.lines:
+            if _MAYBE_START in line.text:
+                line.text = _MAYBE.sub(settle, line.text)
 
 
 # --- Chapters --------------------------------------------------------------------------------

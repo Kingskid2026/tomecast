@@ -4,8 +4,9 @@ Only public-domain text goes into these files (see AGENTS.md). The PDF syntax is
 hand, so the tests need no PDF library besides the one under test, and every byte is known.
 
 Text uses the standard Times and Helvetica fonts (not embedded; every PDF reader has their
-metrics) with WinAnsiEncoding, so text is encoded as Windows-1252. A line is a list of spans;
-a span may be raised and smaller, for superscript footnote markers.
+metrics) with WinAnsiEncoding, so text is encoded as Windows-1252, or TeX's symbol font (see
+:data:`FONTS`). A line is a list of spans; a span may be raised and smaller, for superscript
+footnote markers.
 
 The "typeset" fonts set text the way TeX does, for books typeset with ligatures: see
 :data:`TYPESET_FONTS`.
@@ -13,6 +14,7 @@ The "typeset" fonts set text the way TeX does, for books typeset with ligatures:
 
 from __future__ import annotations
 
+import re
 import textwrap
 import zlib
 from collections.abc import Sequence
@@ -32,7 +34,15 @@ FONTS = {
     "italic": "Times-Italic",
     "sans": "Helvetica",
     "mono": "Courier",  # monospaced: every glyph is 0.6 em wide, however narrow its ink
+    # Computer Modern's symbol font, as many TeX books embed it: with no ToUnicode map, so its
+    # prime, at the code of "0", reads "0". See _TEX_SYMBOL_CODES for its other glyphs.
+    "tex-symbols": "CMSY8",
 }
+# The "tex-symbols" font's other glyphs, which a ToUnicode map gives only these codes (the
+# rest, "0" among them, read as WinAnsiEncoding has them): the circle TeX raises for a
+# degree, as PDFium reads an embedded CMSY's (a white bullet, U+25E6) or as a ToUnicode map
+# may give it (a ring operator, U+2218), and a prime that a map gives as a prime.
+_TEX_SYMBOL_CODES = {"\u25e6": 0xF0, "\u2218": 0xF1, "\u2032": 0xF2}
 
 # Type 3 fonts of plain rectangles, set like a TeX book: "ﬀ", "ﬁ", "ﬂ", "ﬃ" and "ﬄ" in a
 # span's text are each drawn as one ligature glyph, as wide as Computer Modern's, and spaces
@@ -140,12 +150,23 @@ class Picture:
     height: float
 
 
+@dataclass(frozen=True, slots=True)
+class Rule:
+    """A thin horizontal line drawn as a filled box, like the short rule over footnotes."""
+
+    x: float
+    y: float
+    width: float
+    thickness: float = 0.4
+
+
 @dataclass(slots=True)
 class PdfPage:
-    """One page: lines of text and pictures."""
+    """One page: lines of text, pictures and rules."""
 
     lines: list[Line] = field(default_factory=list)
     pictures: list[Picture] = field(default_factory=list)
+    rules: list[Rule] = field(default_factory=list)
     width: float = PAGE_WIDTH
     height: float = PAGE_HEIGHT
 
@@ -171,6 +192,28 @@ def spans(text: str, size: float = BODY_SIZE, font: str = "regular") -> tuple[Sp
             result.append(Span(part, size=round(size * 0.62, 1), font=font, rise=size * 0.36))
         else:
             result.append(Span(part, size=size, font=font))
+    return tuple(result)
+
+
+# What TeX raises from its symbol font: a prime, and the circle of a degree ("45^\\circ"),
+# which PDFium reads as a white bullet (U+25E6) or, through a ToUnicode map, a ring operator
+# (U+2218).
+_TEX_RAISED = re.compile("([\u2032\u25e6\u2218])")
+
+
+def tex_spans(text: str, *, mapped: bool = False) -> tuple[Span, ...]:
+    """``text`` as spans (``^...^`` is raised), with each prime ("\u2032") and circle
+    ("\u25e6", "\u2218") raised in TeX's symbol font (``FONTS["tex-symbols"]``), as TeX sets
+    "f\u2032(x)" and "45\u25e6". A prime is that font's "0", which reads "0" with no Unicode
+    map, or with ``mapped`` a glyph the font's ToUnicode map gives as a prime."""
+    small = round(BODY_SIZE * 0.62, 1)
+    result: list[Span] = []
+    for number, part in enumerate(_TEX_RAISED.split(text)):
+        if number % 2:
+            glyph = "0" if part == "\u2032" and not mapped else part
+            result.append(Span(glyph, size=small, font="tex-symbols", rise=BODY_SIZE * 0.36))
+        elif part:
+            result += spans(part)
     return tuple(result)
 
 
@@ -275,6 +318,36 @@ class PageBuilder:
         self.page.pictures.append(Picture(x, y, width, height))
         return self
 
+    def rule(self, y: float, width: float = 144.0, *, x: float | None = None) -> PageBuilder:
+        """A rule ``width`` points long at height ``y``, from the column's left edge (or
+        ``x``): LaTeX and Word draw a 2-inch one over a page's footnotes."""
+        self.page.rules.append(Rule(self.x if x is None else x, y, width))
+        return self
+
+    def fraction(
+        self, before: str, top: str, bottom: str, after: str, *, y: float | None = None
+    ) -> PageBuilder:
+        """A line with ``before``, a stacked fraction (small ``top`` raised over small
+        ``bottom`` lowered, as TeX sets "8/9" in a line of text), then ``after``, at the
+        current position (or at ``y``). In the typeset font, whose glyph widths are known, so
+        the fraction sits exactly between the words."""
+        at_y = y if y is not None else self.y
+        small = round(self.size * 0.62, 1)
+        x = self.x + typeset_width(f"{before} ", self.size)
+        self.page.lines += [
+            Line(self.x, at_y, (Span(before, size=self.size, font="typeset"),)),
+            Line(x, at_y, (Span(top, size=small, font="typeset", rise=self.size * 0.36),)),
+            Line(x, at_y, (Span(bottom, size=small, font="typeset", rise=-self.size * 0.3),)),
+            Line(
+                x + typeset_width(max(top, bottom, key=len), small) + 0.5,
+                at_y,
+                (Span(after, size=self.size, font="typeset"),),
+            ),
+        ]
+        if y is None:
+            self.y -= self.leading
+        return self
+
 
 def wrap(text: str, width: int = 62, *, hyphenate: bool = False) -> list[str]:
     """Break a paragraph into lines of about ``width`` characters (for long sample text).
@@ -313,6 +386,20 @@ def _pdf_string(text: str) -> bytes:
     except UnicodeEncodeError:
         data = b"\xfe\xff" + text.encode("utf-16-be")
     return b"<" + data.hex().encode() + b">"
+
+
+def _tex_symbols(text: str, font: str) -> str:
+    """``text`` with the "tex-symbols" font's glyphs at their codes (see _TEX_SYMBOL_CODES)."""
+    if font != "tex-symbols":
+        return text
+    return text.translate({ord(char): code for char, code in _TEX_SYMBOL_CODES.items()})
+
+
+def typeset_width(text: str, size: float) -> float:
+    """How far ``text`` set in a typeset font moves the pen, in points (printable ASCII and
+    spaces only), so tests can place text exactly."""
+    letters = len(text) - text.count(" ")
+    return size * (letters * _TYPESET_LETTER + text.count(" ") * _TYPESET_SPACE) / 1000
 
 
 def _typeset_text(text: str) -> bytes:
@@ -399,6 +486,8 @@ def _typeset_font(objects: _Objects, ligatures: str, name: str | None = None) ->
 
 def _content(page: PdfPage) -> bytes:
     out: list[bytes] = []
+    for rule in page.rules:
+        out.append(f"{rule.x:.2f} {rule.y:.2f} {rule.width:.2f} {rule.thickness:.2f} re f".encode())
     for number, picture in enumerate(page.pictures, start=1):
         out.append(
             f"q {picture.width:.2f} 0 0 {picture.height:.2f} {picture.x:.2f} {picture.y:.2f} cm "
@@ -412,7 +501,7 @@ def _content(page: PdfPage) -> bytes:
                 + (
                     _typeset_text(span.text)
                     if span.font in TYPESET_FONTS
-                    else _pdf_string(span.text) + b" Tj"
+                    else _pdf_string(_tex_symbols(span.text, span.font)) + b" Tj"
                 )
             )
         parts.append(b"ET")
@@ -484,10 +573,20 @@ def build_pdf(
     objects = _Objects()
     catalog = objects.reserve()
     page_tree = objects.reserve()
+    tex_map = objects.stream(
+        b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n"
+        b"/CMapName /TeXSymbols def /CMapType 2 def\n"
+        b"1 begincodespacerange <00> <FF> endcodespacerange\n"
+        + f"{len(_TEX_SYMBOL_CODES)} beginbfchar\n".encode()
+        + "".join(
+            f"<{code:02X}> <{ord(char):04X}>\n" for char, code in _TEX_SYMBOL_CODES.items()
+        ).encode()
+        + b"endbfchar\nendcmap CMapName currentdict /CMap defineresource pop end end"
+    )  # fmt: skip
     fonts = {
         name: objects.add(
-            f"<< /Type /Font /Subtype /Type1 /BaseFont /{base} /Encoding /WinAnsiEncoding >>"
-            .encode()
+            f"<< /Type /Font /Subtype /Type1 /BaseFont /{base} /Encoding /WinAnsiEncoding"
+            f"{f' /ToUnicode {tex_map} 0 R' if name == 'tex-symbols' else ''} >>".encode()
         )
         for name, base in FONTS.items()
     }  # fmt: skip
