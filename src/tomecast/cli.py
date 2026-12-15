@@ -569,9 +569,7 @@ def _convert(args: argparse.Namespace) -> int:
             )
     elif book.picture_pages:
         if args.ocr:  # a few pages that are pictures: read them with OCR
-            book, scanned = _read_scan(
-                args, book_path, book.picture_pages, len(book.picture_pages)
-            )
+            book, scanned = _read_scan(args, book_path, book.picture_pages, len(book.picture_pages))
             if args.ai_layout:  # the pages with text, with the AI layout pass
                 try:
                     book = _read_with_layout(book_path, root, assume_yes=args.yes, scanned=scanned)
@@ -1317,9 +1315,7 @@ def _read_with_layout(
 FALLBACKS_SHOWN = 5  # the pages whose reasons are printed (they're listed in full above)
 
 
-def _read_without_layout(
-    path: Path, error: Exception, scanned: ScannedText | None = None
-) -> Book:
+def _read_without_layout(path: Path, error: Exception, scanned: ScannedText | None = None) -> Book:
     """Read the book as usual (with the pages OCR read, if any), because the AI layout model
     couldn't be downloaded or loaded, and say so (with why): the pass is an add-on, and the
     book can be read without it."""
