@@ -1,5 +1,6 @@
 """Tests for the single-file HTML reader. Every page is built here from public-domain text."""
 
+import time
 from html import escape
 from pathlib import Path
 
@@ -106,6 +107,243 @@ def test_the_declared_encoding_is_used(tmp_path: Path) -> None:
     book = read_html(_write(tmp_path, page.encode("latin-1")))
 
     assert paragraphs_of(book) == [["Café society."]]
+
+
+# Windows-1252 text, and what it reads as.
+_CP1252_TEXT = (
+    b"\x93And what is the use of a book,\x94 thought Alice. It\x92s caf\xe9 time\x85 she said."
+)
+_CP1252_READ = "“And what is the use of a book,” thought Alice. It’s café time… she said."
+
+
+@pytest.mark.parametrize(
+    "head",
+    [
+        pytest.param(b"", id="no-charset"),
+        pytest.param(b'<meta charset="utf-8">', id="wrong-utf-8-charset"),
+    ],
+)
+def test_windows_1252_without_a_charset_is_not_read_as_utf8(tmp_path: Path, head: bytes) -> None:
+    # Read as UTF-8, every quote, apostrophe and accent would become U+FFFD and go unspoken.
+    page = b"<html><head>" + head + b"</head><body><p>" + _CP1252_TEXT + b"</p></body></html>"
+
+    book = read_html(_write(tmp_path, page))
+
+    assert paragraphs_of(book) == [[_CP1252_READ]]
+
+
+@pytest.mark.parametrize(
+    "charset", ["us-ascii", "ascii", "iso-8859-1", "ISO_8859-1", "latin1", "windows-1252"]
+)
+def test_ascii_and_latin1_labels_are_read_as_windows_1252(tmp_path: Path, charset: str) -> None:
+    # Browsers do the same: pages labelled so nearly always hold Windows-1252 punctuation.
+    # Read as Latin-1, the quotes would be control characters and the ellipsis (0x85) a space;
+    # read as ASCII, the é would refuse the whole page.
+    page = (
+        f'<html><head><meta charset="{charset}"><title>Alice</title></head><body><p>'.encode()
+        + _CP1252_TEXT
+        + b"</p></body></html>"
+    )
+
+    book = read_html(_write(tmp_path, page))
+
+    assert paragraphs_of(book) == [[_CP1252_READ]]
+
+
+def test_a_utf8_page_with_a_wrong_single_byte_label_stays_utf8(tmp_path: Path) -> None:
+    page = '<html><head><meta charset="iso-8859-1"></head><body><p>{}</p></body></html>'
+
+    book = read_html(_write(tmp_path, page.format(ALICE_3).encode("utf-8")))
+
+    assert paragraphs_of(book) == [[ALICE_3]]
+
+
+@pytest.mark.parametrize("charset", ["shift_jis", "gb2312", "big5", "euc-kr", "euc-jp"])
+def test_a_multibyte_label_the_bytes_dont_fit_is_ignored(tmp_path: Path, charset: str) -> None:
+    # Windows-1252 text labelled as a multibyte encoding. Read by the label, the bytes it can't
+    # decode would be dropped, and some it can would swallow a letter: in Shift JIS the opening
+    # quote and the "A" after it are one kanji, as are the apostrophe and "s" in "It's".
+    page = (
+        f'<html><head><meta charset="{charset}"></head><body><p>'.encode()
+        + _CP1252_TEXT
+        + b" Na\xefve.</p></body></html>"
+    )
+
+    book = read_html(_write(tmp_path, page))
+
+    assert paragraphs_of(book) == [[_CP1252_READ + " Naïve."]]
+
+
+def test_a_damaged_byte_in_a_shift_jis_page_is_read_not_dropped(tmp_path: Path) -> None:
+    # A genuine Shift JIS page with one byte that isn't Shift JIS keeps its label. The stray
+    # byte is read as Windows-1252 (an ellipsis here), not dropped. From Natsume Sōseki's "I Am
+    # a Cat" (1905), in the public domain.
+    text = "吾輩は猫である。名前はまだ無い。どこで生れたかとんと見当がつかぬ。"
+    page = (
+        b'<html><head><meta charset="shift_jis"></head><body><p>'
+        + (text * 4).encode("cp932")
+        + b"\x85 "
+        + text.encode("cp932")
+        + b"</p></body></html>"
+    )
+
+    book = read_html(_write(tmp_path, page))
+
+    assert paragraphs_of(book) == [[text * 4 + "… " + text]]
+
+
+def test_a_nul_and_control_characters_are_never_read(tmp_path: Path) -> None:
+    # A NUL would cut a chunk short in the voice engine, and the HTML parser turns a raw NUL or
+    # "&#0;" into U+FFFD. "&#146;" in XHTML (parsed as XML) is a C1 control character, which
+    # stands for the Windows-1252 apostrophe.
+    body = "<p>It&#146;s the lazy dog\x00 and then\x01 it runs&#0; far away.</p><p>Last.</p>"
+    xhtml = f'<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><body>{body}</body></html>'
+
+    for name, page in (("a.html", _page(body)), ("b.xhtml", xhtml)):
+        book = read_html(_write(tmp_path, page, name))
+
+        assert paragraphs_of(book) == [["It’s the lazy dog and then it runs far away.", "Last."]]
+
+
+# --- Entities a page defines itself ---------------------------------------------------------
+
+_INTERNAL_SUBSET = (
+    '<?xml version="1.0" encoding="utf-8"?>\n'
+    '<!DOCTYPE html [ <!ENTITY nbsp "&#160;"> <!ENTITY author "Jane Austen">\n'
+    "  <!-- a comment with ]> in it --> <!ATTLIST p id ID #IMPLIED> ]>\n"
+    '<html xmlns="http://www.w3.org/1999/xhtml"><head><title>T</title></head><body>\n'
+    "<p>One&nbsp;two.</p><p>Written by &author; in 1813.</p>{extra}</body></html>"
+)
+
+
+@pytest.mark.parametrize(
+    ("extra", "more"),
+    [
+        pytest.param("", [], id="well-formed-xml"),
+        pytest.param("<p>Broken<br>", ["Broken"], id="html-parser"),
+    ],
+)
+def test_entities_defined_in_the_doctype_are_expanded(
+    tmp_path: Path, extra: str, more: list[str]
+) -> None:
+    # The HTML parser doesn't understand the definitions: it would read "]>" and the <title>
+    # as text and "&author;" literally, so "Jane Austen" would never be voiced.
+    page = _INTERNAL_SUBSET.format(extra=extra)
+
+    book = read_html(_write(tmp_path, page, "book.xhtml"))
+
+    assert titles_of(book) == ["T"]  # the page title names the chapter, and isn't read in it
+    assert paragraphs_of(book) == [["One two.", "Written by Jane Austen in 1813.", *more]]
+
+
+@pytest.mark.parametrize(
+    ("definitions", "body"),
+    [
+        pytest.param('<!ENTITY x SYSTEM "secret.txt">', "&x;", id="from-a-file"),
+        pytest.param('<!ENTITY a "Jane"><!ENTITY x "&a; Austen">', "&x;", id="nested"),
+        pytest.param('<!ENTITY x "<em>Jane</em>">', "&x;", id="markup"),
+        pytest.param("<!ENTITY % p \"<!ENTITY x 'Jane'>\"> %p;", "&x;", id="parameter"),
+        # A parameter entity defined by text could redefine an HTML entity, too.
+        pytest.param(
+            "<!ENTITY % p \"<!ENTITY nbsp 'Jane'>\"> %p;", "&nbsp;", id="parameter-redefines"
+        ),
+        # One from a file could define anything; only HTML's own entities are known.
+        pytest.param(
+            '<!ENTITY % p SYSTEM "secret.ent"> %p;', "&author;", id="parameter-from-a-file"
+        ),
+        pytest.param('<!ENTITY x "Jane" ', "&x;", id="damaged-doctype"),
+    ],
+)
+def test_entities_that_cant_be_expanded_safely_are_refused(
+    tmp_path: Path, definitions: str, body: str
+) -> None:
+    (tmp_path / "secret.txt").write_text("TOP SECRET")
+    page = f"<!DOCTYPE html [{definitions}]><html><body><p>Written by {body}.</p></body></html>"
+
+    with pytest.raises(InvalidEbookError, match=r"book\.xhtml .*(entit|DOCTYPE)"):
+        read_html(_write(tmp_path, page, "book.xhtml"))
+
+
+def test_an_unsafe_entity_that_is_never_used_is_harmless(tmp_path: Path) -> None:
+    page = (
+        '<!DOCTYPE html [<!ENTITY x SYSTEM "secret.txt"><!ENTITY a "Jane">]>'
+        "<html><body><p>Written by &a; Austen.</p></body></html>"
+    )
+
+    book = read_html(_write(tmp_path, page, "book.xhtml"))
+
+    assert paragraphs_of(book) == [["Written by Jane Austen."]]
+
+
+@pytest.mark.parametrize(
+    ("extra", "more"),
+    [
+        pytest.param("", [], id="well-formed-xml"),
+        pytest.param("<p>Broken<br>", ["Broken"], id="html-parser"),
+    ],
+)
+def test_the_w3c_html_entity_sets_pulled_in_by_parameter_entities_are_read(
+    tmp_path: Path, extra: str, more: list[str]
+) -> None:
+    # XHTML 1.1 books pull in the HTML entity sets this way. Tomecast doesn't read those files,
+    # but the HTML parser knows their entities, so the page is read, and "%HTMLlat1; ]>" isn't.
+    page = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN"'
+        ' "http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd" [\n'
+        '  <!ENTITY % HTMLlat1 PUBLIC "-//W3C//ENTITIES Latin 1 for XHTML//EN" "xhtml-lat1.ent">\n'
+        "  %HTMLlat1;\n"
+        '  <!ENTITY % HTMLspecial PUBLIC "-//W3C//ENTITIES Special for XHTML//EN"'
+        ' "xhtml-special.ent">\n'
+        "  %HTMLspecial;\n"
+        '  <!ENTITY author "Jane Austen">\n'
+        "]>\n"
+        '<html xmlns="http://www.w3.org/1999/xhtml"><head><title>T</title></head><body>'
+        "<p>Caf&eacute; by &author;&nbsp;&mdash; &amp; others.</p>"
+        f"{extra}</body></html>"
+    )
+
+    book = read_html(_write(tmp_path, page, "book.xhtml"))
+
+    assert paragraphs_of(book) == [["Café by Jane Austen — & others.", *more]]
+
+
+def test_entity_references_where_xml_never_expands_them_are_left_alone(tmp_path: Path) -> None:
+    # A comment is never read, so an unsafe entity named in one refuses nothing, and in a CDATA
+    # section "&author;" is text, as XML has it.
+    page = (
+        '<!DOCTYPE html [<!ENTITY ext SYSTEM "file:///etc/passwd"><!ENTITY author "Jane">]>'
+        '<html xmlns="http://www.w3.org/1999/xhtml"><body><h1>One</h1><!-- &ext; -->'
+        "<?note &ext;?><p>The dog ran.</p><p><![CDATA[Mind &author;]]> and &author;.</p>"
+        "</body></html>"
+    )
+
+    book = read_html(_write(tmp_path, page, "book.xhtml"))
+
+    assert paragraphs_of(book) == [["The dog ran.", "Mind &author; and Jane."]]
+
+
+@pytest.mark.parametrize(
+    "definitions",
+    [
+        pytest.param(
+            '<!ENTITY lol "lol">'
+            + "".join(f'<!ENTITY lol{n} "{f"&lol{n - 1};" * 10}">' for n in range(1, 10)),
+            id="billion-laughs",
+        ),
+        pytest.param(f'<!ENTITY lol9 "{"lol" * 10_000}">', id="many-copies-of-a-long-entity"),
+    ],
+)
+def test_entities_that_swell_into_too_much_text_are_refused_quickly(
+    tmp_path: Path, definitions: str
+) -> None:
+    page = f"<!DOCTYPE html [{definitions}]><html><body><p>{'&lol9;' * 1_000}</p></body></html>"
+    started = time.monotonic()
+
+    with pytest.raises(InvalidEbookError, match="entit"):
+        read_html(_write(tmp_path, page, "book.xhtml"))
+
+    assert time.monotonic() - started < 5
 
 
 def test_xhtml_and_sloppy_html_both_parse(tmp_path: Path) -> None:

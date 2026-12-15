@@ -143,6 +143,32 @@ def test_a_legacy_encoding_declared_in_the_file_is_honoured(tmp_path: Path) -> N
     assert titles_of(book) == ["Стихи"]
 
 
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        pytest.param('<?xml version="1.0" encoding="iso-8859-1"?>', id="latin-1-label"),
+        pytest.param('<?xml version="1.0"?>', id="no-label"),
+    ],
+)
+def test_windows_1252_text_is_read_whatever_the_label(tmp_path: Path, declaration: str) -> None:
+    # A Latin-1 label made the quotes control characters and the ellipsis (0x85) a line break;
+    # with no label the file was refused as not UTF-8.
+    data = fb2_document(fb2_sections([("Chapter I", [ALICE_3, "It’s a café…"])]), encoding="cp1252")
+    data = data.replace(b'<?xml version="1.0" encoding="cp1252"?>', declaration.encode())
+
+    book = read_fb2(_write(tmp_path, data))
+
+    assert paragraphs_of(book) == [[ALICE_3, "It’s a café…"]]
+
+
+def test_a_nul_is_removed_instead_of_refusing_the_book(tmp_path: Path) -> None:
+    body = fb2_sections([("Chapter I", ["The lazy dog\x00 and then it runs.", ALICE_1])])
+
+    book = read_fb2(_write(tmp_path, fb2_document(body)))
+
+    assert paragraphs_of(book) == [["The lazy dog and then it runs.", ALICE_1]]
+
+
 def test_every_sentence_of_the_source_is_in_the_book(tmp_path: Path) -> None:
     book = read_fb2(_write(tmp_path, fb2_document(fb2_sections(CHAPTERS))))
 
