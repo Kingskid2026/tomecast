@@ -553,7 +553,8 @@ class DemoBackend(QObject):
 
     @Slot(str)
     def goTo(self, screen: str) -> None:
-        """Back buttons and Next: "drop" from anywhere but converting, "voice" with a section."""
+        """Back buttons and Next: "drop" (closing the book) from anywhere but converting,
+        "voice" with a section."""
         self._record("goTo", screen)
         current = self._get("screen")
         if screen not in SCREENS or current == "converting":
@@ -565,6 +566,9 @@ class DemoBackend(QObject):
             return
         if screen != current:
             self._stop_playing()
+        if screen == "drop" and current != "drop":  # Back to the drop screen closes the book
+            self._set("bookLoaded", False)
+            self._set("coverSource", "")
         self._set("screen", screen)
 
     @Slot(result=str)

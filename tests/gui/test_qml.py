@@ -448,6 +448,16 @@ def test_done_buttons(app_window: Window, messages: Messages) -> None:
     assert_clean(messages)
 
 
+def test_back_from_the_chapters_closes_the_book(app_window: Window, messages: Messages) -> None:
+    app_window.show("chapters")
+    assert app_window.window.title() == "Alice's Adventures in Wonderland · Tomecast"
+    app_window.click("chaptersBackButton")
+    app_window.qtbot.waitUntil(lambda: app_window.find("dropScreen") is not None)
+    assert app_window.backend.property("bookLoaded") is False
+    assert app_window.window.title() == "Tomecast"  # "NO BOOK YET" is true now
+    assert_clean(messages)
+
+
 def test_screens_cross_fade_unless_motion_is_reduced(
     app_window: Window, messages: Messages
 ) -> None:
