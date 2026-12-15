@@ -30,8 +30,9 @@ A respelling that starts with a lone ``i``, ``v``, ``x``, ``l``, ``c``, ``d`` or
 numeral.
 
 Phonetic spellings are not supported: audio.cpp's server can't take phonemes (checked in
-v0.9.4; see docs/architecture.md, section 10), and eSpeak reads IPA symbols out by name
-("small capital I", "stress"). :func:`phonetic_notation` says what counts as one: IPA
+v0.9.4 and again in v0.9.8; see docs/architecture.md, section 10), and eSpeak reads IPA
+symbols out by name ("small capital I", "stress").
+:func:`phonetic_notation` says what counts as one: IPA
 symbols (the IPA letters, stress and length marks, and the others listed at ``_IPA``),
 eSpeak's ``[[phoneme]]`` markup, or a value wrapped in ``/slashes/`` or ``[brackets]`` the
 way phonetic spellings are written. Such a line is skipped with a warning, and the window

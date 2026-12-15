@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from tomecast.downloads import Asset
 
-AUDIOCPP_VERSION = "0.9.4"
+AUDIOCPP_VERSION = "0.9.8"
 # Tomecast's own build of that release, published as a release of the Tomecast repo by
 # .github/workflows/engine-build.yml. A new build of the same source gets a new -tcN tag.
 AUDIOCPP_BUILD = f"audiocpp-v{AUDIOCPP_VERSION}-tc1"
@@ -44,8 +44,8 @@ def _engine_build(variant: str, label: str, *, sha256: str, size: int) -> Asset:
 AUDIOCPP_CPU = _engine_build(
     "cpu",
     "CPU",
-    sha256="fb4465a856fbae3843ef506706b5dc145300b95f55dc2b2ae068196f570200db",
-    size=27_434_594,
+    sha256="fa69068a2d37808bd5d20d18a154e23c9e9b25342b508c727d9b7c44c1f2e06d",
+    size=32_805_942,
 )
 
 # The same audio.cpp, built with Vulkan. It also contains the CPU backend, so a machine that
@@ -55,8 +55,8 @@ AUDIOCPP_CPU = _engine_build(
 AUDIOCPP_VULKAN = _engine_build(
     "vulkan",
     "graphics card",
-    sha256="8466f9c628d1635e52ccf30e9a8f98dfc1cb7b76093252d762c22f87a0664742",
-    size=44_609_493,
+    sha256="15b722d269f88f6cc57654eed17e7b780621f07a72c1333df419efecdc34512a",
+    size=50_002_017,
 )
 
 ESPEAK_NG = Asset(

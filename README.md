@@ -77,9 +77,9 @@ If a conversion stops (you press Ctrl-C, or the computer crashes), run the same 
 
 ### Speed, and your graphics card
 
-The first conversion downloads the voice engine, eSpeak NG and the Kokoro model (about 227 MB, after asking). On an 8-core laptop CPU, a 13-minute story took about 3 minutes to make.
+The first conversion downloads the voice engine, eSpeak NG and the Kokoro model (about 232 MB, after asking). On an 8-core laptop CPU, a 13-minute story took about 3 minutes to make.
 
-If your computer has a graphics card with a working Vulkan driver (NVIDIA, AMD or Intel), Tomecast uses it automatically through the driver you already have, which was about 4 times faster on an NVIDIA laptop card (the story took 41 seconds). It downloads a different engine build for that (about 244 MB in all), never installs drivers, and falls back to the CPU if the card doesn't work. Turn it off with `--no-gpu` or the **Use graphics card** switch. If the card runs out of memory partway through a book (another program is using it, say), or stops working (its driver resets it, or crashes), Tomecast carries on from that piece on the CPU, with the same voice, and tells you. Nothing is skipped, and the next book tries the card again.
+If your computer has a graphics card with a working Vulkan driver (NVIDIA, AMD or Intel), Tomecast uses it automatically through the driver you already have, which was about 4 times faster on an NVIDIA laptop card (the story took 41 seconds). It downloads a different engine build for that (about 250 MB in all), never installs drivers, and falls back to the CPU if the card doesn't work. Turn it off with `--no-gpu` or the **Use graphics card** switch. If the card runs out of memory partway through a book (another program is using it, say), or stops working (its driver resets it, or crashes), Tomecast carries on from that piece on the CPU, with the same voice, and tells you. Nothing is skipped, and the next book tries the card again.
 
 Tomecast checks the computer each time it voices. On a laptop running on battery, or a computer with less than 6 GB of memory, it uses half as many CPU threads, so it's slower but gentler. `tomecast doctor` shows the thread count and why.
 
@@ -171,7 +171,7 @@ A Mac version isn't planned yet. Each step is tracked on the [milestones page](h
 
 ## Privacy
 
-Everything runs locally. Tomecast uses the internet only to download engines and models, after asking. It doesn't check for updates on its own: run the install line again to update. There is no telemetry. Every download is checked against a checksum pinned in Tomecast's code. Models and most engines come from their official sources. The audio.cpp voice engine is Tomecast's own build of audio.cpp's official source, made by GitHub Actions so it runs on more distros, and downloaded from this repository's [releases](https://github.com/Kingskid2026/tomecast/releases/tag/audiocpp-v0.9.4-tc1) ([how it's built](THIRD_PARTY.md#audiocpp-builds-distributed-by-tomecast)). Its only source changes are small opt-in patches of Tomecast's own, listed there, which do nothing unless turned on.
+Everything runs locally. Tomecast uses the internet only to download engines and models, after asking. It doesn't check for updates on its own: run the install line again to update. There is no telemetry. Every download is checked against a checksum pinned in Tomecast's code. Models and most engines come from their official sources. The audio.cpp voice engine is Tomecast's own build of audio.cpp's official source, made by GitHub Actions so it runs on more distros, and downloaded from this repository's [releases](https://github.com/Kingskid2026/tomecast/releases/tag/audiocpp-v0.9.8-tc1) ([how it's built](THIRD_PARTY.md#audiocpp-builds-distributed-by-tomecast)). Its only source changes are small opt-in patches of Tomecast's own, listed there, which do nothing unless turned on.
 
 ## Contributing
 
