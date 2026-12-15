@@ -703,6 +703,31 @@ def test_only_a_short_section_titled_like_the_book_is_a_title_page() -> None:
     assert clean(book).kept == [1, 2]
 
 
+def test_a_copyright_notice_over_the_authors_prose_is_not_a_copyright_page() -> None:
+    """The Scarlet Letter's plain text opens with its title page, its copyright lines and the
+    author's preface, with no heading between them. A paragraph of 100 words or more with no
+    copyright notice in it is the book's own, so the section is read. A copyright page's long
+    paragraphs hold its notices, and it's still found by them."""
+    notice = "All rights reserved. No part of this book may be reproduced. " + WORDS_200
+    book = _book(
+        (
+            "",
+            (
+                "THE SCARLET LETTER.",
+                "COPYRIGHT, 1850 AND 1877.",
+                "All rights reserved. October 22, 1874.",
+                "PREFACE TO THE SECOND EDITION.",
+                WORDS_200,
+            ),
+        ),
+        ("", ("Copyright 1865.", notice)),
+        ("Chapter 1", (WORDS_200,)),
+        title="The Scarlet Letter",
+    )
+
+    assert find_matter(book) == (None, Matter.COPYRIGHT, None)
+
+
 def test_back_matter_after_the_last_numbered_chapter() -> None:
     book = _book(
         ("Chapter 1", (WORDS_200,)),

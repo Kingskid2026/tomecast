@@ -570,7 +570,7 @@ _CAPTION = re.compile(
     r"^\s*(?:"
     r"(?:fig(?:ure)?\.?|plate|illus(?:tration)?\.?|table|map|chart|diagram|exhibit)\s+"
     r"(?:\d+[\d.\-]*[a-z]?|[ivxlc]+)\s*[:.\u2014\u2013|]"
-    r"|\[\s*illustration\b[^\]]*\]\s*$"
+    r"|\[\s*illustration\b(?:[^\[\]]|\[[^\[\]]*\])*\]\s*$"  # "[_Copyright 1894_]" may be inside
     r")",
     re.IGNORECASE,
 )
@@ -1037,6 +1037,33 @@ def _kind_by_title(chapter: Chapter, book_title: str, book_words: int) -> Matter
     return None
 
 
+def skippable_by_title(title: str, book_title: str) -> bool:
+    """Whether a section titled ``title`` could be taken for front or back matter by its title
+    alone, at some length and some place in the book (see :func:`_find_matter`): a title that
+    says contents, copyright, index, "Also by", title page, dedication, an edition, an
+    epigraph or a preview of another book ("An Excerpt from…"), or that is the book's own
+    title.
+
+    The other rules judge a section by its text and size (a short untitled section in the
+    opening run is front matter), so a title for which this is false can't by itself get a
+    section skipped. A reader that has to guess where a section starts, or what titles it
+    (the plain-text reader), uses this to keep its guesses from leaving text out.
+    """
+    # With no text, a section looks like whatever its title says (see _looks_like), so this
+    # finds every title that could say so at some length.
+    return _kind_by_title(Chapter(title, ()), book_title, 0) is not None or bool(
+        _TITLES[Matter.PREVIEW].search(title)
+    )
+
+
+def is_matter_name(title: str, book_title: str) -> bool:
+    """Whether ``title`` is nothing but the name of a section of front or back matter
+    ("Contents.", "Index", "Dedication", "Copyright"; see :func:`_is_bare_title`). Not "The Law
+    of Copyright", and not a preview's name ("Excerpt"), since a preview of another book
+    takes every section after it."""
+    return _is_bare_title(title, book_title) and not _TITLES[Matter.PREVIEW].search(title)
+
+
 def _is_bare_title(title: str, book_title: str) -> bool:
     """Whether ``title`` is nothing but a name for front matter: "Contents.", "Frontispiece",
     "Main Matter", "Copyright", or the book's own title on a half-title page. Not "The Law of
@@ -1097,6 +1124,17 @@ def _is_short_preface(chapter: Chapter) -> bool:
     return 0 < words < FRONT_MATTER_WORDS and bool(_WRITTEN_TO_BE_READ.match(chapter.title))
 
 
+def _holds_prose(chapter: Chapter) -> bool:
+    """Whether a section holds a paragraph of the book's own: FRONT_MATTER_WORDS words or more
+    with no copyright notice in it. The Scarlet Letter's plain text opens with its copyright
+    lines and the author's 250-word preface in one section, and the preface must be read; a
+    copyright page's long paragraphs are its notices ("All rights reserved. No part of…")."""
+    return any(
+        len(paragraph.split()) >= FRONT_MATTER_WORDS and not _COPYRIGHT_NOTICE.search(paragraph)
+        for paragraph in chapter.paragraphs
+    )
+
+
 def _front_by_look(chapter: Chapter, book_title: str, authors: Sequence[str]) -> Matter | None:
     """What a short section in the opening run is, when its title and text don't say outright.
 
@@ -1132,13 +1170,14 @@ def _front_by_look(chapter: Chapter, book_title: str, authors: Sequence[str]) ->
 
 
 def _says_copyright(chapter: Chapter, *, front: bool) -> bool:
-    """Whether a short section's text says it's a copyright page. A notice or an ISBN does.
-    Where it was printed and the Library of Congress's data are only signs, which a note or
-    an afterword can mention too: they count in a section without a paragraph of prose, and
+    """Whether a short section's text says it's a copyright page. A notice or an ISBN does,
+    unless the section also holds a paragraph of the book's own (see _holds_prose). Where it
+    was printed and the Library of Congress's data are only signs, which a note or an
+    afterword can mention too: they count in a section without a paragraph of prose, and
     after the story it takes both, or a printer's line that is all the section says."""
     text = " ".join(chapter.paragraphs)
     if _COPYRIGHT_NOTICE.search(text):
-        return True
+        return not _holds_prose(chapter)
     if _has_prose(chapter):
         return False
     signs = sum(1 for sign in (_PRINTED_IN, _LIBRARY_OF_CONGRESS) if sign.search(text))
