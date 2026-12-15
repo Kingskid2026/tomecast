@@ -21,6 +21,7 @@ uses the hardware scan's choice (fewer on battery or with little memory).
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import secrets
@@ -371,6 +372,7 @@ class LlamaServer:
             if isinstance(error.reason, TimeoutError):
                 raise LlamaTimeout(f"llama-server didn't answer within {timeout:.0f}s") from None
             raise LlamaError(f"couldn't reach llama-server: {error}\n{self._tail()}") from None
-        except (OSError, json.JSONDecodeError) as error:
+        except (OSError, http.client.HTTPException, ValueError) as error:
+            # A connection that broke partway (IncompleteRead), or a reply that isn't JSON.
             raise LlamaError(f"couldn't reach llama-server: {error}\n{self._tail()}") from None
         return parse_response(payload)

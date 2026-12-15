@@ -4,6 +4,7 @@ the server are stand-ins, and the "model" labels lines by a rule."""
 
 from __future__ import annotations
 
+import http.client
 import json
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -13,8 +14,8 @@ from typing import ClassVar
 import pytest
 
 from tomecast import downloads, manifest
-from tomecast.ai import cleanup_pass
-from tomecast.ai.judge import Message, ModelTimeout, Reply
+from tomecast.ai import cleanup_pass, judge
+from tomecast.ai.judge import EditCheckError, Message, ModelTimeout, Reply
 from tomecast.ai.llama import LlamaError
 from tomecast.book import Book, Chapter
 from tomecast.cleanup import clean
@@ -168,6 +169,78 @@ def test_a_model_that_keeps_timing_out_stops_the_pass_not_the_conversion(
     assert model.asked == 2  # it stopped asking after 2 timeouts in a row
     assert spoken(result.book) == spoken(book)  # nothing judged, so nothing changed
     assert FakeServer.stopped == 1
+
+
+@pytest.mark.parametrize(
+    ("failure", "name"),
+    [
+        (http.client.IncompleteRead(b"{"), "IncompleteRead"),  # the connection broke partway
+        (ValueError("a reply the runner didn't expect"), "ValueError"),
+        (KeyError("properties"), "KeyError"),  # a bug
+    ],
+)
+def test_an_error_the_model_raises_unexpectedly_never_stops_the_conversion(
+    asked: list[list[downloads.Asset]], tmp_path: Path, failure: Exception, name: str
+) -> None:
+    """The review's finding: only the server's and the model's own errors were caught, so
+    any other one stopped ``tomecast convert --ai-cleanup`` instead of falling back."""
+    result = cleanup_pass.run_pass(
+        BOOK, tmp_path, consent=lambda m, u: True, server=FakeServer(DropAll(fail=failure))
+    )
+    assert result.book is BOOK and result.judged is None
+    assert result.note is not None and "rules alone" in result.note and name in result.note
+    assert "\n" not in result.note
+    assert FakeServer.stopped == 1
+    assert spoken(result.book) == spoken(BOOK)  # every line, as the rules alone read it
+
+
+def test_a_failed_safety_check_throws_the_whole_pass_away(
+    asked: list[list[downloads.Asset]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The check that no kept line changed (check_chapters) is the pass's safety net: when
+    it fails, none of the pass's edits are used, and the book is converted all the same."""
+    seen: list[str] = []
+
+    def check_chapters(*args: object) -> None:
+        seen.append("checked")
+        raise EditCheckError("kept line 3 changed: " + repr("It ended. " * 100))
+
+    monkeypatch.setattr(judge, "check_chapters", check_chapters)
+    result = cleanup_pass.run_pass(
+        BOOK, tmp_path, consent=lambda m, u: True, server=FakeServer(DropAll())
+    )
+    assert seen  # the check ran, and failed
+    assert result.book is BOOK and result.judged is None
+    assert result.note is not None
+    assert result.note.startswith("The AI pass couldn't run (EditCheckError: kept line 3")
+    assert result.note.endswith("so the book is cleaned by the rules alone.")
+    assert len(result.note) < 300  # the error is cut short, not the whole line it quotes
+    assert FakeServer.stopped == 1
+
+
+def test_a_bug_while_preparing_the_files_never_stops_the_conversion(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def prepare(*args: object, **kwargs: object) -> downloads.Prepared:
+        raise TypeError("unexpected keyword")
+
+    monkeypatch.setattr(downloads, "prepare", prepare)
+    result = cleanup_pass.run_pass(BOOK, tmp_path, consent=lambda m, u: True)
+    assert result.book is BOOK and result.judged is None
+    assert result.note is not None and "rules alone" in result.note
+
+
+def test_stopping_while_preparing_the_files_still_stops_the_pass(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The window's Stop during the download isn't an error to turn into a note."""
+
+    def prepare(*args: object, **kwargs: object) -> downloads.Prepared:
+        raise downloads.Cancelled
+
+    monkeypatch.setattr(downloads, "prepare", prepare)
+    with pytest.raises(downloads.Cancelled):
+        cleanup_pass.run_pass(BOOK, tmp_path, consent=lambda m, u: True)
 
 
 def test_a_download_that_fails_cleans_by_the_rules_alone(
