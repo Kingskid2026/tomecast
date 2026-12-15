@@ -14,7 +14,14 @@ from fake_engine import write_fake_server
 from tomecast import listen_back, spoken_check, voices
 from tomecast.audio import wav_info, write_silence
 from tomecast.book import Book
-from tomecast.convert import MissingAudioError, convert_book, plan_chunks
+from tomecast.convert import (
+    ConversionCancelled,
+    ConversionControl,
+    ConversionProgress,
+    MissingAudioError,
+    convert_book,
+    plan_chunks,
+)
 from tomecast.engines import ming, recogniser
 from tomecast.engines.audiocpp import AUDIOCPP_VULKAN, ESPEAK_NG, KokoroServer
 from tomecast.engines.ming import AutoMing, MingServer
@@ -302,10 +309,85 @@ def test_once_kokoro_has_taken_over_chunks_are_voiced_once_and_not_checked(
     voiced = [(e["model"], e["body"]["input"]) for e in _events(tmp_path, "voiced")]  # type: ignore[index]
     assert [text for _, text in voiced] == pieces  # each once, in order
     assert [model for model, _ in voiced] == ["ming"] * 3 + ["kokoro"] * (len(pieces) - 3)
-    # Ming's three were heard, and the piece the card failed on (heard as Kokoro made it, as
-    # the check was already listening to it); after that, nothing.
-    assert len(_events(tmp_path, "transcribed")) == 4
+    # Ming's three were heard; from the piece the card failed on (which Kokoro read, whole),
+    # nothing.
+    assert len(_events(tmp_path, "transcribed")) == 3
     assert ming.kokoro_took_over(tmp_path / "work")
+
+
+@pytest.mark.parametrize(
+    ("ming_after", "premium_tries", "kokoro_tries"),
+    [
+        # The card fails on the chunk's second whole try: Kokoro's try is the whole chunk.
+        (5, [QUEEN], [QUEEN]),
+        # It fails on the second of the chunk's smaller pieces, the first having passed in the
+        # premium voice: Kokoro reads that piece as the card fails, and then the whole chunk.
+        (
+            7,
+            [QUEEN, QUEEN, "Alice saw the Queen of Hearts walking"],
+            ["slowly across the croquet ground.", QUEEN],
+        ),
+    ],
+)
+def test_when_the_card_fails_inside_a_checked_chunk_kokoro_reads_all_of_that_chunk(
+    tmp_path: Path,
+    fake_server: Path,
+    builds: dict[str, Path],
+    book: Book,
+    monkeypatch: pytest.MonkeyPatch,
+    ming_after: int,
+    premium_tries: list[str],
+    kokoro_tries: list[str],
+) -> None:
+    """The check was retrying a chunk the premium voice left words out of when the card failed
+    and Kokoro took over. That chunk is all Kokoro's, at Kokoro's 24 kHz: never part one voice,
+    part the other, at two sample rates (which couldn't be joined). So its file says Kokoro
+    took over, and a book stopped right after it finishes in Kokoro: the voice changes once."""
+    leaves_out(monkeypatch, "of Hearts ", 40)  # QUEEN, whole; its smaller pieces come out whole
+    monkeypatch.setenv("FAKE_ONLY_MODEL", "ming")
+    monkeypatch.setenv("FAKE_OOM_VULKAN_AFTER", str(ming_after))
+    workdir = tmp_path / "work"
+    output = tmp_path / "alice.m4b"
+    before, after = _every_chunk(book)[:4], _every_chunk(book)[5:]
+    assert _every_chunk(book)[4] == QUEEN
+    control = ConversionControl()
+
+    def stop_after_the_queen(report: ConversionProgress) -> None:
+        if report.chunks_done == 5:
+            control.cancel()
+
+    engine = AutoMing(tmp_path / "data", executable=fake_server, builds=builds, startup_timeout=20)
+    with engine, _check(tmp_path, engine, builds) as check, pytest.raises(ConversionCancelled):
+        convert_book(
+            book, engine, output, workdir=workdir, checked=check, control=control,
+            progress=stop_after_the_queen,
+        )  # fmt: skip
+    assert engine.switched_to == "bm_george"
+    assert check.note is None  # a takeover, not a chunk the check gave to Kokoro
+    assert _inputs(tmp_path) == before + premium_tries
+    assert _inputs(tmp_path, "kokoro") == kokoro_tries
+    # Only the premium voice's tries were heard.
+    assert len(_events(tmp_path, "transcribed")) == len(before) + len(premium_tries)
+    chunks = [chunk for chapter in plan_chunks(book, ming.MAX_CHARS) for chunk in chapter]
+    (queen,) = [chunk for chunk in chunks if chunk.text == QUEEN]
+    (made,) = (workdir / "chunks").glob(f"{queen.id}-*.wav")
+    assert wav_info(made).sample_rate == 24_000
+    assert ming.kokoro_took_over(workdir)
+
+    # Started again (the card works now): Kokoro reads the rest, and everything made is kept.
+    monkeypatch.delenv("FAKE_OOM_VULKAN_AFTER")
+    again = AutoMing(tmp_path / "data", executable=fake_server, builds=builds, startup_timeout=20)
+    again.resume_from(workdir)
+    with again:
+        assert voices.listen_back_check(
+            tmp_path / "data", again, ming.DEFAULT_VOICE, prep=TextPrep.for_language("en"),
+            language="en", builds=builds,
+        ) is None  # fmt: skip
+        result = convert_book(book, again, output, workdir=workdir)
+    assert result.reused_chunks == 5
+    assert _inputs(tmp_path) == before + premium_tries  # the premium voice never came back
+    assert _inputs(tmp_path, "kokoro") == kokoro_tries + after
+    assert result.output.is_file()
 
 
 # --- Which voice finishes a book that's started again -------------------------------------------

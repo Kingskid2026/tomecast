@@ -36,7 +36,8 @@ default):
 * ``"kokoro"`` (the default): say so, and voice the rest of the book with the Kokoro voice
   closest to the premium one by accent and gender (:data:`KOKORO_MATCH`), at the same speed,
   on the card if Kokoro works there and else on the CPU. The pieces Ming already voiced are
-  kept, and each remaining one is voiced once, by Kokoro;
+  kept, and each remaining one is voiced once, by Kokoro (all of the chunk the listen-back
+  check was retrying, if it was: no chunk is in two voices);
 * ``"cpu"``: carry on with Ming on the CPU, much slower;
 * ``"stop"``: stop (:class:`CardStopped`), keeping every finished piece, so the same book
   resumes on a working card.

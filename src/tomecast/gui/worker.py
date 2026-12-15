@@ -458,6 +458,9 @@ class ConversionWorker(QObject):
     # card to the CPU (it ran out of memory or was lost, or a crash restart came back off it),
     # and uses the threads it was given when it was made.
     noticed = Signal(int, str, int)  # job, the sentence, the CPU threads the engine uses
+    # The book's language sent it to another voice than the one chosen (voices.route): the
+    # voice that reads it, so the speed it measures is filed under that voice's engine.
+    routed = Signal(int, str)  # job, the voice
     # The graphics card's description ("" for the CPU), and whether the card was looked for
     # (or the engine asked for it): an engine started on the CPU because the card is switched
     # off says nothing about the card.
@@ -665,7 +668,7 @@ class ConversionWorker(QObject):
             self._system_check()
             # A book in a language the chosen voice doesn't speak (or the premium voice isn't
             # checked for) may go to the other engine; it goes to the premium voice only if
-            # that's opted into, installed and fits the card: routing never downloads it.
+            # that's installed and fits the card: routing never downloads it.
             route = voices.route(
                 job.voice,
                 job.book.language,
@@ -673,6 +676,7 @@ class ConversionWorker(QObject):
             )
             if route.voice != job.voice:
                 job = replace(job, voice=route.voice)
+                self.routed.emit(job.job, route.voice)
             capped = None
             if ming.is_ming_voice(job.voice):
                 if job.speed > ming.MAX_SPEED:  # a routed book, or a speed saved before

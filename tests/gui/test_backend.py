@@ -3470,10 +3470,10 @@ def test_when_the_card_fails_kokoro_finishes_the_book_and_the_window_says_so(
     assert len(texts) == len(set(texts)) == sum(1 for c in pieces if c.speakable)
     (refused,) = [e for e in events if e["event"] == "out of memory"]
     assert refused["body"]["input"] == texts[first_of_two]
-    # The recogniser, from the same build on its CPU, heard Ming's pieces and the one the card
-    # failed on (Kokoro's, as it was already listening), and nothing after.
+    # The recogniser, from the same build on its CPU, heard Ming's pieces, and nothing from the
+    # one the card failed on (Kokoro's) on.
     heard = [e for e in events if e["event"] == "transcribed"]
-    assert len(heard) == first_of_two + 1
+    assert len(heard) == first_of_two
     assert {e["backend"] for e in heard} == {"cpu"}
 
 
@@ -3609,6 +3609,31 @@ def test_the_premium_voices_speed_is_kept_apart_from_kokoros(
     assert backend.screen == "done"
     assert backend._speeds["NVIDIA RTX PRO 1000"] == 19.0  # Kokoro's, untouched
     assert "NVIDIA RTX PRO 1000/ming" in backend._speeds
+
+
+def test_a_premium_voice_book_routed_to_kokoro_is_measured_as_kokoro(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
+) -> None:
+    """A French book with a premium voice is read by the closest Kokoro voice: what it measures
+    is Kokoro's speed, never filed as the premium voice's (whose estimate would be far too
+    quick)."""
+    card = "NVIDIA RTX PRO 1000 Blackwell Generation Laptop GPU"
+    engines = Engines()
+    backend = make_backend(
+        engines, gpu=True, scan=card, speeds=Speeds(cpu=4.6, gpu=19.0, gpu_description=card)
+    )
+    pages = [
+        Page("c1.xhtml", "<p>Il était une fois. Il était tard. Le vent soufflait.</p>"
+                         "<p>Puis il cessa. Les étoiles parurent. Tout le monde dormait.</p>"),
+    ]  # fmt: skip
+    _open(qtbot, backend, build_epub(tmp_path / "fr.epub", pages, title="Conte", language="fr"))
+    qtbot.waitUntil(lambda: "NVIDIA RTX PRO 1000" in backend._speeds)
+    backend.setVoice("UK_George")
+    _convert(qtbot, backend)
+    assert backend.screen == "done"
+    assert [e.voice for e in engines.made] == ["bm_george"]
+    assert "NVIDIA RTX PRO 1000/ming" not in backend._speeds
+    assert backend._speeds["NVIDIA RTX PRO 1000"] != 19.0  # measured again, as Kokoro's
 
 
 def test_the_window_checks_a_new_engine_build_with_the_jobs_own_voice(

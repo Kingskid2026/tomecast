@@ -498,6 +498,7 @@ class Backend(QObject):
         self._worker.converted.connect(self._on_converted)
         self._worker.failed.connect(self._on_failed)
         self._worker.noticed.connect(self._on_notice)
+        self._worker.routed.connect(self._on_routed)
         self._worker.deviceChosen.connect(self._on_device)
         self._worker.speedsKnown.connect(self._on_speeds)
         self._thread.start()
@@ -1118,6 +1119,14 @@ class Backend(QObject):
         if message:
             self._notice = message
             self._update("errorMessage", message)
+
+    @Slot(int, str)
+    def _on_routed(self, job: int, voice: str) -> None:
+        """The book's language sent it to ``voice`` instead of the one chosen (an Italian book
+        with a premium voice goes to the closest Kokoro voice): what it measures is filed under
+        that voice's engine."""
+        if job == self._convert_job:
+            self._voicing_family = voices.engine_of(voice)
 
     @Slot(int, str)
     def _on_failed(self, job: int, message: str) -> None:
