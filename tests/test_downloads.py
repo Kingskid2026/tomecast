@@ -1241,7 +1241,7 @@ def test_an_older_tomecast_never_rolls_back_a_newer_ones_build(
     _, new, _ = _switched(tmp_path, root)  # v2 hasn't finished a book yet
     monkeypatch.setattr(downloads, "__version__", "0.2.0")
     ours = _build(tmp_path, "ours")
-    Path(ours.url.removeprefix("file://")).unlink()  # not on disk, and it can't be downloaded
+    _source(ours).unlink()  # not on disk, and it can't be downloaded
     prepared = prepare([ours], root, check=Check())
     assert prepared.builds == {"engine": build_folder(new, root)}  # so it runs the newer one's
 
