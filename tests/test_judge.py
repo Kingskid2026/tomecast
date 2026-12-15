@@ -25,6 +25,7 @@ from tomecast.ai.judge import (
     Stats,
     Verdict,
     apply_verdicts,
+    can_change,
     chapters_from,
     check_chapters,
     check_edit,
@@ -40,8 +41,8 @@ from tomecast.ai.judge import (
     preview,
     prompt,
     request_timeout,
+    requests,
     schema,
-    windows,
 )
 from tomecast.book import Book, Chapter
 
@@ -61,19 +62,23 @@ STORY = (
 )
 
 
-# A canned reply: raw text, the 1-based numbers of the lines to label "drop" and
-# "chapter_start" (every other line is "keep"), or an error to raise.
+# A canned reply: raw text, the numbers (from 1, as shown in the request) of the lines to
+# label "drop" and "chapter_start" (every other line asked about is "keep"), or an error.
 Canned = str | Mapping[str, Sequence[int]] | Exception
+DROP_EVERYTHING = "drop every line asked about"  # the worst a model can do
 
 
-def labelled(count: int, drop: Sequence[int] = (), chapter_start: Sequence[int] = ()) -> str:
-    """A reply with one label per line, from the numbers of the lines that aren't kept."""
-    labels = ["keep"] * count
+def labelled(
+    asked: Sequence[int], drop: Sequence[int] = (), chapter_start: Sequence[int] = ()
+) -> str:
+    """A reply with one label for each line asked about, keyed by its number."""
+    assert set(drop) <= set(asked) and set(chapter_start) <= set(asked), "only asked lines"
+    labels = dict.fromkeys(map(str, asked), "keep")
     for number in drop:
-        labels[number - 1] = "drop"
+        labels[str(number)] = "drop"
     for number in chapter_start:
-        labels[number - 1] = "chapter_start"
-    return json.dumps({"labels": labels})
+        labels[str(number)] = "chapter_start"
+    return json.dumps(labels)
 
 
 class FakeModel:
@@ -84,6 +89,12 @@ class FakeModel:
         self.prompts: list[str] = []
         self.schemas: list[Mapping[str, object]] = []
         self.timeouts: list[float] = []
+
+    def asked(self, request: int = -1) -> list[int]:
+        """The numbers of the lines a request asked about."""
+        properties = self.schemas[request]["properties"]
+        assert isinstance(properties, dict)
+        return [int(key) for key in properties]
 
     def generate_json(
         self,
@@ -101,11 +112,10 @@ class FakeModel:
         reply = self.replies.pop(0)
         if isinstance(reply, Exception):
             raise reply
-        if not isinstance(reply, str):
-            properties = schema["properties"]
-            assert isinstance(properties, dict)
-            count = properties["labels"]["minItems"]
-            reply = labelled(count, reply.get("drop", ()), reply.get("chapter_start", ()))
+        if reply == DROP_EVERYTHING:
+            reply = labelled(self.asked(), drop=self.asked())
+        elif not isinstance(reply, str):
+            reply = labelled(self.asked(), reply.get("drop", ()), reply.get("chapter_start", ()))
         return Reply(reply, prompt_tokens=10, generated_tokens=3, prompt_ms=100, generated_ms=300)
 
 
@@ -121,66 +131,61 @@ def spoken(edit: Edit) -> list[str]:
 # --- the reply ---
 
 
-def test_parse_reply_reads_one_label_per_line_as_zero_based_verdicts() -> None:
-    reply = '{"labels": ["drop", "keep", "drop", "keep", "drop", "chapter_start", "keep", "keep"]}'
-    verdicts = parse_reply(reply, 8)
-    assert verdicts == {0: Verdict.DROP, 2: Verdict.DROP, 4: Verdict.DROP, 5: Verdict.CHAPTER_START}
+def test_parse_reply_reads_one_label_per_asked_line_by_its_number() -> None:
+    reply = '{"1": "drop", "3": "keep", "4": "drop", "6": "chapter_start", "7": "keep"}'
+    verdicts = parse_reply(reply, [1, 3, 4, 6, 7])
+    assert verdicts == {1: Verdict.DROP, 4: Verdict.DROP, 6: Verdict.CHAPTER_START}
 
 
 def test_parse_reply_with_every_line_kept_keeps_everything() -> None:
-    assert parse_reply('{"labels": ["keep", "keep", "keep"]}', 3) == {}
+    assert parse_reply('{"2": "keep", "5": "keep", "9": "keep"}', [2, 5, 9]) == {}
 
 
 @pytest.mark.parametrize(
     "text",
     [
         "not json",
-        '{"labels": ["keep", "keep"]}',  # too few labels
-        '{"labels": ["keep", "keep", "keep", "keep"]}',  # too many
-        '{"labels": ["keep", "keep", "rewrite"]}',  # not a label
-        '{"labels": ["keep", "keep", 1]}',
-        '{"labels": ["keep", "keep", null]}',
-        '{"labels": "keep keep keep"}',
-        '{"labels": ["keep", "keep", "keep"], "text": "x"}',  # an extra key
-        '{"drop": [1], "chapter_start": []}',  # the old format
+        '{"2": "keep", "5": "keep"}',  # a line missing
+        '{"2": "keep", "5": "keep", "9": "keep", "10": "drop"}',  # a line not asked about
+        '{"2": "keep", "5": "keep", "8": "drop"}',  # the wrong line
+        '{"2": "keep", "5": "keep", "9": "rewrite"}',  # not a label
+        '{"2": "keep", "5": "keep", "9": 1}',
+        '{"2": "keep", "5": "keep", "9": null}',
+        '{"labels": ["keep", "keep", "keep"]}',  # the old format
         '["keep", "keep", "keep"]',
     ],
 )
 def test_parse_reply_refuses_anything_but_the_schema(text: str) -> None:
     with pytest.raises(JudgeOutputError):
-        parse_reply(text, 3)
+        parse_reply(text, [2, 5, 9])
 
 
-def test_schema_asks_for_exactly_one_known_label_per_line() -> None:
-    shape = schema(7)
-    properties = shape["properties"]
-    assert isinstance(properties, dict)
-    assert properties["labels"] == {
-        "type": "array",
-        "items": {"type": "string", "enum": ["keep", "drop", "chapter_start"]},
-        "minItems": 7,
-        "maxItems": 7,
-    }
+def test_schema_asks_for_one_known_label_for_each_line_asked_about_in_order() -> None:
+    shape = schema([2, 5, 9])
+    label = {"type": "string", "enum": ["keep", "drop", "chapter_start"]}
+    assert shape["properties"] == {"2": label, "5": label, "9": label}
+    assert list(shape["properties"]) == ["2", "5", "9"]
+    assert shape["required"] == ["2", "5", "9"]
     assert shape["additionalProperties"] is False
-    assert shape["required"] == ["labels"]
 
 
 def test_max_tokens_is_enough_to_label_every_line_with_the_longest_label() -> None:
-    longest = json.dumps({"labels": ["chapter_start"] * 40})
+    longest = json.dumps({str(number): "chapter_start" for number in range(1, 41)})
     assert max_tokens(40) >= len(longest) // 2  # a token is at least one character, often 2-3
 
 
 # --- the prompt ---
 
 
-def test_prompt_numbers_lines_from_one_and_shortens_long_ones() -> None:
-    text = prompt(STORY, JudgeOptions(preview_chars=60))
+def test_prompt_numbers_lines_from_one_shortens_long_ones_and_says_which_to_label() -> None:
+    text = prompt(STORY, [1, 3, 5, 6], JudgeOptions(preview_chars=60))
     lines = text.splitlines()
-    assert lines[0] == f"Label each of these {len(STORY)} lines."
-    assert lines[1] == "[1] THE GIFT OF THE MAGI"
-    assert lines[3] == "[3] 12"
-    assert lines[4].startswith("[4] Pennies saved one and two") and lines[4].endswith(" …")
-    assert len(lines[4]) < 70
+    assert lines[0] == "[1] THE GIFT OF THE MAGI"
+    assert lines[2] == "[3] 12"
+    assert lines[3].startswith("[4] Pennies saved one and two") and lines[3].endswith(" …")
+    assert len(lines[3]) < 70
+    assert lines[-2:] == ["", "Label lines 1, 3, 5, 6."]
+    assert prompt(STORY[:3], [3], JudgeOptions()).endswith("\n\nLabel line 3.")
 
 
 def test_preview_collapses_whitespace_and_never_cuts_short_lines() -> None:
@@ -198,15 +203,21 @@ def test_preview_leaves_out_emphasis_marks_but_not_underscores_in_words() -> Non
 
 def test_the_chat_is_instructions_then_the_worked_example_then_the_lines() -> None:
     options = JudgeOptions()
-    chat = messages(STORY, options)
+    chat = messages(STORY, [1, 3], options)
     assert [message["role"] for message in chat] == ["system", "user", "assistant", "user"]
     assert chat[0]["content"] == SYSTEM_PROMPT
-    assert chat[1]["content"] == prompt([line for line, _ in EXAMPLE], options)
-    assert chat[3]["content"] == prompt(STORY, options)
-    # The example's answer is itself a valid reply, with one label per example line.
-    example = parse_reply(chat[2]["content"], len(EXAMPLE))
-    assert example == {i: label for i, (_, label) in enumerate(EXAMPLE) if label != "keep"}
-    assert [m["role"] for m in messages(STORY, JudgeOptions(example=False))] == ["system", "user"]
+    example_lines = [line for line, _ in EXAMPLE]
+    asked = [i + 1 for i, line in enumerate(example_lines) if can_change(line, options)]
+    assert chat[1]["content"] == prompt(example_lines, asked, options)
+    assert chat[3]["content"] == prompt(STORY, [1, 3], options)
+    # The example's answer is itself a valid reply, labelling each line it asks about.
+    example = parse_reply(chat[2]["content"], asked)
+    assert example == {
+        number: EXAMPLE[number - 1][1] for number in asked if EXAMPLE[number - 1][1] != "keep"
+    }
+    assert {label for _, label in EXAMPLE if label} >= {"keep", "drop", "chapter_start"}
+    chat = messages(STORY, [1], JudgeOptions(example=False))
+    assert [m["role"] for m in chat] == ["system", "user"]
 
 
 def test_the_worked_example_shows_each_label_and_survives_the_guards() -> None:
@@ -215,20 +226,64 @@ def test_the_worked_example_shows_each_label_and_survives_the_guards() -> None:
     assert set(verdicts.values()) == {Verdict.DROP, Verdict.CHAPTER_START}
     edit = apply_verdicts(lines, verdicts)
     assert edit.refused == ()  # the example never asks for something the guards refuse
+    # Every line it labels drop or chapter_start is one the model would be asked about.
+    assert all(can_change(lines[i], JudgeOptions()) for i in verdicts)
 
 
-def test_windows_cover_every_line_once_in_order() -> None:
-    lines = [f"line {i}" for i in range(250)]
-    spans = windows(lines, JudgeOptions(window_lines=100))
-    assert [len(span) for span in spans] == [100, 100, 50]
-    assert [i for span in spans for i in span] == list(range(250))
+# --- which lines are asked about ---
 
 
-def test_windows_also_split_by_size() -> None:
-    lines = ["x" * 150] * 10
-    spans = windows(lines, JudgeOptions(window_lines=100, window_chars=500))
-    assert all(len(span) <= 3 for span in spans)
-    assert [i for span in spans for i in span] == list(range(10))
+@pytest.mark.parametrize(
+    ("line", "asked"),
+    [
+        ("12", True),  # a page number
+        ("THE GIFT OF THE MAGI", True),  # a running header
+        ("CHAPTER II.", True),  # a heading: it could start a chapter
+        ("CHAPTER I. The Rabbit Hole.", True),  # a heading, even one that ends like a sentence
+        ("[Illustration]", True),
+        ("* * *", True),
+        ("So Della did it.", False),  # a sentence: never dropped, never a heading
+        ("“Yes.”", False),
+        ("", False),
+        ("   ", False),
+        (STORY[3], False),  # too long to drop or to be a heading
+        ("ONE TWO THREE FOUR FIVE SIX SEVEN EIGHT NINE TEN ELEVEN TWELVE THIRTEEN", False),
+    ],
+)
+def test_only_lines_the_guards_could_let_change_are_asked_about(line: str, asked: bool) -> None:
+    assert can_change(line, JudgeOptions()) is asked
+
+
+def test_every_line_worth_asking_about_is_asked_once_in_order_with_context() -> None:
+    sentence = "It was a dark and stormy night."
+    lines = [sentence] * 100
+    for index in (0, 1, 5, 30, 31, 70, 99):
+        lines[index] = f"PAGE {index}"
+    found = requests(lines, JudgeOptions(context_lines=3, window_lines=40))
+    assert [request.asked for request in found] == [(0, 1, 5), (30, 31), (70,), (99,)]
+    assert [request.shown for request in found] == [
+        range(0, 9),
+        range(27, 35),
+        range(67, 74),
+        range(96, 100),
+    ]
+    for request in found:
+        assert all(index in request.shown for index in request.asked)
+
+
+def test_requests_keep_what_they_ask_about_within_the_window() -> None:
+    lines = [f"Line {i}" for i in range(250)]  # every line could be junk
+    found = requests(lines, JudgeOptions(window_lines=100, context_lines=0))
+    assert [len(request.asked) for request in found] == [100, 100, 50]
+    assert [i for request in found for i in request.asked] == list(range(250))
+    assert all(request.shown == range(request.asked[0], request.asked[-1] + 1) for request in found)
+
+
+def test_a_book_of_sentences_needs_no_requests() -> None:
+    assert requests([STORY[1], STORY[3], STORY[6], STORY[7]], JudgeOptions()) == []
+    model = FakeModel([])
+    assert judge_lines([STORY[1], STORY[3]], model) == {}
+    assert model.prompts == []
 
 
 # --- the edits and the check ---
@@ -324,67 +379,83 @@ def test_check_edit_catches_a_dropped_index_that_doesnt_exist() -> None:
 
 # --- asking the model ---
 
+NO_CONTEXT = JudgeOptions(context_lines=0)
 
-def test_judge_lines_maps_window_numbers_back_to_the_whole_text() -> None:
-    lines = [f"line {i}" for i in range(5)]
+
+def test_judge_lines_maps_request_numbers_back_to_the_whole_text() -> None:
+    lines = [f"Line {i}" for i in range(5)]
     model = FakeModel([{"drop": [2]}, {"drop": [1], "chapter_start": [2]}])
-    verdicts = judge_lines(lines, model, JudgeOptions(window_lines=3))
+    verdicts = judge_lines(lines, model, JudgeOptions(window_lines=3, context_lines=0))
     assert verdicts == {1: Verdict.DROP, 3: Verdict.DROP, 4: Verdict.CHAPTER_START}
-    assert model.prompts[1].startswith("Label each of these 2 lines.\n[1] line 3\n[2] line 4")
-    assert [s["properties"]["labels"]["minItems"] for s in model.schemas] == [3, 2]  # type: ignore[index]
+    assert model.prompts[1] == "[1] Line 3\n[2] Line 4\n\nLabel lines 1, 2."
+    assert [model.asked(i) for i in range(2)] == [[1, 2, 3], [1, 2]]
 
 
-def test_a_bad_reply_is_asked_again_then_the_window_is_kept() -> None:
+def test_judge_lines_shows_context_but_only_asks_about_short_non_sentences() -> None:
+    lines = [STORY[1], STORY[3], STORY[6], "* * *", STORY[7], STORY[1], STORY[3]]
+    model = FakeModel([{"drop": [3]}])
+    stats = Stats()
+    verdicts = judge_lines(lines, model, JudgeOptions(context_lines=2), stats)
+    assert verdicts == {3: Verdict.DROP}
+    assert model.asked() == [3]  # "* * *", the 4th line, is the 3rd line shown
+    shown = model.prompts[0].splitlines()
+    assert len(shown) == 7  # 5 lines, a blank line, the question
+    assert shown[0].startswith("[1] Pennies") and shown[4].startswith("[5] One dollar")
+    assert shown[-1] == "Label line 3."
+    assert stats.lines_asked == 1 and stats.requests == 1
+
+
+def test_a_bad_reply_is_asked_again_then_the_lines_are_kept() -> None:
     lines = ["a", "b"]
-    model = FakeModel(["oops", '{"labels": ["drop", "keep"]}'])
+    model = FakeModel(["oops", '{"1": "drop", "2": "keep"}'])
     stats = Stats()
     assert judge_lines(lines, model, stats=stats) == {0: Verdict.DROP}
-    assert stats.requests == 2 and stats.failed_windows == 0 and len(stats.errors) == 1
+    assert stats.requests == 2 and stats.failed_requests == 0 and len(stats.errors) == 1
 
-    model = FakeModel(["oops", '{"labels": ["drop"]}'])
+    model = FakeModel(["oops", '{"1": "drop"}'])
     stats = Stats()
     assert judge_lines(lines, model, stats=stats) == {}
-    assert stats.failed_windows == 1
+    assert stats.failed_requests == 1
     assert stats.prompt_tokens == 20 and stats.generated_tokens == 6
 
 
-def test_a_timed_out_window_is_kept_and_the_next_one_is_asked() -> None:
-    lines = [f"line {i}" for i in range(6)]
+def test_a_timed_out_request_is_kept_and_the_next_one_is_asked() -> None:
+    lines = [f"Line {i}" for i in range(6)]
     model = FakeModel([{"drop": [1]}, ModelTimeout("slow"), {"drop": [2]}])
     stats = Stats()
-    verdicts = judge_lines(lines, model, JudgeOptions(window_lines=2), stats)
+    verdicts = judge_lines(lines, model, JudgeOptions(window_lines=2, context_lines=0), stats)
     assert verdicts == {0: Verdict.DROP, 5: Verdict.DROP}  # lines 2 and 3 kept as they were
-    assert stats.timeouts == 1 and stats.failed_windows == 1
+    assert stats.timeouts == 1 and stats.failed_requests == 1
     assert "lines 3-4: no answer within" in stats.errors[0]
 
 
 def test_timeouts_in_a_row_stop_the_pass_with_what_it_had_so_far() -> None:
-    lines = [f"line {i}" for i in range(8)]
+    lines = [f"Line {i}" for i in range(8)]
     model = FakeModel([{"drop": [1]}, ModelTimeout("slow"), ModelTimeout("slow")])
     with pytest.raises(JudgeStopped, match="took too long 2 times in a row") as stopped:
-        judge_lines(lines, model, JudgeOptions(window_lines=2))
+        judge_lines(lines, model, JudgeOptions(window_lines=2, context_lines=0))
     assert stopped.value.verdicts == {0: Verdict.DROP}
     assert "converted without it" in str(stopped.value)
 
 
 def test_a_timeout_between_answers_doesnt_count_towards_stopping() -> None:
-    lines = [f"line {i}" for i in range(8)]
+    lines = [f"Line {i}" for i in range(8)]
     model = FakeModel([ModelTimeout("slow"), {}, ModelTimeout("slow"), {"drop": [2]}])
-    verdicts = judge_lines(lines, model, JudgeOptions(window_lines=2))
+    verdicts = judge_lines(lines, model, JudgeOptions(window_lines=2, context_lines=0))
     assert verdicts == {7: Verdict.DROP}
 
 
 def test_a_model_that_stops_working_stops_the_pass() -> None:
     model = FakeModel([{"drop": [1]}, ModelError("llama-server isn't running")])
     with pytest.raises(JudgeStopped, match="stopped working") as stopped:
-        judge_lines(["a", "b", "c"], model, JudgeOptions(window_lines=2))
+        judge_lines(["a", "b", "c"], model, JudgeOptions(window_lines=2, context_lines=0))
     assert stopped.value.verdicts == {0: Verdict.DROP}
 
 
 def test_the_time_limit_grows_with_the_request_and_follows_measured_speeds() -> None:
     options = JudgeOptions()
-    small = messages(["x"] * 5, options)
-    large = messages(["word " * 30] * 40, options)
+    small = messages(["x"] * 5, [1, 2, 3, 4, 5], options)
+    large = messages(["word " * 30] * 40, list(range(1, 41)), options)
     fresh = Stats()
     # Before any reply: what the slowest supported speeds allow.
     assert request_timeout(large, 336, fresh, options) > request_timeout(small, 56, fresh, options)
@@ -402,7 +473,9 @@ def test_the_time_limit_grows_with_the_request_and_follows_measured_speeds() -> 
 
 def test_judge_lines_passes_the_time_limit_to_the_model() -> None:
     model = FakeModel([{}, {}])
-    judge_lines([f"line {i}" for i in range(4)], model, JudgeOptions(window_lines=2))
+    judge_lines(
+        [f"Line {i}" for i in range(4)], model, JudgeOptions(window_lines=2, context_lines=0)
+    )
     assert all(timeout >= JudgeOptions().min_timeout for timeout in model.timeouts)
 
 
@@ -502,15 +575,17 @@ def test_check_chapters_catches_a_lost_title() -> None:
 
 
 def test_a_model_that_drops_everything_only_loses_short_lines() -> None:
-    """The worst case: the model names every line. Only lines short enough to be junk go."""
+    """The worst case: the model drops every line it's asked about. Only short lines that
+    aren't sentences or headings go."""
     chapter = Chapter("", STORY)
-    model = FakeModel([{"drop": list(range(1, len(STORY) + 1)), "chapter_start": []}])
+    model = FakeModel([DROP_EVERYTHING])
     judged = judge_book(Book("T", (), None, (chapter,)), model)
     kept = [p for c in judged.book.chapters for p in c.spoken_paragraphs()]
     # Every sentence stays, and so does the chapter heading.
     assert kept == [STORY[1], STORY[3], "CHAPTER II.", STORY[6], STORY[7]]
     assert [line for line in STORY if line not in kept] == [STORY[0], "12", "*"]
-    assert judged.refused == 5
+    assert judged.refused == 1  # the heading: the sentences weren't even asked about
+    assert model.asked() == [1, 3, 5, 6]
 
 
 @pytest.mark.parametrize(
@@ -521,6 +596,7 @@ def test_a_model_that_drops_everything_only_loses_short_lines() -> None:
         ("Part Two", True),
         ("II", True),  # a chapter number: capital roman numerals
         ("XIV.", True),  # a poem's number
+        ("IV Young Night-Thought", True),  # and its title
         ("ACT I", True),  # a play's acts and scenes
         ("SCENE II. Elsinore. A room of state in the Castle.", True),
         ("12", False),  # a page number
@@ -550,6 +626,12 @@ def test_looks_like_heading(line: str, heading: bool) -> None:
         ("“He came down to see the place”", True),  # dialogue, even with no full stop
         ("“I’m the tallest” 9", False),  # a list of illustrations: ends in a page number
         ("[Illustration:", False),
+        ("[_Exit Ghost._]", True),  # a play's stage direction
+        ("[Enter Lane.]", True),
+        ("[Illustration.]", False),  # an editor's note
+        ("[_Copyright 1894 by George Allen._]]", False),
+        ("[Transcriber's note: see the end.]", False),
+        ("[1] A small landowner.", False),  # a footnote, with its number
         ("Heading to Chapter XXX. 209", False),
         ("Frontispiece iv", False),
         ("12", False),
@@ -688,7 +770,7 @@ def test_the_gold_files_are_well_formed() -> None:
 def test_a_model_that_drops_every_gold_line_loses_no_sentence_of_the_books() -> None:
     """The worst case, on real books: the guards alone decide. Every line of real text that
     reads as a sentence stays; the only real lines that can go are short ones with no
-    sentence in them (a signature, a stage direction)."""
+    sentence in them (a signature, a dedication)."""
     lost: list[str] = []
     for path in gold_files():
         rows = read_gold(path)
@@ -701,25 +783,22 @@ def test_a_model_that_drops_every_gold_line_loses_no_sentence_of_the_books() -> 
                 assert not looks_like_sentence(line), line
                 assert len(line.split()) <= JudgeOptions().max_drop_words
                 lost.append(line)
-    # Signatures under a preface or an introduction: short, no sentence. And a play's stage
-    # directions, which look like an editor's note in brackets: the guards leave those to the
-    # model, and the eval checks that it keeps them.
-    assert lost == [
+    # Signatures under a preface, an introduction or a dedication, and a dedication's own
+    # lines: short, no sentence, so only the model can keep them. (A play's stage directions,
+    # "[_Exit Ghost._]", are sentences in brackets, and poem titles under their numbers are
+    # headings, so the guards keep those.)
+    assert sorted(lost) == [
         "---Thomas Wentworth Higginson",
         "F. W. P.",
-        "[_Exit._]",
-        "[_Exit Ghost._]",
-        "[_The cock crows._]",
-        "[_Exit Ghost._]",
-        "[_Exeunt._]",
-        "[_Exeunt Voltemand and Cornelius._]",
-        "[_Exeunt all but Hamlet._]",
+        "From Her Boy",
+        "R. L. S.",
+        "To Alison Cunningham",
     ]
 
 
 def test_a_chapter_name_under_its_number_survives_in_a_book() -> None:
     name = "ANCESTRY AND EARLY YOUTH IN BOSTON"
     chapter = Chapter("I", (name, "Dear son: I have ever had pleasure."))
-    model = FakeModel([{"drop": [1, 2]}])
+    model = FakeModel([DROP_EVERYTHING])
     judged = judge_book(Book("T", (), None, (chapter,)), model)
     assert judged.book.chapters[0].paragraphs == chapter.paragraphs
