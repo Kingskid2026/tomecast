@@ -18,6 +18,7 @@ import threading
 import time
 import urllib.error
 import wave
+import zipfile
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
@@ -68,7 +69,13 @@ from tomecast.gui.models import (
     matter_labels,
     summarize,
 )
-from tomecast.gui.worker import BookRead, SelfCheckFor, TimedControl, preview_file
+from tomecast.gui.worker import (
+    BookRead,
+    SelfCheckFor,
+    TimedControl,
+    _unreadable_book,
+    preview_file,
+)
 from tomecast.hardware import GpuDevice, short_name
 from tomecast.manifest import MING_Q8, RECOGNISER
 from tomecast.names import Name
@@ -81,7 +88,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # for epub_factory
 from epub_factory import NavPoint, Page, build_epub, tiny_png
 from fake_engine import write_fake_server
 from fake_speech import FakeKokoroServer, FakeRecogniserServer, skipping, write_speech
-from format_factory import book_in_format
+from format_factory import book_in_format, zip_bomb
 from machine_factory import ON_BATTERY, PLUGGED_IN, pin_machine
 from pdf_factory import (
     PAGE_HEIGHT,
@@ -769,6 +776,98 @@ def test_a_broken_epub_shows_the_readers_error(
     assert backend.errorMessage == "broken.epub isn't an EPUB: it's not a zip file."
     assert backend.loading is False
     assert backend.screen == "drop"
+
+
+_DRM = b"""<?xml version="1.0"?>
+<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container"
+            xmlns:enc="http://www.w3.org/2001/04/xmlenc#">
+  <enc:EncryptedData>
+    <enc:EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#aes128-cbc"/>
+    <enc:CipherData><enc:CipherReference URI="OEBPS/book.xhtml"/></enc:CipherData>
+  </enc:EncryptedData>
+</encryption>"""
+
+
+def _drm_epub(path: Path) -> Path:
+    pages = [Page("book.xhtml", "<p>Text.</p>")]
+    return build_epub(path, pages, extra_files={"META-INF/encryption.xml": _DRM})
+
+
+def _epub_without_container(path: Path) -> Path:
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("mimetype", "application/epub+zip")
+        archive.writestr("OEBPS/book.xhtml", "<html><body><p>Text.</p></body></html>")
+    return path
+
+
+def _docx_bomb(path: Path) -> Path:
+    return zip_bomb(path, member="word/document.xml", size=70 * 1024 * 1024)
+
+
+@pytest.mark.parametrize(
+    ("make", "name", "message"),
+    [
+        (
+            _drm_epub,
+            "drm.epub",
+            "Couldn't read drm.epub: it's DRM-protected, and Tomecast can only read "
+            "DRM-free books.",
+        ),
+        (
+            _epub_without_container,
+            "no-container.epub",
+            "Couldn't read no-container.epub: it's damaged: it has no META-INF/container.xml.",
+        ),
+        (
+            _docx_bomb,
+            "bomb.docx",
+            "Couldn't read bomb.docx: word/document.xml is too large to read safely "
+            "(possible zip bomb)",
+        ),
+    ],
+)
+def test_a_book_that_cant_be_read_inside_is_named_in_the_banner(
+    qtbot: QtBot,
+    make_backend: MakeBackend,
+    tmp_path: Path,
+    make: Callable[[Path], Path],
+    name: str,
+    message: str,
+) -> None:
+    """The readers' messages about a book's insides don't name the file, so the banner does, in
+    a sentence that starts with a capital. A part's name keeps its case ("word/…", not
+    "Word/…")."""
+    path = make(tmp_path / name)
+    backend = make_backend()
+
+    backend.openBook(_url(path))
+    qtbot.waitUntil(lambda: bool(backend.errorMessage))
+
+    assert backend.errorMessage == message
+    assert "the EPUB" not in backend.errorMessage
+    assert backend.screen == "drop"
+
+
+@pytest.mark.parametrize(
+    ("message", "banner"),
+    [
+        ("book.pdf has no readable text", "book.pdf has no readable text."),
+        ("page 3 of book.pdf can't be read", "Page 3 of book.pdf can't be read."),
+        (
+            "OEBPS/one.xhtml is nested too deeply to read safely",
+            "Couldn't read book.pdf: OEBPS/one.xhtml is nested too deeply to read safely.",
+        ),
+        (
+            "word/document.xml is too large to read safely (possible zip bomb)",
+            "Couldn't read book.pdf: word/document.xml is too large to read safely "
+            "(possible zip bomb)",
+        ),
+    ],
+)
+def test_a_readers_message_becomes_a_sentence_that_names_the_book(
+    message: str, banner: str
+) -> None:
+    assert _unreadable_book(message, "book.pdf") == banner
 
 
 @pytest.mark.parametrize("name", ["book.docx", "book.fb2", "book.txt", "book.html", "book.htm"])

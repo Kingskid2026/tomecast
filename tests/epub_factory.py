@@ -191,6 +191,47 @@ def damage_file(epub: Path, name: str) -> Path:
     return epub
 
 
+def break_checksum(archive: Path, name: str) -> Path:
+    """Rewrite a zip (an EPUB or a DOCX) with one file stored uncompressed and one byte of it
+    flipped, so that file fails its checksum, as a bad disk or download leaves it."""
+    with zipfile.ZipFile(archive) as original:
+        contents = [(info, original.read(info)) for info in original.infolist()]
+    with zipfile.ZipFile(archive, "w") as rewritten:
+        for info, data in contents:
+            stored = info.filename == name
+            rewritten.writestr(
+                info, data, compress_type=zipfile.ZIP_STORED if stored else info.compress_type
+            )
+    with zipfile.ZipFile(archive) as written:
+        info = written.getinfo(name)
+    raw = bytearray(archive.read_bytes())
+    name_length, extra_length = struct.unpack_from("<HH", raw, info.header_offset + 26)
+    start = info.header_offset + 30 + name_length + extra_length
+    raw[start + info.compress_size // 2] ^= 0xFF
+    archive.write_bytes(bytes(raw))
+    return archive
+
+
+DEFLATE64 = 9  # a zip compression method that zipfile can neither read nor write
+
+
+def mark_compression(archive: Path, name: str, method: int) -> Path:
+    """Mark one file of a zip (an EPUB or a DOCX) as compressed with ``method``, in its local
+    header and in the central directory, without changing its bytes."""
+    raw = bytearray(archive.read_bytes())
+    end = raw.rindex(b"PK\x05\x06")  # the end of central directory record
+    count, _, offset = struct.unpack_from("<HII", raw, end + 10)
+    for _ in range(count):
+        name_length, extra_length, comment_length = struct.unpack_from("<HHH", raw, offset + 28)
+        (header,) = struct.unpack_from("<I", raw, offset + 42)
+        if raw[offset + 46 : offset + 46 + name_length].decode() == name:
+            struct.pack_into("<H", raw, offset + 10, method)
+            struct.pack_into("<H", raw, header + 8, method)
+        offset += 46 + name_length + extra_length + comment_length
+    archive.write_bytes(bytes(raw))
+    return archive
+
+
 def replace_in_file(epub: Path, name: str, old: str, new: str) -> Path:
     """Rewrite an EPUB with ``old`` replaced by ``new`` in one of its text files."""
     with zipfile.ZipFile(epub) as original:

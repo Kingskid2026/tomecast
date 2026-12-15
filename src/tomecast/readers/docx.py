@@ -30,10 +30,12 @@ as a DOCX's should be raises :class:`InvalidEbookError` instead of crashing.
 
 from __future__ import annotations
 
+import io
 import re
 import zipfile
+import zlib
 from collections import Counter
-from collections.abc import Iterator, Sequence
+from collections.abc import Collection, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -52,17 +54,39 @@ from tomecast.readers import _markup
 from tomecast.readers._decoding import decode_text, readable_text
 from tomecast.readers._markup import (
     DocumentWalker,
+    MarkupBudget,
     chapter_level,
     image_type,
     local_name,
     parse_document,
     parse_xml,
+    xml_parser,
 )
 from tomecast.readers.errors import InvalidEbookError
 
 # Zip-bomb guard: the most uncompressed data in one file of the DOCX, and in total.
 MAX_MEMBER_BYTES = 64 * 1024 * 1024
 MAX_TOTAL_BYTES = 512 * 1024 * 1024
+# Limits on the markup in all the parts that hold text, besides MarkupBudget's on tags.
+# python-docx parses every XML part as it opens the file and keeps them all, so they're for the
+# whole file. Word writes a few hundred bytes of markup around each paragraph (IDs and revision
+# marks in attributes, and the formatting of the paragraph and of each run), so a long book
+# written in Word has far more markup than text: the Complete Works of Shakespeare, with Word's
+# markup and three runs in each paragraph, has 44 MB in one part and 1.6 million tags. So a part
+# may be as large as the zip-bomb guard allows (MAX_MEMBER_BYTES), and it's the attributes that
+# are limited, since each takes about 240 bytes once parsed: 64 MB of short ones took 1.9 GB.
+MAX_MARKUP_BYTES = 64 * 1024 * 1024
+MAX_ATTRIBUTES = 2_500_000  # counted by their "="
+
+# What zipfile raises for a corrupt, password-protected or unsupported (compression) member.
+_ZIP_READ_ERRORS = (zipfile.BadZipFile, EOFError, RuntimeError, NotImplementedError, zlib.error)
+_CONTENT_TYPES = "[Content_Types].xml"
+# Parts that hold markup or text: by the end of their names, or by their content type (XML or
+# text). Pictures and other media are never text, whatever their type says (image/svg+xml).
+_TEXT_PART_SUFFIXES = (".xml", ".rels", ".htm", ".html", ".xhtml", ".txt")
+_MEDIA_TYPES = ("image/", "audio/", "video/", "font/")
+_READ_CHUNK = 1024 * 1024
+_PROLOG_CHUNK = 4096
 
 _W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 _R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -137,9 +161,9 @@ def read_docx(path: Path) -> Book:
             can't read, or has no readable text.
         OSError: if the file itself can't be opened.
     """
-    _check_zip(path)
+    source = _check_zip(path)
     try:
-        document = Document(str(path))
+        document = Document(source)
     except (PackageNotFoundError, KeyError, ValueError, etree.XMLSyntaxError) as error:
         raise InvalidEbookError(f"{path.name} isn't a DOCX file: {error}") from error
     except zipfile.BadZipFile as error:
@@ -159,20 +183,165 @@ def read_docx(path: Path) -> Book:
     return Book(title, authors, language, as_found, cover, raw)
 
 
-def _check_zip(path: Path) -> None:
-    """Refuse a zip whose files claim to expand to more than is safe, before reading any."""
+def _check_zip(path: Path) -> str | io.BytesIO:
+    """Check the zip before python-docx opens it, and return what to open.
+
+    A zip whose files claim to expand to more than is safe is refused before anything is
+    decompressed, and so is a part with more markup than is safe to parse. Then each part is
+    read once, and the book is refused if:
+
+    - its parts that hold text have more markup in all than is safe (see :class:`MarkupBudget`);
+    - an XML part declares a DOCTYPE, which can define XML entities. Word never writes one, and
+      python-docx doesn't expand entities, so it would silently lose the text after each one;
+    - a part that holds text is damaged (it fails its checksum, say), which is named.
+
+    A damaged picture (or other part that isn't text) doesn't stop the text being read: the
+    file opened is then a copy in memory with that part left empty, so it gives no cover.
+    """
     try:
-        with zipfile.ZipFile(path) as archive:
-            members = archive.infolist()
+        archive = zipfile.ZipFile(path)
     except zipfile.BadZipFile as error:
         raise InvalidEbookError(f"{path.name} isn't a DOCX file: it's not a zip file") from error
-    for info in members:
-        if info.file_size > MAX_MEMBER_BYTES:
-            raise InvalidEbookError(
-                f"{info.filename} in {path.name} is too large to read safely (possible zip bomb)"
-            )
-    if sum(info.file_size for info in members) > MAX_TOTAL_BYTES:
-        raise InvalidEbookError(f"{path.name} is too large to read safely (possible zip bomb)")
+    with archive:
+        members = archive.infolist()
+        for info in members:
+            if info.file_size > MAX_MEMBER_BYTES:
+                raise InvalidEbookError(
+                    f"{info.filename} is too large to read safely (possible zip bomb)"
+                )
+        if sum(info.file_size for info in members) > MAX_TOTAL_BYTES:
+            raise InvalidEbookError(f"{path.name} is too large to read safely (possible zip bomb)")
+        markup = MarkupBudget(
+            path.name,
+            max_document_bytes=MAX_MEMBER_BYTES,
+            max_bytes=MAX_MARKUP_BYTES,
+            max_attributes=MAX_ATTRIBUTES,
+        )
+        types = _content_types(archive, markup)
+        text = {info.filename for info in members if _holds_text(info.filename, types)}
+        for info in members:
+            if info.filename in text:
+                markup.check_size(info.filename, info.file_size)
+        damaged: list[str] = []
+        for info in members:
+            try:
+                if info.filename not in text:
+                    _read_through(archive, info)
+                    continue
+                data = archive.read(info)
+            except _ZIP_READ_ERRORS as error:
+                if info.filename in text:
+                    raise InvalidEbookError(_damaged(path.name, info.filename, error)) from error
+                damaged.append(info.filename)
+                continue
+            markup.take(info.filename, data)
+            if _declares_doctype(data):
+                raise InvalidEbookError(
+                    f"{path.name} defines XML entities in {info.filename}, which Tomecast "
+                    "doesn't read"
+                )
+    return _without(path, damaged) if damaged else str(path)
+
+
+def _content_types(archive: zipfile.ZipFile, markup: MarkupBudget) -> dict[str, str]:
+    """The content type of each part, by its name in the zip, from ``[Content_Types].xml``.
+
+    It's empty when that can't be read or parsed: python-docx then says what's wrong.
+    """
+    try:
+        info = archive.getinfo(_CONTENT_TYPES)
+    except KeyError:
+        return {}
+    markup.check_size(_CONTENT_TYPES, info.file_size)
+    try:
+        root = etree.fromstring(archive.read(info), xml_parser())
+    except (*_ZIP_READ_ERRORS, etree.XMLSyntaxError):
+        return {}
+    defaults: dict[str, str] = {}
+    overrides: dict[str, str] = {}
+    for element in root:
+        kind = local_name(element)
+        content_type = (element.get("ContentType") or "").strip().lower()
+        if kind == "default":
+            defaults.setdefault((element.get("Extension") or "").lower(), content_type)
+        elif kind == "override":
+            overrides.setdefault((element.get("PartName") or "").lstrip("/").lower(), content_type)
+    return {
+        info.filename: overrides.get(info.filename.lower())
+        or defaults.get(PurePosixPath(info.filename).suffix.lstrip(".").lower(), "")
+        for info in archive.infolist()
+    }
+
+
+def _holds_text(name: str, types: dict[str, str]) -> bool:
+    """Whether a part holds markup or text, as opposed to a picture or other media."""
+    content_type = types.get(name, "")
+    if content_type.startswith(_MEDIA_TYPES):
+        return False
+    return (
+        name.lower().endswith(_TEXT_PART_SUFFIXES)
+        or content_type.startswith("text/")
+        or content_type.endswith("xml")
+    )
+
+
+def _read_through(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> None:
+    """Read a part to its end without keeping it, which checks its checksum."""
+    with archive.open(info) as stream:
+        while stream.read(_READ_CHUNK):
+            pass
+
+
+def _damaged(name: str, member: str, error: Exception) -> str:
+    """Say why a part that holds text can't be read from the zip."""
+    if isinstance(error, NotImplementedError):  # a RuntimeError too, so it's checked first
+        return f"{name} can't be read: {member} is compressed in a way Tomecast can't read"
+    if isinstance(error, RuntimeError):  # zipfile's "File ... is encrypted, password required"
+        return f"{name} can't be read: {member} is locked with a password"
+    if isinstance(error, zipfile.BadZipFile) and "CRC" in str(error):
+        return f"{name} is damaged: {member} fails its checksum"
+    return f"{name} is damaged: {member} can't be decompressed"
+
+
+def _declares_doctype(data: bytes) -> bool:
+    """Whether an XML part declares a DOCTYPE before its root element.
+
+    Only the start is parsed, a little at a time, since the parser builds a tree of all it's
+    given. A part that isn't XML is python-docx's to refuse, and imported HTML (an ``<html>``
+    root) is read by the markup reader, which handles entities itself.
+    """
+    parser = etree.XMLPullParser(
+        events=("start",), resolve_entities=False, load_dtd=False, no_network=True
+    )
+    for start in range(0, len(data), _PROLOG_CHUNK):
+        try:
+            parser.feed(data[start : start + _PROLOG_CHUNK])
+        except etree.XMLSyntaxError:
+            return False
+        for _, root in parser.read_events():
+            return bool(root.getroottree().docinfo.doctype) and local_name(root) != "html"
+    return False
+
+
+def _without(path: Path, damaged: Collection[str]) -> io.BytesIO:
+    """A copy of the DOCX in memory with the damaged parts left empty. (Left out, they'd make
+    python-docx refuse the file, if a relationship points to them; an empty picture is none.)
+
+    An empty part is stored, since a damaged one may be compressed in a way zipfile can't read,
+    and so can't write either (Deflate64, say). The others keep their compression.
+    """
+    copy = io.BytesIO()
+    with zipfile.ZipFile(path) as original, zipfile.ZipFile(copy, "w") as rewritten:
+        for info in original.infolist():
+            replacement = zipfile.ZipInfo(info.filename, info.date_time)
+            if info.filename in damaged:
+                rewritten.writestr(replacement, b"", compress_type=zipfile.ZIP_STORED)
+            else:
+                rewritten.writestr(
+                    replacement, original.read(info), compress_type=info.compress_type
+                )
+    copy.seek(0)
+    return copy
 
 
 @contextmanager

@@ -96,7 +96,7 @@ from tomecast.manifest import ADDONS, ASSETS
 from tomecast.names import DEFAULT_MIN_COUNT, find_book_names
 from tomecast.packaging import OutputExistsError, PackagingError, stretch_wav
 from tomecast.playback import PLAYERS, find_player, play
-from tomecast.readers import FORMATS, InvalidEbookError, read_book
+from tomecast.readers import FORMATS, InvalidEbookError, naming_the_book, read_book
 from tomecast.readers.heron import LayoutUnavailable
 from tomecast.speed import (
     audio_minutes,
@@ -535,7 +535,9 @@ def _convert(args: argparse.Namespace) -> int:
         # can't run on shouldn't be found out after it.
         check_system()
         book = _read_book(book_path, root, ai_layout=args.ai_layout, assume_yes=args.yes)
-    except (InvalidEbookError, EngineError) as error:
+    except InvalidEbookError as error:
+        raise CliError(naming_the_book(str(error), book_path.name)) from error
+    except EngineError as error:
         raise CliError(str(error)) from error
     except OSError as error:
         raise CliError(_os_problem(error, book_path, "open")) from error
@@ -1326,7 +1328,7 @@ def _names(args: argparse.Namespace) -> int:
     try:
         book = _read_book(book_path, root, ai_layout=args.ai_layout, assume_yes=args.yes)
     except InvalidEbookError as error:
-        raise CliError(str(error)) from error
+        raise CliError(naming_the_book(str(error), book_path.name)) from error
     except OSError as error:
         raise CliError(_os_problem(error, book_path, "open")) from error
     if not book.chapters:
