@@ -14,6 +14,12 @@ Which of these a run needs is decided elsewhere (``required_assets`` in
 :mod:`tomecast.engines.audiocpp`). A voice that is downloaded only when the user chooses it
 (the premium Ming-3.0-tts voice, about 1.74 GB) is pinned here too, with ``opt_in=True``, and
 so is the speech recogniser the listen-back check needs for that voice (:data:`RECOGNISER`).
+
+The llama.cpp builds for the optional AI add-ons (the LFM3 cleanup pass and OCR) are pinned
+here as well, with ``opt_in=True`` and outside :data:`ASSETS`, so a normal run and
+``tomecast doctor`` never fetch them. They're published by
+.github/workflows/llamacpp-build.yml; move to a new one the same way as audio.cpp, from the
+release's ``SHA256SUMS``.
 """
 
 from __future__ import annotations
@@ -125,3 +131,50 @@ RECOGNISER = Asset(
 
 # Everything pinned, in the order `tomecast doctor` lists it.
 ASSETS: tuple[Asset, ...] = (AUDIOCPP_CPU, AUDIOCPP_VULKAN, ESPEAK_NG, KOKORO_Q8, RECOGNISER)
+
+LLAMACPP_VERSION = "1.1.1"
+# Tomecast's own build of that release (upstream build b12977), published as a release of the
+# Tomecast repo by .github/workflows/llamacpp-build.yml. A new build of the same source gets a
+# new -tcN tag.
+LLAMACPP_BUILD = f"llamacpp-v{LLAMACPP_VERSION}-tc1"
+
+
+def _llamacpp_build(variant: str, label: str, *, sha256: str, size: int) -> Asset:
+    """One of the llama.cpp tarballs (``cpu``, ``vulkan``) published with :data:`LLAMACPP_BUILD`."""
+    return Asset(
+        id=f"llamacpp-{variant}",
+        name=f"llama.cpp {LLAMACPP_VERSION} AI engine ({label})",
+        url=f"{_ENGINE_DOWNLOADS}/{LLAMACPP_BUILD}/{LLAMACPP_BUILD}-linux-x86_64-{variant}.tar.gz",
+        sha256=sha256,
+        size=size,
+        path=f"engines/llamacpp-{variant}",
+        archive="tar.gz",
+        opt_in=True,
+    )
+
+
+# llama-server and llama-quantize and the libraries they load, at the top of the tarball. It
+# runs on any x86-64 CPU: it holds a CPU backend for each CPU generation and loads the best one.
+LLAMACPP_CPU = _llamacpp_build(
+    "cpu",
+    "CPU",
+    sha256="0998b484b6ecf6b001b10f9caac2d80505e078f770d9e5c5175fd09228fa8c1b",
+    size=15_830_698,
+)
+
+# The same llama.cpp, plus its Vulkan backend. Unlike the audio.cpp Vulkan build, it also
+# starts without a Vulkan loader or a usable card, and then runs on the CPU: ask
+# ``llama-server --list-devices`` which cards it sees before relying on one.
+LLAMACPP_VULKAN = _llamacpp_build(
+    "vulkan",
+    "graphics card",
+    sha256="74838d3ca016179a92764eb9e0ada4cab792da790514a1e31b21623bb10b1551",
+    size=29_025_075,
+)
+
+# The programs in each llama.cpp build folder.
+LLAMACPP_SERVER = "llama-server"
+LLAMACPP_QUANTIZE = "llama-quantize"
+
+# The llama.cpp builds, for the AI add-ons to pick from. Not part of ASSETS.
+LLAMACPP_ASSETS: tuple[Asset, ...] = (LLAMACPP_CPU, LLAMACPP_VULKAN)
