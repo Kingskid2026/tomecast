@@ -11,6 +11,7 @@ import errno
 import itertools
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -69,7 +70,9 @@ from tomecast.gui.worker import (
 )
 from tomecast.hardware import short_name, vulkan_possible
 from tomecast.machine import recommend, scan_machine
+from tomecast.manifest import AUDIOCPP_VERSION
 from tomecast.names import Name
+from tomecast.oslayer import xdg_config_home
 from tomecast.packaging import portable_name
 from tomecast.pronunciations import NOT_UTF8, book_list_path
 from tomecast.readers import FORMATS, SUFFIXES
@@ -81,6 +84,8 @@ THEME_SETTINGS = ("system", "dark", "light")
 OUTPUT_FORMATS = ("m4b", "mp3")
 MIN_SPEED, MAX_SPEED, SPEED_STEP = 0.5, 3.0, 0.25  # 11 meter dots; 1.00x is the third
 PLAYERS = ("pw-play", "paplay", "aplay")  # the first one found plays previews
+# The drop screen's footer, with the engine version that's pinned (manifest.py).
+ENGINE_LABEL = f"KOKORO 82M · AUDIO.CPP {AUDIOCPP_VERSION} · EVERYTHING STAYS ON THIS COMPUTER"
 
 FORMATS_LABEL = " · ".join(FORMATS)  # only what Tomecast can read today
 # Formats the window lists but can't read yet (none at the moment), by extension.
@@ -204,9 +209,50 @@ def find_player() -> str | None:
 
 
 def system_reduce_motion() -> bool:
-    """True if ``TOMECAST_REDUCE_MOTION=1`` or GNOME has animations turned off."""
+    """True if ``TOMECAST_REDUCE_MOTION=1``, or GNOME or KDE has animations turned off."""
     if os.environ.get("TOMECAST_REDUCE_MOTION") == "1":
         return True
+    return _kde_animations_off() or _gnome_animations_off()
+
+
+# KConfig's markers at the end of a group line or a key, such as [$i] (locked) or [$e].
+_KDE_MARKERS = re.compile(r"(?:\[\$[a-z]*\])+$")
+
+
+def _kde_animations_off() -> bool:
+    """True if KDE's animation speed is set to instant: ``AnimationDurationFactor=0`` in the
+    ``[KDE]`` group of ``$XDG_CONFIG_HOME/kdeglobals`` (``~/.config/kdeglobals``). A file that
+    is missing or can't be read counts as no."""
+    try:
+        path = Path(xdg_config_home(os.environ, Path.home, Path)) / "kdeglobals"
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except (OSError, RuntimeError, KeyError):  # RuntimeError, KeyError: no home folder
+        return False
+    # Line by line, as KConfig reads it, so one odd line elsewhere in the file changes nothing.
+    # "#" starts a comment. Groups and keys can repeat, and the last value counts. Keys can come
+    # before the first group. A group or a key can end in markers such as [$i] (locked) or
+    # [$e]. [KDE][Style] is another group, and AnimationDurationFactor[de] another key.
+    in_kde = False
+    factor = None
+    for raw in text.split("\n"):  # only \n ends a line, as in KConfig
+        line = raw.strip()
+        if line.startswith("#"):
+            continue
+        if line.startswith("["):
+            if line.endswith("]"):  # KConfig skips a group line that isn't closed
+                in_kde = _KDE_MARKERS.sub("", line) == "[KDE]"
+            continue
+        key, equals, value = line.partition("=")
+        if in_kde and equals and _KDE_MARKERS.sub("", key.strip()) == "AnimationDurationFactor":
+            factor = value.strip()
+    try:
+        return factor is not None and float(factor) == 0
+    except ValueError:
+        return False
+
+
+def _gnome_animations_off() -> bool:
+    """True if GNOME's ``enable-animations`` is off (asked through ``gsettings``)."""
     gsettings = shutil.which("gsettings")
     if gsettings is None:
         return False
@@ -416,7 +462,8 @@ class Backend(QObject):
         self._cover_count = 0
         self._has_cover = False
         self._playback: QProcess | None = None
-        self._playing = ""  # what plays: "preview", "try", "name:<word>" or "" for nothing
+        # What plays: "preview", "try:<text>", "name:<word>" or "" for nothing.
+        self._playing = ""
         self._fix_lists: FixLists | None = None
         self._fix_error = ""  # the last banner message a fix caused
         self._notice = ""  # the banner's sentence while a book goes on (it moved to the CPU)
@@ -549,6 +596,8 @@ class Backend(QObject):
     gpuName: str = _field(str, "gpuName", gpuNameChanged)
     gpuNote: str = _field(str, "gpuNote", gpuNoteChanged)
     errorMessage: str = _field(str, "errorMessage", errorMessageChanged)
+    # The drop screen's footer, with the pinned engine version. A constant: no notify signal.
+    engineLabel = cast(str, Property(str, lambda self: ENGINE_LABEL, constant=True))
 
     # --- Properties: book ------------------------------------------------------------------
 
@@ -856,8 +905,9 @@ class Backend(QObject):
 
     @Slot(str)
     def playText(self, text: str) -> None:
-        """Voice any text with the fixes (TRY ANY WORD); again to stop."""
-        self._toggle_play("try", text)
+        """Voice any text with the fixes (TRY ANY WORD); again with the same text to stop.
+        Other text (edited while it plays) plays instead."""
+        self._toggle_play(f"try:{text.strip()}", text)
 
     @Slot()
     def startConversion(self) -> None:
@@ -1471,7 +1521,7 @@ class Backend(QObject):
     def _set_playing(self, key: str) -> None:
         self._playing = key
         self._update("previewPlaying", key == "preview")
-        self._update("tryPlaying", key == "try")
+        self._update("tryPlaying", key.startswith("try:"))
         self._update("playingName", key.removeprefix("name:") if key.startswith("name:") else "")
 
     def _play(self, wav: Path) -> None:

@@ -35,6 +35,8 @@ from PySide6.QtQuick import QQuickItem, QQuickWindow
 from PySide6.QtTest import QTest
 from pytestqt.qtbot import QtBot
 
+from tomecast.manifest import AUDIOCPP_VERSION
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # for epub_factory
 from epub_factory import NavPoint, Page, build_epub
 
@@ -262,6 +264,13 @@ def test_drop_screen_texts(app_window: Window, messages: Messages) -> None:
     assert app_window.find("artCredit") is None  # no art credit under the Cantoria
     assert app_window.text("chooseBookButton") == "Choose a book"
     assert app_window.text("noBookLabel") == "NO BOOK YET"
+    # The footer names the pinned engine through Backend.engineLabel (GUI-18).
+    assert app_window.text("engineLabel") == (
+        f"KOKORO 82M · AUDIO.CPP {AUDIOCPP_VERSION} · EVERYTHING STAYS ON THIS COMPUTER"
+    )
+    assert app_window.text("engineLabel") == app_window.backend.property("engineLabel")
+    drop_qml = (GUI_DIR / "qml" / "screens" / "DropScreen.qml").read_text(encoding="utf-8")
+    assert AUDIOCPP_VERSION not in drop_qml  # never typed in by hand again
     assert app_window.get("artImage").property("source") == QUrl("image://dots/cantoria/dark")
     assert not app_window.get("errorBanner").isVisible()
     assert_clean(messages)
@@ -374,7 +383,12 @@ def test_voice_and_speed_controls(app_window: Window, messages: Messages) -> Non
     app_window.click(preview)
     assert app_window.backend.property("previewPlaying") is True
     assert preview.property("glyph") == "pause"
-    assert preview.property("text") == "Pause preview"
+    # It stops (the next press starts again), so it says so, like the other players (GUI-15).
+    assert preview.property("text") == "Stop preview"
+    QAccessible.setActive(True)
+    interface = QAccessible.queryAccessibleInterface(preview)
+    assert interface is not None
+    assert interface.text(QAccessible.Text.Name) == "Stop preview"
 
     # Alice has names to check, so Next leads to them, and Start converting is there.
     assert not app_window.get("startConvertingButton").isVisible()
@@ -672,7 +686,8 @@ def test_backend_property_list_matches_the_contract(backend: DemoBackend) -> Non
     meta = backend.metaObject()
     names = {meta.property(i).name() for i in range(meta.propertyCount())}
     assert contract <= names
-    assert {"minSpeed", "maxSpeed", "speedStep"} <= names  # constants: no notify signal
+    constants = {"minSpeed", "maxSpeed", "speedStep", "engineLabel"}  # no notify signal
+    assert constants <= names
     for name in contract:
         assert meta.property(meta.indexOfProperty(name)).hasNotifySignal(), name
     slots = {
@@ -1418,6 +1433,45 @@ def test_try_any_word(app_window: Window, messages: Messages) -> None:
     QTest.keyClick(app_window.window, Qt.Key.Key_Return)
     app_window.settle()
     assert app_window.backend.property("tryPlaying") is True
+    assert_clean(messages)
+
+
+def test_try_any_word_stop_stops_after_an_edit(app_window: Window, messages: Messages) -> None:
+    # PR #123 review: with the field edited while it played, the button that reads "Stop"
+    # started the new text instead of stopping. Enter is what plays the edited text.
+    backend = app_window.backend
+    app_window.show("names")
+    button = app_window.get("tryButton")
+    app_window.click("tryField")
+    _type(app_window, "Della")
+    QTest.keyClick(app_window.window, Qt.Key.Key_Return)
+    app_window.settle()
+    assert backend.property("tryPlaying") is True
+    assert button.property("text") == "Stop"
+
+    QTest.keyClick(app_window.window, Qt.Key.Key_End)
+    _type(app_window, " Young")
+    assert button.property("text") == "Stop"  # still playing "Della"
+    backend.calls.clear()
+    app_window.click(button)
+    assert backend.calls == [("playText", ("",))]  # stop, and nothing new to voice
+    assert backend.property("tryPlaying") is False
+    assert (button.property("glyph"), button.property("text")) == ("play", "Hear it")
+
+    # Enter plays the edited text, and Enter after another edit plays that.
+    app_window.click("tryField")
+    QTest.keyClick(app_window.window, Qt.Key.Key_End)
+    QTest.keyClick(app_window.window, Qt.Key.Key_Return)
+    app_window.settle()
+    QTest.keyClick(app_window.window, Qt.Key.Key_End)
+    _type(app_window, "s")
+    QTest.keyClick(app_window.window, Qt.Key.Key_Return)
+    app_window.settle()
+    assert backend.calls[1:] == [("playText", ("Della Young",)), ("playText", ("Della Youngs",))]
+    assert backend.property("tryPlaying") is True
+    app_window.click(button)  # and the button stops it
+    assert backend.calls[-1] == ("playText", ("",))
+    assert backend.property("tryPlaying") is False
     assert_clean(messages)
 
 
