@@ -135,8 +135,9 @@ ScreenPage {
         }
 
         MonoLabel {
+            objectName: "engineLabel"
             Layout.maximumWidth: page.innerWidth
-            text: "KOKORO 82M · AUDIO.CPP 0.9.8 · EVERYTHING STAYS ON THIS COMPUTER"
+            text: Backend.engineLabel
             wrapMode: Text.Wrap
         }
     }

@@ -34,7 +34,11 @@ from PySide6.QtGui import QColor, QImage
 from PySide6.QtQml import QQmlEngine, qmlRegisterSingletonInstance, qmlRegisterType
 from PySide6.QtQuick import QQuickImageProvider
 
+from tomecast.manifest import AUDIOCPP_VERSION
+
 MIN_SPEED, MAX_SPEED, SPEED_STEP = 0.5, 3.0, 0.25  # as in tomecast.gui.backend
+# The drop screen's footer (as in tomecast.gui.backend).
+ENGINE_LABEL = f"KOKORO 82M · AUDIO.CPP {AUDIOCPP_VERSION} · EVERYTHING STAYS ON THIS COMPUTER"
 # The "Use graphics card" note before a speed-up is measured (as in tomecast.gui.backend).
 GPU_NOTE_ON = "FASTER · USES THE DRIVER ALREADY INSTALLED"
 GPU_NOTE_OFF = "USING THE CPU · THE GRAPHICS CARD IS USUALLY SEVERAL TIMES FASTER"
@@ -279,6 +283,7 @@ class DemoBackend(QObject):
         self.calls: list[tuple[str, tuple[Any, ...]]] = []
         self._values: dict[str, Any] = {}
         self._cover_generation = 1
+        self._try_text = ""  # the TRY ANY WORD text playing
         self.reset()
 
     # -- state ----------------------------------------------------------------------------------
@@ -695,9 +700,10 @@ class DemoBackend(QObject):
     @Slot(str)
     def playText(self, text: str) -> None:
         self._record("playText", text)
-        playing = self._get("tryPlaying")
+        same = self._get("tryPlaying") and text.strip() == self._try_text
         self._stop_playing()
-        if not playing and text.strip() and self._get("previewAvailable"):
+        if not same and text.strip() and self._get("previewAvailable"):
+            self._try_text = text.strip()
             self._set("tryPlaying", True)
 
     @Slot()
@@ -765,6 +771,7 @@ class DemoBackend(QObject):
     gpuName = Property(str, lambda self: self._get("gpuName"), notify=gpuNameChanged)
     gpuNote = Property(str, lambda self: self._get("gpuNote"), notify=gpuNoteChanged)
     errorMessage = Property(str, lambda self: self._get("errorMessage"), notify=errorMessageChanged)
+    engineLabel = Property(str, lambda self: ENGINE_LABEL, constant=True)
     bookLoaded = Property(bool, lambda self: self._get("bookLoaded"), notify=bookLoadedChanged)
     loading = Property(bool, lambda self: self._get("loading"), notify=loadingChanged)
     bookTitle = Property(str, lambda self: self._get("bookTitle"), notify=bookTitleChanged)

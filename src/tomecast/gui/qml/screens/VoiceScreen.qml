@@ -91,7 +91,7 @@ ScreenPage {
             enabled: Backend.previewAvailable
             text: !Backend.previewAvailable
                   ? "Preview unavailable: no audio player was found (pw-play, paplay or aplay)"
-                  : Backend.previewPlaying ? "Pause preview" : "Play preview"
+                  : Backend.previewPlaying ? "Stop preview" : "Play preview"
             onClicked: Backend.togglePreview()
         }
 
