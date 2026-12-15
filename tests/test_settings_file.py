@@ -71,7 +71,7 @@ def test_the_settings_file_on_windows_is_under_app_data(tmp_path: Path) -> None:
     assert oslayer.config_dir() == tmp_path / "Tomecast"  # %APPDATA%\Tomecast
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="Linux and other POSIX systems")
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux-only behaviour")
 @pytest.mark.usefixtures("qt_settings_state")
 def test_linux_keeps_the_settings_file_it_always_had() -> None:
     use_settings_file()
