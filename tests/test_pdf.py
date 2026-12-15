@@ -669,19 +669,28 @@ OPENING = (
     ],
     ids=["dialogue", "two-line-paragraph", "headings-only"],
 )
+@pytest.mark.parametrize("later_page", [False, True], ids=["heading-page", "later-page"])
 def test_a_chapter_that_opens_at_the_foot_of_the_contents_page_is_not_skipped_with_them(
-    tmp_path: Path, subtitle: tuple[float, str] | None, opening: list[list[str]]
+    tmp_path: Path, subtitle: tuple[float, str] | None, opening: list[list[str]], later_page: bool
 ) -> None:
-    """A chapter can start on the contents heading's own page with no paragraph of prose
-    there: a few lines of dialogue, a short paragraph, or only its headings, with the rest
-    on the next page. The contents still end at their last entry, and everything after it
-    is read with the chapter, though nothing on the page is long enough to be prose."""
+    """A chapter can start on the contents' last page with no paragraph of prose there: a
+    few lines of dialogue, a short paragraph, or only its headings, with the rest on the
+    next page. The contents still end at their last entry, and everything after it is read
+    with the chapter, though nothing on the page is long enough to be prose. That holds on
+    the contents heading's own page and on a later page of the contents alike."""
     preface_text = SAMPLE_CHAPTERS[0][1]
     chapter_text = SAMPLE_CHAPTERS[1][1]
     last_text = SAMPLE_CHAPTERS[2][1]
     preface = _story_page("PREFACE.", [wrap(plain(p)) for p in preface_text])
-    page = PageBuilder().heading("CONTENTS.", size=16)
-    for number, entry in enumerate(FOUR_MILLION[:8]):
+    pages = [preface]
+    entries: Sequence[str] = FOUR_MILLION[:8]
+    first = 0
+    if later_page:  # the contents heading's page is all entries, and so is most of this one
+        pages.append(_contents_page(FOUR_MILLION[:9], first=1, heading="CONTENTS."))
+        page, first, entries = PageBuilder(), 9, FOUR_MILLION[9:]
+    else:
+        page = PageBuilder().heading("CONTENTS.", size=16)
+    for number, entry in enumerate(entries, start=first):
         page.line(f"{entry} . . . . . . . . {1 + 7 * number}")
     page.gap(12).heading("CHAPTER I.", size=14)
     if subtitle is not None:
@@ -691,8 +700,9 @@ def test_a_chapter_that_opens_at_the_foot_of_the_contents_page_is_not_skipped_wi
         page.paragraph(lines)
     rest = _story_page(None, [wrap(plain(p)) for p in chapter_text])
     last = _story_page("CHAPTER II.", [wrap(plain(p)) for p in last_text])
-    outline = [Bookmark("Preface", 0), Bookmark("Chapter II", 3)]
-    path = build_pdf(tmp_path / "contents.pdf", [preface, page.page, rest, last], outline=outline)
+    pages += [page.page, rest, last]
+    outline = [Bookmark("Preface", 0), Bookmark("Chapter II", len(pages) - 1)]
+    path = build_pdf(tmp_path / "contents.pdf", pages, outline=outline)
 
     result = clean(read_pdf(path))
 
@@ -701,7 +711,7 @@ def test_a_chapter_that_opens_at_the_foot_of_the_contents_page_is_not_skipped_wi
     ]  # fmt: skip
     assert result.matter == (None, Matter.CONTENTS, None, None)
     contents_text = " ".join(result.book.chapters[1].paragraphs)
-    assert FOUR_MILLION[7] in contents_text
+    assert FOUR_MILLION[0] in contents_text and entries[-1] in contents_text
     assert "CHAPTER I." not in contents_text and "“" not in contents_text
     assert "BEGINNING" not in contents_text and "best of times" not in contents_text
     spoken_text = _spoken_text(result)

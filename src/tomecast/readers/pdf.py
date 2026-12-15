@@ -1352,12 +1352,12 @@ def _contents_end(body: Sequence[_PageBlock], heading: int, body_size: float) ->
 
     The contents run on page by page while each page is mostly entries (see
     :func:`_continues_contents`). On the contents heading's own page, a paragraph of prose
-    ends them just after the last entry above it. So does any other text after their last
-    entry (the first chapter's heading, with a few lines of dialogue or a short paragraph
-    under it), unless the next page goes on with the contents: then it's theirs, such as a
-    part's heading ("PART II.") or an entry's title that carries on over the page. When in
-    doubt they end early: a few entries read aloud cost less than the book's text skipped
-    with the contents.
+    ends them just after the last entry above it. On any of their pages, so does other text
+    after their last entry (the first chapter's heading, with a few lines of dialogue or a
+    short paragraph under it), unless the next page goes on with the contents: then it's
+    theirs, such as a part's heading ("PART II.") or an entry's title that carries on over
+    the page. When in doubt they end early: a few entries read aloud cost less than the
+    book's text skipped with the contents.
     """
     contents_heading = body[heading]
     pages: list[tuple[int, int]] = []  # each page's blocks after the heading, as index ranges
@@ -1371,11 +1371,9 @@ def _contents_end(body: Sequence[_PageBlock], heading: int, body_size: float) ->
     end = heading + 1
     for number, (start, stop) in enumerate(pages):
         blocks = body[start:stop]
-        if blocks[0].page != contents_heading.page:
-            if not _continues_contents(blocks, contents_heading, body_size):
-                return start
-            end = stop
-            continue
+        later_page = blocks[0].page != contents_heading.page
+        if later_page and not _continues_contents(blocks, contents_heading, body_size):
+            return start
         for offset, block in enumerate(blocks):
             if _is_prose(block, body_size):
                 return end
