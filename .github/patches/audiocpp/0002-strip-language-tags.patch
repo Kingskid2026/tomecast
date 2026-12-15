@@ -1,0 +1,107 @@
+Tomecast's patch to audio.cpp v0.9.8: an opt-in fix so Kokoro doesn't speak eSpeak's
+language-switch tags.
+
+This is Tomecast's own change, not upstream's (https://github.com/0xShug0/audio.cpp).
+.github/scripts/build-audiocpp.sh applies it with `git apply` to both engine builds (CPU and
+Vulkan), and the build fails if it doesn't apply cleanly.
+
+What it fixes
+  eSpeak NG reads some words in another language, and marks the switch with a tag in its
+  phonemes: "(ko)" before a Korean word in an English sentence, then "(en-us)" to switch
+  back; "(en)" before an English name in French or Hindi. Kokoro's G2P (espeak_raw in
+  src/models/kokoro_tts/g2p_multilingual.cpp) removes the tags with the pattern
+  \([a-z-]+\). But it asks eSpeak for a tie, '^', between the letters of multi-letter
+  phonemes, and eSpeak puts the tie in the tags too: "(^k^o)", "(^e^n-^u^s)". The pattern
+  can't match the '^', so the tags stayed in, lost their '^' and '-' later on, and the voice
+  said their letters as sounds: "He said 안녕하세요 to me." reached Kokoro as
+  "hi sˈɛd (kɔ)ˈənnjʌŋhˌəsAjˌɔ(Anus) tə mˌi.", where it should have been
+  "hi sˈɛd ˈənnjʌŋhˌəsAjˌɔ tə mˌi.".
+
+  AUDIOCPP_ESPEAK_STRIP_LANGUAGE_TAGS=1, read once per server process, makes the pattern
+  \([a-z^-]+\): the same, plus the '^'. Python Kokoro's own G2P removes these tags too
+  (misaki's EspeakG2P, with phonemizer's language_switch='remove-flags').
+
+  The book's own brackets are never removed. espeak_raw puts them back itself, between
+  eSpeak's results, and always with a space after an opening one, so neither pattern can
+  match them: "(et)" in French stays "( ˈe)".
+
+Defaults
+  Unset, empty or 0, the pattern is upstream's, so the phonemes, and the audio, are the same
+  as an unpatched build's. Any other value prints one warning and is ignored. Only Kokoro's
+  eSpeak languages run this code: English, Spanish, French, Hindi, Italian and Brazilian
+  Portuguese. Its Chinese and Japanese G2P and every other model don't.
+
+Upstream
+  Fixed on audio.cpp's main branch after 0.9.8, by commit 63b2db52 (2026-12-15), which
+  takes the tags out of each eSpeak result. Drop this patch when Tomecast moves to a release
+  with that commit: the line it changes is gone there, so it won't apply.
+
+Measured (2026-12-15)
+  eSpeak NG 1.52, the build Tomecast pins, with the phoneme mode espeak_raw uses, one random
+  four-letter word per try: the English voices switch language, and so leave a tag, for
+  Hangul, Devanagari, Bengali, Gujarati, Gurmukhi, Kannada, Malayalam, Tamil, Telugu,
+  Sinhala, Georgian and Armenian words; Spanish, Italian, French, Portuguese and Hindi for
+  those and more (they switch to English to name the letters of a script they don't know).
+  The Hindi voices switch to English for every Latin word.
+
+License: Apache 2.0, the same as audio.cpp. The changed lines are marked "Tomecast patch" in
+the code, as section 4(b) of the license asks of modified files.
+
+The build checks that the server it made contains these strings, so the patch is compiled in:
+Binary-contains: AUDIOCPP_ESPEAK_STRIP_LANGUAGE_TAGS \([a-z^-]+\)
+
+diff --git a/src/models/kokoro_tts/g2p_multilingual.cpp b/src/models/kokoro_tts/g2p_multilingual.cpp
+index 918b4c7..b7d6aed 100644
+--- a/src/models/kokoro_tts/g2p_multilingual.cpp
++++ b/src/models/kokoro_tts/g2p_multilingual.cpp
+@@ -5,6 +5,7 @@
+ #include <array>
+ #include <cmath>
+ #include <codecvt>
++#include <cstdio>
+ #include <cstdlib>
+ #include <locale>
+ #include <map>
+@@ -82,6 +83,29 @@ public:
+     }
+ };
+ 
++// Tomecast patch, not upstream: eSpeak marks a switch of language with a tag, such as "(en)"
++// around an English word in French, or "(ko)" before a Korean word in English. espeak_raw asks
++// for '^' between the letters of multi-letter phonemes, and eSpeak puts it in the tag too:
++// "(^e^n)", "(^e^n-^u^s)". Upstream's pattern, \([a-z-]+\), can't match the '^', so the tag's
++// letters reached the voice and were spoken. Read once per process from the environment:
++//   AUDIOCPP_ESPEAK_STRIP_LANGUAGE_TAGS=1   also strip tags with '^' in them
++//   unset, empty or 0                       upstream's pattern only
++// Anything else is reported and ignored.
++bool tomecast_strip_tied_language_tags() {
++    static const bool strip = [] {
++        const char * value = std::getenv("AUDIOCPP_ESPEAK_STRIP_LANGUAGE_TAGS");
++        if (value == nullptr || value[0] == '\0') return false;
++        const std::string setting(value);
++        if (setting == "1") return true;
++        if (setting != "0") {
++            std::fprintf(stderr, "Ignoring AUDIOCPP_ESPEAK_STRIP_LANGUAGE_TAGS=%s: it must be 1 or 0. "
++                "Using 0.\n", value);
++        }
++        return false;
++    }();
++    return strip;
++}
++
+ /// Phonemizes through eSpeak and returns its output WITH the tie characters intact, so that a
+ /// caller can still see `a^ɪ` and `ə^l` as units. The two mapping arms below both need that:
+ /// upstream applies its tables to eSpeak's raw output, not to an already-collapsed string.
+@@ -125,6 +149,12 @@ std::string espeak_raw(const std::string & text, const std::string & language, c
+         else chunk += encode(U(1, c));
+     }
+     flush();
++    // Tomecast patch: with the setting on, '^' may be in a tag too. The book's own brackets
++    // can't match either pattern: flush() always puts a space after an opening one.
++    if (tomecast_strip_tied_language_tags()) {
++        static const std::regex tagged("\\([a-z^-]+\\)");
++        return std::regex_replace(out, tagged, "");
++    }
+     return std::regex_replace(out, std::regex("\\([a-z-]+\\)"), "");
+ }
+ 
