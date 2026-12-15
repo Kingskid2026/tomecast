@@ -76,7 +76,7 @@ from tomecast.pronunciations import (
 )
 from tomecast.readers import InvalidEbookError, read_book
 from tomecast.speed import Speeds, probe
-from tomecast.spoken_check import not_the_builds_fault
+from tomecast.spoken_check import UncheckableTextError, not_the_builds_fault
 from tomecast.textprep import TextPrep
 from tomecast.workdirs import WorkFolderBusy, exclusive, work_folder
 
@@ -746,7 +746,8 @@ class ConversionWorker(QObject):
                 self.deviceChosen.emit(engine.gpu_description, job.use_gpu)
             # The listen-back check, for a voice that asks for it (not Kokoro): a speech
             # recogniser on the CPU hears every piece. A book it can't read is refused before
-            # anything is voiced; like words it keeps hearing missing, that's not the build's.
+            # anything is voiced; like words it keeps hearing missing, that's not the build's
+            # (the UncheckableTextError cause is what not_the_builds_fault looks for).
             check = listen_back.for_engine(
                 self._root, engine, prep=prep, language=job.book.language
             )
@@ -754,7 +755,7 @@ class ConversionWorker(QObject):
                 if reason := check.uncheckable(c.text for c in chunks if c.speakable):
                     raise listen_back.UncheckablePiece(
                         f"this book can't be checked for skipped words: {reason}"
-                    )
+                    ) from UncheckableTextError(reason)
                 check.start()
             started = time.monotonic()
             paused_before = control.paused_seconds

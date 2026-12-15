@@ -51,7 +51,9 @@ DEAF_AFTER = 3
 
 class UncheckablePiece(MissingAudioError):
     """A chunk the check can't read (another script): it isn't voiced unchecked. Like
-    ``WordsSkippedError``, it's the voice's problem, never the engine build's."""
+    ``WordsSkippedError``, it's the voice's problem, never the engine build's: always raise it
+    ``from`` an ``UncheckableTextError``, the cause that
+    :func:`~tomecast.spoken_check.not_the_builds_fault` looks for."""
 
 
 class RecogniserDeaf(MissingAudioError):

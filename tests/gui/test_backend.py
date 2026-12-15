@@ -3178,10 +3178,10 @@ def listening(monkeypatch: pytest.MonkeyPatch) -> None:
     FakeRecogniserServer.made = []
 
 
-def _jabberwock_book(folder: Path, text: str = STUBBORN) -> Path:
+def _jabberwock_book(folder: Path, text: str = STUBBORN, language: str = "en") -> Path:
     pages = [Page("c1.xhtml", f"<p>It began. {text}</p><p>It ended.</p>")]
     return build_epub(folder / "poem.epub", pages, toc=[NavPoint("Chapter 1", "c1.xhtml")],
-                      title="A Poem")  # fmt: skip
+                      title="A Poem", language=language)  # fmt: skip
 
 
 @pytest.mark.usefixtures("listening")
@@ -3220,6 +3220,37 @@ def test_a_book_the_check_cant_read_is_refused_in_the_window(
     assert "can't be checked for skipped words" in backend.errorMessage
     assert engines.texts == []  # nothing voiced
     assert not any(made.started for made in FakeRecogniserServer.made)
+
+
+@pytest.mark.usefixtures("listening")
+@pytest.mark.parametrize(
+    ("text", "language", "reason"),
+    [
+        ("Она сказала, что никогда не вернётся.", "en", "only reads Latin-script text"),
+        ("Il faisait beau ce jour-là.", "fr", "only hears English"),
+    ],
+    ids=["another script", "another language"],
+)
+def test_a_book_the_check_cant_read_doesnt_roll_back_an_update_in_the_window(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, text: str, language: str, reason: str
+) -> None:
+    """Refusing a book the check can't read is the check's verdict, not the new build's: the
+    build on trial stays in use and isn't blamed."""
+    asset, _ = _engine_update(tmp_path)
+    engines = ListeningEngines()
+    backend = make_backend(engines, assets=(asset,), engine_check=lambda r, g, c: lambda n, o: None)
+    _open(qtbot, backend, _jabberwock_book(tmp_path, text, language))
+
+    _convert(qtbot, backend)
+
+    assert backend.screen == "voice"
+    assert "can't be checked for skipped words" in backend.errorMessage
+    assert reason in backend.errorMessage
+    assert UPDATE_FAILED_NOTE not in backend.errorMessage
+    new_build = tmp_path / "data" / asset.path / asset.sha256[:12]
+    assert build_in_use(asset, tmp_path / "data") == new_build  # not rolled back...
+    assert failure(asset, tmp_path / "data") is None  # ...and not blamed
+    assert engines.texts == []  # nothing voiced
 
 
 @pytest.mark.usefixtures("listening")
