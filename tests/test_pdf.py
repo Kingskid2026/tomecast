@@ -3177,21 +3177,126 @@ def test_scanned_pages_with_a_text_stamp_are_a_scan(
         read_pdf(path)
 
 
-def test_a_stamp_on_the_scanned_pages_of_a_book_is_named_and_kept(tmp_path: Path) -> None:
-    """Stamped picture pages in a book of text are named in the warnings like any picture
-    page, and the stamp is still read, as nothing that might be text is dropped."""
+@pytest.mark.parametrize(
+    "stamp",
+    [
+        lambda number: STAMP[0],
+        lambda number: f"Fig. {number + 1}. The magi at the door.",  # the same, numbers aside
+    ],
+    ids=["stamp", "repeated-captions"],
+)
+def test_stamped_pages_in_a_book_of_text_are_named_and_their_text_read(
+    tmp_path: Path, stamp: Callable[[int], str]
+) -> None:
+    """Picture pages in a book of text whose only text repeats on them (a stamp, or captions
+    the same but for their numbers) are named in the warnings like any picture page. Their
+    text is still read, as nothing that might be text is dropped, and the warning says so."""
     pages = [
-        _picture_page(STAMP) if number in (1, 3) else _story_page(None, [list(CAPTIONS)])
+        _picture_page([stamp(number)]) if number in (1, 3) else _story_page(None, [list(CAPTIONS)])
         for number in range(5)
     ]
     book = read_pdf(build_pdf(tmp_path / "mixed.pdf", pages))
 
     assert book.warnings == (
-        "Pages 2 and 4 are pictures with no text, so they weren't read. They may need OCR.",
+        "Pages 2 and 4 are pictures with only a few lines of text at the edge, so only those "
+        "were read. They may need OCR.",
     )
-    spoken = " ".join(" ".join(chapter.paragraphs) for chapter in book.chapters)
-    assert spoken.count(" ".join(CAPTIONS)) == 3
-    assert spoken.count(STAMP[0]) == 2
+    assert [p for chapter in book.chapters for p in chapter.paragraphs] == [
+        " ".join(CAPTIONS),
+        stamp(1),
+        " ".join(CAPTIONS),
+        stamp(3),
+        " ".join(CAPTIONS),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("front", "refused"),
+    [
+        # A scan with a page of notes in front (where it came from, how it may be used).
+        ([["This book was scanned from a library copy, and is in the public domain."]], True),
+        # A book of text with more than half its pages scanned in, but more text than stamps.
+        ([wrap(plain(text)) for text in SAMPLE_CHAPTERS[0][1]], False),
+    ],
+    ids=["notes-and-stamps", "story-and-stamps"],
+)
+def test_stamped_pages_make_a_scan_only_when_the_stamps_are_most_of_the_text(
+    tmp_path: Path, front: list[list[str]], refused: bool
+) -> None:
+    """A scan from HathiTrust or Google can have a page of real text in front. Its stamps are
+    still most of its text, so it's a scan. When a book's own text outweighs the stamps, the
+    stamped pages are named but don't make the book a scan, so a running head that repeats
+    on an illustrated book's plates can't either."""
+    pages = [_story_page(None, [lines]) for lines in front]
+    pages += [_picture_page(STAMP) for _ in range(len(pages) + 2)]
+    path = build_pdf(tmp_path / "stamped.pdf", pages)
+
+    if refused:
+        with pytest.raises(InvalidEbookError, match=SCAN_ERROR):
+            read_pdf(path)
+        return
+    book = read_pdf(path)
+    read = [p for chapter in book.chapters for p in chapter.paragraphs]
+    assert read[: len(front)] == [" ".join(lines) for lines in front]
+    assert " ".join(read[len(front) :]) == " ".join(STAMP * (len(pages) - len(front)))
+    assert book.warnings == (
+        "Pages 4–8 are pictures with only a few lines of text at the edge, so only those "
+        "were read. They may need OCR.",
+    )
+
+
+STORY = tuple(plain(text) for text in (*SAMPLE_CHAPTERS[0][1][1:], SAMPLE_CHAPTERS[2][1][1]))
+PLATE_TEXT: dict[str, Callable[[int], list[str]]] = {
+    "page-numbers": lambda number: [str(number + 1)],
+    "running-head": lambda number: ["THE GIFT OF THE MAGI", str(number + 1)],
+    "figure-numbers": lambda number: [f"Fig. {number + 1}."],
+}
+
+
+def _plate(number: int, kind: str) -> PdfPage:
+    """A plate of an illustrated book: a picture over two thirds of the page, with only its
+    page number, a running head and its page number, or a figure number on it."""
+    page = PageBuilder().picture(36, 100, 360, 504)
+    if kind == "figure-numbers":
+        page.line(f"Fig. {number + 1}.", y=60, x=MARGIN, size=10)
+        return page.page
+    if kind == "running-head":
+        page.header("THE GIFT OF THE MAGI")
+    return page.footer(str(number + 1)).page
+
+
+@pytest.mark.parametrize("kind", PLATE_TEXT)
+def test_an_illustrated_book_whose_plates_are_most_of_it_is_read(tmp_path: Path, kind: str) -> None:
+    """Plates are most of this book's pages, and each has a little text on it that repeats
+    once its numbers are set aside: a page number, a running head, or a figure number. That
+    isn't a scan's stamp. A page number or "Fig. 3." has too few words to be one, and a
+    running head is a sliver of the book's text. Every line of the book is read."""
+    pages = [PageBuilder().picture(36, 100, 360, 504).page]  # a frontispiece, the cover
+    for number in range(1, 7):
+        if number % 2:
+            text = PageBuilder().paragraph(wrap(STORY[number // 2])).footer(str(number + 1))
+            pages.append(text.page)
+        else:
+            pages.append(_plate(number, kind))
+
+    book = read_pdf(build_pdf(tmp_path / "illustrated.pdf", pages))
+
+    expected: list[str] = []
+    for number in range(1, 7):
+        if number % 2:
+            expected += [STORY[number // 2], str(number + 1)]
+        else:
+            expected += PLATE_TEXT[kind](number)
+    assert [p for chapter in book.chapters for p in chapter.paragraphs] == expected
+    assert book.cover is not None
+    assert book.warnings == (
+        ()
+        if kind != "running-head"
+        else (
+            "Pages 3, 5 and 7 are pictures with only a few lines of text at the edge, so only "
+            "those were read. They may need OCR.",
+        )
+    )
 
 
 @pytest.mark.parametrize(

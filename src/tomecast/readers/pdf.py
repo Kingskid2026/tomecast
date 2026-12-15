@@ -118,7 +118,8 @@ COVER_ASPECT = 4  # a first page thinner than 1:4 (or wider than 4:1) is no cove
 COVER_MAX_PIXELS = 2400  # and no side of a cover is drawn bigger than this
 MAX_PAGES = 20_000  # a PDF with more pages than this is refused before any page is read
 MAX_CHARS = 50_000_000  # and so is one with more characters than this, once they're read
-STAMP_LINES = 4  # a stamp on a scanned page ("Generated on ... / Public Domain") is this short
+STAMP_LINES = 4  # a stamp on a scanned page ("Generated on ... / Public Domain") is this short,
+STAMP_WORDS = 3  # and has this many words, so a page number or "Fig. 3." alone isn't one
 _FEW_PAGES = 5  # a warning names this many pages (or runs of pages), then says how many more
 SCAN_SHARE = 0.5  # a PDF is a scan if more than this share of its pages are text-less pictures
 SIDEWAYS_SHARE = 0.5  # refuse a PDF if more of its pages with text are mostly sideways
@@ -341,8 +342,12 @@ def _read_document(document: Any, path: Path, layout: PageLayout | None = None) 
     sideways = sum(page.sideways for page in pages)
     with_text = sum(1 for page in pages if page.chars or page.sideways)
     mostly_sideways = sum(1 for page in pages if page.sideways > page.chars)
-    pictures_only = _picture_pages(pages)
-    text = chars - sum(pages[index].chars for index in pictures_only)  # not just stamps
+    blank, stamped = _picture_pages(pages)
+    stamps = sum(pages[index].chars for index in stamped)
+    text = chars - stamps  # the book's own text
+    # Stamped pages count toward a scan only when the stamps are most of the text, as in a
+    # scan with a cover sheet: a running head on an illustrated book's plates is a sliver.
+    pictures_only = sorted(blank + stamped) if stamps > text else blank
     if (text == 0 and pictures_only) or (
         len(pictures_only) >= 2 and len(pictures_only) > SCAN_SHARE * len(pages)
     ):
@@ -368,13 +373,24 @@ def _read_document(document: Any, path: Path, layout: PageLayout | None = None) 
     warnings: list[str] = []
     cover = _cover(document, pages)
     # Picture pages that aren't a scan are left out, but never silently: they're named,
-    # except the first page when it's the cover.
-    unread = [index for index in pictures_only if index or cover is None]
+    # except the first page when it's the cover. Stamped pages get a line of their own, as
+    # their stamp is read.
+    unread = [index for index in blank if index or cover is None]
     if unread:
         what = (
             "is a picture with no text, so it wasn't read. It may need OCR."
             if len(unread) == 1
             else "are pictures with no text, so they weren't read. They may need OCR."
+        )
+        warnings.append(f"{_some_pages(unread).capitalize()} {what}")
+    unread = [index for index in stamped if index or cover is None]
+    if unread:
+        what = (
+            "is a picture with only a few lines of text at the edge, so only those were read. "
+            "It may need OCR."
+            if len(unread) == 1
+            else "are pictures with only a few lines of text at the edge, so only those were "
+            "read. They may need OCR."
         )
         warnings.append(f"{_some_pages(unread).capitalize()} {what}")
     private_pages = [page.index for page in pages if page.mostly_private]
@@ -492,18 +508,16 @@ def _some_pages(indices: Sequence[int], *, most: int | None = _FEW_PAGES) -> str
     return f"pages {', '.join(names[:-1])} and {names[-1]}"
 
 
-def _picture_pages(pages: Sequence[_Page]) -> list[int]:
-    """The pages (0-based indices) that are pictures with no text of their own: pictures
-    cover more than half of each, and it has no text at all, or only a stamp that other such
-    pages have too (see :func:`_stamp`). A scanned page of text looks like this."""
+def _picture_pages(pages: Sequence[_Page]) -> tuple[list[int], list[int]]:
+    """The pages (0-based indices) that are pictures with no text of their own, as a scanned
+    page of text is: pictures cover more than half of each. First the pages with no text at
+    all, then the pages whose only text is a stamp that other such pages have too (see
+    :func:`_stamp`)."""
     stamps = {page.index: stamp for page in pages if (stamp := _stamp(page)) is not None}
     repeats = Counter(stamps.values())
-    return [
-        page.index
-        for page in pages
-        if page.picture_share > 0.5
-        and (page.chars == 0 or (page.index in stamps and repeats[stamps[page.index]] > 1))
-    ]
+    blank = [page.index for page in pages if page.picture_share > 0.5 and page.chars == 0]
+    stamped = [index for index, stamp in stamps.items() if repeats[stamp] > 1]
+    return blank, stamped
 
 
 def _stamp(page: _Page) -> str | None:
@@ -514,7 +528,8 @@ def _stamp(page: _Page) -> str | None:
     a PDF with no text. A stamp is a few short lines (pictures cover more than half the page,
     so there are fewer than 200 characters: see :func:`_read_page`), all in the top or the
     bottom fifth of the page. Its numbers are given as "#", so a stamp with a page number or
-    a time in it is the same on every page. Only the same text on two or more picture pages
+    a time in it is the same on every page, but it has words as well: a page number, or a
+    caption like "Fig. 3.", isn't a stamp. Only the same text on two or more picture pages
     counts as a stamp: a picture book's captions, or a plate's, differ from page to page,
     and are read.
     """
@@ -524,7 +539,8 @@ def _stamp(page: _Page) -> str | None:
     edge = BAND_SHARE * page.height
     if len(lines) > STAMP_LINES or any(edge < line.baseline < page.height - edge for line in lines):
         return None
-    return re.sub(r"\d+", "#", " ".join(" ".join(line.text.split()) for line in lines))
+    stamp = re.sub(r"\d+", "#", " ".join(" ".join(line.text.split()) for line in lines))
+    return stamp if len(re.findall(r"[^\W\d_]{2,}", stamp)) >= STAMP_WORDS else None
 
 
 # --- Characters ------------------------------------------------------------------------------
