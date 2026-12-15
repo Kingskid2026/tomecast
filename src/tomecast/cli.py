@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import io
 import math
+import os
 import platform
 import re
 import shutil
@@ -13,9 +15,9 @@ import sys
 import tempfile
 import time
 import wave
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Literal, TextIO
+from typing import Literal, TextIO, cast
 
 from tomecast import __version__, listen_back, pronunciations, voices
 from tomecast.audio import concatenate_wavs
@@ -285,37 +287,136 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the ``tomecast`` command and return its exit code."""
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    # Treat `kill` like Ctrl-C, so the voice engine is stopped and work is saved for resuming.
-    previous = signal.signal(signal.SIGTERM, _interrupt)
+    with _terminal_output():
+        parser = build_parser()
+        args = parser.parse_args(argv)
+        # Treat `kill` and a hang-up (the terminal closed, ssh dropped) like Ctrl-C, so the
+        # voice engine is stopped, work is saved for resuming and a half-written audiobook is
+        # removed. Not a hang-up under `nohup`, which ignores it, nor in the window, which
+        # handles its own signals.
+        stops = [signal.SIGTERM]
+        if sys.platform != "win32" and args.command != "gui":
+            if signal.getsignal(signal.SIGHUP) is not signal.SIG_IGN:
+                stops.append(signal.SIGHUP)
+        previous = {sig: signal.signal(sig, _interrupt) for sig in stops}
+        try:
+            if args.command == "convert":
+                return _convert(args)
+            if args.command == "voices":
+                return _voices()
+            if args.command == "doctor":
+                return _doctor()
+            if args.command == "scan":
+                return _scan(args)
+            if args.command == "names":
+                return _names(args)
+            if args.command == "preview":
+                return _preview(args)
+            if args.command == "gui":
+                return _gui(args)
+            if args.command == "desktop-entry":
+                return _desktop_entry(args)
+        except CliError as error:
+            print(f"tomecast: error: {error}", file=sys.stderr)
+            return 1
+        except KeyboardInterrupt:
+            print("\ntomecast: stopped.", file=sys.stderr)
+            return 130
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, signal.SIG_DFL if handler is None else handler)
+        parser.print_help()
+        return 0
+
+
+# What is never written to the terminal as it is. Text from a book (its title, its sections'
+# names, the file names inside a damaged EPUB) could otherwise send the terminal escape
+# sequences: write to the clipboard (OSC 52), change the window's title, move the cursor.
+_UNSAFE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f"  # control characters but \t, \n and \r; DEL
+    r"\u202a-\u202e\u2066-\u2069"  # bidirectional overrides and isolates
+    r"\ud800-\udfff]"  # lone surrogates: a file name's undecodable bytes
+)
+
+
+class _TerminalText:
+    """``sys.stdout`` or ``sys.stderr`` while a command runs (see :func:`_terminal_output`).
+
+    Unsafe characters are written as visible escapes (``\\x1b``, ``\\u202e``). Each stream
+    flushes the other before it writes, so a log of both (``> log 2>&1``) reads in the order
+    things happened. Writing to a reader that's gone is skipped: a terminal after a hang-up,
+    or a pipe nobody reads any more (``tomecast names book.epub | head``)."""
+
+    def __init__(self, stream: TextIO) -> None:
+        self.stream = stream
+        self.other: _TerminalText | None = None
+        self.hung_up = False  # set on SIGHUP: the terminal may be gone, and writing to it fail
+
+    def write(self, text: str) -> int:
+        self.write_unfiltered(_UNSAFE.sub(lambda match: ascii(match[0])[1:-1], text))
+        return len(text)
+
+    def write_unfiltered(self, text: str) -> int:
+        """Write Tomecast's own escape sequences (the progress line's "clear the rest")."""
+        if self.other is not None:
+            self.other.flush()
+        with self._unless_gone():
+            self.stream.write(text)
+        return len(text)
+
+    def flush(self) -> None:
+        with self._unless_gone():
+            self.stream.flush()
+
+    def isatty(self) -> bool:
+        return self.stream.isatty()
+
+    def fileno(self) -> int:
+        return self.stream.fileno()
+
+    def __getattr__(self, name: str) -> object:  # encoding, errors and the rest
+        return getattr(self.stream, name)
+
+    @contextlib.contextmanager
+    def _unless_gone(self) -> Iterator[None]:
+        try:
+            yield
+        except OSError as error:
+            if not (self.hung_up or isinstance(error, BrokenPipeError)):
+                raise
+            # What's still to be written goes nowhere, so that Python's own flush as it exits
+            # doesn't fail too.
+            with contextlib.suppress(OSError, ValueError):
+                nowhere = os.open(os.devnull, os.O_WRONLY)
+                try:
+                    os.dup2(nowhere, self.stream.fileno())
+                finally:
+                    os.close(nowhere)
+
+
+@contextlib.contextmanager
+def _terminal_output() -> Iterator[None]:
+    """Make ``sys.stdout`` and ``sys.stderr`` :class:`_TerminalText` for the ``with`` block, and
+    stdout line-buffered (it's block-buffered when redirected), then put them back."""
+    stdout, stderr = sys.stdout, sys.stderr
+    # No console (pythonw on Windows), or already done (main() called from within main()).
+    if stdout is None or stderr is None or isinstance(stdout, _TerminalText):
+        yield
+        return
+    buffered = isinstance(stdout, io.TextIOWrapper) and not stdout.line_buffering
+    if buffered and isinstance(stdout, io.TextIOWrapper):
+        with contextlib.suppress(OSError, ValueError):
+            stdout.reconfigure(line_buffering=True)
+    out, err = _TerminalText(stdout), _TerminalText(stderr)
+    out.other, err.other = err, out
+    sys.stdout, sys.stderr = cast(TextIO, out), cast(TextIO, err)
     try:
-        if args.command == "convert":
-            return _convert(args)
-        if args.command == "voices":
-            return _voices()
-        if args.command == "doctor":
-            return _doctor()
-        if args.command == "scan":
-            return _scan(args)
-        if args.command == "names":
-            return _names(args)
-        if args.command == "preview":
-            return _preview(args)
-        if args.command == "gui":
-            return _gui(args)
-        if args.command == "desktop-entry":
-            return _desktop_entry(args)
-    except CliError as error:
-        print(f"tomecast: error: {error}", file=sys.stderr)
-        return 1
-    except KeyboardInterrupt:
-        print("\ntomecast: stopped.", file=sys.stderr)
-        return 130
+        yield
     finally:
-        signal.signal(signal.SIGTERM, previous)
-    parser.print_help()
-    return 0
+        sys.stdout, sys.stderr = stdout, stderr
+        if buffered and isinstance(stdout, io.TextIOWrapper):
+            with contextlib.suppress(OSError, ValueError):
+                stdout.reconfigure(line_buffering=False)
 
 
 def _voices() -> int:
@@ -591,6 +692,7 @@ class _EngineNotes:
 
 AGAIN_NOTE = "Run the same command again to make the book with it."
 LISTENING_LINE = "Listening back to every piece for skipped words (speech recogniser, CPU)."
+WRITING_LINE = "Writing the audiobook… (this can take a few minutes for a long book)"
 
 NO_VULKAN_NOTE = (
     "No usable Vulkan graphics driver was found, so Tomecast will use the CPU. To use the "
@@ -1042,6 +1144,10 @@ def _display_name(removal: Removal, chapters: Sequence[Chapter]) -> str:
 
 
 def _interrupt(signum: int, frame: object) -> None:
+    if signum != signal.SIGTERM:  # a hang-up: what's said from now on mustn't stop the cleanup
+        for stream in (sys.stdout, sys.stderr):
+            if isinstance(stream, _TerminalText):
+                stream.hung_up = True
     raise KeyboardInterrupt
 
 
@@ -1181,6 +1287,10 @@ class _ProgressPrinter:
 
     def __init__(self, stream: TextIO) -> None:
         self._stream = stream
+        # Its own escape sequence gets past the filter that keeps the book's off the terminal.
+        self._control = (
+            stream.write_unfiltered if isinstance(stream, _TerminalText) else stream.write
+        )
         self._interactive = stream.isatty()
         self._last: float | None = None  # when the last report came
         self._done = self._reused = 0  # as of the last report
@@ -1188,6 +1298,7 @@ class _ProgressPrinter:
         self._voicing = 0.0  # the seconds they took
         self._last_percent = -1
         self._shown = False
+        self._packaging = False
 
     def restart(self, done: int) -> None:
         """Measure the time left again from the next piece on (the engine moved to the
@@ -1205,7 +1316,15 @@ class _ProgressPrinter:
             self._voiced += voiced
             self._voicing += now - self._last
         self._last, self._done, self._reused = now, progress.chunks_done, progress.chunks_reused
-        if self._voiced <= 0 or progress.stage == "packaging":
+        if progress.stage == "packaging":
+            # After "100% · about 0s left", the audiobook is written: minutes for a long book.
+            if not self._packaging:
+                self._packaging = True
+                self.finish()
+                self._stream.write(WRITING_LINE + "\n")
+                self._stream.flush()
+            return
+        if self._voiced <= 0:
             return
         percent = 100 * progress.chunks_done // max(1, progress.chunks_total)
         remaining = self._voicing / self._voiced * (progress.chunks_total - progress.chunks_done)
@@ -1215,7 +1334,8 @@ class _ProgressPrinter:
             f"about {_duration(remaining)} left"
         )
         if self._interactive:
-            self._stream.write(f"\r{line}\033[K")
+            self._stream.write(f"\r{line}")
+            self._control("\033[K")  # clear the rest of the line
             self._stream.flush()
             self._shown = True
         elif percent // 10 > self._last_percent // 10:
