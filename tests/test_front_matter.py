@@ -27,7 +27,13 @@ from tomecast.cleanup import (
     is_numbered_chapter,
 )
 from tomecast.readers import read_fb2, read_html
-from tomecast.readers.pdf import read_pdf
+from tomecast.readers.pdf import (
+    _CONTENTS_LINE,
+    _DOTTED_ENTRY,
+    _ENTRY_REST,
+    _ends_in_page_number,
+    read_pdf,
+)
 
 LONG = " ".join(["word"] * 199) + " end."  # a section of the book: 200 words
 
@@ -775,8 +781,10 @@ def test_a_chapter_i_line_with_a_full_stop_starts_a_chapter_in_a_pdf(tmp_path: P
         ("Chapter 12", "Chapter 13"),
         ("PART 3", "PART 4"),
         ("CHAPTER I. Early Life", "CHAPTER II. London"),
+        ("CHAPTER IV. The Treaty of 1815", "CHAPTER V. London"),
+        ("Chapter 4: The Election of 1860", "Chapter 5: The War"),
     ],
-    ids=["roman", "arabic", "arabic-title-case", "part", "with-title"],
+    ids=["roman", "arabic", "arabic-title-case", "part", "with-title", "year-title", "year-colon"],
 )
 @pytest.mark.parametrize("dates_first", [False, True], ids=["paragraph-first", "dates-first"])
 def test_a_chapter_with_a_list_of_dates_still_starts_in_a_pdf(
@@ -785,8 +793,9 @@ def test_a_chapter_with_a_list_of_dates_still_starts_in_a_pdf(
     """A PDF without bookmarks: Chapter I's page has a list of dates, so most of its lines
     end in a number, as a contents page's do. Its heading is still a heading, not a contents
     entry, so the chapter isn't lost in the contents: the chapter's own number ("CHAPTER 1")
-    isn't a page number, and a row of the list under it ("Born at Stratford 1564") has no dot
-    leaders, so it isn't the entry for that line."""
+    isn't a page number, a row of the list under it ("Born at Stratford 1564") has no dot
+    leaders, so it isn't the entry for that line, and a year isn't a page number in a short
+    PDF, so neither the rows nor a title such as "The Treaty of 1815" make it an entry."""
     paragraph = [
         "William Shakespeare was born in the market town of Stratford,",
         "where his father was a glover and an alderman, and went to the",
@@ -827,6 +836,35 @@ def test_a_chapter_with_a_list_of_dates_still_starts_in_a_pdf(
     _assert_voiced(result, " ".join(paragraph), later)
     voiced = _voiced(result)
     assert all(date in voiced for date in dates)
+
+
+_PAGE_NUMBER_PATTERNS = {"line": _CONTENTS_LINE, "dotted": _DOTTED_ENTRY, "rest": _ENTRY_REST}
+
+
+@pytest.mark.parametrize(
+    ("pattern", "line", "pages", "page_number"),
+    [
+        ("line", "Down the Rabbit-Hole . . . . 1", 300, True),
+        ("line", "Preface xi", 300, True),
+        ("line", "The Last Chapter 999", 12, True),
+        ("line", "Born at Stratford 1564", 300, False),
+        ("line", "Born at Stratford 1564", 1564, True),
+        ("line", "Index 1012", 1100, True),
+        ("dotted", "The Gift . . . . 3", 300, True),
+        ("dotted", "The Battle . . . . 1815", 300, False),
+        ("dotted", "Born at Stratford 1564", 2000, False),
+        ("rest", ". The Combs 11", 300, True),
+        ("rest", ". The Treaty of 1815", 300, False),
+        ("rest", ": The Election of 1860", 300, False),
+        ("rest", " . . . . ix", 300, True),
+    ],
+)
+def test_a_year_is_not_a_page_number_in_a_short_pdf(
+    pattern: str, line: str, pages: int, page_number: bool
+) -> None:
+    """A number up to 999 at the end of a contents line can be a page number in any PDF; a
+    bigger one, such as a year, only in a PDF with that many pages."""
+    assert _ends_in_page_number(_PAGE_NUMBER_PATTERNS[pattern], line, pages) is page_number
 
 
 def test_a_list_of_dates_in_one_line_blocks_doesnt_hide_a_chapter_in_a_pdf(
