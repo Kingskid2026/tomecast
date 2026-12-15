@@ -16,6 +16,7 @@ import signal
 import sys
 import tempfile
 import time
+import uuid
 import wave
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
@@ -1499,10 +1500,14 @@ def _interrupt(signum: int, frame: object) -> None:
 def _check_output(
     output: Path, output_format: Literal["m4b", "mp3"], book: Path, *, force: bool
 ) -> None:
-    """Refuse an output path that can't work, before anything is voiced: one that exists
-    (without ``force``), is the wrong kind for the format (``force`` doesn't change that),
-    or is in a folder that doesn't exist."""
+    """Refuse an output path that can't work, before anything is voiced: the book itself, one
+    that exists (without ``force``), is the wrong kind for the format (``force`` doesn't change
+    that), is in a folder that doesn't exist, or can't be written there."""
     taken = output.exists() or output.is_symlink()
+    if _same_file(output, book):
+        raise CliError(
+            f"the audiobook would replace the book itself ({output}); choose another name with -o"
+        )
     if output_format == "m4b" and output.is_dir():
         raise CliError(
             f"{output} is a folder. Give the audiobook a file name, like "
@@ -1513,6 +1518,11 @@ def _check_output(
             f"{output} ends in .mp3, but the audiobook is an M4B file. Use --format mp3 for "
             "MP3s (one per chapter, in a folder), or a name ending in .m4b"
         )
+    if output_format == "m4b" and not output.name.lower().endswith((".m4b", ".m4a", ".mp4")):
+        raise CliError(
+            f"{output} doesn't end in .m4b, but the audiobook is an M4B file. "
+            "Choose a name ending in .m4b with -o"
+        )
     if output_format == "mp3" and taken and not output.is_dir():
         raise CliError(
             f"{output} is a file, but --format mp3 makes a folder of MP3s. "
@@ -1522,6 +1532,77 @@ def _check_output(
         raise CliError(f"{output} already exists (use --force to overwrite it)")
     if not output.parent.is_dir():
         raise CliError(f"the folder {output.parent} doesn't exist")
+    # Make, then remove, what packaging writes next to the output under a hidden name (with a
+    # byte in it), so a folder Tomecast can't write to, a full disk or a name the disk doesn't
+    # allow is found now, not after the whole book is voiced, when ffmpeg can only fail with
+    # its own log and running it again fails the same way.
+    tag = uuid.uuid4().hex[:8]
+    if output_format == "m4b":
+        _try_writing(output.parent / f".{output.stem}.{tag}.partial.m4b", output)
+    else:
+        _try_writing(output.parent / f".{output.name}.{tag}.partial", output, folder=True)
+        if output.is_dir():  # --force: the new MP3s are moved into it
+            _try_writing(output / f".{tag}.partial.mp3", output)
+
+
+def _same_file(output: Path, book: Path) -> bool:
+    try:
+        return os.path.samefile(output, book)
+    except OSError:  # nothing there (or a dangling link): not the book
+        return False
+
+
+def _try_writing(path: Path, output: Path, *, folder: bool = False) -> None:
+    """Make a file at ``path`` (or a folder, with a file in it), write a byte, and remove it.
+    Raise :class:`CliError` saying plainly why the audiobook can't be saved at ``output``."""
+    made = False
+    try:
+        if folder:
+            os.mkdir(path)
+            made = True
+        handle = os.open(
+            path / "01.mp3" if folder else path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644
+        )
+        made = True
+        try:
+            os.write(handle, b"\0")  # a disk with no room left fails here
+        finally:
+            os.close(handle)
+    except FileExistsError:  # somebody else's, so not ours to remove; the name works
+        pass
+    except OSError as error:
+        raise CliError(_unwritable(error, path.parent, output.name)) from None
+    finally:
+        if made:
+            with contextlib.suppress(OSError):
+                if folder:
+                    shutil.rmtree(path)
+                else:
+                    path.unlink()
+
+
+def _unwritable(error: OSError, folder: Path, name: str) -> str:
+    where = os.path.abspath(folder)
+    if error.errno in {errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)}:
+        return (
+            f"the disk holding {where} is full: free some space on it, or use -o to save the "
+            "audiobook somewhere else"
+        )
+    if error.errno == errno.ENAMETOOLONG:
+        return (
+            f"the name “{name}” is too long for the disk holding {where}: choose a shorter one "
+            "with -o"
+        )
+    if error.errno in {errno.EINVAL, errno.EILSEQ}:
+        return (
+            f"the name “{name}” isn't allowed on the disk holding {where}: choose another with -o"
+        )
+    if error.errno in {errno.EACCES, errno.EPERM, errno.EROFS}:
+        return f"can't save the audiobook in {where}: use -o to save it somewhere else"
+    return (
+        f"can't save the audiobook in {where} ({error.strerror or error}): use -o to save it "
+        "somewhere else"
+    )
 
 
 def _saved_note(workdir: Path) -> str:
