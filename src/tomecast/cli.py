@@ -546,6 +546,10 @@ def _convert(args: argparse.Namespace) -> int:
         raise CliError(f"no readable text found in {book_path.name}")
     for line in _cleanup_notes(cleaned.removed, book.chapters):
         print(line)
+    # What the reader couldn't read (sideways text, a damaged page), said now rather than only
+    # after hours of speech; the notes at the end repeat it.
+    for warning in book.warnings:
+        print(f"Note: {warning}")
 
     use_gpu = _wants_gpu(args.gpu)
     route, speed, route_notes = _route(args.voice, book.language, args.speed, use_gpu, root)

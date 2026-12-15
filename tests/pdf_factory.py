@@ -1,4 +1,5 @@
-"""Build small PDF files for tests, from scratch: text pages, bookmarks, an image, metadata.
+"""Build small PDF files for tests, from scratch: text pages, bookmarks, an image, metadata,
+turned pages and damaged ones.
 
 Only public-domain text goes into these files (see AGENTS.md). The PDF syntax is written by
 hand, so the tests need no PDF library besides the one under test, and every byte is known.
@@ -133,11 +134,13 @@ class Span:
 
 @dataclass(frozen=True, slots=True)
 class Line:
-    """One line of text, drawn from ``(x, y)`` (its baseline) left to right."""
+    """One line of text, drawn from ``(x, y)`` (its baseline) left to right, or turned
+    ``angle`` degrees anticlockwise about that point (90: reading upwards)."""
 
     x: float
     y: float
     spans: tuple[Span, ...]
+    angle: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,23 +165,73 @@ class Rule:
 
 @dataclass(slots=True)
 class PdfPage:
-    """One page: lines of text, pictures and rules."""
+    """One page: lines of text, pictures and rules.
+
+    ``rotate`` is the page's /Rotate: it's shown turned that many degrees clockwise. Its lines,
+    pictures, rules and size are given as the page is shown, and drawn turned back, as
+    pdflscape makes landscape pages, so text that is upright here reads upright on screen (see
+    :meth:`turned_in_viewer` for a page turned with its text left as drawn). ``damaged``
+    replaces the page's content stream with Flate data that can't be decoded, as in a broken
+    download.
+    """
 
     lines: list[Line] = field(default_factory=list)
     pictures: list[Picture] = field(default_factory=list)
     rules: list[Rule] = field(default_factory=list)
     width: float = PAGE_WIDTH
     height: float = PAGE_HEIGHT
+    rotate: int = 0
+    damaged: bool = False
+
+    def drawn(self, x: float, y: float) -> tuple[float, float]:
+        """Where a point on the page as shown is drawn, before the page is turned."""
+        if self.rotate == 90:
+            return self.height - y, x
+        if self.rotate == 180:
+            return self.width - x, self.height - y
+        if self.rotate == 270:
+            return y, self.width - x
+        return x, y
+
+    @property
+    def media_box(self) -> tuple[float, float]:
+        """The page's width and height as drawn."""
+        if self.rotate in (90, 270):
+            return self.height, self.width
+        return self.width, self.height
+
+    def turned_in_viewer(self, rotate: int) -> PdfPage:
+        """This page (not turned) turned ``rotate`` degrees clockwise in a viewer and saved:
+        only its /Rotate changes, so its lines are drawn just as before, upright as drawn and
+        turned as shown. Pictures and rules aren't carried over."""
+        assert not self.rotate, "only a page that isn't turned yet"
+        across = rotate in (90, 270)
+        width, height = (self.height, self.width) if across else (self.width, self.height)
+        turned = PdfPage(width=width, height=height, rotate=rotate)
+        for line in self.lines:  # where each line is shown: the inverse of PdfPage.drawn
+            x, y = {
+                90: (line.y, height - line.x),
+                180: (width - line.x, height - line.y),
+                270: (width - line.y, line.x),
+            }[rotate]
+            angle = (line.angle - rotate) % 360  # drawn turned back by nothing
+            turned.lines.append(Line(x, y, line.spans, angle=angle))
+        return turned
 
 
 @dataclass(frozen=True, slots=True)
 class Bookmark:
-    """An outline entry pointing at the top of a page (0-based), with optional children."""
+    """An outline entry pointing at the top of a page (0-based), with optional children.
+
+    ``left`` and ``top`` are the point it points at in the page's own space, as drawn (on a
+    turned page, see :meth:`PdfPage.drawn`), as hyperref writes them.
+    """
 
     title: str
     page: int
     children: tuple[Bookmark, ...] = ()
     top: float | None = None  # the y the entry points at; None means the page's top
+    left: float = 0  # and its x
 
 
 def spans(text: str, size: float = BODY_SIZE, font: str = "regular") -> tuple[Span, ...]:
@@ -286,6 +339,20 @@ class PageBuilder:
 
     def gap(self, points: float) -> PageBuilder:
         self.y -= points
+        return self
+
+    def running_head(self, number: int, title: str, *, size: float = 9.0) -> PageBuilder:
+        """A running header across the top margin in two pieces, as typeset books have it:
+        the page number at the outer margin and the title at the other ("12 ... THE GIFT" on
+        a left-hand page, "THE GIFT ... 13" on a right-hand one)."""
+        y = self.page.height - 32
+        right = self.page.width - MARGIN
+        label = str(number)
+        number_x, title_x = (MARGIN, right - len(title) * size * 0.6)
+        if number % 2:  # a right-hand page
+            number_x, title_x = right - len(label) * size * 0.5, MARGIN
+        self.page.lines.append(Line(number_x, y, spans(label, size)))
+        self.page.lines.append(Line(title_x, y, spans(title, size)))
         return self
 
     def header(self, text: str, *, size: float = 9.0) -> PageBuilder:
@@ -487,14 +554,25 @@ def _typeset_font(objects: _Objects, ligatures: str, name: str | None = None) ->
 def _content(page: PdfPage) -> bytes:
     out: list[bytes] = []
     for rule in page.rules:
-        out.append(f"{rule.x:.2f} {rule.y:.2f} {rule.width:.2f} {rule.thickness:.2f} re f".encode())
-    for number, picture in enumerate(page.pictures, start=1):
+        x0, y0 = page.drawn(rule.x, rule.y)
+        x1, y1 = page.drawn(rule.x + rule.width, rule.y + rule.thickness)
         out.append(
-            f"q {picture.width:.2f} 0 0 {picture.height:.2f} {picture.x:.2f} {picture.y:.2f} cm "
+            f"{min(x0, x1):.2f} {min(y0, y1):.2f} {abs(x1 - x0):.2f} {abs(y1 - y0):.2f} re f"
+            .encode()
+        )  # fmt: skip
+    for number, picture in enumerate(page.pictures, start=1):
+        x0, y0 = page.drawn(picture.x, picture.y)
+        x1, y1 = page.drawn(picture.x + picture.width, picture.y + picture.height)
+        out.append(
+            f"q {abs(x1 - x0):.2f} 0 0 {abs(y1 - y0):.2f} {min(x0, x1):.2f} {min(y0, y1):.2f} cm "
             f"/Im{number} Do Q".encode()
         )
     for line in page.lines:
-        parts = [f"BT {line.x:.2f} {line.y:.2f} Td".encode()]
+        # A text matrix that turns the line by its angle, plus the page's turn undone.
+        x, y = page.drawn(line.x, line.y)
+        turn = (line.angle + page.rotate) % 360
+        cos, sin = {0: (1, 0), 90: (0, 1), 180: (-1, 0), 270: (0, -1)}[turn]
+        parts = [f"BT {cos} {sin} {-sin} {cos} {x:.2f} {y:.2f} Tm".encode()]
         for span in line.spans:
             parts.append(
                 f"/{_FONT_KEYS[span.font]} {span.size:.2f} Tf {span.rise:.2f} Ts ".encode()
@@ -527,10 +605,14 @@ class _Objects:
         self.set(number, body)
         return number
 
-    def stream(self, data: bytes, extra: bytes = b"", *, compress: bool = True) -> int:
+    def stream(
+        self, data: bytes, extra: bytes = b"", *, compress: bool = True, damaged: bool = False
+    ) -> int:
         if compress:
             data = zlib.compress(data)
             extra += b" /Filter /FlateDecode"
+        if damaged:  # a zlib header, then a block of a type that doesn't exist: undecodable
+            data = data[:2] + b"\xff" * (len(data) - 2)
         return self.add(
             b"<< /Length " + str(len(data)).encode() + extra + b" >>\nstream\n" + data
             + b"\nendstream"
@@ -600,12 +682,14 @@ def build_pdf(
     )
     page_numbers = []
     for page in pages:
-        content = objects.stream(_content(page))
+        content = objects.stream(_content(page), damaged=page.damaged)
         images = " ".join(f"/Im{n} {grey} 0 R" for n in range(1, len(page.pictures) + 1))
+        width, height = page.media_box
+        rotate = f" /Rotate {page.rotate}" if page.rotate else ""
         page_numbers.append(
             objects.add(
-                f"<< /Type /Page /Parent {page_tree} 0 R /MediaBox [0 0 {page.width:.0f} "
-                f"{page.height:.0f}] /Resources << /Font << {font_resources} >> "
+                f"<< /Type /Page /Parent {page_tree} 0 R /MediaBox [0 0 {width:.0f} "
+                f"{height:.0f}]{rotate} /Resources << /Font << {font_resources} >> "
                 f"/XObject << {images} >> >> /Contents {content} 0 R >>".encode()
             )
         )
@@ -648,11 +732,11 @@ def _write_outline(
         total = 0
         for index, (entry, number) in enumerate(zip(entries, numbers, strict=True)):
             page = pages[entry.page]
-            top = entry.top if entry.top is not None else page.height
+            top = entry.top if entry.top is not None else page.media_box[1]
             body = (
                 b"<< /Title " + _pdf_string(entry.title)
-                + f" /Parent {parent} 0 R /Dest [{page_numbers[entry.page]} 0 R /XYZ 0 "
-                f"{top:.0f} 0]".encode()
+                + f" /Parent {parent} 0 R /Dest [{page_numbers[entry.page]} 0 R /XYZ "
+                f"{entry.left:.0f} {top:.0f} 0]".encode()
             )  # fmt: skip
             if index > 0:
                 body += f" /Prev {numbers[index - 1]} 0 R".encode()
@@ -757,10 +841,13 @@ class Typesetter:
         first_number: int = 1,
         bottom: float = MARGIN + 30,
         hyphenate: bool = False,
+        running_head: bool = False,
     ) -> None:
         self.header = header
         self.bottom = bottom  # text stops here: higher means shorter pages
         self.hyphenate = hyphenate
+        # The page number in the header, at the outer margin, instead of in the footer.
+        self.running_head = running_head
         self.number = first_number
         self.pages: list[PdfPage] = []
         self.builder: PageBuilder | None = None
@@ -769,13 +856,16 @@ class Typesetter:
     def new_page(self, *, header: bool = True) -> PageBuilder:
         self.finish_page()
         self.builder = PageBuilder()
-        if header:
+        if header and self.running_head:
+            self.builder.running_head(self.number, self.header.upper())
+        elif header:
             self.builder.header(self.header.upper())
         return self.builder
 
     def finish_page(self) -> None:
         if self.builder is not None:
-            self.builder.footer(str(self.number))
+            if not self.running_head:
+                self.builder.footer(str(self.number))
             self.pages.append(self.builder.page)
             self.number += 1
             self.builder = None
@@ -823,12 +913,20 @@ class Typesetter:
         self.finish_page()
 
 
-def build_sample_book(path: Path, *, title: str = SAMPLE_TITLE, short_pages: bool = False) -> Path:
+def build_sample_book(
+    path: Path,
+    *,
+    title: str = SAMPLE_TITLE,
+    short_pages: bool = False,
+    running_head: bool = False,
+) -> Path:
     """The sample book: a title page, a short note page, contents, then three chapters with
     page furniture, a footnote, a figure and a two-column page.
 
     ``short_pages`` sets the chapters on pages of about seven lines with hyphenated line
     ends, so paragraphs, sentences and words are split by many more page breaks.
+    ``running_head`` puts the page numbers in the header, at the outer margin across from
+    the title, instead of in the footer.
     """
     title_page = PageBuilder(top=PAGE_HEIGHT - 160)
     title_page.heading(title, size=24).gap(20).line(SAMPLE_AUTHOR, size=14)
@@ -841,9 +939,9 @@ def build_sample_book(path: Path, *, title: str = SAMPLE_TITLE, short_pages: boo
         contents.line(f"{heading} ........ {number * 2 + 1}")
 
     setter = (
-        Typesetter(title, bottom=PAGE_HEIGHT - 150, hyphenate=True)
+        Typesetter(title, bottom=PAGE_HEIGHT - 150, hyphenate=True, running_head=running_head)
         if short_pages
-        else Typesetter(title)
+        else Typesetter(title, running_head=running_head)
     )
     setter.notes = [SAMPLE_NOTE]
     for number, (heading, paragraphs) in enumerate(SAMPLE_CHAPTERS):

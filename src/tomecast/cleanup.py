@@ -398,7 +398,7 @@ def _join_fragments(blocks: Sequence[Block]) -> list[Block]:
             and block.role in (Role.BODY, Role.FOOTNOTE)
             and previous.band is None
             and block.band is None
-            and _carries_on(previous.lines, block.lines)
+            and carries_on(previous.lines, block.lines)
         ):
             result[-1] = Block(
                 (*previous.lines, *block.lines),
@@ -412,7 +412,10 @@ def _join_fragments(blocks: Sequence[Block]) -> list[Block]:
     return result
 
 
-def _carries_on(before: Sequence[str], after: Sequence[str]) -> bool:
+def carries_on(before: Sequence[str], after: Sequence[str]) -> bool:
+    """Whether the lines ``after`` may carry on the text of the lines ``before``: its last
+    line ends in a hyphen or a dash, or doesn't end a sentence, or ``after`` starts in
+    lowercase."""
     last = _plain(before[-1]).rstrip() if before else ""
     first = after[0].lstrip() if after else ""
     if not last or not first:
