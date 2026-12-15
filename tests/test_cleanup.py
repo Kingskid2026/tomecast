@@ -4,6 +4,7 @@ footnotes, and front and back matter."""
 from __future__ import annotations
 
 import time
+from collections.abc import Iterable
 from itertools import cycle, islice, product
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from tomecast.book import MARKER_END, MARKER_START, Band, Block, Book, Chapter, 
 from tomecast.chunking import split_sentences
 from tomecast.cleanup import (
     ENTRY_WORDS,
+    FRONT_MATTER_WORDS,
     SHORT_SECTION_WORDS,
     CleanupOptions,
     Matter,
@@ -150,6 +152,33 @@ def test_split_words_join_as_the_book_prints_them_elsewhere() -> None:
         "The right-angled triangle that Newton drew was the first of many.",
         "Then a right-angled one, which Newton drew, explained it.",
     )
+
+
+def test_the_books_words_are_only_collected_when_a_line_ends_in_a_hyphen(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Collecting the book's words reads all of it, and the window cleans the book again on
+    every switch change, so a book with no split words (most EPUBs) doesn't collect them. A
+    dash typed as "--" at a line end splits no word."""
+    from tomecast import cleanup
+
+    collected: list[int] = []
+
+    def book_words(raw: Iterable[RawChapter]) -> frozenset[str]:
+        collected.append(1)
+        return real_book_words(raw)
+
+    real_book_words = cleanup.book_words
+    monkeypatch.setattr(cleanup, "book_words", book_words)
+    whole = Block(("The right-angled triangle--", "that Newton drew."))
+    split = Block(("Then a right-", "angled one."))
+
+    unsplit = clean(Book("B", (), None, (), raw=(RawChapter("One", (whole,)),)))
+    assert unsplit.book.chapters[0].paragraphs == ("The right-angled triangle--that Newton drew.",)
+    assert not collected
+    both = clean(Book("B", (), None, (), raw=(RawChapter("One", (whole, split)),)))
+    assert both.book.chapters[0].paragraphs[1] == "Then a right-angled one."
+    assert collected == [1]
 
 
 # --- Page furniture ----------------------------------------------------------------------------
@@ -508,10 +537,11 @@ def test_back_matter_after_the_last_numbered_chapter() -> None:
 
 
 def test_an_uncopyright_is_a_copyright_page() -> None:
-    """Standard Ebooks call their public-domain dedication "Uncopyright"."""
+    """Standard Ebooks call their public-domain dedication "Uncopyright". Theirs is 345
+    words, with no copyright notice to find it by its text."""
     book = _book(
         ("Chapter 1", (WORDS_200,)),
-        ("Uncopyright", (WORDS_200, WORDS_200)),  # too long to be found by its text
+        ("Uncopyright", (WORDS_200, " ".join(["word"] * 144) + " end.")),
     )
 
     assert find_matter(book) == (None, Matter.COPYRIGHT)
@@ -813,21 +843,13 @@ def test_without_numbered_chapters_a_preview_needs_an_introduction() -> None:
         ("", ("Read on for an excerpt from The Toys of Peace.",)),
         ("The Toys of Peace", _prose("Harvey", 4)),
     )
-    by_numbering = _book(
-        *stories,
-        ("A Sneak Peek at The Toys of Peace", _prose("Eleanor", 4)),
-        ("Chapter 1", _prose("Harvey", 4)),
-        ("Chapter 2", _prose("Bertie", 4)),
-    )
 
     assert find_matter(by_title) == (None,) * 6 + (Matter.PREVIEW,) * 2
     assert find_matter(by_text) == (None,) * 6 + (Matter.PREVIEW,) * 2
-    assert find_matter(by_numbering) == (None,) * 6 + (Matter.PREVIEW,) * 3
 
 
-# A novella whose prologue reads like a preview, after an introduction and before its
-# "Chapter 1". The numbering starts there, but after the book's own opening, not after a
-# whole book, so it's no preview and every chapter is voiced.
+# A novella whose prologue reads like a preview, before its "Chapter 1". The numbering only
+# starts there, it doesn't start again, so it's no preview and every chapter is voiced.
 _PROLOGUES = {
     "excerpt title": ("Prologue: An Excerpt from the Captain's Log", _prose("The captain", 3)),
     "excerpt opening": (
@@ -878,6 +900,44 @@ def test_numbering_that_starts_after_the_books_own_opening_is_no_preview(
     _assert_kept(book, *prologue[1], *(paragraph for _, text in _NOVELLA for paragraph in text))
 
 
+# A story collection that ends with a novella: the stories have no numbers, the novella's
+# chapters do, and its prologue reads like a preview. Numbering that starts, after however
+# much of a book, never starts a preview: a real one there is read, which loses nothing.
+_COLLECTION = tuple(
+    (f"The Tale of the {colour.title()} {thing.title()}", _prose(name, 40))
+    for colour, thing, name in zip(
+        _COLOURS,
+        _THINGS,
+        ("Vera", "Nicholas", "Conradin", "Tobermory", "Ulrich", "Clovis", "Harvey", "Eleanor"),
+        strict=True,
+    )
+)
+_INTRODUCTIONS = {
+    **_PROLOGUES,
+    "excerpt opening, short": (
+        "The River Novella",
+        ("An excerpt from the old ballad, which the river people sang:", "Row, the river runs."),
+    ),
+    "sneak peek": ("A Sneak Peek at The Toys of Peace", _prose("Eleanor", 4)),
+}
+
+
+@pytest.mark.parametrize("introduction", _INTRODUCTIONS.values(), ids=_INTRODUCTIONS)
+def test_numbering_that_starts_after_a_story_collection_is_no_preview(
+    introduction: tuple[str, tuple[str, ...]],
+) -> None:
+    book = _book(*_COLLECTION, introduction, *_NOVELLA)
+    matter = find_matter(book)
+
+    assert all(_words_of(story) > 2500 for _, story in _COLLECTION)  # 3 times the novella
+    assert Matter.PREVIEW not in matter
+    assert matter[:8] == (None,) * 8  # the stories
+    assert matter[9:] == (None,) * 3  # the novella's chapters
+    _assert_kept(book, *(paragraph for _, text in _NOVELLA for paragraph in text))
+    if _words_of(introduction[1]) >= FRONT_MATTER_WORDS:  # a short one is front matter
+        _assert_kept(book, *introduction[1])
+
+
 # Long paragraphs: the contents and index checks look only at the end of a line.
 def test_cleaning_a_very_long_paragraph_is_fast() -> None:
     lines = [f"Line {n} of a poem set as one paragraph, with breaks between" for n in range(5)]
@@ -891,6 +951,22 @@ def test_cleaning_a_very_long_paragraph_is_fast() -> None:
     assert len(paragraph) > 40_000
     assert result.matter == (None, None, None)
     assert elapsed < 1.0  # it was 13 to 48 seconds
+
+
+# Many sections: the window cleans the book again on every switch change, so the preview
+# search reads each section's chapter number once, and its title before that.
+@pytest.mark.parametrize("title", ["Chapter {n}", "An Excerpt from Letter {n}"])
+def test_cleaning_a_book_of_thousands_of_sections_is_fast(title: str) -> None:
+    sections = 5000
+    words = " ".join(["word"] * 110)
+    book = _book(*((title.format(n=n), (f"Section {n} has {words}.",)) for n in range(sections)))
+
+    start = time.perf_counter()
+    result = clean(book)
+    elapsed = time.perf_counter() - start
+
+    assert result.kept == list(range(sections))  # every section is read
+    assert elapsed < 2.5  # it was 12 seconds for "Chapter n", and 40 for the excerpts
 
 
 def test_contents_lines_with_long_titles_end_in_page_numbers() -> None:

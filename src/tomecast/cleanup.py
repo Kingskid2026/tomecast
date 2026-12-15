@@ -36,6 +36,7 @@ never drops body text by accident: tests check that every sentence of the body s
 
 from __future__ import annotations
 
+import bisect
 import re
 import statistics
 from collections.abc import Container, Iterable, Sequence
@@ -157,7 +158,8 @@ def clean(book: Book, options: CleanupOptions | None = None) -> CleanupResult:
         for chapter in book.chapters
     )
     furniture = _find_furniture(raw)
-    words = book_words(raw) if book.raw else frozenset[str]()  # only printed lines split words
+    # Only printed lines split words, and the book's words are only needed if a line does.
+    words = book_words(raw) if book.raw and _splits_words(raw) else frozenset[str]()
     chapters: list[Chapter] = []
     chapter_lines: list[list[str]] = []
     index_lines: list[list[str]] = []
@@ -430,6 +432,18 @@ def _keeps_hyphen(before: str, after: str, words: Container[str]) -> bool:
     return prefix in _KEEP_HYPHEN_BEFORE_WORD and tail in words  # "ex-" + "wife"
 
 
+def _splits_words(raw: Iterable[RawChapter]) -> bool:
+    """Whether a line of the book ends in a letter and a hyphen ("pen-"), so a word may be
+    split there and :func:`join_lines` may need the book's words (see :func:`book_words`) to
+    join it. A dash typed as "--" doesn't split a word."""
+    return any(
+        text.endswith(_HYPHENS) and text[-2:-1].isalpha()
+        for chapter in raw
+        for block in chapter.blocks
+        for text in map(str.rstrip, block.lines)
+    )
+
+
 def book_words(raw: Iterable[RawChapter]) -> frozenset[str]:
     """The words a book prints whole (not split at a line end), casefolded: each word, and
     each hyphenated word ("father-in-law") both whole and in its parts."""
@@ -671,12 +685,9 @@ NUMBERS_IN_A_LIST = 0.1  # a list's lines run together: this share of the words 
 # A contents entry that starts like one ("Chapter IV.", "In which…") is under this many words.
 ENTRY_MAX_WORDS = 100
 # A section titled "Contents" holding more than this share of the book's words swallowed some
-# of the book, unless most of its words are in entries that start like one (see _swallowed).
+# of the book, unless most of its words are in lines with the marks of a list (see _swallowed).
 # Real contents pages are a few percent of their book (2.5% at most in the sweep's books).
 CONTENTS_SHARE = 0.1
-# Numbered chapters after a book without numbers are another book's preview only if that book
-# has more sections and this many times their words (see _numbering_starts_after_a_book).
-PREVIEW_SHARE = 3
 
 _TITLES: dict[Matter, re.Pattern[str]] = {
     Matter.CONTENTS: re.compile(r"^\W*(?:table\s+of\s+)?contents\W*$", re.IGNORECASE),
@@ -831,18 +842,30 @@ def _mostly_listed(chapter: Chapter) -> bool:
     return prose <= 0.5 * _words(chapter) and not _has_prose_run(chapter)
 
 
+def _is_list_line(paragraph: str) -> bool:
+    """Whether a paragraph has the marks of a contents list: it starts like an entry
+    ("Chapter IV. In which…"), ends in a page number, or is full of numbers (topics and
+    their pages run together: "The Flat, 2. The Pier-Glass, 4."). A play's speeches and
+    a poem's lines have none of them."""
+    return (
+        _is_entry(paragraph)
+        or _ends_with(paragraph, _ENDS_WITH_PAGE)
+        or _full_of_numbers(paragraph.split())
+    )
+
+
 def _swallowed(chapter: Chapter, book_words: int) -> bool:
     """Whether a section titled "Contents" holds too much of the book to be a list of it:
-    more than CONTENTS_SHARE of its words, unless most of those are in lines that start like
-    contents entries ("Chapter IV. In which…"). A play's short speeches, or poems set a line
-    to a paragraph, look like lines of a list, but a list is never a tenth of its book. The
-    swallowed part may be well under a quarter: poems after a long introduction, or the
-    first of several books of them."""
+    more than CONTENTS_SHARE of its words, unless most of those are in lines with the marks
+    of a list (see :func:`_is_list_line`), as a long contents page in a short book is. A
+    play's short speeches, or poems set a line to a paragraph, look like lines of a list,
+    but a list is never a tenth of its book. The swallowed part may be well under a
+    quarter: poems after a long introduction, or the first of several books of them."""
     words = _words(chapter)
     if words <= CONTENTS_SHARE * book_words:
         return False
-    entries = sum(len(p.split()) for p in chapter.paragraphs if _is_entry(p))
-    return entries <= 0.5 * words
+    listed = sum(len(p.split()) for p in chapter.paragraphs if _is_list_line(p))
+    return listed <= 0.5 * words
 
 
 def _looks_like(kind: Matter, chapter: Chapter, book_words: int) -> bool:
@@ -1012,35 +1035,50 @@ def _kind_by_text(
     return None
 
 
-def _is_preview_start(
-    chapters: Sequence[Chapter], index: int, story_start: int, last: int | None
-) -> bool:
-    """Whether another book's preview starts at ``chapters[index]``.
+def _introduces_a_preview(chapter: Chapter, words: int) -> bool:
+    """Whether a section's title ("A Sneak Peek at Book Two") or its short opening ("Read on
+    for an excerpt from…") says another book's preview starts with it."""
+    if _TITLES[Matter.PREVIEW].search(chapter.title):
+        return True
+    opening = chapter.paragraphs[0] if chapter.paragraphs else ""
+    return words < SHORT_SECTION_WORDS and _PREVIEW_TEXT.match(opening) is not None
 
-    It comes after the last numbered chapter, or the numbering starts again with it (the
-    excerpt's "Chapter 1"), or starts with it after a whole book without numbers. A short
-    introduction ("Read on for an excerpt from…") starts one, and so does a title ("A Sneak
-    Peek at Book Two"). But in a book without numbered chapters that could be a story's ("An
+
+def _find_preview(
+    chapters: Sequence[Chapter], sizes: Sequence[int], story_start: int, last: int | None
+) -> int:
+    """Where another book's preview starts among ``chapters`` (``sizes`` are their words), or
+    ``len(chapters)`` if there's none. A preview runs from its introduction to the end.
+
+    A section in the second half whose title or short opening says so starts one (see
+    :func:`_introduces_a_preview`), if it comes after the last numbered chapter or the
+    numbering starts again with it (the excerpt's "Chapter 1"). A first "Chapter 1" after
+    sections without numbers doesn't start one: those may be the book's own introduction and
+    prologue. In a book without numbered chapters, a title could be a story's own ("An
     Excerpt from a Diary"), so there the section must also be much shorter than the book's
     sections: a full-length story is never a preview.
+
+    The title and opening are checked first, and each section's chapter number is read
+    once, so the search takes a time in proportion to the book's length.
     """
-    chapter = chapters[index]
-    if (
-        last is not None
-        and index <= last
-        and not _numbering_restarts(chapters, index)
-        and not _numbering_starts_after_a_book(chapters, index, story_start)
-    ):
-        return False
-    words = _words(chapter)
-    opening = chapter.paragraphs[0] if chapter.paragraphs else ""
-    introduces = words < SHORT_SECTION_WORDS and _PREVIEW_TEXT.match(opening) is not None
-    if not introduces and not _TITLES[Matter.PREVIEW].search(chapter.title):
-        return False
-    if last is not None:
-        return True
-    typical = statistics.median(_words(section) for section in chapters[story_start:index])
-    return words < SHORT_SECTION_WORDS and words * 4 < typical
+    count = len(chapters)
+    start = max(story_start + 1, count // 2)
+    numbers = [_chapter_number(chapter.title) for chapter in chapters] if last is not None else []
+    reached = max((n for n in numbers[:start] if n is not None), default=0)
+    earlier = sorted(sizes[story_start:start])  # the sections before, for the typical length
+    for index in range(start, count):
+        if _introduces_a_preview(chapters[index], sizes[index]):
+            if last is None:
+                typical = statistics.median(earlier)
+                if sizes[index] < SHORT_SECTION_WORDS and sizes[index] * 4 < typical:
+                    return index
+            elif index > last or (reached >= 2 and _next_number(numbers, index) == 1):
+                return index
+        if last is None:
+            bisect.insort(earlier, sizes[index])
+        else:
+            reached = max(reached, numbers[index] or 0)
+    return count
 
 
 def _find_matter(
@@ -1056,18 +1094,19 @@ def _find_matter(
     ("Chapter 1", "IV.", "1 Purpose") or, in a book without numbered chapters, in the first
     OPENING_SECTIONS sections of its first half. There a section is front matter if its
     title says what it is (contents, copyright, "Also by", title page, dedication…; the
-    weaker titles only for short sections), or its text does (copyright notice, contents
-    lines…). In a book without numbered chapters, both count only in the opening run (the
-    sections before the first one that is part of the book), except a title that is all a
-    name for front matter ("Contents", "Frontispiece."), which counts anywhere in the
-    opening part. In the opening run, a section under 100 words is also front matter if it
-    looks it (see _front_by_look); a short poem is kept. So is a short section with text
-    whose title says it's a preface, foreword, introduction or prologue: it's written to be
-    read, and the opening run goes on after it, so the front matter after it is still
-    found. Back matter is looked for after the last numbered chapter: index, "Also by",
-    copyright, and previews of another book, which run from their introduction ("Read on
-    for an excerpt…") to the end. In a book without numbered chapters, only the closing run
-    of such sections counts. A book that would be all front and back matter has none.
+    weaker titles only for short sections) and its text agrees (see _looks_like), or its
+    text does (copyright notice, contents lines…). In a book without numbered chapters, both
+    count only in the opening run (the sections before the first one that is part of the
+    book), except a title that is all a name for front matter ("Contents", "Frontispiece."),
+    which counts anywhere in the opening part. In the opening run, a section under 100 words
+    is also front matter if it looks it (see _front_by_look); a short poem is kept. So is a
+    short section with text whose title says it's a preface, foreword, introduction or
+    prologue: it's written to be read, and the opening run goes on after it, so the front
+    matter after it is still found. Back matter is looked for after the last numbered
+    chapter: index, "Also by", copyright, and previews of another book, which run from their
+    introduction ("Read on for an excerpt…") to the end. In a book without numbered
+    chapters, only the closing run of such sections counts. A book that would be all front
+    and back matter has none.
 
     ``listed`` holds, for each chapter, the lines a layout model marked as a contents list
     or index: most of a section's lines marked so make it contents (or an index, at the back).
@@ -1079,7 +1118,8 @@ def _find_matter(
     numbered = _numbered_chapters(chapters)
     first = numbered[0] if numbered else None
     last = numbered[-1] if numbered else None
-    book_words = sum(_words(chapter) for chapter in chapters)
+    sizes = [_words(chapter) for chapter in chapters]
+    book_words = sum(sizes)
 
     run = True  # still in the opening run: every section so far is front matter (or a preface)
     for index in range(first if first is not None else min(count, OPENING_SECTIONS)):
@@ -1107,16 +1147,7 @@ def _find_matter(
         kinds[index] = kind
 
     story_start = next((i for i, kind in enumerate(kinds) if kind is None), count)
-    # A preview of another book runs from its introduction to the end. It comes after the
-    # last numbered chapter, or the numbering starts again with it (the excerpt's "Chapter 1").
-    preview = next(
-        (
-            i
-            for i in range(max(story_start + 1, count // 2), count)
-            if _is_preview_start(chapters, i, story_start, last)
-        ),
-        count,
-    )
+    preview = _find_preview(chapters, sizes, story_start, last)
     back_start = max(story_start + 1, (last + 1) if last is not None else 0)
     for index in range(count - 1, story_start, -1):
         chapter = chapters[index]
@@ -1158,36 +1189,6 @@ def _chapter_number(title: str) -> int | None:
     return _SMALL_NUMBERS.get(number, 99)
 
 
-def _next_number(chapters: Sequence[Chapter], index: int) -> int | None:
+def _next_number(numbers: Sequence[int | None], index: int) -> int | None:
     """The chapter number at ``index`` or within the two sections after it, if any."""
-    later = (_chapter_number(chapter.title) for chapter in chapters[index : index + 3])
-    return next((n for n in later if n is not None), None)
-
-
-def _numbering_restarts(chapters: Sequence[Chapter], index: int) -> bool:
-    """Whether chapter numbers go back to 1 at or soon after ``index``, after reaching 2+."""
-    earlier = [_chapter_number(chapter.title) for chapter in chapters[:index]]
-    if max((n for n in earlier if n is not None), default=0) < 2:
-        return False
-    return _next_number(chapters, index) == 1
-
-
-def _numbering_starts_after_a_book(
-    chapters: Sequence[Chapter], index: int, story_start: int
-) -> bool:
-    """Whether chapter numbers start at 1 at or soon after ``index``, after a whole book
-    without them (another book's "Chapter 1" after a story collection).
-
-    The sections without numbers must clearly outweigh the numbered run from ``index`` on:
-    more sections, and PREVIEW_SHARE times its words. Otherwise they're the book's own
-    introduction and prologue, and the numbered chapters are the book: a novella whose
-    "Prologue: An Excerpt from the Captain's Log" comes before its "Chapter 1" is voiced.
-    """
-    if any(_chapter_number(chapter.title) is not None for chapter in chapters[:index]):
-        return False
-    if _next_number(chapters, index) != 1:
-        return False
-    before, after = chapters[story_start:index], chapters[index:]
-    words_before = sum(_words(chapter) for chapter in before)
-    words_after = sum(_words(chapter) for chapter in after)
-    return len(before) > len(after) and words_before >= PREVIEW_SHARE * words_after
+    return next((n for n in numbers[index : index + 3] if n is not None), None)
