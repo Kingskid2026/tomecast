@@ -34,7 +34,7 @@ from tomecast.packaging import (
     write_m4b,
     write_mp3s,
 )
-from tomecast.textprep import TextPrep
+from tomecast.textprep import TextPrep, titled_by_letter
 
 # Seconds of silence after each kind of chunk.
 GAP_AFTER = {Boundary.PART: 0.1, Boundary.SENTENCE: 0.3, Boundary.PARAGRAPH: 0.6}
@@ -218,8 +218,9 @@ def plan_chunks(
     own language rules are used and no pronunciation lists.
     """
     prep = prep or TextPrep.for_language(book.language)
+    by_letter = titled_by_letter(book.chapters)
     return [
-        chunk_paragraphs(index, prep.chapter(book.chapters[index]), max_chars)
+        chunk_paragraphs(index, prep.chapter(book.chapters[index], by_letter=by_letter), max_chars)
         for index in select_chapters(book, chapters)
     ]
 

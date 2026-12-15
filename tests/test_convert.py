@@ -23,7 +23,7 @@ from tomecast.convert import (
     convert_book,
     plan_chunks,
 )
-from tomecast.textprep import TextPrep
+from tomecast.textprep import TextPrep, words_lost
 from tomecast.textprep_en import EnglishRules
 
 SAMPLE_RATE = 24000
@@ -885,3 +885,35 @@ def test_the_audiobook_keeps_the_written_chapter_title(tmp_path: Path) -> None:
     output = tmp_path / "titles.m4b"
     result = convert_book(_prep_book(), FakeEngine(), output, workdir=tmp_path / "work")
     assert [c.title for c in result.chapters] == ["Chapter XII"]
+
+
+def _dictionary(numbered: bool) -> Book:
+    """A book with a section for each letter, like The Devil's Dictionary (Gutenberg #972), or
+    with its sections numbered I, II, III, like Lady Susan (#946)."""
+    titles = ("I", "II", "V", "X") if numbered else ("A", "B", "C", "I", "L", "V", "X")
+    return Book(
+        "Dictionary", ("A",), "en",
+        tuple(
+            Chapter(title, (f"{title}, n. A word. The War I fought in was long; see vol. iii.",))
+            for title in titles
+        ),
+    )  # fmt: skip
+
+
+def test_a_book_titled_by_letter_keeps_its_letters_and_loses_no_text() -> None:
+    book = _dictionary(numbered=False)
+    plan = plan_chunks(book, 200)
+    assert [chunks[0].text for chunks in plan] == ["A", "B", "C", "I", "L", "V", "X"]
+    prep = TextPrep.for_language("en")
+    for chapter, chunks in zip(book.chapters, plan, strict=True):
+        prepared = prep.chapter(chapter, by_letter=True)
+        verify_coverage(prepared, chunks)  # every character of the prepared text is chunked
+        assert prepared[1].endswith("The War I fought in was long; see volume three.")
+        written = " ".join(chapter.spoken_paragraphs())
+        spoken = " ".join(chunk.text for chunk in chunks)
+        assert words_lost(written, spoken, EnglishRules.consumed_words) == []
+
+
+def test_a_numbered_book_says_its_numerals_as_numbers() -> None:
+    plan = plan_chunks(_dictionary(numbered=True), 200)
+    assert [chunks[0].text for chunks in plan] == ["one", "two", "five", "ten"]

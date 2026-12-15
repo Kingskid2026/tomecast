@@ -5,8 +5,9 @@ from itertools import pairwise
 import pytest
 
 from tomecast.book import Chapter
+from tomecast.chunking import split_sentences
 from tomecast.pronunciations import Pronunciation, Pronunciations
-from tomecast.textprep import PassthroughRules, TextPrep, rules_for, words_lost
+from tomecast.textprep import PassthroughRules, TextPrep, rules_for, titled_by_letter, words_lost
 from tomecast.textprep_en import (
     EnglishRules,
     cardinal,
@@ -464,8 +465,10 @@ def test_every_word_around_a_date_is_said_once() -> None:
         "Index: " + " and ".join(str(n % 30 + 1) for n in range(10_000)),
         "Scores: " + ", ".join(f"{n % 5}-{n % 3}" for n in range(10_000)),
         ("He left. 5 men came on 21 May. " * 5_000),
+        ("The War I fought in and Part I The Beginning; " * 2_000),
+        ("See vol. iii. p. 45, Book ii. chap. iv. " * 2_000),
     ],
-    ids=["commas", "hyphens", "ands", "scores", "sentences"],
+    ids=["commas", "hyphens", "ands", "scores", "sentences", "pronoun I", "lowercase"],
 )
 def test_a_long_paragraph_is_prepared_in_time_that_grows_with_its_length(paragraph: str) -> None:
     started = time.perf_counter()
@@ -630,8 +633,9 @@ def test_latin_and_references(written: str, spoken: str) -> None:
         ("Vol. III", "Volume three"),
         ("Book VII", "Book seven"),
         ("Type II diabetes", "Type two diabetes"),
-        ("Phase I trial", "Phase one trial"),
+        ("Phase I.", "Phase one."),
         # Left alone.
+        ("Phase I trial", "Phase I trial"),  # an I before a lowercase word is the pronoun's place
         ("Malcolm X", "Malcolm X"),
         ("Vitamin C", "Vitamin C"),
         ("Group C", "Group C"),
@@ -651,6 +655,192 @@ def test_latin_and_references(written: str, spoken: str) -> None:
     ],
 )
 def test_roman_numerals(written: str, spoken: str) -> None:
+    assert say(written) == spoken
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        "The War I fought in was long, and the Book I wrote sold well.",
+        "Part I understand, part I don't.",
+        "This is the Book I wrote.",
+        "In the Division I commanded, no man deserted.",
+        "The Group I joined was small.",
+        "The Season I spent in Paris was happy.",
+        "The Rule I follow is simple.",
+        "It was the Step I took that mattered.",
+        "“Chapter,” I said. “Chapter I finished last night.”",
+        "The Table I made is oak.",
+        "The Act I saw last night was funny.",
+        "I bought a Plate I liked.",
+        "The Scene I remember best.",
+        "The Day I met her, the Song I sang and the Letter I wrote.",
+        "Type I diabetes.",
+        "the Book I and my wife wrote",
+        "THE WAR I KNEW",
+        "The War I Knew",
+        # Henry VIII's epilogue, which used to start "EPILOGUE one would now ask".
+        "EPILOGUE I would now ask ye how you like the play,",
+    ],
+)
+def test_the_pronoun_i_after_a_keyword_is_left_alone(written: str) -> None:
+    assert say(written) == written
+    assert TextPrep.for_language("en").body(written) == written
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        ("Book I. Chapter I.", "Book one. Chapter one."),
+        ("Act I, Scene 2", "Act one, Scene two"),
+        ("Part I: The Beginning", "Part one: The Beginning"),
+        ("Book I of the Iliad", "Book one of the Iliad"),
+        ("He read Chapter I and then Chapter II.", "He read Chapter one and then Chapter two."),
+        ("PART I THE BEGINNING", "PART one THE BEGINNING"),
+        ("World War I.", "World War one."),
+        ("(see Table I)", "(see Table one)"),
+        ("Part I's ending", "Part one's ending"),
+    ],
+)
+def test_a_numbered_i_after_a_keyword_is_still_a_number(written: str, spoken: str) -> None:
+    assert say(written) == spoken
+
+
+def test_the_safety_net_counts_a_lost_pronoun_i() -> None:
+    # The numeral I may go, but the pronoun may not, even when another I is left.
+    assert words_lost("The War I fought in", "The War one fought in") == ["I"]
+    assert words_lost("I know the War I fought in", "I know the War one fought in") == ["I"]
+    assert words_lost("Part I understand", "Part one understand", english.consumed_words) == ["I"]
+    assert words_lost("Part I.", "Part one.") == []
+    assert words_lost("Part I of it, Part I and II", "Part one of it, Part one and II") == []
+    assert words_lost("I", "one") == []
+
+
+def test_a_rule_that_turns_the_pronoun_i_into_a_number_is_skipped() -> None:
+    class EveryI:
+        language = "xx"
+        consumed_words = english.consumed_words
+
+        def heading(self, text: str) -> str:
+            return self.body(text)
+
+        def body(self, text: str) -> str:
+            return re.sub(r"\bI\b", "one", text)
+
+    prep = TextPrep(EveryI())
+    assert prep.body("The War I fought in.") == "The War I fought in."
+    assert prep.body("Part I.") == "Part one."
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        (
+            "See Appendix C and Plate D; Table C shows it; Section D; Part D; Plate L.",
+            "See Appendix C and Plate D; Table C shows it; Section D; Part D; Plate L.",
+        ),
+        (
+            "Appendix C lists the sources; see also Appendix D.",
+            "Appendix C lists the sources; see also Appendix D.",
+        ),
+        ("See Plate C and Plate L.", "See Plate C and Plate L."),
+        ("Section D of the report.", "Section D of the report."),
+        ("Table C shows the results.", "Table C shows the results."),
+        ("Part D covers safety.", "Part D covers safety."),
+        ("for mode of serving, Coloured Plate C.)", "for mode of serving, Coloured Plate C.)"),
+        ("Group C won.", "Group C won."),
+        ("Volume M", "Volume M"),
+        ("the Song CD was out", "the Song CD was out"),  # "CD" and "MD" are abbreviations
+        # I, V and X are numbers after a section word, and L and C after Chapter and Psalm.
+        ("Appendix II and Plate IV", "Appendix two and Plate four"),
+        ("Part V", "Part five"),
+        ("Act X", "Act ten"),
+        ("Chapter L. Chapter C. Psalm L.", "Chapter fifty. Chapter one hundred. Psalm fifty."),
+    ],
+)
+def test_a_lettered_label_is_a_letter(written: str, spoken: str) -> None:
+    assert say(written) == spoken
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        (
+            "See vol. iii. p. 45, Book ii. chap. iv., and Act iii, Scene ii.",
+            "See volume three, page forty-five, Book two, chapter four, and Act three, Scene two.",
+        ),
+        ("See chapter xiv and Scene ii", "See chapter fourteen and Scene two"),
+        ("See chapter xiv for details.", "See chapter fourteen for details."),
+        ("As shown in chapter iv.", "As shown in chapter four."),
+        ("Book ii. Chap. iv.", "Book two. Chapter four."),
+        (
+            "compare Gibbon, ch. xli. and part iii",
+            "compare Gibbon, chapter forty-one, and part three",
+        ),
+        ("Byzantine Historians, (vol. x.) and", "Byzantine Historians, (volume ten) and"),
+        ("See Chap. xvi.—M.", "See Chapter sixteen—M."),
+        ("vol. i. p. 3 and vol. v.", "volume one, page three and volume five."),
+        ("Psalm cxix", "Psalm one hundred nineteen"),
+        # Left alone: a letter, the pronoun, a word, and a name that is no keyword.
+        ("the letter x and the letter i", "the letter x and the letter i"),
+        ("in part i think so", "in part i think so"),
+        ("a mix of book mix", "a mix of book mix"),
+        ("Henry iv.", "Henry iv."),
+    ],
+)
+def test_lowercase_numerals_after_a_keyword(written: str, spoken: str) -> None:
+    assert say(written) == spoken
+    assert TextPrep.for_language("en").body(written) == spoken  # the safety net lets it through
+
+
+def test_the_safety_net_lets_a_lowercase_numeral_go_but_not_a_word() -> None:
+    assert words_lost("vol. iii. p. 45", "volume three, page forty-five", {"vol", "p"}) == []
+    assert words_lost("a mix", "a") == ["mix"]
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        ("Stave III begins.", "Stave three begins."),
+        (
+            "In Stave I, Scrooge sleeps; in Stave V, he wakes.",
+            ("In Stave one, Scrooge sleeps; in Stave five, he wakes."),
+        ),
+        ("Letter II", "Letter two"),
+        ("Sonnet IV.", "Sonnet four."),
+        (
+            "Letter IV and Sonnet XVIII and Apollo XI",
+            "Letter four and Sonnet eighteen and Apollo eleven",
+        ),
+        ("Lecture III", "Lecture three"),
+        ("Sermon XII", "Sermon twelve"),
+        ("Essay II", "Essay two"),
+        ("Stanza VI", "Stanza six"),
+        ("Lesson V", "Lesson five"),
+        ("Proposition XIV", "Proposition fourteen"),
+        ("Theorem II", "Theorem two"),
+        ("Example III", "Example three"),
+        ("Question IV", "Question four"),
+        ("Hymn IV", "Hymn four"),
+        ("Note II", "Note two"),
+        ("Fable XX and Ode III", "Fable twenty and Ode three"),
+        ("Day II", "Day two"),
+        ("Vatican II and Mark IV", "Vatican two and Mark four"),
+        ("LETTER IV", "LETTER four"),
+        ("SONNET XVIII", "SONNET eighteen"),
+        # A regnal number needs a name, in capitals too.
+        ("Philip II", "Philip the second"),
+        ("KING RICHARD III", "KING RICHARD the third"),
+        ("THE REIGN OF GEORGE III", "THE REIGN OF GEORGE the third"),
+        ("LOUIS XIV AND HIS COURT", "LOUIS the fourteenth AND HIS COURT"),
+        ("ANECDOTE OF CHARLES V.", "ANECDOTE OF CHARLES the fifth."),
+        # A word that is no name keeps its numeral.
+        ("An IV drip", "An IV drip"),
+        ("PARTS I AND II", "PARTS I AND II"),
+        ("the MIX CD", "the MIX CD"),
+    ],
+)
+def test_section_words_take_a_cardinal_and_names_a_regnal_number(written: str, spoken: str) -> None:
     assert say(written) == spoken
 
 
@@ -688,6 +878,95 @@ def test_marks_made_apostrophes_dont_make_roman_numerals(written: str, spoken: s
 )
 def test_headings(heading: str, spoken: str) -> None:
     assert english.heading(heading) == spoken
+
+
+@pytest.mark.parametrize(
+    ("heading", "spoken"),
+    [
+        # One letter is a number only if it is I, V or X ("Chapter L" is fifty, above).
+        ("V", "five"),
+        ("X", "ten"),
+        ("X. The Adventure of the Noble Bachelor", "ten. The Adventure of the Noble Bachelor"),
+        ("I. A SCANDAL IN BOHEMIA", "one. A SCANDAL IN BOHEMIA"),
+        ("LI", "fifty-one"),
+        ("C", "C"),
+        ("L", "L"),
+        ("D", "D"),
+        ("M", "M"),
+        ("C. The letter C", "C. The letter C"),
+        # A hyphen into a word, and initials, are no chapter number.
+        ("X-Rays and Radium", "X-Rays and Radium"),
+        ("V-E Day", "V-E Day"),
+        ("C-Section", "C-Section"),
+        ("L. Frank Baum", "L. Frank Baum"),
+        ("C. Columbus", "C. Columbus"),
+        ("V. I. Lenin", "V. I. Lenin"),
+        ("I. M. Pei", "I. M. Pei"),
+        # Section words take a cardinal, I and V included, so a book's titles read alike.
+        ("Stave I: Marley’s Ghost", "Stave one: Marley’s Ghost"),
+        ("Stave II: The First of the Three Spirits", "Stave two: The First of the Three Spirits"),
+        (
+            "Stave III: The Second of the Three Spirits",
+            "Stave three: The Second of the Three Spirits",
+        ),
+        ("Stave IV: The Last of the Spirits", "Stave four: The Last of the Spirits"),
+        ("Stave V: The End of It", "Stave five: The End of It"),
+        ("STAVE I", "STAVE one"),
+        ("Letter II", "Letter two"),
+        ("Letter IV", "Letter four"),
+        ("Sonnet IV.", "Sonnet four."),
+        ("Sonnet XVIII", "Sonnet eighteen"),
+        ("KING RICHARD III", "KING RICHARD the third"),
+    ],
+)
+def test_heading_letters_initials_and_section_words(heading: str, spoken: str) -> None:
+    assert english.heading(heading) == spoken
+    assert TextPrep.for_language("en").heading(heading) == spoken
+
+
+def test_an_initial_in_a_heading_does_not_split_it() -> None:
+    # "L. Frank Baum" used to become "fifty. Frank Baum", which the chunker split in two.
+    assert split_sentences(TextPrep.for_language("en").heading("L. Frank Baum")) == [
+        "L. Frank Baum"
+    ]
+
+
+def _titled(*titles: str) -> tuple[Chapter, ...]:
+    return tuple(Chapter(title, ("Some text.",)) for title in titles)
+
+
+# The Devil's Dictionary (Project Gutenberg #972) has a section for each letter.
+DICTIONARY_TITLES = ("The Devil's Dictionary", "Preface", *"ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+# Lady Susan (Project Gutenberg #946) numbers its letters "I", "II", "III"...
+NUMBERED_TITLES = ("Lady Susan", "I", "II", "III", "IV", "V", "VI", "IX", "X", "XI", "XL")
+
+
+def test_a_book_titled_by_letter_is_recognised() -> None:
+    assert titled_by_letter(_titled(*DICTIONARY_TITLES))
+    assert titled_by_letter(_titled("A.", "B.", "C."))
+    assert not titled_by_letter(_titled(*NUMBERED_TITLES))
+    assert not titled_by_letter(_titled("I", "V", "X", "L", "C"))  # all numerals
+    assert not titled_by_letter(_titled("Preface", "A", "Chapter 1"))  # one letter title
+    assert not titled_by_letter(_titled("I", "II", "III.", "IV", "V", "A", "B"))  # appendices
+    assert not titled_by_letter(())
+
+
+@pytest.mark.parametrize("letter", ["C", "I", "L", "V", "X", "A", "M"])
+def test_a_letter_title_in_a_book_titled_by_letter_stays_a_letter(letter: str) -> None:
+    chapter = Chapter(
+        letter, ("CYNIC, n. A blackguard whose faulty vision sees things as they are.",)
+    )
+    prepared = TextPrep.for_language("en").chapter(chapter, by_letter=True)
+    assert prepared[0] == letter
+
+
+def test_a_numeral_title_in_a_numbered_book_is_a_number() -> None:
+    prep = TextPrep.for_language("en")
+    titles = [prep.chapter(chapter)[0] for chapter in _titled(*NUMBERED_TITLES)]
+    assert titles == [
+        "Lady Susan", "one", "two", "three", "four", "five", "six", "nine", "ten", "eleven",
+        "forty",
+    ]  # fmt: skip
 
 
 def test_a_heading_year_has_no_context_so_it_is_a_number() -> None:
@@ -729,6 +1008,9 @@ SAMPLE_PARAGRAPHS = [
     "— … * * *",
     "42",
     "Version 2.0 of Part III, Act I: “3 men” in the 20th century.",
+    "The War I fought in was long, and the Book I wrote sold well; see Appendix C and Plate D.",
+    "See vol. iii. p. 45, Book ii. chap. iv., and Act iii, Scene ii.",
+    "Stave V: KING RICHARD III, Letter IV and Sonnet XVIII, and X-Rays by L. Frank Baum.",
 ]
 
 
@@ -746,12 +1028,13 @@ def test_every_input_word_is_in_the_output_or_has_a_known_expansion(paragraph: s
     expansions = {
         "dr", "mr", "mrs", "ms", "st", "jr", "sr", "e", "g", "i", "etc", "vs", "approx", "fig",
         "p", "pp", "no", "nos", "ch", "a", "m", "d", "b", "c", "th", "nd", "rd", "s", "x",
-        "km", "ave", "et", "al", "cf",
+        "km", "ave", "et", "al", "cf", "vol", "chap",
     }  # fmt: skip
     prepared_words = set("".join(c if c.isalpha() else " " for c in say(paragraph)).lower().split())
     for word in "".join(c if c.isalpha() else " " for c in paragraph).split():
         low = word.lower()
-        roman = word.isupper() and len(word) <= 5 and set(word) <= set("IVXLCDM")
+        roman = (word.isupper() or word.islower()) and set(word.upper()) <= set("IVXLCDM")
+        roman = roman and len(word) <= 5
         assert low in prepared_words or low in expansions or roman, f"lost {word!r}"
 
 

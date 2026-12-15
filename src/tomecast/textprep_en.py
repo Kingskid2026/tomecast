@@ -547,27 +547,54 @@ def _symbols(text: str) -> str:
 
 # --- Roman numerals -------------------------------------------------------------------------
 
-# Words that number their sections: any numeral after them is a chapter-style number.
+# Words that number their sections: a numeral after them is a chapter-style number.
 _STRUCTURE_KEYWORDS = (
-    "Chapter|Chap\\.?|Book|Part|Act|Scene|Volume|Vol\\.?|Section|Appendix|Canto|Article|"
+    "Chapter|Chap\\.?|Ch\\.|Book|Part|Act|Scene|Volume|Vol\\.?|Section|Appendix|Canto|Article|"
     "Psalm|Plate|Table|Figure|Fig\\.?|Epilogue|Prologue"
 )
-# Words that sometimes take a numeral ("World War II", "Type I"); only unambiguous ones count.
+# The sections of other kinds of book number the same way: "Stave II" (A Christmas Carol) is
+# "Stave two", like "Chapter two", and never the regnal "Stave the second".
+_SECTION_KEYWORDS = (
+    "Stave|Letter|Sonnet|Lecture|Essay|Fable|Day|Ode|Song|Hymn|Sermon|Lesson|Stanza|Elegy|"
+    "Epistle|Eclogue|Satire|Note|Proposition|Theorem|Lemma|Corollary|Example|Exercise|"
+    "Question|Problem"
+)
+_NUMBERING_KEYWORDS = f"{_STRUCTURE_KEYWORDS}|{_SECTION_KEYWORDS}"
+# Words that sometimes take a numeral ("World War II", "Type I", "Apollo XI"); only
+# unambiguous ones count.
 _LABEL_KEYWORDS = (
     "War|Bowl|Level|Phase|Stage|Class|Type|Grade|Group|Round|Step|Rule|Unit|Division|"
-    "Series|Season|Episode"
+    "Series|Season|Episode|Apollo|Gemini|Vatican|Mark"
 )
-_CARDINAL_KEYWORDS = f"{_STRUCTURE_KEYWORDS}|{_LABEL_KEYWORDS}"
-_KEYWORD_EXPANSIONS = {"chap": "chapter", "chap.": "chapter", "vol": "volume", "vol.": "volume",
-                       "fig": "figure", "fig.": "figure"}  # fmt: skip
+_CARDINAL_KEYWORDS = f"{_NUMBERING_KEYWORDS}|{_LABEL_KEYWORDS}"
+_KEYWORD_EXPANSIONS = {"chap": "chapter", "chap.": "chapter", "ch.": "chapter", "vol": "volume",
+                       "vol.": "volume", "fig": "figure", "fig.": "figure"}  # fmt: skip
+# Sections that run long enough to reach L and C ("Chapter L" is fifty). After the other
+# keywords those letters are labels: "Appendix C", "Plate L".
+_LONG_RUNS = "Chapter|Chap\\.?|Ch\\.|Psalm"
 # A numeral is a whole word: "L'vov" and "I'm" start with a numeral's letter but are not one,
 # while "Henry V's" (a possessive) is. The lookbehind stops the numeral from shrinking to
 # nothing instead.
-_NOT_A_CONTRACTION = r"(?<=[IVXLCDM])(?!['\u2019](?!s\b)[^\W\d_])"
+_NOT_A_CONTRACTION = r"(?<=[IVXLCDMivxlcdm])(?!['\u2019](?!s\b)[^\W\d_])"
 _AFTER_KEYWORD = re.compile(
-    rf"\b(?P<kw>(?:{_CARDINAL_KEYWORDS})|(?i:{_CARDINAL_KEYWORDS}))\s+(?P<num>{ROMAN_PATTERN})\b"
-    + _NOT_A_CONTRACTION
+    rf"\b(?P<kw>(?i:{_CARDINAL_KEYWORDS}))\s+(?P<num>{ROMAN_PATTERN})\b" + _NOT_A_CONTRACTION
 )
+# Older books number in lowercase too ("vol. iii. p. 45", "Act iii, Scene ii"), and a
+# numeral's own full stop goes with it.
+_LOWER_AFTER_KEYWORD = re.compile(
+    rf"\b(?P<kw>(?i:{_NUMBERING_KEYWORDS}))\s+(?P<num>{ROMAN_PATTERN.lower()})\b"
+    + _NOT_A_CONTRACTION
+    + r"(?P<dot>\.(?!\d))?"
+)
+# Words that make the keyword after them a common noun, so an "I" after it is the pronoun:
+# "the War I fought in", "The Book I Never Wrote".
+_DETERMINERS = frozenset(
+    "the a an this that these those my your his her its our their every each which what whose "
+    "no any some".split()
+)
+# Lowercase words that a numbered "I" is listed with ("Part I and Act III", "Act I to V").
+_LISTING_WORDS = frozenset({"and", "or", "to"})
+_WORD_AFTER = re.compile(r"\s+([^\W\d_]+)")
 _ROYALS = frozenset(
     (
         "Henry Louis Edward George Richard Charles Elizabeth Victoria William James John Philip "
@@ -576,7 +603,14 @@ _ROYALS = frozenset(
     ).split()
 )
 _AFTER_NAME = re.compile(
-    rf"\b(?P<name>[A-Z][a-z]+)\s+(?P<num>{ROMAN_PATTERN})\b(?!\.\d)" + _NOT_A_CONTRACTION
+    rf"\b(?P<name>[A-Z][a-z]+|[A-Z]{{2,}})\s+(?P<num>{ROMAN_PATTERN})\b(?!\.\d)"
+    + _NOT_A_CONTRACTION
+)
+_ROMAN_WORD = re.compile(ROMAN_PATTERN)
+# Words that are no name, so a numeral after them is no regnal number: "An IV drip", "PARTS
+# I AND II". (Keywords aren't names either: "Stave II" is "Stave two".)
+_NOT_NAMES = frozenset(
+    "a an and as at but by for from in into is nor not of on or than the to was with".split()
 )
 _HEADING_ROMAN = re.compile(
     rf"^(?P<lead>\s*)(?P<num>{ROMAN_PATTERN})(?P<rest>(?:[.:)\u2014\u2013-].*)?)$"
@@ -591,41 +625,128 @@ def starts_with_numeral(text: str) -> bool:
     return _STARTS_WITH_NUMERAL.match(text) is not None
 
 
+# What makes a heading's first letter a word or a name, not a chapter number: a hyphen into a
+# word ("X-Rays and Radium", "V-E Day") or more initials ("V. I. Lenin", "I. M. Pei").
+_HEADING_WORD = re.compile(r"-[^\W\d_]|\.\s*[^\W\d_]\.")
+
+
+def _numbered_i(text: str, keyword_start: int, end: int) -> bool:
+    """Whether the "I" ending at ``end``, right after the keyword at ``keyword_start``, is a
+    number rather than the pronoun, which is left alone.
+
+    Before punctuation, a number or nothing it is a number ("Part I.", "Act I, Scene 2"), and
+    so it is before "of" ("Book I of the Iliad"). Before any other lowercase word it is in the
+    pronoun's place ("The War I fought in", "Part I understand"), unless it is listed ("Part I
+    and Act III") after a keyword with no determiner. A capitalised word after it starts a
+    title ("PART I THE BEGINNING"), again unless the keyword has a determiner ("The War I
+    Knew").
+    """
+    following = _WORD_AFTER.match(text, end)
+    if following is None:
+        return True
+    word = following.group(1)
+    before = text[max(0, keyword_start - 40) : keyword_start]  # a window: linear time
+    determiner = _before_word(before, len(before)).lower() in _DETERMINERS
+    if word[0].isupper():
+        return not determiner
+    return word == "of" or (word in _LISTING_WORDS and not determiner)
+
+
+def _single_letter_numeral(keyword: str, letter: str) -> bool:
+    """Whether a one-letter numeral (in capitals) after ``keyword`` is a number: I, V and X
+    after a section word ("Part V", "Stave I"), L and C only after Chapter and Psalm, and only
+    I after a label ("Phase I.", but "Group C"). Other letters are labels: "Appendix C",
+    "Plate D", "Section D"."""
+    if re.fullmatch(_NUMBERING_KEYWORDS, keyword, re.IGNORECASE) is None:
+        return letter == "I"
+    if letter in "IVX":
+        return True
+    return letter in "LC" and re.fullmatch(_LONG_RUNS, keyword, re.IGNORECASE) is not None
+
+
+def _single_letter_kept(match: re.Match[str], keyword: str, numeral: str) -> bool:
+    """Whether a one-letter numeral after ``keyword`` stays as written: in running prose
+    after a lowercase keyword, as a lettered label, or as the pronoun "I"."""
+    if not (keyword[:1].isupper() or keyword.endswith(".")):
+        return True  # "act I" and "the letter x" in running prose; "vol. v." is a volume
+    if not _single_letter_numeral(keyword, numeral.upper()):
+        return True
+    return numeral in "Ii" and not _numbered_i(match.string, match.start(), match.end("num"))
+
+
+def _spoken_keyword(keyword: str) -> str:
+    """The keyword as said: "Vol." is "Volume" and "chap." is "chapter"; others as written."""
+    spoken = _KEYWORD_EXPANSIONS.get(keyword.lower(), keyword)
+    if spoken != keyword and keyword[:1].isupper():
+        return spoken.capitalize()
+    return spoken
+
+
+def _numeral_full_stop(text: str, end: int) -> str:
+    """What the full stop after a lowercase numeral (ending at ``end``) becomes: a full stop
+    where the sentence ends ("Act iii, Scene ii."), a comma before a word ("vol. iii. p. 45"
+    -> "volume three, page forty-five") and nothing before other punctuation ("iv.,")."""
+    if _sentence_end_period(text, end):
+        return "."
+    return "," if end < len(text) and text[end].isspace() else ""
+
+
 def _roman_numerals(text: str) -> str:
     def after_keyword(match: re.Match[str]) -> str:
         keyword, numeral = match["kw"], match["num"]
-        capitalised = keyword[:1].isupper()
-        if not capitalised and len(numeral) < 2:
-            return match.group(0)  # "act I" in running prose is the pronoun
-        structural = re.fullmatch(_STRUCTURE_KEYWORDS, keyword, re.IGNORECASE) is not None
-        if not structural and len(numeral) < 2 and numeral != "I":
-            return match.group(0)  # "Group C" and "Level X" stay as written
-        spoken_keyword = _KEYWORD_EXPANSIONS.get(keyword.lower(), keyword)
-        if spoken_keyword != keyword:
-            spoken_keyword = (
-                spoken_keyword.capitalize() if keyword[:1].isupper() else spoken_keyword
-            )
-        return f"{spoken_keyword} {cardinal(roman_value(numeral))}"
+        value = roman_value(numeral)
+        if len(numeral) == 1 and _single_letter_kept(match, keyword, numeral):
+            return match.group(0)
+        if len(numeral) == 2 and value > 200:
+            return match.group(0)  # "CD", "MD" and "DC" are abbreviations
+        return f"{_spoken_keyword(keyword)} {cardinal(value)}"
+
+    def lower_after_keyword(match: re.Match[str]) -> str:
+        keyword, numeral = match["kw"], match["num"]
+        value = roman_value(numeral.upper())
+        if value > 200:
+            return match.group(0)  # "mix", "cd" and "mm" are words
+        if len(numeral) == 1 and _single_letter_kept(match, keyword, numeral):
+            return match.group(0)
+        spoken = f"{_spoken_keyword(keyword)} {cardinal(value)}"
+        return spoken + (_numeral_full_stop(match.string, match.end()) if match["dot"] else "")
 
     def after_name(match: re.Match[str]) -> str:
         name, numeral = match["name"], match["num"]
+        if (
+            name.lower() in _NOT_NAMES
+            or re.fullmatch(_CARDINAL_KEYWORDS, name, re.IGNORECASE)
+            or _ROMAN_WORD.fullmatch(name)
+        ):
+            return match.group(0)
         value = roman_value(numeral)
-        if len(numeral) < 2 and not (numeral == "V" and name in _ROYALS):
+        if len(numeral) < 2 and not (numeral == "V" and name.capitalize() in _ROYALS):
             return match.group(0)  # "Malcolm X", "Vitamin C" and the pronoun "I" stay as written
         if value < 2 or value > 25:
             return match.group(0)
-        return f"{name} the {ordinal(value)}"
+        return f"{name} the {ordinal(value)}"  # "KING RICHARD III" too: "KING RICHARD the third"
 
     text = _AFTER_KEYWORD.sub(after_keyword, text)
+    text = _LOWER_AFTER_KEYWORD.sub(lower_after_keyword, text)
     return _AFTER_NAME.sub(after_name, text)
 
 
 def _roman_heading(text: str) -> str:
-    """A heading that is just a numeral ("XIV", "XIV. The Return") starts with the number."""
+    """A heading that is just a numeral ("XIV", "XIV. The Return") starts with the number.
+
+    One letter is a number only if it is I, V or X: "C" and "L" are a dictionary's letters,
+    and "L. Frank Baum" starts with an initial. (In a book whose sections are all titled by
+    letter, I, V and X are letters too: see :func:`tomecast.textprep.titled_by_letter`.)
+    """
     match = _HEADING_ROMAN.match(text)
     if match is None:
         return text
-    value = roman_value(match["num"])
+    numeral = match["num"]
+    if len(numeral) == 1 and numeral not in "IVX":
+        return text
+    if _HEADING_WORD.match(match["rest"]):
+        return text
+    value = roman_value(numeral)
     if value > 200:
         return text  # "MIX" and "CD" are words, not chapter numbers
     return f"{match['lead']}{cardinal(value)}{match['rest']}"
