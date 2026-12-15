@@ -12,6 +12,7 @@ import json
 import math
 import re
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +47,7 @@ from tomecast.readers.scanned import (
     SHORT_SHARE,
     SPARSE_SHARE,
     STITCH_GAP,
+    UNBOXED_MARKS,
     BlockText,
     Crop,
     OcrCache,
@@ -80,6 +82,7 @@ from tomecast.readers.scanned import (
     stack,
     survey,
     trim_loop,
+    unboxed_text,
 )
 
 LOOP = "and the " * 40  # what a stuck model writes
@@ -450,8 +453,13 @@ def test_the_fewest_characters_a_box_should_hold_come_from_its_printed_lines() -
     assert 0 < fewest_chars(two_lines, 2, 10.0, 1.42) < len(read) / 2
     header = Region(Label.PAGE_HEADER, 0.79, 79, 543, 258, 554)
     assert 0 < fewest_chars(header, 1, 9.0, 1.0) < len("THE GIFT OF THE MAGI") / 2
-    # Too small to tell: a page number, a rule, a box with no ink.
-    assert fewest_chars(Region(Label.PAGE_FOOTER, 0.8, 159, 67, 185, 82), 1, 12.5, 1.0) == 0
+    # Too small to tell how much, but printed: a page number or a heading needs some text.
+    assert fewest_chars(Region(Label.PAGE_FOOTER, 0.8, 159, 67, 185, 82), 1, 12.5, 1.0) == 1
+    heading = Region(Label.SECTION_HEADER, 0.9, 100, 500, 260, 516)  # "CHAPTER IV"
+    assert fewest_chars(heading, 1, 14.0, 1.0) == 1
+    assert short_reason("", 1) == "it read nothing in a box with printed lines"
+    assert short_reason("CHAPTER IV", 1) is None
+    # Nothing to read: a rule, a box with no ink.
     assert fewest_chars(body, 1, 1.0, 1.0) == 0
     assert fewest_chars(body, 0, 0.0, 0.0) == 0
 
@@ -612,10 +620,28 @@ def test_a_block_that_keeps_stopping_early_keeps_its_most_text_and_flags_a_probl
         "",
         4.0,
         2,
-        "it stopped early (0 characters for a box that should hold 40 or more)",
+        "it read nothing in a box with printed lines",
     )
-    # Without a least (a box too small to tell), an empty reply is fine.
+    # Without a least (a box with no printed lines), an empty reply is fine.
     assert read_block(FakeReader([""]), _lines_image(1), (0, 0, 30, 13), 500) == ("", 2.0, 1, None)
+
+
+def test_an_empty_reply_for_a_short_printed_line_is_read_again_then_flagged() -> None:
+    """A heading too short for the floor to say how much it holds ("CHAPTER IV") still has
+    printed lines: an empty reply is a failed read, read again, and its page flagged, never
+    taken as an empty box."""
+    heading = Region(Label.SECTION_HEADER, 0.9, 100, 500, 260, 516)
+    least = fewest_chars(heading, 1, 14.0, 1.0)
+    image = _lines_image(1)  # one printed line, too short to split
+    box = (0, 0, image.width, image.height)
+    assert read_block(FakeReader(["", "CHAPTER IV"]), image, box, 500, least) == (
+        "CHAPTER IV",
+        4.0,
+        2,
+        None,
+    )
+    text, _, attempts, problem = read_block(FakeReader(["", ""]), image, box, 500, least)
+    assert (text, attempts, problem) == ("", 2, "it read nothing in a box with printed lines")
 
 
 def test_header_and_footer_lines_are_read_together_when_the_model_keeps_them_apart() -> None:
@@ -631,6 +657,144 @@ def test_header_and_footer_lines_are_read_together_when_the_model_keeps_them_apa
     assert read_together(FakeReader(["THE\n[16]"]), image, boxes, [7, 0]) is None
     together = read_together(FakeReader(["THE GIFT OF THE MAGI\n[16]"]), image, boxes, [7, 0])
     assert together == (["THE GIFT OF THE MAGI", "[16]"], 2.0)
+
+
+# --- Text the layout model left out ----------------------------------------------------------
+
+
+def _printed(width: int, height: int, lines: Sequence[tuple[int, int, int, int]]) -> list[str]:
+    """Rows of a picture (for :func:`_image`) with lines of letter-like marks: each ``(top,
+    left, marks, rows)`` is a line ``rows`` tall from ``top``, with ``marks`` marks four
+    columns wide and two apart from ``left``. Each mark is an "L", as thin as type is."""
+    grid = [["."] * width for _ in range(height)]
+    for top, left, marks, rows in lines:
+        for mark in range(marks):
+            x = left + 6 * mark
+            for row in range(top, top + rows):
+                grid[row][x] = "#"
+            for column in range(x, x + 4):
+                grid[top + rows - 1][column] = "#"
+    return ["".join(row) for row in grid]
+
+
+def test_printed_lines_outside_every_box_are_counted_with_their_marks() -> None:
+    lines = [(5, 10, 8, 6), (15, 80, 2, 6), (45, 10, 8, 6)]  # a line, a page number, a line
+    image = _image(_printed(100, 60, lines))
+    assert unboxed_text(image, [], 1.0) == (3, 18)
+    # The boxes' lines are left out: the first line's box, then every one.
+    assert unboxed_text(image, [(5, 3, 60, 12)], 1.0) == (2, 10)
+    assert unboxed_text(image, [(5, 3, 60, 12), (5, 43, 60, 52), (75, 13, 95, 22)], 1.0) == (0, 0)
+
+
+def test_rules_bars_shadows_and_the_scan_s_border_are_not_printed_lines() -> None:
+    grid = [list(row) for row in _printed(100, 120, [(5, 10, 8, 6)])]
+    for row in range(120):
+        grid[row][0] = grid[row][1] = "#"  # the scan's dark border, at its edge
+        if row >= 32:
+            grid[row][97] = "#"  # the shadow of the binding: far taller than type
+    for column in range(10, 60):
+        grid[15][column] = grid[16][column] = "#"  # a rule: thinner than type
+        for row in range(20, 26):
+            grid[row][column] = "#"  # a bar: solid ink, not type
+    image = _image(["".join(row) for row in grid])
+    assert unboxed_text(image, [], 1.0) == (1, 8)  # only the line of marks
+
+
+def _ink_page(tmp_path: Path) -> Path:
+    """A page of printed type with no text layer (as a scan's picture has it): a heading at
+    the top and a paragraph of ten lines under it."""
+    return build_pdf(tmp_path / "ink.pdf", [_ink_page_only()])
+
+
+HEADING = Region(Label.SECTION_HEADER, 0.9, 145, 555, 275, 577)
+PARAGRAPH = Region(Label.TEXT, 0.95, 50, 388, 300, 512)
+
+
+def test_a_heading_the_layout_model_left_out_flags_its_page(tmp_path: Path) -> None:
+    """Text in no box is never read, so its page is named as read only in part, as a page
+    whose box the model stopped early on is (the module docstring, step 3)."""
+    document = pdfium.PdfDocument(_ink_page(tmp_path))
+    try:
+        whole = read_page(document, 0, FakeDetector([[HEADING, PARAGRAPH]]), _two_reads())
+        left_out = read_page(document, 0, FakeDetector([[PARAGRAPH]]), FakeReader([_TEN]))
+    finally:
+        document.close()
+    assert whole.problem is None and whole.missed is None
+    assert left_out.missed == (
+        "the layout model left a printed line out of its boxes, so it wasn't read"
+    )
+    assert left_out.problem == left_out.missed
+    assert [block.text for block in left_out.blocks] == [_TEN]  # what was read is kept
+    with pytest.raises(OcrProblem, match="left printed lines out"):
+        ScannedText({0: left_out})
+
+
+_TEN = "\n".join(f"Line {number} of the paragraph." for number in range(1, 11))
+
+
+def _two_reads() -> FakeReader:
+    return FakeReader(["CHAPTER IV", _TEN])
+
+
+def test_a_page_of_text_taken_for_an_unsure_picture_is_flagged_not_skipped(
+    tmp_path: Path,
+) -> None:
+    """The layout model can take a faint or decorated page of text for a picture. Nothing on
+    it is read, but its printed lines are found, and the page is named. A picture it's sure
+    of (a plate) is left alone, and so is a page with no ink (a blank page)."""
+    path = build_pdf(tmp_path / "pages.pdf", [_ink_page_only(), _scan()])
+    document = pdfium.PdfDocument(path)
+    whole = Region(Label.PICTURE, 0.6, 0, 0, PAGE_WIDTH, PAGE_HEIGHT)
+    sure = replace(whole, score=0.95)
+    reader = FakeReader([])
+    try:
+        unsure_page = read_page(document, 0, FakeDetector([[whole]]), reader)
+        plate = read_page(document, 0, FakeDetector([[sure]]), reader)
+        blank = read_page(document, 1, FakeDetector([[whole]]), reader)
+        no_boxes = read_page(document, 0, FakeDetector([[]]), reader)
+    finally:
+        document.close()
+    assert unsure_page.blocks == () and reader.calls == []  # never sent to the model
+    assert unsure_page.missed == (
+        "the layout model left 11 printed lines out of its boxes, so they weren't read"
+    )
+    assert no_boxes.missed == unsure_page.missed
+    assert plate.missed is None and blank.missed is None
+
+
+def _ink_page_only() -> PdfPage:
+    heading = PageBuilder().ink_lines(1, y=560, x=150, marks=10, size=12)
+    return heading.ink_lines(10, y=500).page
+
+
+def test_a_stray_page_number_or_ornament_outside_the_boxes_is_not_enough(
+    tmp_path: Path,
+) -> None:
+    builder = PageBuilder().ink_lines(10, y=500).ink_lines(1, y=60, x=290, marks=3)  # "[16]"
+    path = build_pdf(tmp_path / "number.pdf", [builder.page])
+    document = pdfium.PdfDocument(path)
+    try:
+        page = read_page(document, 0, FakeDetector([[PARAGRAPH]]), FakeReader([_TEN]))
+    finally:
+        document.close()
+    assert UNBOXED_MARKS > 3 and page.missed is None
+
+
+def test_a_scan_s_stamp_of_real_text_is_not_a_line_left_out(tmp_path: Path) -> None:
+    """HathiTrust and Google stamp scans with a little real text (pdf-PDF-14). The PDF holds
+    it as text, not as the scan's ink, so a layout model that leaves it out of its boxes
+    doesn't flag every page."""
+    builder = PageBuilder().ink_lines(10, y=500)
+    builder.line(
+        "Generated on 2026-12-14 15:32 GMT / Public Domain, Google-digitized", size=7, y=30
+    )
+    path = build_pdf(tmp_path / "stamped.pdf", [builder.page])
+    document = pdfium.PdfDocument(path)
+    try:
+        page = read_page(document, 0, FakeDetector([[PARAGRAPH]]), FakeReader([_TEN]))
+    finally:
+        document.close()
+    assert page.missed is None
 
 
 # --- Reading a page and a book ---------------------------------------------------------------
@@ -809,9 +973,11 @@ def test_a_page_survives_a_trip_through_json() -> None:
         left=(("picture", 0.93),),
         seconds=12.5,
         layout_failed="the layout model failed: x",
+        missed="the layout model left a printed line out of its boxes, so it wasn't read",
     )
     assert ScannedPage.from_json(json.loads(json.dumps(page.to_json()))) == page
-    assert page.problem == "a loop"
+    assert page.problem == "a loop"  # a block's problem first, then the lines left out
+    assert replace(page, blocks=page.blocks[:1]).problem == page.missed
     with pytest.raises(ValueError, match="not a scanned page"):
         ScannedPage.from_json({"page": 1})
 

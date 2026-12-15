@@ -15,9 +15,11 @@ PDF with a few picture pages names them in ``Book.picture_pages``). Then:
    or the CPU. Each page is cached as soon as it's read, so a stopped job carries on where it
    was, and the book is then read with those pages (``read_book(path, scanned=...)``).
 
-Pages the model couldn't read in full (it kept looping, or kept stopping early) keep the text
-it did read, and are named: in the book's warnings, and by :func:`unread_banner` for the
-window's banner. Nothing is dropped without a word.
+Pages that couldn't be read in full (the model kept looping, or kept stopping early, or the
+layout model left printed lines out of its boxes) keep the text that was read, and are named:
+in the book's warnings, and by :func:`unread_banner` for the window's banner. Pages the layout
+model failed on, read as one block each, are named in the book's warnings too. Nothing is
+dropped without a word.
 """
 
 from __future__ import annotations
@@ -428,22 +430,32 @@ def read_scan(
     if len(results) < len(wanted) or (control is not None and control.cancelled):
         return ScanResult(None, wanted, (), seconds, started.card, started.warning)
     scanned = ScannedText(results, accept_problems=True)
-    book = with_unread_warning(read_book(path, scanned=scanned), scanned)
+    book = with_scan_warnings(read_book(path, scanned=scanned), scanned)
     unread = unread_pages(scanned)
     return ScanResult(book, wanted, unread, seconds, started.card, started.warning, scanned)
 
 
 def unread_pages(scanned: ScannedText) -> tuple[int, ...]:
-    """The pages (0-based) the model couldn't read in full."""
+    """The pages (0-based) that couldn't be read in full: the model kept looping or stopping
+    early on a box, or the layout model left printed lines out of its boxes."""
     return tuple(sorted(page for page, read in scanned.pages.items() if read.problem))
 
 
-def with_unread_warning(book: Book, scanned: ScannedText) -> Book:
-    """``book``, read with ``scanned``, with the warning for the pages the model couldn't
-    read in full (:func:`unread_warning`), if there are any."""
+def layout_failed_pages(scanned: ScannedText) -> tuple[int, ...]:
+    """The pages (0-based) the layout model failed on, so each was read as one block."""
+    return tuple(sorted(page for page, read in scanned.pages.items() if read.layout_failed))
+
+
+def with_scan_warnings(book: Book, scanned: ScannedText) -> Book:
+    """``book``, read with ``scanned``, with the warnings for the pages that couldn't be read
+    in full (:func:`unread_warning`) and the pages read without their layout
+    (:func:`layout_failed_warning`), if there are any."""
+    warnings: list[str] = []
     if unread := unread_pages(scanned):
-        return replace(book, warnings=(*book.warnings, unread_warning(unread)))
-    return book
+        warnings.append(unread_warning(unread))
+    if failed := layout_failed_pages(scanned):
+        warnings.append(layout_failed_warning(failed))
+    return replace(book, warnings=(*book.warnings, *warnings)) if warnings else book
 
 
 # --- What to say ------------------------------------------------------------------------------
@@ -462,6 +474,21 @@ def unread_warning(unread: Sequence[int]) -> str:
     if len(unread) == 1:
         return f"Scanned page {numbers} couldn't be read in full."
     return f"{len(unread)} scanned pages couldn't be read in full: {numbers}."
+
+
+def layout_failed_warning(pages: Sequence[int]) -> str:
+    """The book's warning for pages the layout model failed on: each was read as one block,
+    so its columns, running heads or footnotes may be read out of place."""
+    numbers = _page_list(pages).removeprefix("pages ").removeprefix("page ")
+    if len(pages) == 1:
+        return (
+            f"Scanned page {numbers} was read as one block, as the layout model failed on it, "
+            "so its text may be read out of order."
+        )
+    return (
+        f"{len(pages)} scanned pages were read as one block each, as the layout model failed "
+        f"on them, so their text may be read out of order: {numbers}."
+    )
 
 
 def unread_banner(unread: Sequence[int], total: int) -> str:
