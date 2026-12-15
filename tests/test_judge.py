@@ -5,15 +5,21 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 
 import pytest
 
 from tomecast.ai.judge import (
+    EXAMPLE,
     SYSTEM_PROMPT,
     Edit,
     EditCheckError,
     JudgeOptions,
     JudgeOutputError,
+    JudgeStopped,
+    Message,
+    ModelError,
+    ModelTimeout,
     Reply,
     Section,
     Stats,
@@ -22,14 +28,18 @@ from tomecast.ai.judge import (
     chapters_from,
     check_chapters,
     check_edit,
+    edge_ranges,
     judge_book,
     judge_lines,
+    looks_like_contents_entry,
     looks_like_heading,
     looks_like_sentence,
     max_tokens,
+    messages,
     parse_reply,
     preview,
     prompt,
+    request_timeout,
     schema,
     windows,
 )
@@ -51,22 +61,52 @@ STORY = (
 )
 
 
+# A canned reply: raw text, the 1-based numbers of the lines to label "drop" and
+# "chapter_start" (every other line is "keep"), or an error to raise.
+Canned = str | Mapping[str, Sequence[int]] | Exception
+
+
+def labelled(count: int, drop: Sequence[int] = (), chapter_start: Sequence[int] = ()) -> str:
+    """A reply with one label per line, from the numbers of the lines that aren't kept."""
+    labels = ["keep"] * count
+    for number in drop:
+        labels[number - 1] = "drop"
+    for number in chapter_start:
+        labels[number - 1] = "chapter_start"
+    return json.dumps({"labels": labels})
+
+
 class FakeModel:
     """Answers each request with the next canned reply, and records the requests."""
 
-    def __init__(self, replies: Sequence[str | Mapping[str, list[int]]]) -> None:
-        self.replies = [r if isinstance(r, str) else json.dumps(r) for r in replies]
+    def __init__(self, replies: Sequence[Canned]) -> None:
+        self.replies = list(replies)
         self.prompts: list[str] = []
         self.schemas: list[Mapping[str, object]] = []
+        self.timeouts: list[float] = []
 
     def generate_json(
-        self, system: str, prompt: str, schema: Mapping[str, object], max_tokens: int
+        self,
+        messages: Sequence[Message],
+        schema: Mapping[str, object],
+        max_tokens: int,
+        timeout: float,
     ) -> Reply:
-        assert system == SYSTEM_PROMPT
-        assert max_tokens > 0
-        self.prompts.append(prompt)
+        assert messages[0] == {"role": "system", "content": SYSTEM_PROMPT}
+        assert messages[-1]["role"] == "user"
+        assert max_tokens > 0 and timeout > 0
+        self.prompts.append(messages[-1]["content"])
         self.schemas.append(schema)
-        return Reply(self.replies.pop(0), prompt_tokens=10, generated_tokens=3)
+        self.timeouts.append(timeout)
+        reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        if not isinstance(reply, str):
+            properties = schema["properties"]
+            assert isinstance(properties, dict)
+            count = properties["labels"]["minItems"]
+            reply = labelled(count, reply.get("drop", ()), reply.get("chapter_start", ()))
+        return Reply(reply, prompt_tokens=10, generated_tokens=3, prompt_ms=100, generated_ms=300)
 
 
 def spoken(edit: Edit) -> list[str]:
@@ -81,32 +121,29 @@ def spoken(edit: Edit) -> list[str]:
 # --- the reply ---
 
 
-def test_parse_reply_reads_line_numbers_as_zero_based_verdicts() -> None:
-    verdicts = parse_reply('{"drop": [1, 3, 5], "chapter_start": [6]}', 8)
+def test_parse_reply_reads_one_label_per_line_as_zero_based_verdicts() -> None:
+    reply = '{"labels": ["drop", "keep", "drop", "keep", "drop", "chapter_start", "keep", "keep"]}'
+    verdicts = parse_reply(reply, 8)
     assert verdicts == {0: Verdict.DROP, 2: Verdict.DROP, 4: Verdict.DROP, 5: Verdict.CHAPTER_START}
 
 
-def test_parse_reply_with_nothing_named_keeps_everything() -> None:
-    assert parse_reply('{"drop": [], "chapter_start": []}', 3) == {}
-
-
-def test_a_line_named_twice_is_a_chapter_start_not_a_drop() -> None:
-    assert parse_reply('{"drop": [2, 2], "chapter_start": [2]}', 3) == {1: Verdict.CHAPTER_START}
+def test_parse_reply_with_every_line_kept_keeps_everything() -> None:
+    assert parse_reply('{"labels": ["keep", "keep", "keep"]}', 3) == {}
 
 
 @pytest.mark.parametrize(
     "text",
     [
         "not json",
-        '{"drop": [1]}',  # a key missing
-        '{"drop": [], "chapter_start": [], "rewrite": "x"}',  # an extra key
-        '{"drop": [0], "chapter_start": []}',  # numbers start at 1
-        '{"drop": [4], "chapter_start": []}',  # only 3 lines
-        '{"drop": ["2"], "chapter_start": []}',
-        '{"drop": [true], "chapter_start": []}',
-        '{"drop": [1.5], "chapter_start": []}',
-        '{"drop": 2, "chapter_start": []}',
-        "[1, 2]",
+        '{"labels": ["keep", "keep"]}',  # too few labels
+        '{"labels": ["keep", "keep", "keep", "keep"]}',  # too many
+        '{"labels": ["keep", "keep", "rewrite"]}',  # not a label
+        '{"labels": ["keep", "keep", 1]}',
+        '{"labels": ["keep", "keep", null]}',
+        '{"labels": "keep keep keep"}',
+        '{"labels": ["keep", "keep", "keep"], "text": "x"}',  # an extra key
+        '{"drop": [1], "chapter_start": []}',  # the old format
+        '["keep", "keep", "keep"]',
     ],
 )
 def test_parse_reply_refuses_anything_but_the_schema(text: str) -> None:
@@ -114,19 +151,23 @@ def test_parse_reply_refuses_anything_but_the_schema(text: str) -> None:
         parse_reply(text, 3)
 
 
-def test_schema_only_allows_line_numbers_that_exist() -> None:
+def test_schema_asks_for_exactly_one_known_label_per_line() -> None:
     shape = schema(7)
     properties = shape["properties"]
     assert isinstance(properties, dict)
-    items = properties["drop"]["items"]
-    assert items == {"type": "integer", "minimum": 1, "maximum": 7}
+    assert properties["labels"] == {
+        "type": "array",
+        "items": {"type": "string", "enum": ["keep", "drop", "chapter_start"]},
+        "minItems": 7,
+        "maxItems": 7,
+    }
     assert shape["additionalProperties"] is False
-    assert shape["required"] == ["drop", "chapter_start"]
+    assert shape["required"] == ["labels"]
 
 
-def test_max_tokens_is_enough_to_name_every_line_in_both_lists() -> None:
-    every = json.dumps({"drop": list(range(1, 121)), "chapter_start": list(range(1, 121))})
-    assert max_tokens(120) >= len(every) // 2  # a token is at least one character, often 2-3
+def test_max_tokens_is_enough_to_label_every_line_with_the_longest_label() -> None:
+    longest = json.dumps({"labels": ["chapter_start"] * 40})
+    assert max_tokens(40) >= len(longest) // 2  # a token is at least one character, often 2-3
 
 
 # --- the prompt ---
@@ -135,7 +176,7 @@ def test_max_tokens_is_enough_to_name_every_line_in_both_lists() -> None:
 def test_prompt_numbers_lines_from_one_and_shortens_long_ones() -> None:
     text = prompt(STORY, JudgeOptions(preview_chars=60))
     lines = text.splitlines()
-    assert lines[0] == f"Lines 1 to {len(STORY)}:"
+    assert lines[0] == f"Label each of these {len(STORY)} lines."
     assert lines[1] == "[1] THE GIFT OF THE MAGI"
     assert lines[3] == "[3] 12"
     assert lines[4].startswith("[4] Pennies saved one and two") and lines[4].endswith(" …")
@@ -146,6 +187,34 @@ def test_preview_collapses_whitespace_and_never_cuts_short_lines() -> None:
     assert preview("  CHAPTER\tII. ", 160) == "CHAPTER II."
     assert preview("word " * 100, 20) == "word word word word …"
     assert preview("x" * 30, 10) == "x" * 10 + " …"
+
+
+def test_preview_leaves_out_emphasis_marks_but_not_underscores_in_words() -> None:
+    assert preview("_I suppose, however,_ that _Pride_ and snake_case", 160) == (
+        "I suppose, however, that Pride and snake_case"
+    )
+    assert preview("___", 160) == "___"  # nothing else on the line: shown as it is
+
+
+def test_the_chat_is_instructions_then_the_worked_example_then_the_lines() -> None:
+    options = JudgeOptions()
+    chat = messages(STORY, options)
+    assert [message["role"] for message in chat] == ["system", "user", "assistant", "user"]
+    assert chat[0]["content"] == SYSTEM_PROMPT
+    assert chat[1]["content"] == prompt([line for line, _ in EXAMPLE], options)
+    assert chat[3]["content"] == prompt(STORY, options)
+    # The example's answer is itself a valid reply, with one label per example line.
+    example = parse_reply(chat[2]["content"], len(EXAMPLE))
+    assert example == {i: label for i, (_, label) in enumerate(EXAMPLE) if label != "keep"}
+    assert [m["role"] for m in messages(STORY, JudgeOptions(example=False))] == ["system", "user"]
+
+
+def test_the_worked_example_shows_each_label_and_survives_the_guards() -> None:
+    lines = [line for line, _ in EXAMPLE]
+    verdicts = {i: label for i, (_, label) in enumerate(EXAMPLE) if label != "keep"}
+    assert set(verdicts.values()) == {Verdict.DROP, Verdict.CHAPTER_START}
+    edit = apply_verdicts(lines, verdicts)
+    assert edit.refused == ()  # the example never asks for something the guards refuse
 
 
 def test_windows_cover_every_line_once_in_order() -> None:
@@ -203,7 +272,7 @@ def test_long_or_blank_lines_cant_start_a_chapter() -> None:
 
 
 def test_a_chapter_start_on_the_first_line_of_a_titled_chapter_is_refused() -> None:
-    edit = apply_verdicts(STORY[5:], {0: Verdict.CHAPTER_START}, first_is_heading=True)
+    edit = apply_verdicts(STORY[5:], {0: Verdict.CHAPTER_START}, title="Chapter Two")
     assert edit.starts == ()
     assert edit.refused[0].reason == "the chapter already starts here"
     edit = apply_verdicts(STORY[5:], {0: Verdict.CHAPTER_START})
@@ -258,24 +327,83 @@ def test_check_edit_catches_a_dropped_index_that_doesnt_exist() -> None:
 
 def test_judge_lines_maps_window_numbers_back_to_the_whole_text() -> None:
     lines = [f"line {i}" for i in range(5)]
-    model = FakeModel([{"drop": [2], "chapter_start": []}, {"drop": [1], "chapter_start": [2]}])
+    model = FakeModel([{"drop": [2]}, {"drop": [1], "chapter_start": [2]}])
     verdicts = judge_lines(lines, model, JudgeOptions(window_lines=3))
     assert verdicts == {1: Verdict.DROP, 3: Verdict.DROP, 4: Verdict.CHAPTER_START}
-    assert model.prompts[1].startswith("Lines 1 to 2:\n[1] line 3\n[2] line 4")
+    assert model.prompts[1].startswith("Label each of these 2 lines.\n[1] line 3\n[2] line 4")
+    assert [s["properties"]["labels"]["minItems"] for s in model.schemas] == [3, 2]  # type: ignore[index]
 
 
 def test_a_bad_reply_is_asked_again_then_the_window_is_kept() -> None:
     lines = ["a", "b"]
-    model = FakeModel(["oops", '{"drop": [1], "chapter_start": []}'])
+    model = FakeModel(["oops", '{"labels": ["drop", "keep"]}'])
     stats = Stats()
     assert judge_lines(lines, model, stats=stats) == {0: Verdict.DROP}
     assert stats.requests == 2 and stats.failed_windows == 0 and len(stats.errors) == 1
 
-    model = FakeModel(["oops", '{"drop": [9], "chapter_start": []}'])
+    model = FakeModel(["oops", '{"labels": ["drop"]}'])
     stats = Stats()
     assert judge_lines(lines, model, stats=stats) == {}
     assert stats.failed_windows == 1
     assert stats.prompt_tokens == 20 and stats.generated_tokens == 6
+
+
+def test_a_timed_out_window_is_kept_and_the_next_one_is_asked() -> None:
+    lines = [f"line {i}" for i in range(6)]
+    model = FakeModel([{"drop": [1]}, ModelTimeout("slow"), {"drop": [2]}])
+    stats = Stats()
+    verdicts = judge_lines(lines, model, JudgeOptions(window_lines=2), stats)
+    assert verdicts == {0: Verdict.DROP, 5: Verdict.DROP}  # lines 2 and 3 kept as they were
+    assert stats.timeouts == 1 and stats.failed_windows == 1
+    assert "lines 3-4: no answer within" in stats.errors[0]
+
+
+def test_timeouts_in_a_row_stop_the_pass_with_what_it_had_so_far() -> None:
+    lines = [f"line {i}" for i in range(8)]
+    model = FakeModel([{"drop": [1]}, ModelTimeout("slow"), ModelTimeout("slow")])
+    with pytest.raises(JudgeStopped, match="took too long 2 times in a row") as stopped:
+        judge_lines(lines, model, JudgeOptions(window_lines=2))
+    assert stopped.value.verdicts == {0: Verdict.DROP}
+    assert "converted without it" in str(stopped.value)
+
+
+def test_a_timeout_between_answers_doesnt_count_towards_stopping() -> None:
+    lines = [f"line {i}" for i in range(8)]
+    model = FakeModel([ModelTimeout("slow"), {}, ModelTimeout("slow"), {"drop": [2]}])
+    verdicts = judge_lines(lines, model, JudgeOptions(window_lines=2))
+    assert verdicts == {7: Verdict.DROP}
+
+
+def test_a_model_that_stops_working_stops_the_pass() -> None:
+    model = FakeModel([{"drop": [1]}, ModelError("llama-server isn't running")])
+    with pytest.raises(JudgeStopped, match="stopped working") as stopped:
+        judge_lines(["a", "b", "c"], model, JudgeOptions(window_lines=2))
+    assert stopped.value.verdicts == {0: Verdict.DROP}
+
+
+def test_the_time_limit_grows_with_the_request_and_follows_measured_speeds() -> None:
+    options = JudgeOptions()
+    small = messages(["x"] * 5, options)
+    large = messages(["word " * 30] * 40, options)
+    fresh = Stats()
+    # Before any reply: what the slowest supported speeds allow.
+    assert request_timeout(large, 336, fresh, options) > request_timeout(small, 56, fresh, options)
+    assert request_timeout(small, 56, fresh, options) >= options.min_timeout
+    # After replies: a multiple of what the measured speeds predict, never under the minimum.
+    fast = Stats(
+        requests=1, prompt_tokens=1000, prompt_ms=10_000, generated_tokens=100, generated_ms=4_000
+    )  # 100 and 25 tokens a second
+    chars = sum(len(message["content"]) for message in large)
+    expected = (chars / 3) / 100 + 336 / 25
+    assert request_timeout(large, 336, fast, options) == pytest.approx(4 * expected)
+    assert request_timeout(small, 56, fast, options) == options.min_timeout
+    assert request_timeout(large, 336, fast, options) < request_timeout(large, 336, fresh, options)
+
+
+def test_judge_lines_passes_the_time_limit_to_the_model() -> None:
+    model = FakeModel([{}, {}])
+    judge_lines([f"line {i}" for i in range(4)], model, JudgeOptions(window_lines=2))
+    assert all(timeout >= JudgeOptions().min_timeout for timeout in model.timeouts)
 
 
 # --- whole books ---
@@ -315,6 +443,54 @@ def test_judge_book_with_an_untitled_chapter_starting_with_a_heading() -> None:
     model = FakeModel([{"drop": [], "chapter_start": [1]}])
     judged = judge_book(Book("T", (), None, (chapter,)), model)
     assert [(c.title, c.paragraphs) for c in judged.book.chapters] == [("CHAPTER I.", ("Text.",))]
+
+
+def test_judge_book_never_stops_the_conversion_when_the_model_does() -> None:
+    chapters = (
+        Chapter("One", ("12", "Text one.")),
+        Chapter("Two", ("13", "Text two.")),
+        Chapter("Three", ("14", "Text three.")),
+    )
+    model = FakeModel([{"drop": [1]}, ModelError("gone")])
+    judged = judge_book(Book("T", (), None, chapters), model)
+    assert judged.stopped is not None and "stopped working" in judged.stopped
+    assert [c.paragraphs for c in judged.book.chapters] == [
+        ("Text one.",),  # judged before the model stopped
+        ("13", "Text two."),  # the rest is kept as it was
+        ("14", "Text three."),
+    ]
+    assert judged.dropped == 1
+
+
+def test_judge_book_can_judge_only_the_ends_of_the_book() -> None:
+    chapters = tuple(Chapter(f"C{i}", ("12", f"Text {i}.")) for i in range(4))
+    model = FakeModel([{"drop": [1]}, {"drop": [1]}])
+    judged = judge_book(Book("T", (), None, chapters), model, edges=2)
+    assert [c.paragraphs for c in judged.book.chapters] == [
+        ("Text 0.",),
+        ("12", "Text 1."),
+        ("12", "Text 2."),
+        ("Text 3.",),
+    ]
+    assert judged.stopped is None and len(model.prompts) == 2
+
+
+def test_edge_ranges_count_paragraphs_across_chapters() -> None:
+    def book(*sizes: int) -> Book:
+        return Book("T", (), None, tuple(Chapter("", ("x",) * n) for n in sizes))
+
+    assert edge_ranges(book(3, 4), None) == [[range(3)], [range(4)]]
+    assert edge_ranges(book(3, 4), 4) == [[range(3)], [range(4)]]  # short enough: all of it
+    assert edge_ranges(book(3, 0, 10, 3), 4) == [
+        [range(3)],
+        [],
+        [range(0, 1), range(9, 10)],
+        [range(3)],
+    ]
+    assert edge_ranges(book(20), 5) == [[range(0, 5), range(15, 20)]]
+    # Every paragraph is in at most one range, and the ranges cover exactly 2 x edges.
+    ranges = edge_ranges(book(7, 1, 30, 2, 9), 6)
+    assert sum(len(part) for parts in ranges for part in parts) == 12
 
 
 def test_check_chapters_catches_a_lost_title() -> None:
@@ -390,3 +566,141 @@ def test_a_short_sentence_is_never_dropped_unless_the_guard_is_off() -> None:
     assert edit.dropped == () and edit.refused[0].reason == "it looks like a sentence"
     edit = apply_verdicts(STORY, {7: Verdict.DROP}, JudgeOptions(keep_sentences=False))
     assert edit.dropped == (7,)
+
+
+@pytest.mark.parametrize(
+    ("line", "entry"),
+    [
+        ("I. Down the Rabbit-Hole 1", True),
+        ("Heading to Chapter IV. 18", True),
+        ("Mr. and Mrs. Bennet 5", True),
+        ("Preface .... xi", True),
+        ("Frontispiece iv", True),
+        ("Chapter 12", False),  # a heading, not an entry
+        ("CHAPTER III. The Pool of Tears 21", False),
+        ("PART II", False),  # a capital roman numeral ends a heading, not a page number
+        ("THE LAST DAY OF CIVIL", False),
+        ("12", False),
+    ],
+)
+def test_looks_like_contents_entry(line: str, entry: bool) -> None:
+    assert looks_like_contents_entry(line) is entry
+
+
+def test_contents_entries_can_go_even_when_they_start_with_a_chapter_number() -> None:
+    assert not looks_like_heading("I. Down the Rabbit-Hole 1")
+    edit = apply_verdicts(["CONTENTS", "I. Down the Rabbit-Hole 1"], {1: Verdict.DROP})
+    assert edit.dropped == (1,)
+
+
+@pytest.mark.parametrize(
+    ("line", "reason"),
+    [
+        ("Heading to Chapter IV. 18", "it looks like a contents entry"),
+        ("“The apothecary came” 43", "it looks like a contents entry"),
+        ("So Della did it.", "it reads as a sentence, not a heading"),
+    ],
+)
+def test_a_chapter_start_on_a_contents_entry_or_a_sentence_is_refused(
+    line: str, reason: str
+) -> None:
+    edit = apply_verdicts(["Text.", line, "More text."], {1: Verdict.CHAPTER_START})
+    assert edit.starts == ()
+    assert edit.refused[0].reason == reason
+
+
+def test_a_chapter_start_on_an_unnumbered_heading_is_allowed() -> None:
+    lines = ["Text.", "Down the Rabbit-Hole", "Alice was beginning to get very tired."]
+    edit = apply_verdicts(lines, {1: Verdict.CHAPTER_START})
+    assert edit.starts == (1,)
+
+
+def test_the_title_under_a_chapter_heading_is_never_dropped() -> None:
+    lines = ["CHAPTER I.", "A NARROW ESCAPE", "Text.", "II", "BEGINNING LIFE AS A PRINTER"]
+    verdicts = {1: Verdict.DROP, 3: Verdict.CHAPTER_START, 4: Verdict.DROP}
+    edit = apply_verdicts(lines, verdicts)
+    assert edit.dropped == ()
+    assert [r.reason for r in edit.refused] == ["it's the title under a chapter heading"] * 2
+    # A chapter's own title counts as the heading before its first line.
+    edit = apply_verdicts(["A NARROW ESCAPE", "Text."], {0: Verdict.DROP}, title="CHAPTER I.")
+    assert edit.dropped == ()
+    # Under a heading that has a name already, a short line can go (a running header).
+    lines = ["I. A SCANDAL IN BOHEMIA", "THE ADVENTURES OF SHERLOCK HOLMES", "Text."]
+    assert apply_verdicts(lines, {1: Verdict.DROP}).dropped == (1,)
+    edit = apply_verdicts(STORY, {0: Verdict.DROP}, title="The Gift of the Magi")
+    assert edit.dropped == (0,)
+    # But a page number, a contents entry or an editor's note under a heading can go.
+    lines = ["CHAPTER II.", "[Illustration]", "Text.", "CHAPTER III.", "14"]
+    edit = apply_verdicts(lines, {1: Verdict.DROP, 4: Verdict.DROP})
+    assert edit.dropped == (1, 4)
+    edit = apply_verdicts(["The Gift 1", "Text."], {0: Verdict.DROP}, title="CHAPTER I.")
+    assert edit.dropped == (0,)
+
+
+def test_the_rest_of_a_sentence_on_its_own_line_is_never_dropped() -> None:
+    assert looks_like_sentence("farther recommending to us")
+    assert looks_like_sentence("smiles, with sniffles predominating")
+    assert not looks_like_sentence("xiv")  # a page number in lowercase roman numerals
+    assert not looks_like_sentence("p")
+
+
+# --- the gold set (tests/data/judge, public-domain books, labelled by hand) ---
+
+GOLD = Path(__file__).parent / "data" / "judge"
+
+
+def gold_files() -> list[Path]:
+    return sorted(GOLD.glob("*.tsv"))
+
+
+def read_gold(path: Path) -> list[tuple[str, bool, str]]:
+    rows = []
+    for row in path.read_text("utf-8").splitlines():
+        if row and not row.startswith("#"):
+            label, rules, line = row.split("\t", 2)
+            rows.append((label, rules == "rules", line))
+    return rows
+
+
+def test_the_gold_files_are_well_formed() -> None:
+    assert len(gold_files()) >= 5
+    for path in gold_files():
+        rows = read_gold(path)
+        assert rows, path.name
+        assert path.read_text("utf-8").startswith("# "), "each file says where its lines are from"
+        for label, _, line in rows:
+            assert label in {"keep", "drop", "chapter_start", "either"}, (path.name, line)
+            assert line.strip(), (path.name, "no blank lines")
+
+
+def test_a_model_that_drops_every_gold_line_loses_no_sentence_of_the_books() -> None:
+    """The worst case, on real books: the guards alone decide. Every line of real text that
+    reads as a sentence stays; the only real lines that can go are short ones with no
+    sentence in them (a signature, a chapter's name on the line after its number)."""
+    lost: list[str] = []
+    for path in gold_files():
+        rows = read_gold(path)
+        lines = [line for _, _, line in rows]
+        edit = apply_verdicts(lines, dict.fromkeys(range(len(lines)), Verdict.DROP))
+        for index in edit.dropped:
+            label, _, line = rows[index]
+            if label == "keep":
+                assert not looks_like_sentence(line), line
+                assert len(line.split()) <= JudgeOptions().max_drop_words
+                lost.append(line)
+    # Franklin's "F. W. P." and two chapter names whose chapter numbers ("I", "II") read as
+    # page numbers when the book is flattened. In a book, those numbers are chapter titles,
+    # and the guards keep the name under them.
+    assert sorted(lost) == [
+        "ANCESTRY AND EARLY YOUTH IN BOSTON",
+        "BEGINNING LIFE AS A PRINTER",
+        "F. W. P.",
+    ]
+
+
+def test_a_chapter_name_under_its_number_survives_in_a_book() -> None:
+    name = "ANCESTRY AND EARLY YOUTH IN BOSTON"
+    chapter = Chapter("I", (name, "Dear son: I have ever had pleasure."))
+    model = FakeModel([{"drop": [1, 2]}])
+    judged = judge_book(Book("T", (), None, (chapter,)), model)
+    assert judged.book.chapters[0].paragraphs == chapter.paragraphs

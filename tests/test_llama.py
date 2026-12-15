@@ -2,13 +2,26 @@
 
 from __future__ import annotations
 
+import sys
+import textwrap
 from pathlib import Path
 
 import pytest
 
 from tomecast.ai import assets
-from tomecast.ai.judge import Reply, schema
-from tomecast.ai.llama import LlamaError, LlamaServer, parse_response, request_body, server_command
+from tomecast.ai.judge import ModelError, ModelTimeout, Reply, schema
+from tomecast.ai.llama import (
+    GREEDY,
+    LIQUID_SAMPLING,
+    LlamaError,
+    LlamaServer,
+    LlamaTimeout,
+    parse_response,
+    request_body,
+    server_command,
+)
+
+CHAT = [{"role": "system", "content": "sys"}, {"role": "user", "content": "lines"}]
 
 
 def test_server_command_runs_on_cpu_with_an_8_bit_cache_and_a_capped_context() -> None:
@@ -26,19 +39,34 @@ def test_server_command_runs_on_cpu_with_an_8_bit_cache_and_a_capped_context() -
     assert pairs["--parallel"] == "1"
 
 
-def test_request_is_greedy_held_to_the_schema_and_without_thinking() -> None:
-    body = request_body("sys", "lines", schema(3), 50)
-    assert body["temperature"] == 0.0
+def test_server_command_caps_thinking_only_when_asked() -> None:
+    plain = server_command(Path("s"), Path("m"), port=1, threads=1, context=512)
+    assert "--reasoning-budget" not in plain
+    capped = server_command(
+        Path("s"), Path("m"), port=1, threads=1, context=512, reasoning_budget=256
+    )
+    assert capped[capped.index("--reasoning-budget") + 1] == "256"
+
+
+def test_request_uses_liquids_sampling_the_schema_and_no_thinking() -> None:
+    body = request_body(CHAT, schema(3), 50)
+    assert body["temperature"] == 0.1
+    assert body["top_k"] == 50
+    assert body["repeat_penalty"] == 1.1
+    assert body["seed"] == LIQUID_SAMPLING["seed"]  # the same lines always get the same answer
     assert body["max_tokens"] == 50
     assert body["response_format"] == {
         "type": "json_schema",
         "json_schema": {"name": "verdicts", "strict": True, "schema": schema(3)},
     }
     assert body["chat_template_kwargs"] == {"enable_thinking": False}
-    assert body["messages"] == [
-        {"role": "system", "content": "sys"},
-        {"role": "user", "content": "lines"},
-    ]
+    assert body["messages"] == CHAT
+
+
+def test_request_can_be_greedy_and_think() -> None:
+    body = request_body(CHAT, schema(3), 50, thinking=True, sampling=GREEDY)
+    assert body["temperature"] == 0.0 and "top_k" not in body
+    assert body["chat_template_kwargs"] == {"enable_thinking": True}
 
 
 def test_parse_response_reads_the_text_and_timings() -> None:
@@ -66,7 +94,64 @@ def test_parse_response_refuses_other_shapes(payload: object) -> None:
 def test_asking_a_server_that_isnt_running_is_an_error() -> None:
     server = LlamaServer(Path("/nonexistent/llama-server"), Path("/m.gguf"), threads=1)
     with pytest.raises(LlamaError, match="isn't running"):
-        server.generate_json("s", "p", schema(1), 10)
+        server.generate_json(CHAT, schema(1), 10, timeout=5)
+
+
+def test_llama_errors_are_model_errors_for_the_judge() -> None:
+    assert issubclass(LlamaError, ModelError)
+    assert issubclass(LlamaTimeout, ModelTimeout) and issubclass(LlamaTimeout, LlamaError)
+
+
+def _fake_server(folder: Path, answer: str) -> Path:
+    """A stand-in for llama-server on 127.0.0.1: healthy, and answers chats after a pause
+    (``answer`` is a Python expression run before replying, such as ``time.sleep(30)``)."""
+    script = folder / "llama-server"
+    script.write_text(
+        textwrap.dedent(
+            f"""\
+            #!{sys.executable}
+            import http.server, json, sys, time
+
+            port = int(sys.argv[sys.argv.index("--port") + 1])
+
+            class Handler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    pass
+
+                def do_GET(self):
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"ok")
+
+                def do_POST(self):
+                    self.rfile.read(int(self.headers["Content-Length"]))
+                    {answer}
+                    body = json.dumps({{"choices": [{{"message": {{"content": "{{}}"}}}}]}})
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(body.encode())
+
+            http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
+            """
+        )
+    )
+    script.chmod(0o755)
+    return script
+
+
+def test_a_request_that_takes_too_long_times_out(tmp_path: Path) -> None:
+    fake = _fake_server(tmp_path, "time.sleep(30)")
+    server = LlamaServer(fake, tmp_path / "m.gguf", threads=1, log=tmp_path / "log.txt")
+    with server, pytest.raises(LlamaTimeout, match="didn't answer within"):
+        server.generate_json(CHAT, schema(1), 10, timeout=0.5)
+
+
+def test_a_request_answered_in_time_is_read(tmp_path: Path) -> None:
+    fake = _fake_server(tmp_path, "pass")
+    with LlamaServer(fake, tmp_path / "m.gguf", threads=1, log=tmp_path / "log.txt") as server:
+        assert server.generate_json(CHAT, schema(1), 10, timeout=10) == Reply("{}")
+    with pytest.raises(LlamaError, match="isn't running"):
+        server.generate_json(CHAT, schema(1), 10, timeout=10)
 
 
 def test_a_server_that_exits_at_once_is_reported(tmp_path: Path) -> None:
@@ -81,9 +166,16 @@ def test_a_server_that_exits_at_once_is_reported(tmp_path: Path) -> None:
 def test_judge_downloads_are_pinned_opt_in_and_not_in_the_default_set() -> None:
     from tomecast import manifest
 
-    for asset in (*assets.JUDGE_ASSETS, assets.MINICPM5_Q4_K_M):
+    for asset in assets.JUDGE_ASSETS:
         assert asset.opt_in
         assert len(asset.sha256) == 64
         assert asset not in manifest.ASSETS
         assert "/resolve/main/" not in asset.url  # pinned to a commit, never "latest"
     assert assets.LLAMA_SERVER.startswith(f"llama-{assets.LLAMA_CPP_BUILD}/")
+
+
+def test_the_lfm3_licence_notice_names_the_revenue_cap_and_the_pinned_licence() -> None:
+    notice = assets.LFM3_LICENCE
+    assert "US$10 million" in notice.summary and "non-commercial" in notice.summary
+    commit = assets.LFM3_QAD_Q4_0.url.split("/resolve/")[1].split("/")[0]
+    assert notice.url.endswith(f"/blob/{commit}/LICENSE")

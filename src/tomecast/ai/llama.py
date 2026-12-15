@@ -23,14 +23,30 @@ from pathlib import Path
 from types import TracebackType
 from typing import Self
 
-from tomecast.ai.judge import Reply
+from tomecast.ai.judge import Message, ModelError, ModelTimeout, Reply
 
 # Only ever talks to its own server on 127.0.0.1, so any proxy settings are ignored.
 _LOCAL = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-class LlamaError(RuntimeError):
+class LlamaError(ModelError):
     """llama-server didn't start, stopped, or answered with an error."""
+
+
+class LlamaTimeout(LlamaError, ModelTimeout):
+    """llama-server didn't answer within the request's time limit. It stops working on a
+    request when the connection closes, so the next request starts straight away."""
+
+
+# Liquid AI's recommended sampling for LFM3: nearly greedy, with a light repeat penalty.
+# The seed is fixed, so the same lines always get the same answer.
+LIQUID_SAMPLING: dict[str, float | int] = {
+    "temperature": 0.1,
+    "top_k": 50,
+    "repeat_penalty": 1.1,
+    "seed": 42,
+}
+GREEDY: dict[str, float | int] = {"temperature": 0.0}
 
 
 def server_command(
@@ -40,9 +56,14 @@ def server_command(
     port: int,
     threads: int,
     context: int,
+    reasoning_budget: int | None = None,
     extra: Sequence[str] = (),
 ) -> list[str]:
-    """The command line that starts ``llama-server`` for one model, on the CPU."""
+    """The command line that starts ``llama-server`` for one model, on the CPU.
+
+    ``reasoning_budget`` caps the tokens a thinking model may think for, when thinking is on.
+    """
+    budget = [] if reasoning_budget is None else ["--reasoning-budget", str(reasoning_budget)]
     return [
         str(executable),
         "--model",
@@ -66,31 +87,30 @@ def server_command(
         "--n-gpu-layers",
         "0",
         "--no-webui",
+        *budget,
         *extra,
     ]
 
 
 def request_body(
-    system: str,
-    prompt: str,
+    messages: Sequence[Message],
     schema: Mapping[str, object],
     max_tokens: int,
     *,
     thinking: bool = False,
+    sampling: Mapping[str, float | int] = LIQUID_SAMPLING,
 ) -> dict[str, object]:
-    """The ``/v1/chat/completions`` request: greedy, and held to ``schema`` by a grammar."""
+    """The ``/v1/chat/completions`` request, held to ``schema`` by a grammar."""
     return {
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": prompt},
-        ],
-        "temperature": 0.0,
+        "messages": [dict(message) for message in messages],
+        **sampling,
         "max_tokens": max_tokens,
         "response_format": {
             "type": "json_schema",
             "json_schema": {"name": "verdicts", "strict": True, "schema": dict(schema)},
         },
-        # LFM3 thinks first by default; for line numbers that only costs time.
+        # LFM3 thinks first by default. For labels that only costs time, and in the
+        # evaluation it was no better (docs/architecture.md, "The judge").
         "chat_template_kwargs": {"enable_thinking": thinking},
         "cache_prompt": True,
     }
@@ -150,8 +170,9 @@ class LlamaServer:
         threads: int,
         context: int = 16_384,
         startup_timeout: float = 120.0,
-        request_timeout: float = 600.0,
         thinking: bool = False,
+        reasoning_budget: int | None = None,
+        sampling: Mapping[str, float | int] = LIQUID_SAMPLING,
         log: Path | None = None,
     ) -> None:
         self.executable = executable
@@ -159,8 +180,9 @@ class LlamaServer:
         self.threads = threads
         self.context = context
         self.thinking = thinking
+        self.reasoning_budget = reasoning_budget
+        self.sampling = dict(sampling)
         self._startup_timeout = startup_timeout
-        self._request_timeout = request_timeout
         self._log = log
         self._process: subprocess.Popen[bytes] | None = None
         self._base_url = ""
@@ -199,7 +221,12 @@ class LlamaServer:
             ) as handle:
                 self._log_file = Path(handle.name)
         command = server_command(
-            self.executable, self.model, port=port, threads=self.threads, context=self.context
+            self.executable,
+            self.model,
+            port=port,
+            threads=self.threads,
+            context=self.context,
+            reasoning_budget=self.reasoning_budget if self.thinking else None,
         )
         with self._log_file.open("ab") as log:
             self._process = subprocess.Popen(
@@ -240,17 +267,24 @@ class LlamaServer:
             process.wait()
 
     def generate_json(
-        self, system: str, prompt: str, schema: Mapping[str, object], max_tokens: int
+        self,
+        messages: Sequence[Message],
+        schema: Mapping[str, object],
+        max_tokens: int,
+        timeout: float,
     ) -> Reply:
         """Ask once; the reply is JSON held to ``schema``.
 
         Raises:
+            LlamaTimeout: if there's no answer within ``timeout`` seconds.
             LlamaError: if the server isn't running or answers with an error.
         """
-        if self._process is None:
-            raise LlamaError("llama-server isn't running")
+        if self._process is None or self._process.poll() is not None:
+            raise LlamaError(f"llama-server isn't running\n{self._tail()}")
         body = json.dumps(
-            request_body(system, prompt, schema, max_tokens, thinking=self.thinking)
+            request_body(
+                messages, schema, max_tokens, thinking=self.thinking, sampling=self.sampling
+            )
         ).encode()
         request = urllib.request.Request(
             f"{self._base_url}/v1/chat/completions",
@@ -258,11 +292,17 @@ class LlamaServer:
             headers={"Content-Type": "application/json"},
         )
         try:
-            with _LOCAL.open(request, timeout=self._request_timeout) as response:
+            with _LOCAL.open(request, timeout=timeout) as response:
                 payload = json.loads(response.read())
+        except TimeoutError:
+            raise LlamaTimeout(f"llama-server didn't answer within {timeout:.0f}s") from None
         except urllib.error.HTTPError as error:
             detail = error.read().decode("utf-8", "replace")[:500]
             raise LlamaError(f"llama-server answered {error.code}: {detail}") from None
-        except (urllib.error.URLError, OSError, json.JSONDecodeError) as error:
+        except urllib.error.URLError as error:
+            if isinstance(error.reason, TimeoutError):
+                raise LlamaTimeout(f"llama-server didn't answer within {timeout:.0f}s") from None
+            raise LlamaError(f"couldn't reach llama-server: {error}\n{self._tail()}") from None
+        except (OSError, json.JSONDecodeError) as error:
             raise LlamaError(f"couldn't reach llama-server: {error}\n{self._tail()}") from None
         return parse_response(payload)

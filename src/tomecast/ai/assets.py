@@ -13,11 +13,14 @@ pass is wired into the window and the terminal command.
 - **LFM3-1.7B QAD-Q4_0:** Liquid AI's own file, trained to recover 4-bit losses (QAD). LFM
   Open License v1.0: commercial use is only licensed for a person or company with **under
   US$10M annual revenue**; non-commercial use has no cap. Downloaded by the user, on first
-  use, so Tomecast never redistributes it.
-- **MiniCPM5-2B Q4_K_M:** OpenBMB's own GGUF, Apache 2.0, the backup.
+  use, so Tomecast never redistributes it. The user sees :data:`LFM3_LICENCE` before
+  choosing the download (the maintainer's decision, 2026-12-14). It's the only cleanup model:
+  the MiniCPM5-2B backup was dropped then.
 """
 
 from __future__ import annotations
+
+from dataclasses import dataclass
 
 from tomecast.downloads import Asset
 
@@ -53,17 +56,28 @@ LFM3_QAD_Q4_0 = Asset(
     opt_in=True,
 )
 
-MINICPM5_Q4_K_M = Asset(
-    id="minicpm5-2b-q4_k_m",
-    name="MiniCPM5-2B judge model (4-bit, backup)",
-    url=(
-        "https://huggingface.co/openbmb/MiniCPM5-2B-GGUF/resolve/"
-        "8ad02b786ab81e33d465e1c80562640c55ab2877/MiniCPM5-2B-Q4_K_M.gguf"
-    ),
-    sha256="ec2d5801640099e97d8d7e8003ad4d81f336e757811f03a26173dddf386602fd",
-    size=1_561_318_368,
-    path="models/MiniCPM5-2B-Q4_K_M.gguf",
-    opt_in=True,
-)
-
 JUDGE_ASSETS: tuple[Asset, ...] = (LLAMA_CPP_CPU, LFM3_QAD_Q4_0)
+
+
+@dataclass(frozen=True, slots=True)
+class LicenceNotice:
+    """A model's licence, as the user sees it before choosing to download the model."""
+
+    name: str
+    url: str  # the licence text, at the same commit as the pinned file
+    summary: str  # what it allows, in plain words
+
+
+LFM3_LICENCE = LicenceNotice(
+    name="LFM Open License v1.0",
+    url=(
+        "https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/blob/"
+        "cd0c74c575b5c416f3011b5b4c298077f26ca8c2/LICENSE"
+    ),
+    summary=(
+        "The AI cleanup model, LFM3-1.7B, is made by Liquid AI and comes under the LFM Open "
+        "License v1.0. It's free for personal and other non-commercial use. Commercial use is "
+        "only allowed for people and companies with less than US$10 million in yearly revenue. "
+        "Tomecast doesn't include the model: it downloads it from Liquid AI for you."
+    ),
+)
