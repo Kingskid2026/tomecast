@@ -431,10 +431,14 @@ def looks_like_contents_entry(line: str) -> bool:
 
 
 def looks_like_heading(line: str) -> bool:
-    """Whether Tomecast's own rules read the line as a chapter heading ("CHAPTER II.",
-    "I. A SCANDAL IN BOHEMIA", "Part Two"), but not as a page number ("12") or a contents
-    entry ("I. Down the Rabbit-Hole 1")."""
+    """Whether the line reads as a chapter heading: one Tomecast's own rules see
+    ("CHAPTER II.", "I. A SCANDAL IN BOHEMIA", "Part Two"), a capital roman numeral alone
+    ("II", a chapter or poem number), or an act or scene of a play ("ACT I", "SCENE II. A
+    room in the Castle."). Not a page number ("12", "xiv") or a contents entry ("I. Down the
+    Rabbit-Hole 1")."""
     text = line.strip()
+    if _CHAPTER_NUMERAL.match(text) or _PLAY_HEADING.match(text):
+        return True
     if is_page_number(text):
         return False
     return is_chapter_heading(text) or (
@@ -442,6 +446,11 @@ def looks_like_heading(line: str) -> bool:
     )
 
 
+# A capital roman numeral alone on a line: a chapter number ("II"), not a page number, which
+# would be in figures or small roman numerals.
+_CHAPTER_NUMERAL = re.compile(r"^\s*[IVXLC]+\.?\s*$")
+# An act or a scene of a play: "ACT I", "Scene 2", "SCENE III. A room in the Castle."
+_PLAY_HEADING = re.compile(rf"^\s*(?:act|scene)\s+{NUMBER_PATTERN}\b", re.IGNORECASE)
 # A heading with no name of its own: "CHAPTER I.", "Chapter 3", "II", "Part Two".
 _BARE_HEADING = re.compile(
     rf"^\s*(?:(?:chapter|chap\.|part|book|stave|section)\s+)?{NUMBER_PATTERN}\s*[.:]?\]?\s*$",

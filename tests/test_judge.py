@@ -519,9 +519,15 @@ def test_a_model_that_drops_everything_only_loses_short_lines() -> None:
         ("CHAPTER II.", True),
         ("I. A SCANDAL IN BOHEMIA", True),
         ("Part Two", True),
+        ("II", True),  # a chapter number: capital roman numerals
+        ("XIV.", True),  # a poem's number
+        ("ACT I", True),  # a play's acts and scenes
+        ("SCENE II. Elsinore. A room of state in the Castle.", True),
         ("12", False),  # a page number
+        ("xiv", False),  # a page number in the front matter
         ("THE GIFT OF THE MAGI", False),  # a running header
         ("Heading to Chapter I. 1", False),
+        ("Actually", False),
     ],
 )
 def test_looks_like_heading(line: str, heading: bool) -> None:
@@ -617,10 +623,16 @@ def test_a_chapter_start_on_an_unnumbered_heading_is_allowed() -> None:
 
 def test_the_title_under_a_chapter_heading_is_never_dropped() -> None:
     lines = ["CHAPTER I.", "A NARROW ESCAPE", "Text.", "II", "BEGINNING LIFE AS A PRINTER"]
-    verdicts = {1: Verdict.DROP, 3: Verdict.CHAPTER_START, 4: Verdict.DROP}
+    verdicts = {1: Verdict.DROP, 4: Verdict.DROP}
     edit = apply_verdicts(lines, verdicts)
     assert edit.dropped == ()
     assert [r.reason for r in edit.refused] == ["it's the title under a chapter heading"] * 2
+    lines = ["Text.", "IV", "THE RABBIT SENDS IN A LITTLE BILL"]  # a number the model found
+    edit = apply_verdicts(lines, {1: Verdict.CHAPTER_START, 2: Verdict.DROP})
+    assert edit.dropped == ()
+    # A page number in figures doesn't name the line after it: that's a running header.
+    lines = ["Text.", "1", "THE GIFT OF THE MAGI", "More text."]
+    assert apply_verdicts(lines, {1: Verdict.DROP, 2: Verdict.DROP}).dropped == (1, 2)
     # A chapter's own title counts as the heading before its first line.
     edit = apply_verdicts(["A NARROW ESCAPE", "Text."], {0: Verdict.DROP}, title="CHAPTER I.")
     assert edit.dropped == ()
@@ -676,7 +688,7 @@ def test_the_gold_files_are_well_formed() -> None:
 def test_a_model_that_drops_every_gold_line_loses_no_sentence_of_the_books() -> None:
     """The worst case, on real books: the guards alone decide. Every line of real text that
     reads as a sentence stays; the only real lines that can go are short ones with no
-    sentence in them (a signature, a chapter's name on the line after its number)."""
+    sentence in them (a signature, a stage direction)."""
     lost: list[str] = []
     for path in gold_files():
         rows = read_gold(path)
@@ -684,17 +696,24 @@ def test_a_model_that_drops_every_gold_line_loses_no_sentence_of_the_books() -> 
         edit = apply_verdicts(lines, dict.fromkeys(range(len(lines)), Verdict.DROP))
         for index in edit.dropped:
             label, _, line = rows[index]
+            assert label != "chapter_start", line  # a heading is never dropped
             if label == "keep":
                 assert not looks_like_sentence(line), line
                 assert len(line.split()) <= JudgeOptions().max_drop_words
                 lost.append(line)
-    # Franklin's "F. W. P." and two chapter names whose chapter numbers ("I", "II") read as
-    # page numbers when the book is flattened. In a book, those numbers are chapter titles,
-    # and the guards keep the name under them.
-    assert sorted(lost) == [
-        "ANCESTRY AND EARLY YOUTH IN BOSTON",
-        "BEGINNING LIFE AS A PRINTER",
+    # Signatures under a preface or an introduction: short, no sentence. And a play's stage
+    # directions, which look like an editor's note in brackets: the guards leave those to the
+    # model, and the eval checks that it keeps them.
+    assert lost == [
+        "---Thomas Wentworth Higginson",
         "F. W. P.",
+        "[_Exit._]",
+        "[_Exit Ghost._]",
+        "[_The cock crows._]",
+        "[_Exit Ghost._]",
+        "[_Exeunt._]",
+        "[_Exeunt Voltemand and Cornelius._]",
+        "[_Exeunt all but Hamlet._]",
     ]
 
 
