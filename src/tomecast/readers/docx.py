@@ -35,7 +35,7 @@ import re
 import zipfile
 import zlib
 from collections import Counter
-from collections.abc import Collection, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -44,7 +44,7 @@ from docx import Document
 from docx.document import Document as DocumentObject
 from docx.opc.constants import RELATIONSHIP_TYPE as RT
 from docx.opc.exceptions import PackageNotFoundError
-from docx.opc.part import Part
+from docx.opc.part import Part, XmlPart
 from lxml import etree
 
 from tomecast.book import MARKER_END, MARKER_START, Block, Book, Cover, RawChapter, Role
@@ -161,16 +161,16 @@ def read_docx(path: Path) -> Book:
             can't read, or has no readable text.
         OSError: if the file itself can't be opened.
     """
-    source = _check_zip(path)
+    checked = _check_zip(path)
     try:
-        document = Document(source)
+        document = Document(checked.source)
     except (PackageNotFoundError, KeyError, ValueError, etree.XMLSyntaxError) as error:
         raise InvalidEbookError(f"{path.name} isn't a DOCX file: {error}") from error
     except zipfile.BadZipFile as error:
         raise InvalidEbookError(f"{path.name} isn't a DOCX file: it's not a zip file") from error
     except (AttributeError, TypeError, etree.LxmlError) as error:
         raise _not_laid_out(path.name, error) from error
-    reader = _Reader(document, path.name)
+    reader = _Reader(document, path.name, checked)
     paragraphs = list(reader.paragraphs(reader.body))
     title, authors, language = _metadata(document, path)
     cover = _find_cover(reader.parts, paragraphs)
@@ -183,7 +183,16 @@ def read_docx(path: Path) -> Book:
     return Book(title, authors, language, as_found, cover, raw)
 
 
-def _check_zip(path: Path) -> str | io.BytesIO:
+@dataclass(frozen=True, slots=True)
+class _Checked:
+    """What :func:`_check_zip` found: the file python-docx is to open, and the markup counted."""
+
+    source: str | io.BytesIO  # the file's path, or a copy in memory without its damaged parts
+    markup: MarkupBudget  # with every part that may hold text counted once
+    counted: frozenset[str]  # those parts, by their names in the zip
+
+
+def _check_zip(path: Path) -> _Checked:
     """Check the zip before python-docx opens it, and return what to open.
 
     A zip whose files claim to expand to more than is safe is refused before anything is
@@ -235,18 +244,20 @@ def _check_zip(path: Path) -> str | io.BytesIO:
                 damaged.append(info.filename)
                 continue
             markup.take(info.filename, data)
-            if _declares_doctype(data):
-                raise InvalidEbookError(
-                    f"{path.name} defines XML entities in {info.filename}, which Tomecast "
-                    "doesn't read"
-                )
-    return _without(path, damaged) if damaged else str(path)
+            _refuse_entities(path.name, info.filename, data)
+    source = _without(path, damaged) if damaged else str(path)
+    return _Checked(source, markup, frozenset(text))
 
 
-def _content_types(archive: zipfile.ZipFile, markup: MarkupBudget) -> dict[str, str]:
-    """The content type of each part, by its name in the zip, from ``[Content_Types].xml``.
+def _content_types(
+    archive: zipfile.ZipFile, markup: MarkupBudget
+) -> dict[str, frozenset[str]] | None:
+    """The content types ``[Content_Types].xml`` gives each part, by its name in the zip, or
+    None if it can't be read or parsed (python-docx then says what's wrong, if it can't either).
 
-    It's empty when that can't be read or parsed: python-docx then says what's wrong.
+    A part gets the types of its overrides if it has any, else the defaults for the end of its
+    name, as python-docx looks them up. Every one is kept, since a crafted file can give a part
+    two, and python-docx uses the last where this might have used the first.
     """
     try:
         info = archive.getinfo(_CONTENT_TYPES)
@@ -256,33 +267,49 @@ def _content_types(archive: zipfile.ZipFile, markup: MarkupBudget) -> dict[str, 
     try:
         root = etree.fromstring(archive.read(info), xml_parser())
     except (*_ZIP_READ_ERRORS, etree.XMLSyntaxError):
-        return {}
-    defaults: dict[str, str] = {}
-    overrides: dict[str, str] = {}
+        return None
+    defaults: dict[str, set[str]] = {}
+    overrides: dict[str, set[str]] = {}
     for element in root:
         kind = local_name(element)
-        content_type = (element.get("ContentType") or "").strip().lower()
+        content_type = (element.get("ContentType") or "").split(";")[0].strip().lower()
         if kind == "default":
-            defaults.setdefault((element.get("Extension") or "").lower(), content_type)
+            key = (element.get("Extension") or "").lower()
+            defaults.setdefault(key, set()).add(content_type)
         elif kind == "override":
-            overrides.setdefault((element.get("PartName") or "").lstrip("/").lower(), content_type)
-    return {
-        info.filename: overrides.get(info.filename.lower())
-        or defaults.get(PurePosixPath(info.filename).suffix.lstrip(".").lower(), "")
-        for info in archive.infolist()
-    }
+            key = (element.get("PartName") or "").lstrip("/").lower()
+            overrides.setdefault(key, set()).add(content_type)
+    types: dict[str, frozenset[str]] = {}
+    for info in archive.infolist():
+        extension = PurePosixPath(info.filename).suffix.lstrip(".").lower()
+        declared = overrides.get(info.filename.lower()) or defaults.get(extension, set())
+        types[info.filename] = frozenset(declared)
+    return types
 
 
-def _holds_text(name: str, types: dict[str, str]) -> bool:
-    """Whether a part holds markup or text, as opposed to a picture or other media."""
-    content_type = types.get(name, "")
-    if content_type.startswith(_MEDIA_TYPES):
-        return False
-    return (
-        name.lower().endswith(_TEXT_PART_SUFFIXES)
-        or content_type.startswith("text/")
-        or content_type.endswith("xml")
+def _holds_text(name: str, types: dict[str, frozenset[str]] | None) -> bool:
+    """Whether a part may hold markup or text, as opposed to a picture or other media.
+
+    In doubt, it may: a part is a picture only if every type it's given is a picture's (or
+    sound's, video's or font's), or it has none and its name doesn't end as text does. With no
+    content types to go by, every part may hold text.
+    """
+    if types is None:
+        return True
+    declared = types.get(name, frozenset())
+    if any(not kind.startswith(_MEDIA_TYPES) for kind in declared):
+        return any(_is_text_type(kind) for kind in declared) or _has_text_suffix(name)
+    return not declared and _has_text_suffix(name)
+
+
+def _is_text_type(content_type: str) -> bool:
+    return not content_type.startswith(_MEDIA_TYPES) and (
+        content_type.startswith("text/") or content_type.endswith("xml")
     )
+
+
+def _has_text_suffix(name: str) -> bool:
+    return name.lower().endswith(_TEXT_PART_SUFFIXES)
 
 
 def _read_through(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> None:
@@ -301,6 +328,14 @@ def _damaged(name: str, member: str, error: Exception) -> str:
     if isinstance(error, zipfile.BadZipFile) and "CRC" in str(error):
         return f"{name} is damaged: {member} fails its checksum"
     return f"{name} is damaged: {member} can't be decompressed"
+
+
+def _refuse_entities(book: str, name: str, data: bytes) -> None:
+    """Refuse a part that declares a DOCTYPE (see :func:`_declares_doctype`)."""
+    if _declares_doctype(data):
+        raise InvalidEbookError(
+            f"{book} defines XML entities in {name}, which Tomecast doesn't read"
+        )
 
 
 def _declares_doctype(data: bytes) -> bool:
@@ -403,8 +438,13 @@ class _Paragraph:
 class _Reader:
     """Reads the paragraphs of one document, with the notes they refer to."""
 
-    def __init__(self, document: DocumentObject, name: str) -> None:
+    def __init__(self, document: DocumentObject, name: str, checked: _Checked) -> None:
         self._name = name
+        self._markup = checked.markup
+        # The parts counted (and checked for entities) before python-docx opened the book, and
+        # those of them that nothing has parsed yet.
+        self._counted = checked.counted
+        self._unparsed = set(checked.counted)
         with _python_docx(name):
             body = document.element.body
             # The document's other parts (imported files, pictures), by relationship ID.
@@ -413,7 +453,7 @@ class _Reader:
             raise InvalidEbookError(f"{name} isn't a DOCX file: its document has no body")
         self.body: etree._Element = body
         self._style_names = _style_names(document, name)
-        self._notes = {kind: _notes(document, kind, name) for kind in _NOTE_PARTS}
+        self._notes = {kind: _notes(document, kind, name, self._blob) for kind in _NOTE_PARTS}
         self._labels: dict[tuple[str, str], str] = {}  # (kind, note ID) -> its number
         self._numbered: Counter[str] = Counter()
 
@@ -504,6 +544,29 @@ class _Reader:
             return ""
         return self._style_names.get(style.get(f"{{{_W}}}val") or "", "")
 
+    def _blob(self, part: Part) -> bytes:
+        """The bytes of a part this reader parses itself (notes, imported files), counted
+        toward the book's limits on markup (see :class:`MarkupBudget`).
+
+        Every part that may hold text was counted once before python-docx opened the book. That
+        counts this parse too, if it's the part's first and python-docx didn't parse it as
+        well. Any other parse is counted again: a part python-docx parsed (an imported file
+        that's the document itself, say), one used twice (an imported file a thousand
+        ``w:altChunk`` point to would otherwise be read a thousand times for the count of one),
+        or one that wasn't counted (notes in a part whose type says it's a picture). A part that
+        wasn't counted wasn't checked for entities either, so it's checked here.
+        """
+        name = str(part.partname).lstrip("/")
+        with _python_docx(self._name):
+            blob = part.blob
+        if name in self._unparsed and not isinstance(part, XmlPart):
+            self._unparsed.discard(name)
+        else:
+            self._markup.take(name, blob)
+        if name not in self._counted:
+            _refuse_entities(self._name, name, blob)
+        return blob
+
     def _imported(self, chunk: etree._Element) -> Iterator[_Paragraph]:
         """The paragraphs of a file imported whole into the document (``w:altChunk``)."""
         part = self.parts.get(chunk.get(f"{{{_R}}}id") or "")
@@ -515,13 +578,13 @@ class _Reader:
         kind = _imported_kind(part)
         source = f"{self._name} ({part.partname})"
         if kind == "html":
-            root = parse_document(part.blob, source)
+            root = parse_document(self._blob(part), source)
             for block in DocumentWalker({}).walk(root):
                 if isinstance(block, _markup.Block):
                     level = block.heading_level
                     yield _Paragraph(f"heading {level}" if level else "", block.text)
         elif kind == "text":
-            for text in _plain_text_paragraphs(readable_text(decode_text(part.blob))):
+            for text in _plain_text_paragraphs(readable_text(decode_text(self._blob(part)))):
                 yield _Paragraph("", text)
         else:
             raise InvalidEbookError(
@@ -637,15 +700,17 @@ def _style_names(document: DocumentObject, name: str) -> dict[str, str]:
     return names
 
 
-def _notes(document: DocumentObject, kind: str, name: str) -> dict[str, etree._Element]:
-    """The document's footnotes or endnotes (``kind``), by ID, without Word's separator lines."""
+def _notes(
+    document: DocumentObject, kind: str, name: str, read: Callable[[Part], bytes]
+) -> dict[str, etree._Element]:
+    """The document's footnotes or endnotes (``kind``), by ID, without Word's separator lines.
+    ``read`` gives the bytes of their part (:meth:`_Reader._blob`)."""
     with _python_docx(name):
         try:
             part = document.part.part_related_by(_NOTE_PARTS[kind])
         except KeyError:
             return {}
-        blob, part_name = part.blob, part.partname
-    root = parse_xml(blob, f"{name} ({part_name})")
+    root = parse_xml(read(part), f"{name} ({part.partname})")
     notes: dict[str, etree._Element] = {}
     for note in root:
         if local_name(note) != kind:
