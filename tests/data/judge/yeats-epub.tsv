@@ -1,0 +1,119 @@
+# Poems by W. B. Yeats, as Standard Ebooks' EPUB (se_yeats), read with Tomecast's EPUB reader, which gives a stanza per paragraph: the imprint (the producer's note, in sentences too long to drop), then poems, "The Seeker" (a verse play: its speakers' names and stage directions are paragraphs of their own, such as "Knight", "Goes." and "Dies."), subtitles ("A Dramatic Poem in Two Scenes", "From the Gaelic"), a dedication ("To Edwin J. Ellis") and the start of "The Wanderings of Usheen". Chapter titles are lines of their own. Every line but the imprint's is the book's own text. The cleanup rules leave out some short poems before the first numbered chapter as front matter (rules).
+# Columns: gold label (keep, drop, chapter_start, either), whether Tomecast's cleanup
+# rules already remove the line (rules) or not (-), the line. Labelled by hand.
+drop	rules	Imprint
+drop	rules	This ebook is the product of many hours of hard work by volunteers for Standard Ebooks, and builds on the hard work of other literature lovers made possible by the public domain.
+drop	rules	This particular ebook is based on transcriptions from various sources and on digital scans from various sources.
+drop	rules	The source text and artwork in this ebook are believed to be in the United States public domain; that is, they are believed to be free of copyright restrictions in the United States. They may still be copyrighted in other countries, so users located outside of the United States must check their local laws before using this ebook. The creators of, and contributors to, this ebook dedicate their contributions to the worldwide public domain via the terms in the CC0 1.0 Universal Public Domain Dedication. For full license information, see the Uncopyright at the end of this ebook.
+drop	rules	Standard Ebooks is a volunteer-driven project that produces ebook editions of public domain literature using modern typography, technology, and editorial standards, and distributes them free of cost. You can download this and other ebooks carefully produced for true book lovers at standardebooks.org.
+chapter_start	-	Song of the Faeries
+keep	-	A man has a hope for heaven, But soulless a faery dies, As a leaf that is old, and withered and cold When the wint’ry vapours rise.
+keep	-	Soon shall our wings be stilled, And our laughter over and done, So let us dance where the yellow lance Of the barley shoots in the sun.
+keep	-	So let us dance on the fringed waves, And shout at the wisest owls In their downy caps, and startle the naps Of the dreaming water-fowls.
+keep	-	And fight for the black sloe-berries, For soulless a faery dies, As a leaf that is old, and withered and cold When the wintry vapours rise.
+chapter_start	rules	The Seeker
+keep	rules	A Dramatic Poem in Two Scenes
+chapter_start	-	Scene I
+keep	-	A woodland valley at evening. Around a wood-fire sit three shepherds; without a curve rises the smoke.
+keep	-	First Shepherd
+keep	-	Heavy with wool the sheep are gathered in, And through the mansion of the spirit rove My dreams o’er thoughts of plenty as the red- Eyed panthers in their desert caverns rove And rove unceasing round their dreadful brood.
+keep	-	Second Shepherd
+keep	-	O brother, lay thy flute upon thy lips, It is the voice of all our hearts that laugh.
+keep	-	The first Shepherd puts the flute to his lips; there comes from it a piercing cry. He drops it.
+keep	-	First Shepherd
+keep	-	It is possessed.
+keep	-	Third Shepherd
+keep	-	Nay, give it me, and I will sound a measure; And unto it we’ll dance upon the sward.
+keep	-	Puts it to his lips. A voice out of the flute still more mournful.
+keep	-	First Shepherd
+keep	-	An omen!
+keep	-	Second Shepherd
+keep	-	An omen!
+keep	-	Third Shepherd
+keep	-	A creeping horror is all over me.
+keep	-	Enter an Old Knight. They cast themselves down before him.
+keep	-	Knight
+keep	-	Are all things well with you and with your sheep?
+keep	-	Second Shepherd
+keep	-	Yes, all is very well.
+keep	-	First Shepherd
+keep	-	Whence comest thou?
+keep	-	Knight
+keep	-	Shepherds, I came this morning to your land From threescore years of dream-led wandering Where spice isles nestle on the star-trod seas, And where the polar winds and waters wrestle In endless dark, and by the weedy marge Of India’s rivers, rolling on in light. But soon my wandering shall be done I know. A voice has told me how within this land There lies the long-lost forest of the sprite, The sullen wood. But many woods I see Where to themselves innumerable birds Make moan and cry.
+keep	-	First Shepherd
+keep	-	Within yon sunless valley Between the horned hills﻿—
+keep	-	Knight
+keep	-	Shepherds, farewell! And peace be with you, peace and wealth of days.
+keep	-	Second Shepherd
+keep	-	Seek not that wood, for there the goblin snakes Go up and down, and raise their heads and sing With little voices songs of fearful things.
+keep	-	Third Shepherd
+keep	-	No shepherd foot has ever dared its depths.
+keep	-	First Shepherd
+keep	-	The very squirrel dies that enters it.
+keep	-	Knight
+keep	-	Shepherds, farewell!
+keep	-	Goes.
+keep	-	Second Shepherd
+keep	-	He soon will be
+keep	-	First Shepherd
+keep	-	Ashes Before the wind.
+keep	-	Third Shepherd
+keep	-	Saw you his eyes a-glitter, His body shake?
+keep	-	Second Shepherd
+keep	-	Aye, quivering as yon smoke That from the fire is ever pouring up, Within the woodways, blue as the halcyon’s wing, Star-envious.
+keep	-	Third Shepherd
+keep	-	He was a spirit, brother.
+keep	-	Second Shepherd
+keep	-	The blessed God was good to send us such, To make us glad with wonder as we sat Weary of watching round the fire at night.
+chapter_start	-	Scene II
+keep	-	A ruined palace in the forest. Away in the depth of the shadow of the pillars a motionless Figure.
+keep	-	Enter the Old Knight.
+keep	-	Knight
+keep	-	Behold I bend before thee to the ground Until my beard is in the twisted leaves That with their fiery ruin fill the hall, As words of thine through fourscore years have filled My echoing heart. Now raise thy voice and speak! Even from boyhood, in my father’s house, That was beside the waterfall, thy words Abode as banded adders in my breast. Thou knowest this, and how from mid the dance Thou called’st me forth, And how thou madest me A coward in the field; and all men cried: Behold the Knight of the Waterfall, whose heart The spirits stole, and gave him in its stead A peering hare’s; and yet I murmured not, Knowing that thou hadst singled me with word Of love from out a dreamless race for strife, Through miseries unhuman ever on To joys unhuman, and to thee﻿—Speak! Speak
+keep	-	He draws nearer to the Figure. A pause.
+keep	-	Behold I bend before thee to the ground; Thou wilt not speak, and I with age am near To Death. His lips are glued, with quivering touch, To mine, and he is slowly sucking forth My soul. His darkness and his chill I feel. Were all my wandering days of no avail Untouched of human joy or human love? Then let me see thy face before I die. Behold I bow before thee to the ground! Behold I bow! Around my beard in drifts Lie strewn the clotted leaves﻿—the dead old leaves.
+keep	-	He gathers up the leaves and presses them to his breast.
+keep	-	Thou wilt not speak, Oh cruel art thou yet! Mine heart-strings are all broken saving one, That trembles and resounds with hymns to thee, That fill the blazing hollows of my heart. I’m dying! Oh forgive me if I touch Thy garment’s hem, thou visionary one!
+keep	-	He approaches close to the Figure. A sudden light bursts over it.
+keep	-	Knight
+keep	-	A bearded witch, her sluggish head low bent On her broad breast! beneath her withered brows Shine dull unmoving eyes. What thing art thou? I sought thee not.
+keep	-	Figure
+keep	-	Men call me Infamy. I know not what I am.
+keep	-	Knight
+keep	-	I sought thee not.
+keep	-	Figure
+keep	-	Lover, the voice that summoned thee was mine.
+keep	-	Knight
+keep	-	For all I gave the voice, for all my youth, For all my joy.﻿—Ah woe!
+keep	-	The Figure raises a mirror in which the face and the form of the Knight are shadowed. He falls forward.
+keep	-	The Figure
+keep	-	Bending over him and speaking in his ear.
+keep	-	What! Lover, die before our lips have met?
+keep	-	Knight
+keep	-	Again, the voice! the voice!
+keep	-	Dies.
+chapter_start	-	The Two Titans
+keep	-	A Political Poem
+keep	-	The vision of a rock where lightnings whirl’d Bruising the darkness with their crackling light; The waves, enormous wanderers of the world, Beat on it with their hammers day and night. Two figures crouching on the black rock, bound To one another with a coiling chain; A grey-haired youth, whose cheeks had never found, Or long ere this had lost their ruddy stain; A sibyl, with fierce face as of a hound That dreams. She moveth, feeling in her brain The lightnings pulse﻿—behold her, aye behold﻿— Ignoble joy, and more ignoble pain Cramm’d all her youth; and hates have bought and sold Her spirit. As she moves, the foam-globes burst Over her spotted flesh and flying hair And her gigantic limbs. The weary thirst Unquenchable still glows in her dull stare, As round her, slow on feet that have no blood, The phantoms of her faded pleasures walk; And trailing crimson vans, a mumbling brood, Ghosts of her vanished glories, muse and stalk About the sea. Before her lies that youth, Worn with long struggles; and the waves have sung Their passion and their restlessness and ruth Through his sad soul for ever old and young, Till their fierce miseries within his eyes Have lit lone tapers. Now the night was cast, Making all one o’er rock and sea and skies; And when once more the lightning Genii passed, Strewing upon the rocks their steel-blue hair, I saw him stagger with the clanking chain, Trailing and shining ’neath the flickering glare. With little cries of joy he kissed the rain In creviced rocks, and laughed to the old sea, And, nodding to and fro, sang songs of love, And flowers and little children. Suddenly Dropt down the velvet darkness from above, Hiding away the ocean’s yelping flocks. When flash on flash once more the lightning came, The youth had flung his arms around the rocks, And in the sibyl’s eyes a languid flame Was moving. Bleeding now, his grasp unlocks, And he is dragged again before her feet. Why not? He is her own; and crouching nigh Bending her face o’er his, she watches meet And part his foaming mouth with eager eye﻿—
+keep	-	To place a kiss of fire on the dim brow Of Failure, and to crown her crownless head, That all men evermore may humbly bow Down to the mother of the foiled and dead. For this did the Eternal Darkness bring Thither thy dust, and knead it with a cry, Gathered on her own lips, Oh youth, and fling Failure for glory down on thee, and mould Thy withered foe, and with the purple wing Of ocean fan thee into life, and fold For ever round thy waking and thy sleep The darkness of the whirlwind shattered deep.
+chapter_start	rules	Love Song
+keep	rules	From the Gaelic
+keep	rules	My love, we will go, we will go, I and you, And away in the woods we will scatter the dew; And the salmon behold, and the ousel too, My love, we will hear, I and you, we will hear, The calling afar of the doe and the deer. And the bird in the branches will cry for us clear, And the cuckoo unseen in his festival mood; And death, oh my fair one, will never come near In the bosom afar of the fragrant wood.
+chapter_start	rules	The Wanderings of Usheen
+keep	rules	“Give me the world if thou wilt, but grant me an asylum for my affections.”
+keep	rules	Tulka
+keep	rules	To Edwin J. Ellis
+chapter_start	-	Book I
+keep	-	S. Patric
+keep	-	You who are bent, and bald, and blind, With a heavy heart and a wandering mind, Have known three centuries, poets sing, Of dalliance with a demon thing.
+keep	-	Usheen
+keep	-	Sad to remember, sick with years, The swift innumerable spears, The horsemen with their floating hair, And bowls of barley, honey, and wine, And feet of maidens dancing in tune, And the white body that lay by mine; But the tale, though words be lighter than air, Must live to be old like the wandering moon.
+keep	-	Caolte, and Conan, and Finn were there, When we followed a deer with our baying hounds, With Bran, Sgeolan, and Lomair, And passing the Firbolgs’ burial mounds Came to the cairn-heaped grassy hill Where passionate Maive is stony still; And found on the dove-grey edge of the sea A pearl-pale, high-born lady, who rode On a horse with bridle of findrinny; And like a sunset were her lips, A stormy sunset on doomed ships; A citron colour gloomed in her hair, But down to her feet white vesture flowed, And with the glimmering crimson glowed Of many a figured embroidery; And it was bound with a pearl-pale shell That wavered like the summer streams, As her soft bosom rose and fell.
+keep	-	S. Patric
+keep	-	You are still wrecked among heathen dreams.
+keep	-	Usheen
+keep	-	“Why do you wind no horn?” she said. “And every hero droop his head? The hornless deer is not more sad That many a peaceful moment had, More sleek than any granary mouse, In his own leafy forest house Among the waving fields of fern: The hunting of heroes should be glad.”
+keep	-	“O pleasant woman,” answered Finn, “We think on Oscar’s pencilled urn, And on the heroes lying slain, On Gavra’s raven-covered plain; But where are your noble kith and kin, And into what country do you ride?”
+chapter_start	-	All Souls’ Night
+keep	-	An Epilogue to A Vision
+keep	-	Midnight has come and the great Christ Church Bell, And may a lesser bell, sound through the room; And it is All Souls’ Night, And two long glasses brimmed with muscatel Bubble upon the table. A ghost may come; For it is a ghost’s right, His element is so fine Being sharpened by his death, To drink from the wine-breath While our gross palates drink from the whole wine.
