@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import tempfile
 import textwrap
 from pathlib import Path
 
@@ -161,6 +162,33 @@ def test_a_server_that_exits_at_once_is_reported(tmp_path: Path) -> None:
     server = LlamaServer(fake, tmp_path / "m.gguf", threads=1, log=tmp_path / "log.txt")
     with pytest.raises(LlamaError, match="model not found"):
         server.start()
+    assert (tmp_path / "log.txt").exists()  # a log the caller asked for stays
+
+
+def _temporary_logs(folder: Path) -> set[Path]:
+    return set(folder.glob("tomecast-llama-*.log"))
+
+
+def test_a_server_without_a_log_leaves_no_file_behind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    temp = tmp_path / "tmp"
+    temp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp))
+    fake = _fake_server(tmp_path, "pass")
+    with LlamaServer(fake, tmp_path / "m.gguf", threads=1) as server:
+        assert server.generate_json(CHAT, schema([1]), 10, timeout=10) == Reply("{}")
+        assert len(_temporary_logs(temp)) == 1  # the output goes somewhere while it runs
+    assert _temporary_logs(temp) == set()
+    # Nor does one that fails to start: its output is in the error, and the file is gone.
+    failing = tmp_path / "failing"
+    failing.mkdir()
+    broken = failing / "llama-server"
+    broken.write_text("#!/bin/sh\necho 'error: model not found' >&2\nexit 1\n")
+    broken.chmod(0o755)
+    with pytest.raises(LlamaError, match="model not found"):
+        LlamaServer(broken, tmp_path / "m.gguf", threads=1).start()
+    assert _temporary_logs(temp) == set()
 
 
 def test_judge_downloads_are_pinned_opt_in_and_not_in_the_default_set() -> None:
