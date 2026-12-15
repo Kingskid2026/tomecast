@@ -33,7 +33,9 @@ Plain text has no structure, so this reader finds it:
   chapter of its own titled by its "Contents" line (if it has one), so cleanup can flag it.
 - **Titles a contents list names:** in a file with no chapter lines, a "Contents" line over a
   list of titles without numbers ("THE GOLDEN BIRD", "HANS IN LUCK") makes each title that
-  comes again later, in order, on a line of its own, a chapter, and the list contents.
+  comes again later, in order, on a line of its own, a chapter, and the list contents. A short
+  line standing alone over the text between the list and the first title ("Dramatis Personæ"
+  over Hamlet's cast) titles that text's section.
 - **Paragraphs:** blank lines separate paragraphs, and lines wrapped inside a paragraph are
   joined. A word hyphenated at a line end ("pen-" + "nies") is rejoined only if the book spells
   it whole somewhere else, since most hyphens left at line ends are real ("sea-" + "nymphs").
@@ -311,15 +313,24 @@ def _events(text: str, book_title: str) -> list[Event]:
     contents = _contents_lists(lines, headings)
     listed = {i for found in contents for i in range(found.first, found.last + 1)}
     chapter_lines = set(headings) - listed or _bare_roman_lines(lines) - listed
+    of_titles: list[_Contents] = []
     if not chapter_lines:  # maybe titles without numbers, named by a contents list
-        more, chapter_lines = _contents_of_titles(lines, listed)
-        contents = [*contents, *more]
-        listed |= {i for found in more for i in range(found.first, found.last + 1)}
+        of_titles, chapter_lines = _contents_of_titles(lines, listed)
+        contents = [*contents, *of_titles]
+        listed |= {i for found in of_titles for i in range(found.first, found.last + 1)}
     # Only a book with chapters has a story to tell its contents apart from.
     titled = {found.heading for found in contents if chapter_lines and found.heading is not None}
     lists = {found.first: found for found in contents}
     ends = {found.last: found for found in contents}
-    bridged = _illustration_gaps(lines, chapter_lines | titled | listed)
+    taken = chapter_lines | titled | listed
+    # The text between a list of titles and the first one may have a title of its own.
+    section_titles: dict[int, int] = {}  # a list's last line, and the line titling what follows
+    for found in of_titles:
+        title_line = _section_title(lines, found.last, taken) if found.heading in titled else None
+        if title_line is not None:
+            section_titles[found.last] = title_line
+    starts = chapter_lines | titled | set(section_titles.values())
+    bridged = _illustration_gaps(lines, taken)
     words = _Words(text)
 
     events: list[Event] = []
@@ -332,7 +343,7 @@ def _events(text: str, book_title: str) -> list[Event]:
             events.append(Block(joined))
 
     for i, line in enumerate(lines):
-        if i in chapter_lines or i in titled:
+        if i in starts:
             end_paragraph()
             events.append(ChapterStart(normalize_whitespace(_without_markup(line))))
         elif i in listed:  # blank lines inside a contents list don't end it
@@ -342,7 +353,8 @@ def _events(text: str, book_title: str) -> list[Event]:
                 paragraph.append(line)
             if i in ends:
                 end_paragraph()
-                if ends[i].heading in titled:  # what follows the list isn't part of it
+                # What follows the list isn't part of it.
+                if ends[i].heading in titled and i not in section_titles:
                     events.append(ChapterStart(""))
         elif line.strip():
             paragraph.append(line)
@@ -893,6 +905,24 @@ def _named_headings(
         if places:
             named[entry] = after = min(places)
     return named
+
+
+def _section_title(lines: Sequence[str], last: int, taken: set[int]) -> int | None:
+    """The line that titles the text between a list of titles (ending on line ``last``) and
+    the first title it names, if one does: a short line standing alone that opens it, with
+    more text after it before the next heading or list (``taken``). Hamlet's "Dramatis
+    Personæ" titles its cast, as the play's EPUB titles the section. A line that opens with a
+    quotation mark or a bracket (an epigraph, an "[Illustration]") doesn't."""
+    first = next((i for i in range(last + 1, len(lines)) if lines[i].strip()), None)
+    if first is None or first in taken or not _blank(lines, first + 1):
+        return None
+    if not _blank(lines, first - 1):
+        return None  # more of the list, or of what's under it
+    title = _without_markup(lines[first].strip())
+    if len(title) > _MAX_CHAPTER_LINE or not title[:1].isupper():
+        return None
+    after = next((i for i in range(first + 1, len(lines)) if lines[i].strip()), None)
+    return first if after is not None and after not in taken else None
 
 
 def _title_key(text: str) -> str:

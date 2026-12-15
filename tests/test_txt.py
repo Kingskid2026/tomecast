@@ -1794,6 +1794,157 @@ def test_a_contents_list_that_names_no_headings_leaves_the_book_one_chapter(
     _assert_no_words_lost(f"tales {text}", book)
 
 
+# Laid out as Project Gutenberg's Hamlet (pg1524.txt): a list of acts and scenes, then the
+# cast under "Dramatis Personæ", with no heading of the list's before the first act.
+HAMLET = """THE TRAGEDY OF HAMLET, PRINCE OF DENMARK
+
+by William Shakespeare
+
+
+
+
+Contents
+
+ ACT I
+ Scene I. Elsinore. A platform before the Castle
+ Scene II. Elsinore. A room of state in the Castle
+
+ ACT II
+ Scene I. A room in Polonius’s house
+
+
+
+
+Dramatis Personæ
+
+HAMLET, Prince of Denmark
+CLAUDIUS, King of Denmark, Hamlet’s uncle
+POLONIUS, Lord Chamberlain
+OPHELIA, Daughter to Polonius
+Lords, Ladies, Officers, Soldiers, Sailors, Messengers, and Attendants
+
+SCENE. Elsinore.
+
+
+
+
+ACT I
+
+SCENE I. Elsinore. A platform before the Castle.
+
+
+Enter Francisco and Barnardo, two sentinels.
+
+BARNARDO.
+Who’s there?
+
+FRANCISCO.
+Nay, answer me. Stand and unfold yourself.
+
+
+
+SCENE II. Elsinore. A room of state in the Castle.
+
+
+Enter Claudius King of Denmark, Gertrude the Queen, Hamlet, Polonius and Laertes.
+
+KING.
+Though yet of Hamlet our dear brother’s death
+The memory be green.
+
+
+
+
+ACT II
+
+SCENE I. A room in Polonius’s house.
+
+
+Enter Polonius and Reynaldo.
+
+POLONIUS.
+Give him this money and these notes, Reynaldo.
+"""
+
+
+def test_the_cast_before_the_first_act_is_a_section_that_is_read(tmp_path: Path) -> None:
+    """The cast is author text. Untitled, it would be short front matter to cleanup, so the
+    line standing alone over it titles it, as the play's EPUB does, and it's read."""
+    book = read_txt(_write(tmp_path, HAMLET))
+    result = clean(book)
+
+    assert titles_of(book) == [
+        "",
+        "Contents",
+        "Dramatis Personæ",
+        "ACT I",
+        "SCENE I. Elsinore. A platform before the Castle.",
+        "SCENE II. Elsinore. A room of state in the Castle.",
+        "ACT II",
+        "SCENE I. A room in Polonius’s house.",
+    ]
+    assert book.chapters[2].paragraphs[0].startswith("HAMLET, Prince of Denmark CLAUDIUS")
+    assert result.matter[:4] == (Matter.FRONT, Matter.CONTENTS, None, None)
+    assert result.kept[:2] == [2, 3]  # the cast, and the first act like the others
+    spoken = " ".join(
+        chunk.text for chapter in plan_chunks(result.book, 400, result.kept) for chunk in chapter
+    )
+    assert "Dramatis Person" in spoken
+    assert "POLONIUS, Lord Chamberlain OPHELIA, Daughter to Polonius" in spoken
+    assert "SCENE. Elsinore." in spoken
+    _assert_no_words_lost(HAMLET, book)
+
+
+def _opening_then_titles(opening: str) -> str:
+    """A list of titles, then ``opening``, then the stories it names."""
+    return (
+        "Contents\n\n The Golden Bird\n Hans in Luck\n\n\n\n"
+        f"{opening}\n\n\n\nTHE GOLDEN BIRD\n\n{GOLDEN_BIRD}\n\nHANS IN LUCK\n\n{HANS_IN_LUCK}\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("opening", "title"),
+    [
+        pytest.param(
+            "Dramatis Personæ\n\nHAMLET, Prince of Denmark\nPOLONIUS, Lord Chamberlain",
+            "Dramatis Personæ",
+            id="cast",
+        ),
+        pytest.param(
+            "_Dramatis Personæ_\n\nHAMLET, Prince of Denmark", "Dramatis Personæ", id="italics"
+        ),
+        # Walden's epigraph runs over lines, so no line of it stands alone.
+        pytest.param(
+            '    _"I do not propose to write an ode to dejection, but to brag as\n'
+            "    lustily as chanticleer in the morning, standing on his roost,\n"
+            '    if only to wake my neighbors up."_',
+            "",
+            id="epigraph",
+        ),
+        # A line in quotation marks is an epigraph, not a title.
+        pytest.param(
+            '"I do not propose to write an ode to dejection."\n\nHenry David Thoreau',
+            "",
+            id="quoted-line",
+        ),
+        pytest.param("[Illustration]\n\nThe golden bird in its cage.", "", id="illustration"),
+        # A line alone, with nothing under it before the first title (Grimm's book title).
+        pytest.param("THE BROTHERS GRIMM FAIRY TALES", "", id="nothing-under-it"),
+        pytest.param("these are the tales\n\nThe Golden Bird is first.", "", id="lowercase"),
+    ],
+)
+def test_text_before_the_first_title_is_titled_by_a_line_standing_alone_over_it(
+    tmp_path: Path, opening: str, title: str
+) -> None:
+    text = _opening_then_titles(opening)
+
+    book = read_txt(_write(tmp_path, text))
+
+    assert titles_of(book) == ["Contents", title, "THE GOLDEN BIRD", "HANS IN LUCK"]
+    _assert_no_words_lost(text, book)
+
+
 # --- Project Gutenberg's markup ----------------------------------------------------------------
 
 # Laid out as Project Gutenberg's Pride and Prejudice (pg1342.txt): a picture's caption over
