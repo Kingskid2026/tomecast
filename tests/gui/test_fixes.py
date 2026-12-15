@@ -75,7 +75,7 @@ def test_the_lists_show_each_fix_once_with_its_list(folders: tuple[Path, Path]) 
     ]
     assert lists.fix_for("Gryphon") == Fix("Gryphon", "GRIFF-on", "book")
     assert lists.fix_for("Alice") is None
-    assert lists.combined().apply("The Gryphon met Hermione.") == "The griff-on met her-my-oh-nee."
+    assert lists.combined().apply("The Gryphon met Hermione.") == "The Griff-on met Her-my-oh-nee."
 
 
 def test_a_new_fix_goes_in_the_books_list_and_keeps_the_users_lines(
@@ -301,7 +301,7 @@ def test_a_read_only_book_folder_keeps_the_fix_for_the_session(
         assert "until you close Tomecast" in str(caught.value)
         assert _book_text(book) == BOOK_LIST  # the file is untouched
         assert lists.unsaved
-        assert lists.combined().apply("Dinah") == "die-nuh"  # but the fix works now
+        assert lists.combined().apply("Dinah") == "Die-nuh"  # but the fix works now
         # Moving to the book's list can't be saved either: then nothing moves at all.
         with pytest.raises(FixNotSaved):
             lists.move("all", "Hermione")
@@ -323,7 +323,7 @@ def test_a_list_that_cant_be_read_is_never_overwritten(folders: tuple[Path, Path
     with pytest.raises(FixNotSaved, match="couldn't read"):
         lists.set_for_name("Dinah", "DIE-nuh")
     assert path.read_bytes() == b"Gryphon \xff\xfe broken\n"
-    assert lists.combined().apply("Dinah") == "die-nuh"
+    assert lists.combined().apply("Dinah") == "Die-nuh"
 
 
 def test_a_fix_for_a_lowercase_entry_is_the_one_that_applies(folders: tuple[Path, Path]) -> None:

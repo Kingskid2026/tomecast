@@ -581,6 +581,14 @@ _AFTER_NAME = re.compile(
 _HEADING_ROMAN = re.compile(
     rf"^(?P<lead>\s*)(?P<num>{ROMAN_PATTERN})(?P<rest>(?:[.:)\u2014\u2013-].*)?)$"
 )
+_STARTS_WITH_NUMERAL = re.compile(rf"(?:{ROMAN_PATTERN})\b" + _NOT_A_CONTRACTION)
+
+
+def starts_with_numeral(text: str) -> bool:
+    """True if ``text`` starts with a whole-word Roman numeral, which the rules below can
+    read as a number: "I-vahn" ("Book I-vahn" is "Book one-vahn") and "V vee", but not
+    "Ivan", "Mix-ee" or "D'ar"."""
+    return _STARTS_WITH_NUMERAL.match(text) is not None
 
 
 def _roman_numerals(text: str) -> str:
@@ -852,15 +860,25 @@ _STEPS: tuple[Callable[[str], str], ...] = (
     _numbers,
 )
 
-# Lowercase letter-runs that the rules above legitimately turn into other words, so the
-# "no word is lost" check doesn't flag them.
-CONSUMED_WORDS = frozenset(
+# The one-word abbreviations the rules above can say in full when they're written with a full
+# stop, in lowercase: "Mr." is "Mister", "St." is "Saint" or "Street", "Vol. 2" is "volume
+# two". The name finder asks the rules where they do, and doesn't count those (tomecast.names).
+EXPANDED_ABBREVIATIONS = frozenset(
     {key.lower() for key in (*_TITLES, *_STREETS, *_SUFFIXES)}
     | {a.lower() for a in _MONTH_ABBREVIATIONS}
     | {
-        "st", "nd", "rd", "th", "e", "g", "i", "etc", "et", "al", "cf", "viz", "n", "b", "a",
-        "k", "approx", "vs", "c", "d", "m", "p", "pp", "no", "nos", "fig", "figs", "vol",
-        "vols", "ch", "chap", "ca", "am", "pm", "ad", "bc", "ce", "bce", "s",
+        "st", "etc", "cf", "viz", "approx", "vs", "c", "p", "pp", "no", "nos", "fig", "figs",
+        "vol", "vols", "ch", "chap", "ca",
+    }
+)  # fmt: skip
+
+# Lowercase letter-runs that the rules above legitimately turn into other words, so the
+# "no word is lost" check doesn't flag them: the abbreviations, the letters of ones like
+# "e.g.", "p.m." and "A.D.", and the endings of "1st" and "1990s".
+CONSUMED_WORDS = EXPANDED_ABBREVIATIONS | frozenset(
+    {
+        "nd", "rd", "th", "e", "g", "i", "et", "al", "n", "b", "a", "k", "d", "m", "am", "pm",
+        "ad", "bc", "ce", "bce", "s",
     }
 )  # fmt: skip
 

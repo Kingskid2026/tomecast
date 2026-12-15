@@ -13,7 +13,7 @@ import pytest
 
 from tomecast.audio import write_silence
 from tomecast.book import Book, Chapter, Cover
-from tomecast.chunking import normalize_whitespace, verify_coverage
+from tomecast.chunking import Boundary, normalize_whitespace, verify_coverage
 from tomecast.convert import (
     ConversionCancelled,
     ConversionControl,
@@ -779,7 +779,87 @@ def test_pronunciation_fixes_reach_the_voice() -> None:
         "en", Pronunciations((Pronunciation("Hermione", "her-MY-oh-nee"),))
     )
     texts = [c.text for c in plan_chunks(_prep_book(), 200, prep=prep)[0]]
-    assert "her-my-oh-nee left at three forty-five pee em." in texts
+    assert "Her-my-oh-nee left at three forty-five pee em." in texts
+
+
+def test_a_respelling_that_starts_a_sentence_keeps_it_a_sentence() -> None:
+    # #68: a fix for "Della" ran "Jim was never late." and the next sentence together in one
+    # piece ("late. dell-uh doubled"), since a lowercase word after a full stop carries the
+    # sentence on. With the book's capital kept, each sentence is its own piece, as written.
+    from tomecast.pronunciations import Pronunciation, Pronunciations
+    from tomecast.textprep import TextPrep
+
+    # From "The Gift of the Magi" (O. Henry, 1905, public domain).
+    paragraph = (
+        "Jim was never late. Della doubled the fob chain in her hand. "
+        "Then she heard his step on the stair."
+    )
+    book = Book("Magi", (), "en", (Chapter("", (paragraph,)),))
+    for written in ("Della", "della"):  # a capitalised left side, and an any-case one
+        prep = TextPrep.for_language("en", Pronunciations((Pronunciation(written, "DELL-uh"),)))
+        chunks = plan_chunks(book, 200, prep=prep)[0]  # checks every character is in a chunk
+        assert [c.text for c in chunks] == [
+            "Jim was never late.",
+            "Dell-uh doubled the fob chain in her hand.",
+            "Then she heard his step on the stair.",
+        ]
+        assert [(c.sentence, c.boundary) for c in chunks] == [
+            (0, Boundary.SENTENCE),
+            (1, Boundary.SENTENCE),
+            (2, Boundary.PARAGRAPH),
+        ]
+        # No text is lost: the chunks are the paragraph, with only the fixed word respelled.
+        assert " ".join(c.text for c in chunks) == paragraph.replace("Della", "Dell-uh")
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken", "said"),
+    [
+        ("Ivan", "i-vahn", "i-vahn"),
+        ("Isaiah", "i-ZAY-uh", "i-zay-uh"),
+        ("Vivian", "v-vee-an", "v-vee-an"),
+        ("Lara", "l-ah-ra", "l-ah-ra"),
+    ],
+)
+def test_a_fixed_name_is_never_read_as_a_roman_numeral(
+    written: str, spoken: str, said: str
+) -> None:
+    # #68 review: with the book's capital, "i-vahn" became "I-vahn", and text prep read that
+    # I as a number: a chapter titled "Ivan" was "one-vahn", "Book Ivan" was "Book one-vahn"
+    # and "George Vivian" was "George the fifth-vee-an".
+    from tomecast.pronunciations import Pronunciation, Pronunciations
+    from tomecast.textprep import TextPrep
+
+    paragraphs = (
+        f"{written} came home.",
+        f"Book {written} was read.",
+        f"Volume {written} was read.",
+        f"George {written} came.",
+        f"Jim was late. {written} was not.",
+    )
+    book = Book("Names", (), "en", (Chapter(written, paragraphs),))
+    prep = TextPrep.for_language("en", Pronunciations((Pronunciation(written, spoken),)))
+    chunks = plan_chunks(book, 200, prep=prep)[0]  # checks every character is in a chunk
+    # No text is lost, and none turns into a number: only the name is respelled.
+    expected = [said, *(paragraph.replace(written, said) for paragraph in paragraphs)]
+    assert " ".join(c.text for c in chunks) == " ".join(expected)
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"), [("Senn", "sen"), ("Kohl", "col"), ("Mizz", "ms"), ("Dorr", "dr")]
+)
+def test_a_fixed_name_is_never_read_as_an_abbreviation(written: str, spoken: str) -> None:
+    # #91 review: "Senn -> sen" became "Sen.", and text prep said "Senator" and dropped the
+    # full stop: "They met Senator Then they left."
+    from tomecast.pronunciations import Pronunciation, Pronunciations
+    from tomecast.textprep import TextPrep
+
+    paragraphs = (f"They met {written}. Then they left.", f"He said {written}")
+    book = Book("Names", (), "en", (Chapter("One", paragraphs),))
+    prep = TextPrep.for_language("en", Pronunciations((Pronunciation(written, spoken),)))
+    chunks = plan_chunks(book, 200, prep=prep)[0]  # checks every character is in a chunk
+    expected = ["One", *(paragraph.replace(written, spoken) for paragraph in paragraphs)]
+    assert " ".join(c.text for c in chunks) == " ".join(expected)
 
 
 def test_a_book_in_another_language_is_voiced_as_written() -> None:

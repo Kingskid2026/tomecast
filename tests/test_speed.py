@@ -51,19 +51,21 @@ class FakeClock:
 
 class TimedEngine:
     """A voice that makes one second of audio per sentence and takes ``seconds`` to do it on
-    ``clock`` (the warm-up takes much longer, as a real engine's first request can)."""
+    ``clock``. The first time it sees a text it takes ``first_time`` instead, as a new engine
+    on a graphics card does: its driver compiles the shaders a new length of text needs."""
 
-    def __init__(self, seconds: float, clock: FakeClock, warm_up: float = 0.3) -> None:
+    def __init__(self, seconds: float, clock: FakeClock, first_time: float = 0.3) -> None:
         self.voice = "bf_emma"
         self.speed = 1.25
         self.seconds = seconds
         self.clock = clock
-        self.warm_up = warm_up
+        self.first_time = first_time
         self.asked: list[tuple[str, str, float]] = []
 
     def synthesize(self, text: str, output: Path) -> None:
+        seen = any(text == asked for asked, _, _ in self.asked)
         self.asked.append((text, self.voice, self.speed))
-        self.clock.now += self.warm_up if text == WARM_UP else self.seconds
+        self.clock.now += self.seconds if seen else self.first_time
         with wave.open(str(output), "wb") as wav:
             wav.setnchannels(1)
             wav.setsampwidth(2)
@@ -82,14 +84,28 @@ def test_the_speed_test_divides_audio_by_time_and_leaves_out_the_warm_up(
 
     speedup = measure(engine)
 
-    # Two sentences, one second of audio each, 0.05 s each: 20x real time. With the 0.3 s
-    # warm-up counted it would be 5x. The clock is the engine's, so a busy computer (which
-    # once made it 9.7x) can't change it.
+    # Two sentences, one second of audio each, 0.05 s each: 20x real time. The clock is the
+    # engine's, so a busy computer (which once made it 9.7x) can't change it.
     assert len(SAMPLE) == 2
     assert speedup == pytest.approx(20.0)
-    assert [text for text, _, _ in engine.asked] == [WARM_UP, *SAMPLE]
+    assert [text for text, _, _ in engine.asked] == [WARM_UP, *SAMPLE, *SAMPLE]
     assert {(voice, speed) for _, voice, speed in engine.asked} == {("af_heart", 1.0)}
     assert (engine.voice, engine.speed) == ("bf_emma", 1.25)  # put back afterwards
+
+
+def test_a_new_engines_first_use_of_each_sentence_isnt_timed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #68: the first speed test on a graphics card stored 0.8x, and `tomecast scan` measured
+    # 7.3x a few minutes later. A warm-up sentence isn't enough: each new length of text can
+    # need shaders the driver hasn't compiled yet. Here every first use of a text takes 2 s
+    # (a cold card) and every later one 0.05 s. Timing the first pass through the sample
+    # would give 0.5x; the second pass gives the card's real speed.
+    clock = FakeClock()
+    monkeypatch.setattr(speed_module, "time", clock)
+    engine = TimedEngine(seconds=0.05, clock=clock, first_time=2.0)
+
+    assert measure(engine) == pytest.approx(20.0)
 
 
 def test_a_speed_test_that_makes_no_audio_is_an_engine_error(tmp_path: Path) -> None:

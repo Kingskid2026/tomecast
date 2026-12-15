@@ -54,9 +54,13 @@ from tomecast.hardware import GpuDevice, list_devices, pick_device
 WORDS_PER_MINUTE = 158
 
 _SPEEDS = "speeds.json"
-# From Alice's Adventures in Wonderland (1865, public domain). The first sentence warms the
-# engine up (its first request sets things up) and isn't timed; the rest, about 15 s of
-# audio, are.
+# From Alice's Adventures in Wonderland (1865, public domain). The first sentence and a first
+# pass through the sample warm the engine up and aren't timed; a second pass through the
+# sample, about 15 s of audio, is. A new engine's first requests set things up: on a graphics
+# card, the driver compiles the engine's shaders the first time each one is used, and each
+# new length of text can need new ones. With a cold shader cache (the first run on a card),
+# the first pass on the NVIDIA card here was voiced at 1.6x real time and the second at 15x
+# (#68), so the second pass is the one timed.
 WARM_UP = "Alice was beginning to get very tired of sitting by her sister on the bank."
 SAMPLE = (
     "So she was considering in her own mind, as well as she could, whether the pleasure of "
@@ -117,8 +121,10 @@ def make_minutes(words: int, speed: float, speedup: float) -> float:
 
 def measure(engine: Tunable) -> float:
     """Voice the sample on ``engine`` (already started) and return how many times real time
-    it voices. Takes a few seconds on a CPU, about one on a graphics card. Uses the default
-    voice at speed 1.0, and puts the engine's own voice and speed back afterwards.
+    it voices. The warm-up sentence and a first pass through the sample aren't timed (see
+    :data:`WARM_UP`); a second pass is. Takes about 7 s on a CPU and 2 to 3 s on a graphics
+    card (longer the first time on a card). Uses the default voice at speed 1.0, and puts the
+    engine's own voice and speed back afterwards.
 
     Raises:
         EngineError: if the engine fails, or made no audio.
@@ -127,7 +133,8 @@ def measure(engine: Tunable) -> float:
     engine.voice, engine.speed = DEFAULT_VOICE, 1.0
     try:
         with tempfile.TemporaryDirectory(prefix="tomecast-speed-") as folder:
-            engine.synthesize(WARM_UP, Path(folder) / "warm-up.wav")
+            for index, text in enumerate((WARM_UP, *SAMPLE)):
+                engine.synthesize(text, Path(folder) / f"warm-up-{index}.wav")
             audio = 0.0
             started = time.monotonic()
             for index, text in enumerate(SAMPLE):

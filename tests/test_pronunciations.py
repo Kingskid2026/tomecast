@@ -199,7 +199,7 @@ def test_only_the_say_it_as_side_is_checked() -> None:
     # Ewe and Akan spell names with ɔ and ɛ: a book's name can hold them.
     found, warnings = parse("Kɔfi → KO-fee\n")
     assert warnings == []
-    assert found.apply("Kɔfi waved.") == "ko-fee waved."
+    assert found.apply("Kɔfi waved.") == "Ko-fee waved."
 
 
 def test_a_list_with_phonetic_lines_keeps_its_other_fixes(tmp_path: Path) -> None:
@@ -228,11 +228,11 @@ def test_a_list_with_phonetic_lines_keeps_its_other_fixes(tmp_path: Path) -> Non
 @pytest.mark.parametrize(
     ("written", "text", "spoken"),
     [
-        ("Qur\u02bean", "The Qur\u02bean.", "The kur-ahn."),  # the same mark both sides
-        ("Qur\u02bean", "The Qur'an.", "The kur-ahn."),  # the list's mark, the book's '
-        ("Qur'an", "The Qur\u02bean.", "The kur-ahn."),  # the other way round
-        ("Siobhan", "Siobhan\u02bcs hat", "shi-vawn's hat"),  # a possessive with U+02BC
-        ("siobhan", "SIOBHAN\u02bcS HAT", "shi-vawn'S HAT"),
+        ("Qur\u02bean", "The Qur\u02bean.", "The Kur-ahn."),  # the same mark both sides
+        ("Qur\u02bean", "The Qur'an.", "The Kur-ahn."),  # the list's mark, the book's '
+        ("Qur'an", "The Qur\u02bean.", "The Kur-ahn."),  # the other way round
+        ("Siobhan", "Siobhan\u02bcs hat", "Shi-vawn's hat"),  # a possessive with U+02BC
+        ("siobhan", "SIOBHAN\u02bcS HAT", "Shi-vawn'S HAT"),
         ("\u02be", "\u02be is hamza", "kur-ahn is hamza"),  # a lone mark matches itself
     ],
 )
@@ -279,71 +279,129 @@ def test_a_slash_inside_a_respelling_is_fine() -> None:
 
 def test_matches_whole_words_only() -> None:
     fix = fixes(("Ron", "rahn"))
-    assert fix.apply("Ron and Ronald met Baron Ron.") == "rahn and Ronald met Baron rahn."
+    assert fix.apply("Ron and Ronald met Baron Ron.") == "Rahn and Ronald met Baron Rahn."
 
 
 def test_lowercase_entries_match_any_case() -> None:
     fix = fixes(("kernel", "colonel"))
-    assert fix.apply("The kernel, Kernel and KERNEL.") == "The colonel, colonel and colonel."
+    assert fix.apply("The kernel, Kernel and KERNEL.") == "The colonel, Colonel and Colonel."
+
+
+def test_a_word_that_starts_with_a_capital_keeps_it_in_the_respelling() -> None:
+    # #68: "late. dell-uh heard" ran two sentences into one, because the chunker takes a
+    # lowercase word after a full stop for the same sentence going on.
+    assert fixes(("Della", "DELL-uh")).apply("late. Della heard") == "late. Dell-uh heard"
+    assert fixes(("della", "dell-uh")).apply("late. Della heard") == "late. Dell-uh heard"
+    assert fixes(("della", "dell-uh")).apply("so della heard") == "so dell-uh heard"
+    assert fixes(("Della", "dell-uh")).apply("DELLA") == "Dell-uh"  # only the first letter
+    # The first letter, after any mark: "ʿAli" is "'Ali" by then.
+    assert fixes(("\u02bfAli", "ah-LEE")).apply("\u02bfAli came.") == "Ah-lee came."
+    assert fixes(("Della", "3-la")).apply("Della") == "3-la"  # no letter to capitalise
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken", "expected"),
+    [
+        # A capital would start a Roman numeral that text prep reads as a number.
+        ("Ivan", "i-vahn", "i-vahn"),
+        ("Isaiah", "i-ZAY-uh", "i-zay-uh"),
+        ("Vivian", "v-vee-an", "v-vee-an"),
+        ("Ivan", "i vahn", "i vahn"),
+        ("Lara", "l-ah-ra", "l-ah-ra"),
+        ("Xena", "x", "x"),  # the whole respelling is one letter
+        # No numeral: these get the capital.
+        ("Alicia", "a-LEE-sha", "A-lee-sha"),  # A is not a numeral's letter
+        ("Dimitri", "di-MEE-tree", "Di-mee-tree"),  # more than one letter
+        ("Mixie", "mix-ee", "Mix-ee"),
+        ("D'Artagnan", "d'ar-TAN-yan", "D'ar-tan-yan"),  # like "I'm": text prep leaves it
+    ],
+)
+def test_a_respelling_that_would_start_with_a_roman_numeral_keeps_its_small_letter(
+    written: str, spoken: str, expected: str
+) -> None:
+    # #68 review: "I-vahn" after "Book", or as a chapter title, was read as "one-vahn".
+    assert fixes((written, spoken)).apply(f"{written} came.") == f"{expected} came."
+    assert fixes((written.lower(), spoken)).apply(f"{written} came.") == f"{expected} came."
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken", "expected"),
+    [
+        # A capital would make text prep's abbreviation ("Sen." is "Senator").
+        ("Senn", "sen", "sen"),
+        ("Kohl", "col", "col"),
+        ("Mizz", "ms", "ms"),
+        ("Dorr", "dr", "dr"),
+        ("Senn", "sen-uh", "sen-uh"),  # the first word is still "sen"
+        # Not an abbreviation: these get the capital.
+        ("Senna", "senna", "Senna"),
+        ("Colm", "colm", "Colm"),
+    ],
+)
+def test_a_respelling_that_would_be_an_abbreviation_keeps_its_small_letter(
+    written: str, spoken: str, expected: str
+) -> None:
+    # #91 review: "Senn -> sen" became "Sen.", read as "Senator" with the full stop dropped.
+    assert fixes((written, spoken)).apply(f"{written} came.") == f"{expected} came."
 
 
 def test_capitalised_entries_match_that_spelling_and_all_caps() -> None:
     fix = fixes(("Hermione", "her-my-oh-nee"))
     assert (
         fix.apply("Hermione, HERMIONE and hermione.")
-        == "her-my-oh-nee, her-my-oh-nee and hermione."
+        == "Her-my-oh-nee, Her-my-oh-nee and hermione."
     )
 
 
 def test_possessives_keep_their_ending() -> None:
-    assert fixes(("Hermione", "her-my-oh-nee")).apply("Hermione's wand") == "her-my-oh-nee's wand"
+    assert fixes(("Hermione", "her-my-oh-nee")).apply("Hermione's wand") == "Her-my-oh-nee's wand"
 
 
 def test_longer_entries_win_and_multi_word_entries_match_across_spacing() -> None:
     fix = fixes(("New", "nyoo"), ("New Zealand", "noo zee-lund"))
     assert fix.apply("New Zealand and New\nZealand and New York") == (
-        "noo zee-lund and noo zee-lund and nyoo York"
+        "Noo zee-lund and Noo zee-lund and Nyoo York"
     )
 
 
 def test_later_entries_win_over_earlier_ones() -> None:
     first = fixes(("Rowan", "ro-an"))
     second = fixes(("Rowan", "row-an"))
-    assert first.then(second).apply("Rowan") == "row-an"
+    assert first.then(second).apply("Rowan") == "Row-an"
 
 
 def test_a_later_capitalised_entry_beats_an_earlier_any_case_one() -> None:
     # The global list has "alice", the book's own list has "Alice": the book's wins where
     # its spelling matches, and the any-case entry still covers the other spellings.
     combined = fixes(("alice", "global")).then(fixes(("Alice", "book")))
-    assert combined.apply("Alice, ALICE and alice.") == "book, book and global."
+    assert combined.apply("Alice, ALICE and alice.") == "Book, Book and global."
 
 
 def test_a_later_any_case_entry_beats_an_earlier_capitalised_one() -> None:
     combined = fixes(("Alice", "global")).then(fixes(("alice", "book")))
-    assert combined.apply("Alice, ALICE and alice.") == "book, book and book."
+    assert combined.apply("Alice, ALICE and alice.") == "Book, Book and book."
 
 
 def test_an_entry_written_in_capitals_beats_another_entrys_all_caps_form() -> None:
     fix = fixes(("HERMIONE", "heading"), ("Hermione", "name"))
-    assert fix.apply("HERMIONE met Hermione.") == "heading met name."
+    assert fix.apply("HERMIONE met Hermione.") == "Heading met Name."
 
 
 def test_the_longest_entry_wins_whichever_case_rule_it_has() -> None:
     fix = fixes(("new", "nyoo"), ("New Zealand", "noo zee-lund"))
     assert fix.apply("New Zealand, new shoes, NEW ZEALAND") == (
-        "noo zee-lund, nyoo shoes, noo zee-lund"
+        "Noo zee-lund, nyoo shoes, Noo zee-lund"
     )
 
 
 def test_a_capitalised_entry_never_matches_lowercase_even_inside_a_longer_match() -> None:
     fix = fixes(("Mark", "marc"), ("mark twain", "twain"))
-    assert fix.apply("Mark and mark and Mark Twain.") == "marc and mark and twain."
+    assert fix.apply("Mark and mark and Mark Twain.") == "Marc and mark and Twain."
 
 
 def test_regex_characters_in_entries_are_taken_literally() -> None:
     fix = fixes(("St. John's", "saint jonz"), ("a+b", "a plus b"))
-    assert fix.apply("At St. John's we saw a+b.") == "At saint jonz we saw a plus b."
+    assert fix.apply("At St. John's we saw a+b.") == "At Saint jonz we saw a plus b."
 
 
 def test_an_empty_list_changes_nothing() -> None:
@@ -355,7 +413,7 @@ def test_stressed_syllables_in_capitals_are_lowercased_before_speaking() -> None
     assert respelling("her-MY-oh-nee") == "her-my-oh-nee"
     assert respelling("A-OK") == "A-ok"
     assert respelling("NASA") == "nasa"
-    assert fixes(("Hermione", "her-MY-oh-nee")).apply("Hermione") == "her-my-oh-nee"
+    assert fixes(("Hermione", "her-MY-oh-nee")).apply("Hermione") == "Her-my-oh-nee"
 
 
 def test_written_words_lists_the_left_sides_in_lowercase() -> None:
@@ -391,7 +449,7 @@ def test_a_byte_order_mark_doesnt_cost_the_first_fix(tmp_path: Path) -> None:
     found, warnings = pronunciations.load(path)
     assert warnings == []
     assert found.entries == (Pronunciation("Zorp", "zawrp"), Pronunciation("Ada", "ay-da"))
-    assert found.apply("Zorp ran. Ada ran.") == "zawrp ran. ay-da ran."
+    assert found.apply("Zorp ran. Ada ran.") == "Zawrp ran. Ay-da ran."
     assert pronunciations.read_list(path) == "Zorp → zawrp\nAda -> ay-da\n"
 
 
@@ -411,9 +469,9 @@ def test_the_books_own_list_wins_over_the_global_one(tmp_path: Path) -> None:
     (tmp_path / "story.pronunciations.txt").write_text("Rowan → row-an\n", encoding="utf-8")
     combined, warnings = pronunciations.load_for_book(data, book)
     assert warnings == []
-    assert combined.apply("Rowan and Zed") == "row-an and zed"
+    assert combined.apply("Rowan and Zed") == "Row-an and Zed"
     only_global, _ = pronunciations.load_for_book(data, None)
-    assert only_global.apply("Rowan") == "ro-an"
+    assert only_global.apply("Rowan") == "Ro-an"
 
 
 # --- editing a list file (the window's Names screen) --------------------------------------------

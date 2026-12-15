@@ -103,7 +103,7 @@ def test_everything_else_is_left_as_it_is(text: str) -> None:
 def test_respellings_are_made_speakable() -> None:
     assert respelling("ha-WAI-ʼee") == "ha-wai-'ee"
     fixes = Pronunciations((Pronunciation("Zorp", "ZAWRʹp"),))
-    assert fixes.apply("Zorp ran.") == "zawr'p ran."
+    assert fixes.apply("Zorp ran.") == "Zawr'p ran."
 
 
 @pytest.mark.parametrize("language", ["en", "fr", None])
@@ -115,4 +115,4 @@ def test_text_prep_makes_book_text_speakable_in_every_language(language: str | N
 def test_a_fix_still_matches_the_word_as_the_book_spells_it() -> None:
     fixes = Pronunciations((Pronunciation("Qurʾan", "kur-AHN"),))
     prepared = TextPrep.for_language("en", fixes).body("The Qurʾan and Ilʹich.")
-    assert prepared == "The kur-ahn and Il'ich."
+    assert prepared == "The Kur-ahn and Il'ich."
