@@ -141,6 +141,7 @@ class Line:
     y: float
     spans: tuple[Span, ...]
     angle: int = 0
+    invisible: bool = False  # drawn in render mode 3, as OCR programs lay text over a scan
 
 
 @dataclass(frozen=True, slots=True)
@@ -391,6 +392,23 @@ class PageBuilder:
         self.page.rules.append(Rule(self.x if x is None else x, y, width))
         return self
 
+    def ink_lines(
+        self, count: int, *, y: float, x: float | None = None, marks: int = 30, size: float = 8.0
+    ) -> PageBuilder:
+        """``count`` lines of printed type as a scan's picture has it, with no text behind
+        them (for the OCR pass's checks on the ink): ``marks`` letter-like marks a line, each
+        an "L" ``size`` points tall and half as wide, half a mark apart, the first line's foot
+        at ``y`` and the rest a line and a half apart below it, from the column's left edge
+        (or ``x``). Drawn under any picture, so a page of them has none."""
+        left = self.x if x is None else x
+        for number in range(count):
+            foot = y - number * size * 1.5
+            for mark in range(marks):
+                at = left + mark * size
+                self.page.rules.append(Rule(at, foot, size / 8, size))  # the stem
+                self.page.rules.append(Rule(at, foot, size / 2, size / 8))  # the foot
+        return self
+
     def fraction(
         self, before: str, top: str, bottom: str, after: str, *, y: float | None = None
     ) -> PageBuilder:
@@ -572,7 +590,8 @@ def _content(page: PdfPage) -> bytes:
         x, y = page.drawn(line.x, line.y)
         turn = (line.angle + page.rotate) % 360
         cos, sin = {0: (1, 0), 90: (0, 1), 180: (-1, 0), 270: (0, -1)}[turn]
-        parts = [f"BT {cos} {sin} {-sin} {cos} {x:.2f} {y:.2f} Tm".encode()]
+        mode = "3 Tr " if line.invisible else ""  # invisible, as OCR programs draw text
+        parts = [f"BT {mode}{cos} {sin} {-sin} {cos} {x:.2f} {y:.2f} Tm".encode()]
         for span in line.spans:
             parts.append(
                 f"/{_FONT_KEYS[span.font]} {span.size:.2f} Tf {span.rise:.2f} Ts ".encode()

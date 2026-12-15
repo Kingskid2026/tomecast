@@ -1,0 +1,1454 @@
+"""Read scanned PDF pages with OCR: layout first, then one block of text at a time (#14).
+
+A scanned PDF's pages are pictures. Tomecast reads them like this:
+
+1. **Which pages.** :func:`survey` lists the pages that are pictures with no text layer (they
+   need OCR), and the pages that are pictures under a hidden text layer left by an earlier
+   OCR (most free scans have one), so the window can offer "use the existing text (fast)" or
+   "re-read with AI".
+2. **Layout first.** A layout model (Docling Heron, :mod:`tomecast.readers.heron`) finds the
+   boxes on the page: paragraphs, headings, footnotes, captions, headers and footers. A page
+   with no text boxes (a blank page, a plate) never reaches the OCR model, so the model can't
+   invent text for it.
+3. **What gets read.** A confident header or footer box is page furniture, and a picture has
+   no text to read: neither is sent to the model. Every other box is read, in the order of
+   :func:`plan_page`: less sure headers, then the text column by column, then footnotes, then
+   less sure footers. A box mostly inside another box is read once, with the bigger one,
+   which grows to take in the part that stuck out (unless a box beside it holds that part).
+   Paragraphs that follow each other closely in a column can be read as one box
+   (``merge_area``): fewer, bigger reads. The less sure header and footer lines of a page are
+   stacked into one picture and read in one go (:func:`read_together`). Printed lines that lie
+   outside every box (:func:`unboxed_text`: a paragraph or heading the layout model missed,
+   or text it took for a picture it isn't sure of) aren't read, so their page is flagged.
+4. **One block at a time.** Each box is cut from the page drawn at 144 dpi (as MiniCPM-OCR's
+   own tools draw PDF pages), with a little margin, and read by the OCR model (MiniCPM-OCR 1.0
+   on llama.cpp: :mod:`tomecast.llama_ocr`) behind the small :class:`BlockReader` interface.
+5. **Loop guard.** The reply is checked as it streams in (:func:`loop_reason`). If the model
+   starts repeating itself, or writes more than the box could hold, it's stopped. A reply far
+   shorter than the box's printed lines (:func:`fewest_chars`) means the model stopped early:
+   the lines are counted and measured from the ink (:func:`printed_lines`), and a reply for a
+   box of many lines must get past about the first third of them. An empty reply for a box
+   with printed lines (a heading, say) fails too.
+   Either way the box is read again at a raised temperature; if that fails too, the box is
+   split at its emptiest row and each half is read. If that fails as well, the block keeps
+   the most text it got and the page is flagged: :class:`ScannedText` refuses flagged pages
+   unless told otherwise.
+6. **Cache.** Each page is saved as soon as it's read (:class:`OcrCache`), so a job that was
+   stopped carries on where it was.
+7. **Joining.** :class:`ScannedText` hands the blocks to the PDF reader
+   (``read_pdf(path, scanned=...)``) the way the layout pass hands over a text page, so
+   headings, chapters, footnotes and words or paragraphs split across lines, columns and pages
+   are handled by the same rules as any PDF. A page number the layout model drew inside the
+   first or last paragraph becomes a header or footer line, as on a text page. Every word the
+   model returns ends up in the book (tested).
+"""
+
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import json
+import math
+import os
+import re
+import statistics
+import time
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any, NamedTuple, Protocol
+
+import pypdfium2 as pdfium
+import pypdfium2.raw as pdfium_c
+
+from tomecast.book import Band, Role
+from tomecast.cleanup import is_page_number
+from tomecast.readers.errors import InvalidEbookError
+from tomecast.readers.pdf import (
+    _NOTE_START,
+    BAND_SHARE,
+    _first_letter_is_lowercase,
+    _Line,
+    _PageBlock,
+    _picture_share,
+    _png,
+)
+from tomecast.readers.pdf_layout import (
+    FURNITURE_SCORE,
+    Detector,
+    Label,
+    Region,
+    label_role,
+    reading_order,
+)
+
+RENDER_SCALE = 2.0  # pixels per point (144 dpi), as MiniCPM-OCR's own tools draw PDF pages
+CROP_MARGIN = 3.0  # points of page kept around each box: layout boxes are often drawn tight
+PICTURE_SHARE = 0.5  # a page is a picture if pictures cover this much of it
+NESTED_SHARE = 0.7  # a box this much inside a bigger box to read is read with that one
+STITCH_GAP = 24  # pixels of white between header and footer lines read as one picture
+RETRY_TEMPERATURE = 0.4  # a block that looped is read again at this temperature
+# The loop guard: the text ends in the same piece repeated at least LOOP_REPEATS times, over
+# at least LOOP_CHARS characters (LOOP_CHARS_PUNCTUATION for dots and dashes, as in a table
+# of contents), or the same line LINE_REPEATS times in a row.
+LOOP_REPEATS = 3
+LOOP_CHARS = 80
+LOOP_CHARS_PUNCTUATION = 300
+LOOP_UNIT = 200  # longest repeated piece looked for
+LINE_REPEATS = 3
+# A box can't hold more than one character per CHAR_AREA square points (generous: 7-point
+# type needs about 25), plus CHAR_SLACK for small boxes.
+CHAR_AREA = 18.0
+CHAR_SLACK = 200
+# A reply is too short if it has fewer than SHORT_SHARE characters per line height of printed
+# text (the box's full lines, as printed_lines measures them, times its width, over the lines'
+# height): the model stopped early. A box of running text with BODY_LINES printed lines or
+# more needs BODY_SHARE: over many lines the count is steady, so a model that stops a third
+# of the way down a page column is caught. On the 1906 test book every block came to 0.95 or
+# more (about 1 for one line in capitals), and every box of 5 lines or more to 1.59 or more.
+# BODY_SHARE stays well under 1 for text in capitals, typewritten (Courier: 0.9 to 1.04,
+# measured on drawn pages), or in Chinese or Japanese, which have about one character per
+# line height, so it can't be raised much further. Tables and contents lists, with their
+# white space, need only SPARSE_SHARE. Boxes shorter than SHORT_MIN line heights (a heading, a
+# page number) need only some text: an empty reply fails. Lines thinner than SHORT_LINE points
+# (a rule) aren't checked.
+SHORT_SHARE = 0.35
+BODY_SHARE = 0.6
+BODY_LINES = 5
+SPARSE_SHARE = 0.1
+SHORT_MIN = 12.0
+SHORT_LINE = 4.0
+MAX_TOKENS = 4096
+# Text the layout model put in no box isn't read, so a page with printed lines outside every
+# box (read, picture or furniture) is named as read only in part (:func:`unboxed_text`): at
+# least UNBOXED_MARKS marks in them, so an ornament, a row of stars or most page numbers ("16",
+# "- 16 -") aren't enough, but a heading ("CHAPTER IV") or a line of text is. Ink within
+# UNBOXED_EDGE of the page's edge (a share of its size) is the scan's border; runs of ink
+# taller than UNBOXED_TALLEST points are pictures or shadows, and runs more than
+# UNBOXED_SOLID ink are bars and blots, not type. A page whose ink threshold is under
+# UNBOXED_INK has dark paper (a cloth cover, a photograph), where ink can't be told from the
+# paper's grain, so it isn't checked. On a 284-page Internet Archive scan (1906), Heron left
+# no printed line out: the most found on a page was one mark, and both covers are dark. With
+# each of Heron's boxes on 10 of its pages left out in turn, every paragraph, heading and
+# running head was found, and one page number of the ten: "[16]", its brackets printed in
+# pieces, is 7 marks.
+UNBOXED_MARKS = 6
+UNBOXED_EDGE = 0.02
+UNBOXED_TALLEST = 72.0
+UNBOXED_SOLID = 0.6
+UNBOXED_INK = 64
+INK_SHARE = 0.6  # a pixel is ink if it's darker than this share of the paper's brightness
+LIVE_AFTER = 2  # pages read before the time left comes from this machine's own timing
+PIPELINE_VERSION = "5"  # part of the cache key: bump it when reading changes
+# Paragraphs in a column are read as one box up to this many square points: about a million
+# pixels at 144 dpi, within the nine tiles of about 448 x 448 MiniCPM-OCR cuts a picture
+# into, so the text isn't shrunk. Measured on a 1906 book: the same accuracy as box by box,
+# with a third of the reads, 1.6 times faster on the CPU.
+MERGE_AREA = 250_000.0
+
+# Seconds to read one page of text (a small book page of about 210 words), measured with
+# MiniCPM-OCR 1.0 Q8_0 on llama.cpp b12977 behind Heron (docs/architecture.md, "Scanned PDFs:
+# what was measured"), for the time shown before starting. CPU by thread count; GPU through
+# Vulkan on an RTX PRO 1000. Replaced by this machine's own timing after LIVE_AFTER pages.
+SECONDS_PER_PAGE_CPU: dict[int, float] = {2: 32.0, 4: 18.0, 8: 12.0}
+SECONDS_PER_PAGE_GPU = 3.0
+
+
+class OcrUnavailable(RuntimeError):
+    """The OCR add-on isn't installed (its model, or the program that runs it)."""
+
+
+class OcrProblem(InvalidEbookError):
+    """Some pages couldn't be read cleanly (the model kept repeating itself on them, or
+    stopped before the end of a box)."""
+
+    def __init__(self, message: str, pages: Sequence[int]) -> None:
+        super().__init__(message)
+        self.pages = tuple(pages)
+
+
+# --- Which pages need OCR --------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class Survey:
+    """What a PDF's pages are, for deciding what to read with OCR. Pages are 0-based."""
+
+    pages: int
+    scanned: tuple[int, ...]  # pictures with no text layer: only OCR can read them
+    hidden_text: tuple[int, ...]  # pictures under an invisible text layer from an earlier OCR
+
+    @property
+    def needs_ocr(self) -> bool:
+        return bool(self.scanned)
+
+
+def survey(document: Any) -> Survey:
+    """Find the scanned pages of an open PDF (a ``pypdfium2.PdfDocument``).
+
+    A page is scanned if pictures cover at least half of it and it has no text. It carries an
+    earlier OCR's text if pictures cover it and most of its text is drawn invisible (how OCR
+    programs lay their text over the picture). Blank pages are neither.
+    """
+    scanned: list[int] = []
+    hidden: list[int] = []
+    for index in range(len(document)):
+        page = document[index]
+        try:
+            width, height = (float(value) for value in page.get_size())
+            if _picture_share(page, width, height) < PICTURE_SHARE:
+                continue
+            textpage = page.get_textpage()
+            try:
+                has_text = bool(textpage.get_text_range().strip())
+            finally:
+                textpage.close()
+            if not has_text:
+                scanned.append(index)
+            elif _invisible_share(page) > 0.5:
+                hidden.append(index)
+        finally:
+            page.close()
+    return Survey(len(document), tuple(scanned), tuple(hidden))
+
+
+def _invisible_share(page: Any) -> float:
+    """The share of the page's text objects that are drawn invisible."""
+    objects = list(page.get_objects(filter=(pdfium_c.FPDF_PAGEOBJ_TEXT,), max_depth=3))
+    if not objects:
+        return 0.0
+    invisible = sum(
+        1
+        for obj in objects
+        if pdfium_c.FPDFTextObj_GetTextRenderMode(obj.raw) == pdfium_c.FPDF_TEXTRENDERMODE_INVISIBLE
+    )
+    return invisible / len(objects)
+
+
+# --- Pages as pictures -----------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class Crop:
+    """A part of a page drawn as a PNG for the OCR model. ``page`` is 0-based."""
+
+    page: int
+    width: int
+    height: int
+    png: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class PageImage:
+    """A page drawn as RGB pixels, row by row (``stride`` bytes a row)."""
+
+    page: int
+    width: int
+    height: int
+    stride: int
+    pixels: bytes
+    ink: int = 128  # a green value below this is ink
+
+    def crop(self, box: tuple[int, int, int, int]) -> Crop:
+        """The pixels in ``box`` (x0, y0, x1, y1, y going down) as a PNG."""
+        x0, y0, x1, y1 = self.clamp(box)
+        rows = (
+            self.pixels[row * self.stride + x0 * 3 : row * self.stride + x1 * 3]
+            for row in range(y0, y1)
+        )
+        return Crop(self.page, x1 - x0, y1 - y0, _png(x1 - x0, y1 - y0, rows))
+
+    def clamp(self, box: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+        x0, y0, x1, y1 = box
+        x0, x1 = max(0, min(x0, self.width - 1)), max(1, min(x1, self.width))
+        y0, y1 = max(0, min(y0, self.height - 1)), max(1, min(y1, self.height))
+        return x0, y0, max(x1, x0 + 1), max(y1, y0 + 1)
+
+    def ink_rows(self, box: tuple[int, int, int, int]) -> list[int]:
+        """How many ink pixels each row of ``box`` has."""
+        x0, y0, x1, y1 = self.clamp(box)
+        table = _ink_table(self.ink)
+        counts = []
+        for row in range(y0, y1):
+            start = row * self.stride + x0 * 3 + 1  # the green channel
+            counts.append(
+                self.pixels[start : row * self.stride + x1 * 3 : 3].translate(table).count(1)
+            )
+        return counts
+
+
+def _ink_table(threshold: int) -> bytes:
+    return bytes(1 if value < threshold else 0 for value in range(256))
+
+
+def render_page(page: Any, index: int, scale: float = RENDER_SCALE) -> PageImage:
+    """Draw an open page at ``scale`` pixels per point, as RGB."""
+    bitmap = page.render(
+        scale=scale, force_bitmap_format=pdfium_c.FPDFBitmap_BGR, rev_byteorder=True
+    )
+    try:
+        image = PageImage(
+            index, int(bitmap.width), int(bitmap.height), int(bitmap.stride), bytes(bitmap.buffer)
+        )
+    finally:
+        bitmap.close()
+    return replace(image, ink=_ink_threshold(image))
+
+
+def _ink_threshold(image: PageImage) -> int:
+    """Ink is darker than INK_SHARE of the paper: the brightness most of the page has."""
+    green = image.pixels[1 :: 3 * 7]  # every 7th pixel's green value is plenty
+    if not green:
+        return 128
+    paper = sorted(green)[int(0.9 * (len(green) - 1))]
+    return max(16, int(INK_SHARE * paper))
+
+
+def pixel_box(
+    to_pixel: Callable[[float, float], tuple[float, float]], region: Region, margin: float
+) -> tuple[int, int, int, int]:
+    """A region's box (PDF points, y up) in the page picture's pixels, with ``margin`` points."""
+    corners = [
+        to_pixel(x, y)
+        for x in (region.x0 - margin, region.x1 + margin)
+        for y in (region.y0 - margin, region.y1 + margin)
+    ]
+    xs = [x for x, _ in corners]
+    ys = [y for _, y in corners]
+    return math.floor(min(xs)), math.floor(min(ys)), math.ceil(max(xs)), math.ceil(max(ys))
+
+
+def _page_to_pixel(
+    page: Any, width: int, height: int
+) -> Callable[[float, float], tuple[float, float]]:
+    """A function from PDF page coordinates to pixels of the page drawn ``width`` x ``height``."""
+
+    def device(x: float, y: float) -> tuple[float, float]:
+        dx, dy = ctypes.c_int(), ctypes.c_int()
+        pdfium_c.FPDF_PageToDevice(page.raw, 0, 0, width * 16, height * 16, 0, x, y, dx, dy)
+        return dx.value / 16, dy.value / 16
+
+    page_width, page_height = (float(value) for value in page.get_size())
+    left, bottom, _, _ = (float(value) for value in page.get_cropbox())
+    ox, oy = device(left, bottom)
+    xx, xy = device(left + page_width, bottom)
+    yx, yy = device(left, bottom + page_height)
+
+    def transform(x: float, y: float) -> tuple[float, float]:
+        u = (x - left) / page_width if page_width else 0.0
+        v = (y - bottom) / page_height if page_height else 0.0
+        return ox + u * (xx - ox) + v * (yx - ox), oy + u * (xy - oy) + v * (yy - oy)
+
+    return transform
+
+
+# --- What to read ----------------------------------------------------------------------------
+
+_BANDS = {Label.PAGE_HEADER: Band.TOP, Label.PAGE_FOOTER: Band.BOTTOM}
+
+
+@dataclass(frozen=True, slots=True)
+class Planned:
+    """A box to read, with what it is: ``column`` counts the columns of the page in order."""
+
+    region: Region
+    role: Role
+    band: Band | None
+    column: int
+
+
+def plan_page(
+    regions: Sequence[Region], *, merge_area: float = 0.0
+) -> tuple[list[Planned], list[Region]]:
+    """Which boxes to read, in reading order, and which to leave (furniture and pictures).
+
+    Returns ``(to_read, left)``. A confident header or footer box (score at least
+    :data:`~tomecast.readers.pdf_layout.FURNITURE_SCORE`) and a picture are left. Other header
+    and footer boxes are read as header and footer lines, which cleanup removes only if they
+    are page numbers or repeat, as it does for text PDFs.
+
+    With ``merge_area`` (square points), paragraphs that follow one another in a column are
+    read as one box, as long as it stays that small, nothing else lies in it and no gap
+    wider than :data:`MERGE_GAP` parts them: fewer, bigger reads.
+    """
+    left = [r for r in regions if r.label is Label.PICTURE or _is_furniture(r)]
+    readable = [r for r in regions if r not in left]
+    readable = _without_nested(readable, left)
+    headers = sorted((r for r in readable if r.label is Label.PAGE_HEADER), key=lambda r: -r.y1)
+    footers = sorted((r for r in readable if r.label is Label.PAGE_FOOTER), key=lambda r: -r.y1)
+    notes = [r for r in readable if r.label is Label.FOOTNOTE]
+    flow = [r for r in readable if r.label not in _BANDS and r.label is not Label.FOOTNOTE]
+    planned: list[Planned] = []
+    column = 0
+    for region in headers:
+        planned.append(Planned(region, Role.BODY, Band.TOP, column))
+    for group in (flow, notes):
+        for columns in reading_order(group):
+            column += 1
+            for region in columns:
+                planned.append(Planned(region, label_role(region.label), None, column))
+    column += 1
+    for region in footers:
+        planned.append(Planned(region, Role.BODY, Band.BOTTOM, column))
+    if merge_area > 0:
+        planned = _merged(planned, left, merge_area)
+    return planned, left
+
+
+_MERGEABLE = frozenset({Label.TEXT, Label.LIST_ITEM})
+MERGE_GAP = 20.0  # points: paragraphs further apart than this are read apart
+
+
+def _merged(planned: Sequence[Planned], left: Sequence[Region], limit: float) -> list[Planned]:
+    """Join runs of plain paragraphs in one column into single boxes (see :func:`plan_page`)."""
+    result: list[Planned] = []
+    members: list[list[Region]] = []
+    everything = [item.region for item in planned] + list(left)
+    for item in planned:
+        previous = result[-1] if result else None
+        if (
+            previous is not None
+            and _plain(previous)
+            and _plain(item)
+            and previous.column == item.column
+            and previous.region.y0 - item.region.y1 <= MERGE_GAP
+        ):
+            union = _union(previous.region, item.region)
+            group = [*members[-1], item.region]
+            crowded = any(
+                _overlap(union, other) > 0
+                for other in everything
+                if all(other is not m for m in group)
+            )
+            if union.area <= limit and not crowded:
+                result[-1] = Planned(union, Role.BODY, None, item.column)
+                members[-1] = group
+                continue
+        result.append(item)
+        members.append([item.region])
+    return result
+
+
+def _plain(item: Planned) -> bool:
+    return item.role is Role.BODY and item.band is None and item.region.label in _MERGEABLE
+
+
+def _union(a: Region, b: Region) -> Region:
+    return Region(
+        Label.TEXT,
+        min(a.score, b.score),
+        min(a.x0, b.x0),
+        min(a.y0, b.y0),
+        max(a.x1, b.x1),
+        max(a.y1, b.y1),
+    )
+
+
+def _is_furniture(region: Region) -> bool:
+    return region.label in _BANDS and region.score >= FURNITURE_SCORE
+
+
+def _without_nested(regions: Sequence[Region], left: Sequence[Region] = ()) -> list[Region]:
+    """Read a box that lies mostly inside a bigger one with that one, so its lines aren't
+    read twice. The bigger box grows to take in the part that stuck out (:func:`_grown`), so
+    it's still read. Repeated until no box lies mostly inside another. ``left`` are the boxes
+    not read (furniture and pictures): the growth stops at them as at any other box."""
+    kept = list(regions)
+    while True:
+        pair = next(
+            (
+                (inner, outer)
+                for inner in kept
+                for outer in kept
+                if outer is not inner
+                and outer.area > inner.area
+                and _overlap(inner, outer) >= NESTED_SHARE * inner.area
+            ),
+            None,
+        )
+        if pair is None:
+            return kept
+        inner, outer = pair
+        others = [r for r in kept if r is not inner and r is not outer] + list(left)
+        grown = _grown(outer, inner, others)
+        kept = [grown if region is outer else region for region in kept if region is not inner]
+
+
+def _grown(outer: Region, inner: Region, others: Sequence[Region]) -> Region:
+    """``outer`` grown to the outline of ``outer`` and ``inner``, so the part of ``inner`` that
+    stuck out is read with it. On a side where another box holds all of that part (it's level
+    with the whole of ``inner``, as a column beside a box drawn across the gutter is), the
+    growth stops a crop margin short of that box instead: the part is read with that box, and
+    the grown one doesn't take in the edge of its lines."""
+    x0, y0 = min(outer.x0, inner.x0), min(outer.y0, inner.y0)
+    x1, y1 = max(outer.x1, inner.x1), max(outer.y1, inner.y1)
+    for other in others:
+        level = other.y0 <= inner.y0 and other.y1 >= inner.y1  # beside all of inner
+        under = other.x0 <= inner.x0 and other.x1 >= inner.x1  # above or below all of it
+        if level and outer.x1 <= other.x0 < x1:
+            x1 = max(outer.x1, other.x0 - CROP_MARGIN)
+        if level and x0 < other.x1 <= outer.x0:
+            x0 = min(outer.x0, other.x1 + CROP_MARGIN)
+        if under and outer.y1 <= other.y0 < y1:
+            y1 = max(outer.y1, other.y0 - CROP_MARGIN)
+        if under and y0 < other.y1 <= outer.y0:
+            y0 = min(outer.y0, other.y1 + CROP_MARGIN)
+    return Region(outer.label, outer.score, x0, y0, x1, y1)
+
+
+def _overlap(a: Region, b: Region) -> float:
+    w = min(a.x1, b.x1) - max(a.x0, b.x0)
+    h = min(a.y1, b.y1) - max(a.y0, b.y0)
+    return w * h if w > 0 and h > 0 else 0.0
+
+
+# --- Reading a block, with the loop guard ----------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class ReadResult:
+    """What the model wrote for one block, and how long it took."""
+
+    text: str
+    seconds: float
+    stopped: str | None = None  # why it was cut short (a loop, the token limit), if it was
+    prompt_tokens: int = 0
+    generated_tokens: int = 0
+
+
+class BlockReader(Protocol):
+    """Reads one block (a picture of some text) into plain text, in reading order.
+
+    ``guard`` is called with the text so far as the reply comes in; if it returns a reason,
+    the reader stops and returns what it has, with ``stopped`` set to that reason.
+    """
+
+    def read(
+        self,
+        crop: Crop,
+        *,
+        max_tokens: int,
+        temperature: float,
+        guard: Callable[[str], str | None],
+    ) -> ReadResult: ...
+
+
+def max_chars(region: Region) -> int:
+    """The most characters a box could hold, generously."""
+    return int(region.area / CHAR_AREA) + CHAR_SLACK
+
+
+_SPARSE = frozenset({Label.TABLE, Label.DOCUMENT_INDEX, Label.FORMULA})
+_RUNNING = frozenset({Label.TEXT, Label.LIST_ITEM, Label.FOOTNOTE})
+
+
+def fewest_chars(region: Region, lines: int, line_height: float, full: float) -> int:
+    """The fewest characters a reply for ``region`` should have. ``lines``, ``line_height``
+    (points) and ``full`` (full lines) are the box's printed lines as :func:`printed_lines`
+    measures them.
+
+    Fewer means the model stopped early and text is missing (see :data:`SHORT_SHARE`). A box
+    with printed lines too short to tell how much they hold (a heading, a page number) should
+    still have something: 1. A box with none (or only a rule) may have nothing: 0.
+    """
+    if lines <= 0 or line_height < SHORT_LINE:
+        return 0
+    span = full * (region.x1 - region.x0) / line_height  # printed text, in line heights
+    if span < SHORT_MIN:
+        return 1  # an empty reply for printed text means the model read nothing there
+    if region.label in _SPARSE:
+        share = SPARSE_SHARE
+    elif region.label in _RUNNING and lines >= BODY_LINES:
+        share = BODY_SHARE
+    else:
+        share = SHORT_SHARE
+    return math.ceil(share * span)
+
+
+def short_reason(text: str, least: int) -> str | None:
+    """Why ``text`` is too short for a box that should hold ``least`` characters, or ``None``."""
+    written = len(text.strip())
+    if written >= least:
+        return None
+    if not written:
+        return "it read nothing in a box with printed lines"
+    return f"it stopped early ({written} characters for a box that should hold {least} or more)"
+
+
+def loop_reason(text: str, limit: int) -> str | None:
+    """Why ``text`` looks like the model is stuck, or ``None``.
+
+    It's stuck if the text is longer than ``limit`` characters, if it ends in one piece
+    repeated at least :data:`LOOP_REPEATS` times over :data:`LOOP_CHARS` characters or more
+    (dots and dashes need :data:`LOOP_CHARS_PUNCTUATION`), or if one line comes
+    :data:`LINE_REPEATS` times in a row.
+    """
+    if len(text) > limit:
+        return f"it wrote more than the box can hold ({limit} characters)"
+    stripped = text.rstrip()
+    if (unit := repeated_tail(stripped)) is not None:
+        return f"it kept repeating {unit.strip()[:40]!r}"
+    lines = [line.strip() for line in stripped.splitlines() if line.strip()]
+    if len(lines) >= LINE_REPEATS and len(set(lines[-LINE_REPEATS:])) == 1 and len(lines[-1]) > 3:
+        return f"it wrote {lines[-1][:40]!r} {LINE_REPEATS} times"
+    return None
+
+
+def repeated_tail(text: str) -> str | None:
+    """The piece the end of ``text`` repeats (see :func:`loop_reason`), or ``None``."""
+    size = len(text)
+    for period in range(1, min(LOOP_UNIT, size // LOOP_REPEATS) + 1):
+        unit = text[size - period :]
+        repeats = 1
+        end = size - period
+        while end >= period and text.startswith(unit, end - period):
+            repeats += 1
+            end -= period
+        needed = LOOP_CHARS_PUNCTUATION if not any(c.isalnum() for c in unit) else LOOP_CHARS
+        if repeats >= LOOP_REPEATS and repeats * period >= needed:
+            return unit
+    return None
+
+
+def trim_loop(text: str) -> str:
+    """``text`` with a repeating end cut back to one copy of the repeated piece."""
+    stripped = text.rstrip()
+    unit = repeated_tail(stripped)
+    if unit is None:
+        return stripped
+    end = len(stripped)
+    while stripped.startswith(unit, end - 2 * len(unit)) and end - 2 * len(unit) >= 0:
+        end -= len(unit)
+    return stripped[:end].rstrip()
+
+
+@dataclass(frozen=True, slots=True)
+class BlockText:
+    """One box of a scanned page and what was read in it.
+
+    ``box`` is in PDF points (x0, y0, x1, y1, y going up). ``lines`` and ``line_height``
+    (points) come from the picture: the printed lines and their usual height.
+    """
+
+    label: Label
+    score: float
+    box: tuple[float, float, float, float]
+    role: Role
+    band: Band | None
+    column: int
+    text: str
+    lines: int = 0
+    line_height: float = 0.0
+    seconds: float = 0.0
+    attempts: int = 1
+    problem: str | None = None  # why the text may be incomplete
+
+
+def read_block(
+    reader: BlockReader,
+    image: PageImage,
+    pixels: tuple[int, int, int, int],
+    limit: int,
+    least: int = 0,
+) -> tuple[str, float, int, str | None]:
+    """Read one box, retrying if the model loops or stops early: returns (text, seconds,
+    attempts, problem).
+
+    A read fails if the loop guard stopped it, or if it has fewer than ``least`` characters
+    (:func:`fewest_chars`): the model stopped before the end of the box. 1. Greedy
+    (temperature 0). 2. Again at :data:`RETRY_TEMPERATURE`. 3. The box split in two at its
+    emptiest row, each half greedy; each half must hold its share of ``least`` (by its printed
+    lines), and the two together all of it. If all three fail, the most text read is kept (a
+    loop cut back to one copy) and ``problem`` says why.
+    """
+    seconds = 0.0
+    attempts = 0
+
+    def attempt(box: tuple[int, int, int, int], temperature: float, chars: int) -> ReadResult:
+        nonlocal seconds, attempts
+        result = reader.read(
+            image.crop(box),
+            max_tokens=min(MAX_TOKENS, chars // 2 + 64),
+            temperature=temperature,
+            guard=lambda text: loop_reason(text, chars),
+        )
+        seconds += result.seconds
+        attempts += 1
+        return result
+
+    failed: list[tuple[str, str]] = []  # (text, problem) of each failed read
+
+    def accept(text: str, stopped: str | None) -> bool:
+        if stopped is not None:
+            failed.append((trim_loop(text), stopped))
+            return False
+        if (short := short_reason(text, least)) is not None:
+            failed.append((text.strip(), short))
+            return False
+        return True
+
+    for temperature in (0.0, RETRY_TEMPERATURE):
+        result = attempt(pixels, temperature, limit)
+        if accept(result.text, result.stopped):
+            return result.text.strip(), seconds, attempts, None
+    halves = split_box(image, pixels)
+    if halves is not None:
+        texts = []
+        short_half: str | None = None
+        for half, share in zip(halves, _shares(image, halves), strict=True):
+            result = attempt(half, 0.0, limit)
+            if result.stopped is not None:
+                break
+            texts.append(result.text.strip())
+            # Each half on its own too: a half read whole mustn't carry one that stopped early
+            # past the whole box's floor. (The other half is still read, for the text kept.)
+            short_half = short_half or short_reason(result.text, math.ceil(least * share))
+        else:
+            joined = "\n".join(text for text in texts if text)
+            if short_half is not None:
+                failed.append((joined, short_reason(joined, least) or short_half))
+            elif accept(joined, None):
+                return joined, seconds, attempts, None
+    text, problem = max(failed, key=lambda item: len(item[0]))
+    return text, seconds, attempts, problem
+
+
+def _shares(image: PageImage, boxes: Sequence[tuple[int, int, int, int]]) -> list[float]:
+    """Each box's share of the printed text in them all (its full lines over theirs), for
+    giving the halves of a split box their part of its floor."""
+    full = [printed_lines(image, box).full for box in boxes]
+    total = sum(full)
+    return [value / total for value in full] if total > 0 else [1 / len(boxes)] * len(boxes)
+
+
+def read_together(
+    reader: BlockReader,
+    image: PageImage,
+    boxes: Sequence[tuple[int, int, int, int]],
+    least: Sequence[int] = (),
+) -> tuple[list[str], float] | None:
+    """Read several one-line boxes (a page's header and footer lines) as one picture, stacked
+    with white between them: one read instead of several. Returns each box's text and the
+    time, or ``None`` if there are fewer than two boxes, a box holds more than one line, or
+    the model didn't write exactly one line per box, or a line has fewer characters than
+    ``least`` says its box should (then each is read on its own)."""
+    if len(boxes) < 2 or any(printed_lines(image, box).lines > 1 for box in boxes):
+        return None
+    crop = stack(image, boxes)
+    limit = CHAR_SLACK * len(boxes)
+    result = reader.read(
+        crop,
+        max_tokens=limit // 2,
+        temperature=0.0,
+        guard=lambda text: loop_reason(text, limit),
+    )
+    lines = [line.strip() for line in result.text.splitlines() if line.strip()]
+    if result.stopped is not None or len(lines) != len(boxes):
+        return None
+    if any(len(line) < fewest for line, fewest in zip(lines, least, strict=False)):
+        return None
+    return lines, result.seconds
+
+
+def stack(image: PageImage, boxes: Sequence[tuple[int, int, int, int]]) -> Crop:
+    """The boxes' pixels one under another, left-aligned on white, :data:`STITCH_GAP` apart."""
+    clamped = [image.clamp(box) for box in boxes]
+    width = max(x1 - x0 for x0, _, x1, _ in clamped)
+    white = b"\xff" * (width * 3)
+    rows: list[bytes] = []
+    for number, (x0, y0, x1, y1) in enumerate(clamped):
+        if number:
+            rows.extend([white] * STITCH_GAP)
+        pad = white[: (width - (x1 - x0)) * 3]
+        for row in range(y0, y1):
+            start = row * image.stride
+            rows.append(image.pixels[start + x0 * 3 : start + x1 * 3] + pad)
+    return Crop(image.page, width, len(rows), _png(width, len(rows), iter(rows)))
+
+
+def split_box(
+    image: PageImage, box: tuple[int, int, int, int]
+) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int]] | None:
+    """Split a box in two at its emptiest row between a third and two thirds of the way down,
+    so no printed line is cut. ``None`` if it's too small to split."""
+    x0, y0, x1, y1 = image.clamp(box)
+    rows = image.ink_rows((x0, y0, x1, y1))
+    if len(rows) < 24:
+        return None
+    low, high = len(rows) // 3, 2 * len(rows) // 3
+    middle = len(rows) // 2
+    cut = min(range(low, high), key=lambda row: (rows[row], abs(row - middle)))
+    return (x0, y0, x1, y0 + cut), (x0, y0 + cut, x1, y1)
+
+
+class Printed(NamedTuple):
+    """A box's printed lines, measured from the ink (:func:`printed_lines`)."""
+
+    lines: int  # how many
+    height: float  # their usual height in pixels, from the top of the tall letters
+    full: float  # how much they hold, in full lines: a paragraph's short last line adds little
+
+
+def printed_lines(image: PageImage, box: tuple[int, int, int, int]) -> Printed:
+    """The printed lines in a box, from the ink: how many, how tall, and how full.
+
+    A row is inked if it has at least a twentieth of the busiest row's ink. A run of inked
+    rows is a line. A run less than half the usual height is a piece of a line (a descender,
+    the dot of an i, a faint short line), and goes with the line next to it if it's less than
+    half the usual height away: two runs of full height are always two lines. The usual
+    height is the median height of the runs, weighted by their ink, so pieces and a tall
+    initial letter don't change it. A line holds its ink over a full line's (the median of the
+    lines with at least half the most ink), and at most one line.
+    """
+    rows = image.ink_rows(box)
+    busiest = max(rows, default=0)
+    if busiest == 0:
+        return Printed(0, 0.0, 0.0)
+    floor = max(1, busiest // 20)
+    runs: list[tuple[int, int, int]] = []  # (first row, row after the last, ink)
+    start: int | None = None
+    for number, count in enumerate([*rows, 0]):
+        if count >= floor and start is None:
+            start = number
+        elif count < floor and start is not None:
+            runs.append((start, number, sum(rows[start:number])))
+            start = None
+    half_the_ink = sum(ink for _, _, ink in runs) / 2
+    counted = 0
+    usual = 0
+    for height, run_ink in sorted((end - begin, ink) for begin, end, ink in runs):
+        counted += run_ink
+        usual = height
+        if counted >= half_the_ink:
+            break
+    lines: list[tuple[int, int, bool]] = []  # (first row, row after the last, full height)
+    for begin, end, _ in runs:
+        tall = 2 * (end - begin) >= usual
+        if lines and 2 * (begin - lines[-1][1]) < usual and not (tall and lines[-1][2]):
+            lines[-1] = (lines[-1][0], end, tall or lines[-1][2])
+        else:
+            lines.append((begin, end, tall))
+    line_ink = [sum(rows[begin:end]) for begin, end, _ in lines]
+    most = max(line_ink)
+    full_line = statistics.median(value for value in line_ink if 2 * value >= most)
+    full = sum(min(1.0, value / full_line) for value in line_ink)
+    return Printed(len(lines), float(usual), full)
+
+
+# --- Text the layout model left out ----------------------------------------------------------
+
+
+class Unboxed(NamedTuple):
+    """Printed lines found outside every box of a page (:func:`unboxed_text`)."""
+
+    lines: int  # how many
+    marks: int  # the separate marks (letters, or words whose letters touch) in them
+
+
+def unboxed_text(
+    image: PageImage, boxes: Sequence[tuple[int, int, int, int]], scale: float
+) -> Unboxed:
+    """The printed lines of ``image`` that lie outside every one of ``boxes`` (pixels): text
+    the layout model didn't put in a box, so it isn't read.
+
+    The ink outside the boxes, and away from the page's edge (:data:`UNBOXED_EDGE`: a scan's
+    border or the shadow of its binding), is cut into runs of inked rows. A run is a line if
+    it's as tall as a line of type can be (:data:`SHORT_LINE` to :data:`UNBOXED_TALLEST`
+    points), and isn't solid (a bar, a blot: more than :data:`UNBOXED_SOLID` of it is ink).
+    Its marks are the pieces of ink with white between them, across the run: a word's letters,
+    a page number's digits, an ornament's one or two pieces.
+    """
+    width, height = image.width, image.height
+    table = _ink_table(image.ink)
+    mask = bytearray(width * height)
+    edge_x, edge_y = int(UNBOXED_EDGE * width), int(UNBOXED_EDGE * height)
+    for row in range(edge_y, height - edge_y):
+        green = row * image.stride + 1
+        ink = image.pixels[green : green + width * 3 : 3].translate(table)
+        mask[row * width + edge_x : (row + 1) * width - edge_x] = ink[edge_x : width - edge_x]
+    for box in boxes:
+        x0, y0, x1, y1 = image.clamp(box)
+        empty = bytes(x1 - x0)
+        for row in range(y0, y1):
+            mask[row * width + x0 : row * width + x1] = empty
+    counts = [mask.count(1, row * width, (row + 1) * width) for row in range(height)]
+    shortest, tallest = SHORT_LINE * scale, UNBOXED_TALLEST * scale
+    lines = marks = 0
+    start: int | None = None
+    for row, count in enumerate([*counts, 0]):
+        if count and start is None:
+            start = row
+        elif not count and start is not None:
+            run, start = (start, row), None
+            if not shortest <= run[1] - run[0] <= tallest:
+                continue
+            across = 0
+            for inked in range(*run):
+                across |= int.from_bytes(mask[inked * width : (inked + 1) * width])
+            pieces = re.findall(rb"\x01+", across.to_bytes(width))
+            area = (run[1] - run[0]) * sum(len(piece) for piece in pieces)
+            if area and sum(counts[run[0] : run[1]]) <= UNBOXED_SOLID * area:
+                lines += 1
+                marks += len(pieces)
+    return Unboxed(lines, marks)
+
+
+# --- Reading a page --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class ScannedPage:
+    """One scanned page as read: its blocks in reading order, and what was left out."""
+
+    page: int
+    blocks: tuple[BlockText, ...]
+    left: tuple[tuple[str, float], ...] = ()  # (label, score) of boxes not read
+    seconds: float = 0.0
+    layout_failed: str | None = None  # the layout model failed: the whole page was one block
+    missed: str | None = None  # printed lines outside every box, so not read (_left_out_lines)
+
+    @property
+    def problem(self) -> str | None:
+        """Why some of the page's text may be missing, if it may be."""
+        problems = [block.problem for block in self.blocks if block.problem]
+        return problems[0] if problems else self.missed
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "page": self.page,
+            "seconds": self.seconds,
+            "layout_failed": self.layout_failed,
+            "missed": self.missed,
+            "left": [list(item) for item in self.left],
+            "blocks": [
+                {
+                    "label": block.label.value,
+                    "score": block.score,
+                    "box": list(block.box),
+                    "role": block.role.value,
+                    "band": block.band.value if block.band else None,
+                    "column": block.column,
+                    "text": block.text,
+                    "lines": block.lines,
+                    "line_height": block.line_height,
+                    "seconds": block.seconds,
+                    "attempts": block.attempts,
+                    "problem": block.problem,
+                }
+                for block in self.blocks
+            ],
+        }
+
+    @classmethod
+    def from_json(cls, data: Mapping[str, Any]) -> ScannedPage:
+        """Read back :meth:`to_json`'s output.
+
+        Raises:
+            ValueError: if it isn't that.
+        """
+        try:
+            blocks = tuple(
+                BlockText(
+                    label=Label(item["label"]),
+                    score=float(item["score"]),
+                    box=(
+                        float(item["box"][0]),
+                        float(item["box"][1]),
+                        float(item["box"][2]),
+                        float(item["box"][3]),
+                    ),
+                    role=Role(item["role"]),
+                    band=Band(item["band"]) if item["band"] else None,
+                    column=int(item["column"]),
+                    text=str(item["text"]),
+                    lines=int(item["lines"]),
+                    line_height=float(item["line_height"]),
+                    seconds=float(item["seconds"]),
+                    attempts=int(item["attempts"]),
+                    problem=str(item["problem"]) if item["problem"] else None,
+                )
+                for item in data["blocks"]
+            )
+            return cls(
+                page=int(data["page"]),
+                blocks=blocks,
+                left=tuple((str(label), float(score)) for label, score in data["left"]),
+                seconds=float(data["seconds"]),
+                layout_failed=str(data["layout_failed"]) if data["layout_failed"] else None,
+                # Not in pages saved before pipeline 4 (scripts/ocr_bench.py's old runs).
+                missed=str(data["missed"]) if data.get("missed") else None,
+            )
+        except (KeyError, IndexError, TypeError, ValueError) as error:
+            raise ValueError(f"not a scanned page: {error}") from error
+
+
+def read_page(
+    document: Any,
+    index: int,
+    detector: Detector,
+    reader: BlockReader,
+    *,
+    scale: float = RENDER_SCALE,
+    merge_area: float = MERGE_AREA,
+) -> ScannedPage:
+    """Lay out and read one scanned page of an open PDF (see the module docstring)."""
+    started = time.monotonic()
+    page = document[index]
+    try:
+        width, height = (float(value) for value in page.get_size())
+        layout_failed = None
+        try:
+            regions = detector.detect(page, width, height)
+        except Exception as error:  # the layout model failed: read the whole page as one block
+            layout_failed = f"the layout model failed: {error}"
+            left, bottom, right, top = (float(value) for value in page.get_cropbox())
+            regions = [Region(Label.TEXT, 0.0, left, bottom, right, top)]
+        planned, left_out = plan_page(regions, merge_area=merge_area)
+        image = render_page(page, index, scale)
+        to_pixel = _page_to_pixel(page, image.width, image.height)
+        drawn = _drawn_text(page)
+    finally:
+        page.close()
+
+    missed = _left_out_lines(image, to_pixel, [*regions, *drawn], planned, scale)
+    if not planned:  # nothing to read: the model never sees the page, so it can't invent text
+        return ScannedPage(
+            index,
+            (),
+            tuple((r.label.value, r.score) for r in left_out),
+            time.monotonic() - started,
+            layout_failed,
+            missed,
+        )
+
+    # The printed lines of each box (not its margin), to tell a reply that stopped early.
+    printed = [printed_lines(image, pixel_box(to_pixel, item.region, 0.0)) for item in planned]
+    least = [
+        fewest_chars(item.region, lines.lines, lines.height / scale, lines.full)
+        for item, lines in zip(planned, printed, strict=True)
+    ]
+    bands = [number for number, item in enumerate(planned) if item.band is not None]
+    together = read_together(
+        reader,
+        image,
+        [pixel_box(to_pixel, planned[number].region, CROP_MARGIN) for number in bands],
+        [least[number] for number in bands],
+    )
+    blocks = []
+    for number, item in enumerate(planned):
+        region = item.region
+        pixels = pixel_box(to_pixel, region, CROP_MARGIN)
+        if together is not None and item.band is not None:
+            texts, seconds_together = together
+            text, seconds, attempts, problem = texts[bands.index(number)], 0.0, 0, None
+            if number == bands[0]:
+                seconds, attempts = seconds_together, 1
+        else:
+            text, seconds, attempts, problem = read_block(
+                reader, image, pixels, max_chars(region), least[number]
+            )
+        blocks.append(
+            BlockText(
+                label=region.label,
+                score=region.score,
+                box=(region.x0, region.y0, region.x1, region.y1),
+                role=item.role,
+                band=item.band,
+                column=item.column,
+                text=text,
+                lines=printed[number].lines,
+                line_height=printed[number].height / scale,
+                seconds=seconds,
+                attempts=attempts,
+                problem=problem,
+            )
+        )
+    return ScannedPage(
+        index,
+        tuple(blocks),
+        tuple((r.label.value, r.score) for r in left_out),
+        time.monotonic() - started,
+        layout_failed,
+        missed,
+    )
+
+
+def _drawn_text(page: Any) -> list[Region]:
+    """Where the page's own visible text is (a stamp on a scan, pdf-PDF-14), as boxes: the PDF
+    holds it as text, so it isn't printed lines of the scan that the layout model left out.
+    (An earlier OCR's text layer is drawn invisible, so it's no ink, and isn't counted.)"""
+    boxes = []
+    for obj in page.get_objects(filter=(pdfium_c.FPDF_PAGEOBJ_TEXT,), max_depth=3):
+        mode = pdfium_c.FPDFTextObj_GetTextRenderMode(obj.raw)
+        if mode == pdfium_c.FPDF_TEXTRENDERMODE_INVISIBLE:
+            continue
+        left, bottom, right, top = (float(value) for value in obj.get_bounds())
+        boxes.append(Region(Label.TEXT, 1.0, left, bottom, right, top))
+    return boxes
+
+
+def _left_out_lines(
+    image: PageImage,
+    to_pixel: Callable[[float, float], tuple[float, float]],
+    regions: Sequence[Region],
+    planned: Sequence[Planned],
+    scale: float,
+) -> str | None:
+    """Why some of the page's printed text wasn't read, if some wasn't: printed lines outside
+    every box (:func:`unboxed_text`), as the layout model leaves out a paragraph or a heading
+    now and then. Furniture and pictures count as boxes, except a picture the layout model
+    isn't sure of (under :data:`FURNITURE_SCORE`), whatever else the page has: it can take
+    faint or decorated text for one, a whole page or the body under a chapter's heading, and
+    that text isn't read. A real picture's ink is mostly too tall or too solid to be taken
+    for printed lines (:func:`unboxed_text`)."""
+    if image.ink < UNBOXED_INK:
+        return None
+    boxes = [
+        region
+        for region in [*regions, *(item.region for item in planned)]
+        if region.label is not Label.PICTURE or region.score >= FURNITURE_SCORE
+    ]
+    found = unboxed_text(image, [pixel_box(to_pixel, r, CROP_MARGIN) for r in boxes], scale)
+    if found.marks < UNBOXED_MARKS:
+        return None
+    if found.lines == 1:
+        return "the layout model left a printed line out of its boxes, so it wasn't read"
+    return (
+        f"the layout model left {found.lines} printed lines out of its boxes, so they weren't read"
+    )
+
+
+# --- The job: every page, cached, with the time left -----------------------------------------
+
+
+class OcrCache:
+    """Each read page as a JSON file in ``folder``, so a stopped job resumes.
+
+    ``key`` names what the pages were read with (the PDF, the models, the settings). A folder
+    holding pages read some other way is emptied first.
+    """
+
+    def __init__(self, folder: Path, key: str) -> None:
+        self.folder = folder
+        folder.mkdir(parents=True, exist_ok=True)
+        key_file = folder / "key.txt"
+        try:
+            old = key_file.read_text()
+        except OSError:
+            old = None
+        if old != key:
+            for stale in folder.glob("page-*.json"):
+                stale.unlink(missing_ok=True)
+            _write_atomic(key_file, key)
+
+    def _path(self, page: int) -> Path:
+        return self.folder / f"page-{page + 1:05d}.json"
+
+    def get(self, page: int) -> ScannedPage | None:
+        try:
+            data = json.loads(self._path(page).read_text("utf-8"))
+            result = ScannedPage.from_json(data)
+        except (OSError, ValueError):
+            return None
+        return result if result.page == page else None
+
+    def put(self, result: ScannedPage) -> None:
+        _write_atomic(self._path(result.page), json.dumps(result.to_json(), ensure_ascii=False))
+
+
+def cache_key(pdf: Path, settings: Iterable[str]) -> str:
+    """The cache key for reading ``pdf`` with ``settings`` (model hashes, scale and so on)."""
+    digest = hashlib.sha256()
+    with pdf.open("rb") as handle:
+        while chunk := handle.read(1024 * 1024):
+            digest.update(chunk)
+    return "\n".join([f"pdf={digest.hexdigest()}", f"pipeline={PIPELINE_VERSION}", *settings])
+
+
+def cache_folder(root: Path, key: str) -> Path:
+    """Where the pages read with ``key`` are kept, under Tomecast's data folder ``root``."""
+    return root / "cache" / f"ocr-{hashlib.sha256(key.encode()).hexdigest()[:16]}"
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(text, "utf-8")
+    os.replace(temporary, path)
+
+
+@dataclass(slots=True)
+class TimeLeft:
+    """How long the rest of the job should take: the table until :data:`LIVE_AFTER` pages
+    with text have been read here, then this machine's own average."""
+
+    per_page: float  # from :func:`seconds_per_page`
+    read: list[float] = field(default_factory=list)  # seconds for each page read so far
+
+    def add(self, result: ScannedPage) -> None:
+        if result.blocks:
+            self.read.append(result.seconds)
+
+    def seconds(self, pages_left: int) -> float:
+        if len(self.read) >= LIVE_AFTER:
+            return pages_left * statistics.fmean(self.read)
+        return pages_left * self.per_page
+
+
+def seconds_per_page(*, threads: int = 4, gpu: bool = False) -> float:
+    """The table's time for a page of text with ``threads`` CPU threads, or on the card.
+
+    Thread counts between the table's use the next smaller one's time, scaled by how many
+    more threads there are (reading doesn't speed up fully with threads).
+    """
+    if gpu:
+        return SECONDS_PER_PAGE_GPU
+    known = sorted(SECONDS_PER_PAGE_CPU)
+    below = [count for count in known if count <= threads]
+    base = below[-1] if below else known[0]
+    return float(SECONDS_PER_PAGE_CPU[base] * (base / max(1, threads)) ** 0.7)
+
+
+def estimate_seconds(pages: int, *, threads: int = 4, gpu: bool = False) -> float:
+    """How long reading ``pages`` scanned pages should take, before any page is read."""
+    return pages * seconds_per_page(threads=threads, gpu=gpu)
+
+
+Progress = Callable[[int, int, float], None]  # (pages done, pages in all, seconds left)
+
+
+def ocr_pages(
+    path: Path,
+    pages: Sequence[int],
+    *,
+    detector: Detector,
+    reader: BlockReader,
+    cache: OcrCache | None = None,
+    progress: Progress | None = None,
+    stop: Callable[[], bool] | None = None,
+    time_left: TimeLeft | None = None,
+    scale: float = RENDER_SCALE,
+    merge_area: float = MERGE_AREA,
+    on_page: Callable[[ScannedPage], None] | None = None,
+) -> dict[int, ScannedPage]:
+    """Read ``pages`` (0-based) of the PDF at ``path``, using the cache where it has them.
+
+    ``on_page`` gets each page as soon as it's read (and cached), then ``progress`` is
+    called; ``stop()`` is asked before each page, and if it says so the pages read so far are
+    returned (they are cached, so a later run resumes).
+
+    Raises:
+        InvalidEbookError: if the PDF can't be opened.
+    """
+    try:
+        document = pdfium.PdfDocument(path)
+    except pdfium.PdfiumError as error:
+        raise InvalidEbookError(f"{path.name} isn't a PDF, or it's damaged") from error
+    timer = time_left or TimeLeft(seconds_per_page())
+    results: dict[int, ScannedPage] = {}
+    try:
+        todo = []
+        for index in pages:
+            cached = cache.get(index) if cache is not None else None
+            if cached is not None:
+                results[index] = cached
+            else:
+                todo.append(index)
+        for number, index in enumerate(todo):
+            if stop is not None and stop():
+                break
+            result = read_page(
+                document, index, detector, reader, scale=scale, merge_area=merge_area
+            )
+            if cache is not None:
+                cache.put(result)
+            results[index] = result
+            if on_page is not None:
+                on_page(result)
+            timer.add(result)
+            if progress is not None:
+                left = len(todo) - number - 1
+                progress(len(results), len(pages), timer.seconds(left))
+    finally:
+        document.close()
+    return results
+
+
+# --- Handing the pages to the PDF reader -----------------------------------------------------
+
+_HYPHEN_END = re.compile("[-\u00ad\u2010\u2011]$")
+
+
+class ScannedText:
+    """OCR'd pages for :func:`tomecast.readers.pdf.read_pdf` (its ``scanned``).
+
+    The reader asks for each page's blocks; pages that aren't here are read from their text
+    layer as usual. Line sizes are relative to the body text (1.0), and the reader scales
+    them to the body size it finds.
+
+    Raises:
+        OcrProblem: if a page couldn't be read cleanly, unless ``accept_problems``.
+    """
+
+    def __init__(self, pages: Mapping[int, ScannedPage], *, accept_problems: bool = False) -> None:
+        self.pages = dict(pages)
+        flagged = sorted(index for index, page in self.pages.items() if page.problem)
+        if flagged and not accept_problems:
+            numbers = ", ".join(str(index + 1) for index in flagged[:10])
+            more = "" if len(flagged) <= 10 else f" and {len(flagged) - 10} more"
+            which = f"page {numbers}" if len(flagged) == 1 else f"pages {numbers}{more}"
+            raise OcrProblem(
+                f"Some pages couldn't be read cleanly ({which}): the OCR model kept repeating "
+                "itself or stopped early, or the layout model left printed lines out, so text "
+                "may be missing there",
+                flagged,
+            )
+
+    def __contains__(self, index: object) -> bool:
+        return index in self.pages
+
+    def page_blocks(self, index: int, width: float, height: float) -> list[_PageBlock] | None:
+        page = self.pages.get(index)
+        return None if page is None else page_blocks(page, height)
+
+
+def page_blocks(page: ScannedPage, height: float) -> list[_PageBlock]:
+    """A scanned page's blocks as the PDF reader builds them from a text layer.
+
+    Each box's text becomes one block per paragraph (lines as the model wrote them; blank
+    lines split paragraphs). Every paragraph after a box's first ``continues``, so cleanup
+    joins it to the one before unless that ended a sentence: a model that kept the printed
+    line breaks loses nothing. A box's first paragraph continues if it starts a column or in
+    lowercase. A heading set no bigger than the text, alone on one line in the top or bottom
+    fifth of the page, is a running header or footer line (cleanup removes it if it repeats).
+    """
+    body = statistics.median(
+        [
+            b.line_height
+            for b in page.blocks
+            if b.role is Role.BODY and b.band is None and b.line_height > 0
+        ]
+        or [0.0]
+    )
+    blocks: list[_PageBlock] = []
+    columns_seen: set[int] = set()
+    for block in page.blocks:
+        paragraphs = _paragraphs(block.text)
+        if not paragraphs:
+            continue
+        role, band, size = block.role, block.band, 1.0
+        if role is Role.HEADING:
+            ratio = block.line_height / body if body > 0 and block.line_height > 0 else 1.0
+            band = _heading_band(block, ratio, height)
+            if band is not None:
+                role = Role.BODY
+            else:
+                size = max(1.0, ratio)
+        top_of_column = block.column not in columns_seen
+        columns_seen.add(block.column)
+        x0, y0, x1, y1 = block.box
+        total = sum(len(paragraph) for paragraph in paragraphs)
+        pitch = (y1 - y0) / max(1, total)
+        number = 0
+        for paragraph_index, paragraph in enumerate(paragraphs):
+            lines = []
+            for text in paragraph:
+                number += 1
+                lines.append(_Line(text, x0, x1, y1 - number * pitch, size))
+            built = _PageBlock(lines, page.page, block.column, band=band, role=role)
+            built.document_index = block.label is Label.DOCUMENT_INDEX
+            first = lines[0].text
+            if role is Role.FOOTNOTE:
+                built.continues = paragraph_index > 0 or not _NOTE_START.match(first)
+            elif role is Role.BODY and band is None:
+                built.continues = (
+                    paragraph_index > 0 or top_of_column or _first_letter_is_lowercase(first)
+                )
+            blocks.append(built)
+    _split_page_numbers(blocks, height)
+    return blocks
+
+
+# A page number in square brackets run onto the first or last line: "[24] Della" or
+# "pres- [24]". Not in round brackets: a line ending "in the year (1906)" is text.
+_RUN_ON_FIRST = re.compile(r"^\s*(\[\d{1,4}\])\s+(\S.*)$")
+_RUN_ON_LAST = re.compile(r"^(.*\S)\s+(\[\d{1,4}\])\s*$")
+
+
+def _split_page_numbers(blocks: list[_PageBlock], height: float) -> None:
+    """Make a page number a header or footer line when the layout model drew it inside the
+    first or last box of text, so cleanup removes it as it would any page number. Only body
+    text: a heading "IV" at the top of a page is a chapter number. A number in square
+    brackets run onto the first or last line ("pres- [24]") is split off too."""
+    flow = [block for block in blocks if block.band is None]
+    if not flow:
+        return
+    first, last = flow[0], flow[-1]
+    line = first.lines[0]
+    top = line.baseline >= (1 - BAND_SHARE) * height
+    if first.role is Role.BODY and top:
+        if (run_on := _RUN_ON_FIRST.match(line.text)) is not None:
+            number, rest = run_on.groups()
+            first.lines[0] = replace(line, text=rest)
+            line = replace(line, text=number)
+            first.lines.insert(0, line)
+        if is_page_number(line.text):
+            if len(first.lines) == 1:
+                first.band, first.continues = Band.TOP, False
+            else:
+                first.lines.pop(0)
+                blocks.insert(blocks.index(first), _PageBlock([line], first.page, 0, Band.TOP))
+    line = last.lines[-1]
+    bottom = line.baseline <= BAND_SHARE * height
+    if last.band is None and last.role is Role.BODY and bottom:
+        if (run_on := _RUN_ON_LAST.match(line.text)) is not None:
+            rest, number = run_on.groups()
+            last.lines[-1] = replace(line, text=rest)
+            line = replace(line, text=number)
+            last.lines.append(line)
+        if is_page_number(line.text):
+            if len(last.lines) == 1:
+                last.band, last.continues = Band.BOTTOM, False
+            else:
+                last.lines.pop()
+                footer = _PageBlock([line], last.page, last.unit + 1, Band.BOTTOM)
+                blocks.insert(blocks.index(last) + 1, footer)
+
+
+def _heading_band(block: BlockText, ratio: float, height: float) -> Band | None:
+    """The band a heading box is really a running header or footer in, if it is one."""
+    if block.lines > 1 or ratio > 1.1 or "\n" in block.text.strip():
+        return None
+    _, y0, _, y1 = block.box
+    if y0 >= (1 - BAND_SHARE) * height:
+        return Band.TOP
+    if y1 <= BAND_SHARE * height:
+        return Band.BOTTOM
+    return None
+
+
+def _paragraphs(text: str) -> list[list[str]]:
+    """The model's text as paragraphs of lines: blank lines split paragraphs, and a line
+    ending in a hyphen stays with the next one (so the hyphenated word is rejoined)."""
+    paragraphs: list[list[str]] = [[]]
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            if paragraphs[-1]:
+                paragraphs.append([])
+            continue
+        if paragraphs[-1] and not _HYPHEN_END.search(paragraphs[-1][-1]):
+            paragraphs.append([])
+        paragraphs[-1].append(line)
+    return [paragraph for paragraph in paragraphs if paragraph]
+
+
+def open_pdf(path: Path) -> Any:
+    """Open a PDF for :func:`survey`.
+
+    Raises:
+        InvalidEbookError: if it isn't a PDF or is damaged.
+    """
+    try:
+        return pdfium.PdfDocument(path)
+    except pdfium.PdfiumError as error:
+        raise InvalidEbookError(f"{path.name} isn't a PDF, or it's damaged") from error

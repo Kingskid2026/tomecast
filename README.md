@@ -43,6 +43,7 @@ tomecast convert book.docx                    # EPUB, PDF, DOCX, FB2, HTML and T
 tomecast convert book.epub --voice bm_george --speed 1.1   # speed: 0.5 to 3.0 (default 1.0)
 tomecast convert book.epub --format mp3       # a folder "book/" with one MP3 per chapter
 tomecast convert book.pdf --footnotes end     # read footnotes at the end of each chapter
+tomecast convert scan.pdf --ocr               # a scanned PDF: read its pages with OCR first
 tomecast voices                               # list the 49 built-in voices
 tomecast names book.epub                      # list names the voice might get wrong
 tomecast preview "Galadriel"                  # hear a word (or -o word.wav to save it)
@@ -54,7 +55,7 @@ tomecast scan                                 # measure the speed here, retry en
 
 The window walks you through a book in a few steps:
 
-1. **Choose a book**, or drop it on the window.
+1. **Choose a book**, or drop it on the window. A scanned PDF is asked about first, then its pages are read (see [Scanned PDFs](#scanned-pdfs-ocr)).
 2. **Chapters:** tick the sections to convert, and choose what to leave out (page numbers, front matter, footnotes). For a PDF, **Read complex layouts with AI** has a small AI model sort out columns, boxes and footnotes (see [AI page layout for PDFs](#ai-page-layout-for-pdfs)). It shows how long the audiobook will be and how long it will take to make here.
 3. **Voice:** pick a voice and speed and press play to hear it, choose M4B or MP3, and switch the graphics card on or off with **Use graphics card**.
 4. **Names**, when the book has unusual names: hear how each one is said, and type a fix if it's wrong (see [Saying names and numbers right](#saying-names-and-numbers-right)).
@@ -67,8 +68,8 @@ The window never overwrites a file: it picks a free name ("book (2)").
 
 | Command | What it does |
 |---|---|
-| `tomecast convert BOOK` | Makes the audiobook. `-o PATH` sets where it goes, `--format mp3` makes one MP3 per chapter, `--voice NAME` and `--speed N` (0.5 to 3.0) change the voice, `--language LANG` (`fr`, `en-GB`) sets the book's language when it doesn't say or says it wrong, `--gpu` or `--no-gpu` turns the graphics card on or off, `-y` downloads without asking, and `-f` overwrites an existing file |
-| `tomecast convert` cleanup options | `--keep-page-numbers` reads page numbers and running headers and footers (PDF), `--keep-front-matter` reads the title page, copyright, contents, index, "Also by" lists and previews of other books, and `--footnotes end` reads footnotes at the end of their chapter (the default, `drop`, leaves them out) |
+| `tomecast convert BOOK` | Makes the audiobook. `-o PATH` sets where it goes, `--format mp3` makes one MP3 per chapter, `--voice NAME` and `--speed N` (0.5 to 3.0) change the voice, `--language LANG` (`fr`, `en-GB`) sets the book's language when it doesn't say or says it wrong, `--gpu` or `--no-gpu` turns the graphics card on or off, `--ocr` reads a scanned PDF's pages first, `-y` downloads without asking, and `-f` overwrites an existing file |
+| `tomecast convert` cleanup options | `--keep-page-numbers` reads page numbers and running headers and footers (PDF; on pages read with `--ocr`, only the ones the layout model isn't sure of), `--keep-front-matter` reads the title page, copyright, contents, index, "Also by" lists and previews of other books, and `--footnotes end` reads footnotes at the end of their chapter (the default, `drop`, leaves them out) |
 | `tomecast convert` AI add-ons | `--ai-layout` reads a PDF's page layout with a small AI model (Docling Heron: 171 MB, downloaded once after asking; Apache 2.0). It needs the `layout` extra (see [AI page layout for PDFs](#ai-page-layout-for-pdfs)) |
 | `tomecast gui [BOOK]` | Opens the window, optionally with a book |
 | `tomecast voices` | Lists the 49 Kokoro voices, by language (Japanese isn't offered: the voice model Tomecast downloads can't speak it) |
@@ -102,6 +103,16 @@ Tomecast checks the computer each time it voices. On a laptop running on battery
 
 Before converting, Tomecast says how long the book will take on your computer, from a few-second speed test it runs once per engine build and device.
 
+### Scanned PDFs (OCR)
+
+A scanned PDF is pictures of pages, with no text in them (or only a library's small stamp at the edge, as scans from HathiTrust and Google Books have). Tomecast can read them with an OCR model, [MiniCPM-OCR 1.0](https://huggingface.co/openbmb/MiniCPM-OCR-1.0) (Apache 2.0), right on your computer, behind a layout model (Docling Heron) that finds the text blocks on each page. It's an add-on, off until you ask for it:
+
+- **In the window,** dropping a scan shows how many pages it has, about how long reading them takes here, and the download, with **Read the pages** and **Choose another book**. The pages are read under a grid of dots, one per page, and then you choose chapters as usual.
+- **On the command line,** `tomecast convert scan.pdf` says it's a scan and how long reading it would take; `tomecast convert scan.pdf --ocr` asks before downloading, then reads the pages and makes the audiobook. In a PDF that's mostly text, the pages that are only pictures are named (in the window, over the chapter list), and `--ocr` also reads them.
+- **The download** is about 1.9 GB, once (the OCR model, the layout model and llama.cpp). It needs Tomecast's `layout` extra: `uv tool install 'tomecast[layout]'`.
+- **Speed:** about 18 seconds a page on 4 CPU threads, and about 3 seconds on a graphics card, measured on a small book page. Each page is saved as it's read, so if you stop, it carries on from there next time.
+- **Nothing is dropped silently:** a page the model couldn't read in full keeps the text it did read, and is named (on the chapter list and when the book is done).
+
 ### Safe engine updates
 
 When a new version of Tomecast brings a new voice engine build, it's downloaded beside the one you have and checked on your computer with one test sentence before Tomecast switches to it. If the check fails, Tomecast keeps using the build that works and says so in one sentence. If a new build passes the check but then fails on the first book it makes, Tomecast goes back to the previous build; run the same command again (or start again in the window) to make the book. A build that failed is tried again after 3 days, after the next Tomecast update, or when you run `tomecast scan`.
@@ -111,7 +122,7 @@ When a new version of Tomecast brings a new voice engine build, it's downloaded 
 - **Reads the book, not the page.** Chapters come out as chapters. Page numbers, running headers and footers, footnote markers, copyright pages, indexes and "read the next book" previews are skipped.
 - **Every sentence gets spoken.** Text is voiced in small, checked pieces, so the end of a page or chapter is never silently dropped.
 - **Human-sounding, fully local voices.** [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) runs fast on any CPU. [Ming-3.0-tts](https://github.com/inclusionAI/Ming-3.0-tts), an optional premium voice for computers with a graphics card, is coming. No cloud, no account, no subscription.
-- **Many formats in:** EPUB, PDF, DOCX, FB2, HTML and TXT. Scanned PDFs are coming, with an optional AI add-on.
+- **Many formats in:** EPUB, PDF, DOCX, FB2, HTML and TXT. Scanned PDFs too, with an optional OCR add-on.
 - **Standard files out:** one M4B audiobook with chapter markers and cover art, or one MP3 per chapter. Play them in any audiobook app.
 - **Fits the machine it's on.** Tomecast uses the graphics card when there's one it can use, and fewer CPU threads on battery or with little memory. It tells you how long a book will take before you start.
 - **Safe updates.** A new voice engine is checked on your computer before Tomecast switches to it, and Tomecast goes back to the old one if the new one fails.

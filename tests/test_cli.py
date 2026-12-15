@@ -21,17 +21,19 @@ from typing import Any, ClassVar, NoReturn
 
 import pytest
 from epub_factory import NavPoint, Page, build_epub, without_file
+from fake_ocr import LOOP, FakeReader, no_real_ocr
 from fake_speech import FakeKokoroServer, FakeRecogniserServer, skipping, write_speech
 from format_factory import book_in_format
 from machine_factory import ON_BATTERY, PLUGGED_IN, pin_machine
-from pdf_factory import Line, PageBuilder, build_pdf, spans
+from pdf_factory import MARGIN, PAGE_HEIGHT, PAGE_WIDTH, Line, PageBuilder, build_pdf, spans
 
-from tomecast import __version__, cli, listen_back, machine, packaging
+from tomecast import __version__, cli, listen_back, machine, manifest, ocr, packaging
 from tomecast.audio import wav_info
 from tomecast.convert import ConversionProgress
 from tomecast.downloads import UPDATE_FAILED_NOTE, Asset, build_in_use, failure, roll_back
 from tomecast.engines import audiocpp
 from tomecast.engines.audiocpp import EngineError
+from tomecast.engines.llamacpp import LlamaServerError
 from tomecast.hardware import GpuDevice
 from tomecast.speed import Speeds
 from tomecast.spoken_check import WordsSkippedError
@@ -2741,3 +2743,318 @@ def test_preview_with_a_book_it_cant_read_uses_english_and_says_so(
     err = capsys.readouterr().err
     assert "Note: couldn't read broken.epub (" in err
     assert "), so the English rules are used.\n" in err
+
+
+# --- Scanned PDFs (--ocr) ---------------------------------------------------------------------
+
+SCANNED = [
+    "One dollar and eighty-seven cents. That was all.",
+    "Three times Della counted it. And the next day would be Christmas.",
+    "There was clearly nothing to do but flop down on the shabby little couch and howl.",
+]
+
+
+def _scan_pdf(tmp_path: Path, text_pages: Sequence[str] = ()) -> Path:
+    """Three scanned pages (pictures, with no text), after ``text_pages``."""
+    pages = [PageBuilder().paragraph([text]).page for text in text_pages]
+    pages += [PageBuilder().picture(0, 0, PAGE_WIDTH, PAGE_HEIGHT).page for _ in range(3)]
+    return build_pdf(tmp_path / "scan.pdf", pages, title="A Scan")
+
+
+def _eight_threads(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A 16-thread machine with memory to spare, plugged in: the CPU reads with 8 threads, so
+    the time estimates are the same on every machine the tests run on."""
+    monkeypatch.setattr(machine, "cpu_count", lambda: 16)
+    pin_machine(monkeypatch, tmp_path / "machine")
+
+
+def test_a_scan_is_refused_with_how_to_read_it_with_ocr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _eight_threads(monkeypatch, tmp_path)
+
+    assert cli.main(["convert", str(_scan_pdf(tmp_path))]) == 1
+
+    error = capsys.readouterr().err
+    assert "scan.pdf is a scan: its pages are pictures" in error
+    size = sum(asset.size for asset in (*manifest.OCR_ASSETS, manifest.LLAMACPP_CPU))
+    assert (
+        f"Run again with --ocr to read its 3 pages with OCR (about 1 min here, after a "
+        f"{size / 1e9:.1f} GB download, once)." in error
+    )
+    assert "Traceback" not in error
+
+
+def test_a_scan_with_a_text_stamp_is_refused_and_read_with_ocr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A scan whose pages carry a small stamp of real text, as HathiTrust's and Google's do,
+    isn't made into an audiobook of the stamp (pdf-PDF-14): it's refused as a scan, and with
+    --ocr its pages are read and voiced, the stamp's text layer left out."""
+    _eight_threads(monkeypatch, tmp_path)
+    stamp = "Generated on 2026-12-14 15:32 GMT / Public Domain, Google-digitized"
+    pages = []
+    for _ in range(3):
+        page = PageBuilder().picture(0, 40, PAGE_WIDTH, PAGE_HEIGHT - 40)
+        pages.append(page.line(stamp, size=7, y=20, x=MARGIN).page)
+    path = build_pdf(tmp_path / "stamped.pdf", pages, title="A Stamped Scan")
+
+    assert cli.main(["convert", str(path)]) == 1
+    error = capsys.readouterr().err
+    assert "stamped.pdf is a scan: its pages are pictures" in error
+    assert "Run again with --ocr to read its 3 pages with OCR" in error
+
+    no_real_ocr(monkeypatch, FakeReader(SCANNED))
+    FakeKokoro.texts = []
+    assert cli.main(["convert", str(path), "--ocr"]) == 0
+    assert " ".join(FakeKokoro.texts).split() == " ".join(SCANNED).split()
+
+
+def test_ocr_asks_before_it_downloads_and_says_how_much(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(ocr, "layout_extra_missing", lambda: None)  # none on CI's Python 3.15
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+
+    assert cli.main(["convert", str(_scan_pdf(tmp_path)), "--ocr"]) == 1
+
+    captured = capsys.readouterr()
+    assert "Tomecast needs to download these once:" in captured.out
+    assert "MiniCPM-OCR 1.0 text reader (8-bit) (812 MB)" in captured.out
+    assert "MiniCPM-OCR 1.0 vision part (16-bit) (901 MB)" in captured.out
+    assert "Licences: MiniCPM-OCR and the Docling Heron layout model are Apache 2.0" in captured.out
+    wanted = (*manifest.OCR_ASSETS, manifest.LLAMACPP_CPU)
+    size = cli._megabytes(sum(asset.size for asset in wanted))
+    on_disk = cli._megabytes(sum(asset.installed_size for asset in wanted))
+    assert f"Total: {size} to download, about {on_disk} on disk, saved in " in captured.out
+    assert "the OCR add-on needs downloading; run again with --yes" in captured.err
+    assert not (tmp_path / "data" / "models").exists()  # nothing was downloaded
+
+
+def test_ocr_is_refused_when_the_answer_is_no(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(ocr, "layout_extra_missing", lambda: None)  # none on CI's Python 3.15
+    _at_a_terminal(monkeypatch)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "n")
+
+    assert cli.main(["convert", str(_scan_pdf(tmp_path)), "--ocr"]) == 1
+
+    assert "nothing was downloaded, so the scanned pages can't be read" in capsys.readouterr().err
+
+
+def test_convert_with_ocr_voices_every_word_of_the_scan_in_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _eight_threads(monkeypatch, tmp_path)
+    no_real_ocr(monkeypatch, FakeReader(SCANNED))
+    path = _scan_pdf(tmp_path, ["The magi, as you know, were wise men."])
+
+    assert cli.main(["convert", str(path), "--ocr"]) == 0
+
+    out = capsys.readouterr().out
+    assert "Reading 3 scanned pages with OCR: about 1 min here." in out
+    assert "Reading the pages on the CPU" in out
+    assert "Read 3 scanned pages in" in out
+    assert (tmp_path / "scan.m4b").is_file()
+    spoken = " ".join(FakeKokoro.texts)
+    assert spoken.split() == " ".join(["The magi, as you know, were wise men.", *SCANNED]).split()
+
+
+def test_the_page_line_updates_in_place_past_the_terminal_filter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The page line clears the rest of the line with a real escape sequence, not one the
+    filter for book text would print as ``\\x1b[K``."""
+    no_real_ocr(monkeypatch, FakeReader(SCANNED))
+    terminal = _Terminal()
+    monkeypatch.setattr("sys.stderr", terminal)
+
+    assert cli.main(["convert", str(_scan_pdf(tmp_path)), "--ocr"]) == 0
+
+    shown = terminal.getvalue()
+    assert "\rReading page 1 of 3 · about " in shown
+    assert "left\x1b[K" in shown
+    assert "\\x1b" not in shown
+
+
+def test_ocr_says_which_card_it_reads_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    no_real_ocr(monkeypatch, FakeReader(SCANNED), card="NVIDIA RTX PRO 1000")
+    monkeypatch.setattr(cli, "vulkan_possible", lambda: True)
+
+    assert cli.main(["convert", str(_scan_pdf(tmp_path)), "--ocr"]) == 0
+
+    assert "Reading the pages on the graphics card: NVIDIA RTX PRO 1000." in capsys.readouterr().out
+
+
+def test_ctrl_c_while_reading_pages_keeps_them_and_the_next_run_carries_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def interrupt(call: int) -> None:
+        if call == 1:
+            raise KeyboardInterrupt
+
+    no_real_ocr(monkeypatch, FakeReader(SCANNED, before=interrupt))
+    path = _scan_pdf(tmp_path)
+
+    assert cli.main(["convert", str(path), "--ocr"]) == 130
+    out = capsys.readouterr().out
+    assert "The pages read so far are saved. Run the same command again to continue." in out
+
+    rest = FakeReader(SCANNED[1:])
+    no_real_ocr(monkeypatch, rest)
+    assert cli.main(["convert", str(path), "--ocr"]) == 0
+    assert "(1 page read already)" in capsys.readouterr().out
+    assert rest.calls == 2
+    assert " ".join(FakeKokoro.texts).split() == " ".join(SCANNED).split()
+
+
+def test_a_page_read_only_in_part_is_named_and_its_text_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    no_real_ocr(monkeypatch, FakeReader([SCANNED[0], *[LOOP] * 4, SCANNED[2]]))
+
+    assert cli.main(["convert", str(_scan_pdf(tmp_path)), "--ocr"]) == 0
+
+    out = capsys.readouterr().out
+    # Named before the voice starts, and again in the notes at the end.
+    note = "Note: Scanned page 2 couldn't be read in full.\n"
+    assert out.count(note) == 2
+    assert out.index(note) < out.index("Converting “A Scan”")
+    spoken = " ".join(FakeKokoro.texts)
+    assert "eighty-seven" in spoken and "howl" in spoken
+
+
+def test_ocr_that_fails_is_reported_without_a_traceback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def fail(call: int) -> None:
+        raise LlamaServerError("page 1: llama-server isn't running")
+
+    no_real_ocr(monkeypatch, FakeReader(SCANNED, before=fail))
+
+    assert cli.main(["convert", str(_scan_pdf(tmp_path)), "--ocr"]) == 1
+
+    error = capsys.readouterr().err
+    assert "OCR failed: page 1: llama-server isn't running" in error
+    assert "Traceback" not in error
+
+
+def test_a_picture_page_in_a_text_pdf_is_named_and_read_with_ocr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    words = ["It began.", "It went on.", "It ended.", "That was all."]
+    pages = [PageBuilder().paragraph([text]).page for text in words]
+    pages.insert(2, PageBuilder().picture(0, 0, PAGE_WIDTH, PAGE_HEIGHT).page)
+    path = build_pdf(tmp_path / "plate.pdf", pages, title="A Plate")
+
+    assert cli.main(["convert", str(path)]) == 0
+    out = capsys.readouterr().out
+    # Named before the voice starts, with how to read it, and again in the notes at the end
+    # (pdf-PDF-24: never left out silently).
+    note = "Note: Page 3 is a picture with no text, so it wasn't read. It may need OCR.\n"
+    assert out.count(note) == 2
+    hint = "Note: run again with --ocr to read page 3 with OCR.\n"
+    assert out.count(hint) == 1
+    assert out.index(note) < out.index(hint) < out.index("Converting “A Plate”")
+
+    no_real_ocr(monkeypatch, FakeReader(["Della counted it."]))
+    FakeKokoro.texts = []
+    assert cli.main(["convert", str(path), "--ocr", "--force"]) == 0
+    expected = "It began. It went on. Della counted it. It ended. That was all."
+    assert " ".join(FakeKokoro.texts).split() == expected.split()
+
+
+def test_when_ocr_fails_on_a_text_pdf_s_picture_pages_the_rest_is_read_and_they_are_named(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A mostly-text PDF doesn't need OCR for its pages with text: when OCR fails (llama-server,
+    a download), the book is read without the picture pages, which stay named, as
+    --ai-layout falls back to the usual reader. A whole scan has nothing to fall back on."""
+    words = ["It began.", "It went on.", "It ended.", "That was all."]
+    pages = [PageBuilder().paragraph([text]).page for text in words]
+    pages.insert(2, PageBuilder().picture(0, 0, PAGE_WIDTH, PAGE_HEIGHT).page)
+    path = build_pdf(tmp_path / "plate.pdf", pages, title="A Plate")
+
+    def fail(call: int) -> None:
+        raise LlamaServerError("page 3: llama-server isn't running")
+
+    no_real_ocr(monkeypatch, FakeReader(["Della counted it."], before=fail))
+
+    assert cli.main(["convert", str(path), "--ocr"]) == 0
+
+    captured = capsys.readouterr()
+    assert (
+        "Note: OCR couldn't be used, so page 3 is left out and the rest of plate.pdf is read "
+        "as usual (run again to try OCR again):\n  OCR failed: page 3: llama-server isn't "
+        "running\n  The pages read so far are saved.\n"
+    ) in captured.err
+    note = "Note: Page 3 is a picture with no text, so it wasn't read. It may need OCR.\n"
+    assert captured.out.count(note) == 2  # before the voice starts, and in the notes at the end
+    assert "run again with --ocr" not in captured.out
+    expected = "It began. It went on. It ended. That was all."
+    assert " ".join(FakeKokoro.texts).split() == expected.split()
+
+
+def test_a_no_to_the_ocr_download_still_stops_a_text_pdf_with_picture_pages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(ocr, "layout_extra_missing", lambda: None)  # none on CI's Python 3.15
+    pages = [PageBuilder().paragraph([text]).page for text in ("It began.", "It ended.")]
+    pages.insert(1, PageBuilder().picture(0, 0, PAGE_WIDTH, PAGE_HEIGHT).page)
+    path = build_pdf(tmp_path / "plate.pdf", pages, title="A Plate")
+    _at_a_terminal(monkeypatch)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "n")
+
+    assert cli.main(["convert", str(path), "--ocr"]) == 1
+
+    assert "nothing was downloaded, so the scanned pages can't be read" in capsys.readouterr().err
+    assert not FakeKokoro.texts
+
+
+def test_keep_page_numbers_says_what_it_cannot_bring_back_on_scanned_pages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    no_real_ocr(monkeypatch, FakeReader(SCANNED))
+
+    arguments = ["convert", str(_scan_pdf(tmp_path)), "--ocr", "--keep-page-numbers"]
+    assert cli.main(arguments) == 0
+
+    note = (
+        "Note: on the scanned pages, the running heads and page numbers the layout model is "
+        "sure of aren't read, so --keep-page-numbers keeps only the others there.\n"
+    )
+    assert capsys.readouterr().err.count(note) == 1
+    assert cli.main([*arguments[:3], "--force"]) == 0
+    assert note not in capsys.readouterr().err
+
+
+def test_ocr_without_the_layout_extra_is_refused_before_anything_downloads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(ocr, "layout_extra_missing", lambda: ocr.LAYOUT_EXTRA_MISSING)
+
+    assert cli.main(["convert", str(_scan_pdf(tmp_path)), "--ocr", "--yes"]) == 1
+
+    error = capsys.readouterr().err
+    assert "needs Tomecast's 'layout' extra" in error
+    assert "uv tool install 'tomecast[layout]'" in error
+    assert not (tmp_path / "data" / "models").exists()
+
+
+def test_doctor_lists_the_ocr_add_on_without_downloading_it(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert manifest.OCR_ADDON in manifest.ADDONS
+    assert manifest.OCR_ADDON.assets == manifest.OCR_ASSETS
+
+    assert cli.main(["doctor"]) == 0
+
+    size = cli._megabytes(sum(asset.size for asset in manifest.OCR_ASSETS))
+    assert (
+        f"  --ocr, OCR for scanned PDFs (MiniCPM-OCR 1.0): not installed ({size}, Apache 2.0; "
+        "downloaded when first used, after asking)"
+    ) in capsys.readouterr().out
+    assert not (tmp_path / "data" / "models").exists()

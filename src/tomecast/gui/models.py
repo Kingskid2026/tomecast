@@ -102,6 +102,11 @@ def _hours_minutes(minutes: int) -> str:
     return f"{hours} H {rest:02d} MIN" if hours else f"{rest} MIN"
 
 
+def about_time(seconds: float) -> str:
+    """A time as the window rounds it, never under a minute: ``"40 MIN"``, ``"2 H 05 MIN"``."""
+    return _hours_minutes(max(1, _round(seconds / 60)))
+
+
 def summarize(
     words: int,
     sections: int,

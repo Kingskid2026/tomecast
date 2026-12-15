@@ -16,10 +16,10 @@ from pathlib import Path
 from tomecast.book import Book
 from tomecast.readers.docx import read_docx
 from tomecast.readers.epub import read_epub
-from tomecast.readers.errors import InvalidEbookError
+from tomecast.readers.errors import InvalidEbookError, ScannedPdfError
 from tomecast.readers.fb2 import read_fb2
 from tomecast.readers.html import read_html
-from tomecast.readers.pdf import read_pdf
+from tomecast.readers.pdf import ScannedPages, read_pdf
 from tomecast.readers.txt import read_txt
 
 
@@ -62,12 +62,16 @@ _FB2_ROOT = re.compile(
 )
 
 
-def read_book(path: Path) -> Book:
+def read_book(path: Path, *, scanned: ScannedPages | None = None) -> Book:
     """Read a book in any supported format.
 
     The format is found from the file's contents where that's cheap (a zip holding an EPUB or
     a DOCX, an FB2 file's root element), so a book with the wrong file extension still opens.
     Otherwise the extension decides.
+
+    ``scanned`` holds a PDF's pages as the OCR add-on read them (:mod:`tomecast.ocr`), which
+    are used instead of their text layer (other formats ignore it). Without them a scan raises
+    :class:`~tomecast.readers.errors.ScannedPdfError`, which lists its pages.
 
     Raises:
         InvalidEbookError: if the format isn't supported, or the file can't be read as that
@@ -77,6 +81,8 @@ def read_book(path: Path) -> Book:
     format_ = _format(path)
     if format_ is None:
         raise InvalidEbookError(_unsupported_message(path))
+    if scanned is not None and format_.name == "PDF":
+        return read_pdf(path, scanned=scanned)
     return format_.read(path)
 
 
@@ -133,6 +139,7 @@ __all__ = [
     "SUFFIXES",
     "Format",
     "InvalidEbookError",
+    "ScannedPdfError",
     "format_of",
     "read_book",
     "read_docx",
