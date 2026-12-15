@@ -28,7 +28,7 @@ from tomecast import convert as convert_module
 from tomecast import listen_back, machine, packaging, pronunciations
 from tomecast.audio import wav_info
 from tomecast.book import Book, Chapter
-from tomecast.cleanup import is_numbered_chapter
+from tomecast.cleanup import Matter, is_numbered_chapter
 from tomecast.convert import plan_chunks
 from tomecast.downloads import (
     UPDATE_FAILED_NOTE,
@@ -53,7 +53,13 @@ from tomecast.engines.audiocpp import (
 from tomecast.gui import backend as backend_module
 from tomecast.gui import fixes as fixes_module
 from tomecast.gui.backend import STOPPED_MESSAGE, Backend, safe_file_name, unique_output
-from tomecast.gui.models import DEFAULT_SPEEDUP, ChapterModel, display_title, summarize
+from tomecast.gui.models import (
+    DEFAULT_SPEEDUP,
+    ChapterModel,
+    display_title,
+    matter_labels,
+    summarize,
+)
 from tomecast.gui.worker import BookRead, SelfCheckFor, TimedControl, preview_file
 from tomecast.hardware import GpuDevice, short_name
 from tomecast.names import Name
@@ -1166,6 +1172,17 @@ def test_shutdown_cancels_a_running_conversion_and_joins_the_thread(
     assert len(engines.texts) == 2
     assert not list(tmp_path.glob("*.m4b"))
     backend.shutdown()  # a second call does nothing
+
+
+def test_flagged_sections_between_read_ones_take_the_nearer_ends_label() -> None:
+    """Contents after a preface that's read are front matter, and an "Also by" list between
+    an afterword and the notes is back matter."""
+    kinds = [Matter.FRONT, None, Matter.CONTENTS, None, None, None, Matter.ALSO_BY, None]
+    front, back = "FRONT MATTER", "BACK MATTER"
+
+    assert matter_labels(kinds) == [front, "", front, "", "", "", back, ""]
+    assert matter_labels([Matter.FRONT, Matter.INDEX]) == [front, front]  # all flagged
+    assert matter_labels([None, Matter.INDEX]) == ["", back]
 
 
 # --- Untitled sections ------------------------------------------------------------------------
