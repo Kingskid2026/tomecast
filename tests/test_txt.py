@@ -18,6 +18,7 @@ from format_factory import (
 
 from tomecast.book import Book
 from tomecast.cleanup import Matter, clean, is_numbered_chapter
+from tomecast.convert import plan_chunks
 from tomecast.readers import InvalidEbookError, read_txt
 
 
@@ -1382,6 +1383,468 @@ def test_a_hyphen_at_a_line_end_stays_if_the_book_never_spells_the_word_whole(
     book = read_txt(_write(tmp_path, text))
 
     assert paragraphs_of(book) == [[f"They saw {joined} at last."]]
+
+
+# --- Titles named by a contents list ------------------------------------------------------
+
+GOLDEN_BIRD = (
+    "A certain king had a beautiful garden, and in the garden stood a tree which bore golden "
+    "apples. These apples were always counted, and about the time when they began to grow ripe "
+    "it was found that every night one of them was gone. The king became very angry at this, "
+    "and ordered the gardener to keep watch all night under the tree. The gardener set his "
+    "eldest son to watch; but about twelve o\u2019clock he fell asleep, and in the morning "
+    "another of the apples was missing. Then the second son was ordered to watch; and at "
+    "midnight he too fell asleep, and in the morning another apple was gone."
+)
+HANS_IN_LUCK = (
+    "Some men are born to good luck: all they do or try to do comes right--all that falls to "
+    "them is so much gain--all their geese are swans."
+)
+JORINDA = (
+    "There was once an old castle, that stood in the middle of a deep gloomy wood, and in the "
+    "castle lived an old fairy."
+)
+NUTS = (
+    "‘The nuts are quite ripe now,’ said Chanticleer to his wife Partlet, ‘suppose "
+    "we go together to the mountains, and eat as many as we can.’"
+)
+KORBES = (
+    "Another day, Chanticleer and Partlet wished to ride out together; so Chanticleer built a "
+    "handsome carriage with four red wheels."
+)
+JUNIPER = (
+    "Long, long ago, some two thousand years or so, there lived a rich man with a good and "
+    "beautiful wife."
+)
+FIRST_STORY = (
+    "There was once upon a time an old fox with nine tails, who believed that his wife was not "
+    "faithful to him, and wished to put her to the test."
+)
+
+# Laid out as Project Gutenberg's Grimms' Fairy Tales (pg2591.txt): a "CONTENTS:" list of
+# titles with no numbers, two parts of a story indented under it, an entry the book misprints
+# in lowercase (and whose words a song in the story repeats), a book title between the list
+# and the first story, and a story whose two parts are listed as entries of their own.
+GRIMM = f"""Grimms’ Fairy Tales
+
+By Jacob Grimm and Wilhelm Grimm
+
+
+
+CONTENTS:
+
+     THE GOLDEN BIRD
+     HANS IN LUCK
+     JORINDA AND JORINDEL
+     THE ADVENTURES OF CHANTICLEER AND PARTLET
+       1. HOW THEY WENT TO THE MOUNTAINS TO EAT NUTS
+       2. HOW CHANTICLEER AND PARTLET WENT TO VISIT MR KORBES
+     THE JUNIPER-TREE
+     the juniper-tree.
+     THE WEDDING OF MRS FOX
+     FIRST STORY
+     SECOND STORY
+
+
+
+
+THE BROTHERS GRIMM FAIRY TALES
+
+
+
+
+THE GOLDEN BIRD
+
+
+{_wrap(GOLDEN_BIRD, 70)}
+
+
+
+
+HANS IN LUCK
+
+
+{_wrap(HANS_IN_LUCK, 70)}
+
+
+
+
+JORINDA AND JORINDEL
+
+
+{_wrap(JORINDA, 70)}
+
+
+
+
+THE ADVENTURES OF CHANTICLEER AND PARTLET
+
+
+1. HOW THEY WENT TO THE MOUNTAINS TO EAT NUTS
+
+{_wrap(NUTS, 70)}
+
+2. HOW CHANTICLEER AND PARTLET WENT TO VISIT MR KORBES
+
+{_wrap(KORBES, 70)}
+
+
+
+
+THE JUNIPER-TREE
+
+
+{_wrap(JUNIPER, 70)}
+
+  Underneath
+
+And now only five,
+
+  the juniper-tree.
+
+And now only one.
+
+
+
+
+THE WEDDING OF MRS FOX
+
+
+FIRST STORY
+
+{_wrap(FIRST_STORY, 70)}
+
+SECOND STORY
+
+{_wrap(KORBES, 70)}
+"""
+
+
+def test_titles_a_contents_list_names_start_chapters(tmp_path: Path) -> None:
+    book = read_txt(_write(tmp_path, GRIMM))
+
+    assert titles_of(book) == [
+        "",
+        "CONTENTS:",
+        "",
+        "THE GOLDEN BIRD",
+        "HANS IN LUCK",
+        "JORINDA AND JORINDEL",
+        "THE ADVENTURES OF CHANTICLEER AND PARTLET",
+        "THE JUNIPER-TREE",
+        "THE WEDDING OF MRS FOX",
+        "FIRST STORY",
+        "SECOND STORY",
+    ]
+    assert paragraphs_of(book)[3:8] == [
+        [GOLDEN_BIRD],
+        [HANS_IN_LUCK],
+        [JORINDA],
+        # The parts indented under a story in the list are part of its chapter.
+        [
+            "1. HOW THEY WENT TO THE MOUNTAINS TO EAT NUTS",
+            NUTS,
+            "2. HOW CHANTICLEER AND PARTLET WENT TO VISIT MR KORBES",
+            KORBES,
+        ],
+        # The misprinted lowercase entry starts no chapter in the middle of the song.
+        [JUNIPER, "Underneath", "And now only five,", "the juniper-tree.", "And now only one."],
+    ]
+    _assert_no_words_lost(GRIMM, book)
+
+
+def test_cleanup_skips_the_title_page_and_contents_of_titled_stories(tmp_path: Path) -> None:
+    result = clean(read_txt(_write(tmp_path, GRIMM)))
+
+    assert result.matter[:4] == (Matter.FRONT, Matter.CONTENTS, Matter.FRONT, None)
+    assert [result.book.chapters[i].title for i in result.kept][:2] == [
+        "THE GOLDEN BIRD",
+        "HANS IN LUCK",
+    ]
+    spoken = " ".join(p for i in result.kept for p in result.book.chapters[i].paragraphs)
+    assert "CONTENTS" not in spoken and "Jacob Grimm" not in spoken
+
+
+# Laid out as Project Gutenberg's Jekyll and Hyde (pg43.txt): two blank lines under
+# "Contents", one between entries, and two after the list.
+JEKYLL = f"""The Strange Case Of Dr. Jekyll And Mr. Hyde
+
+by Robert Louis Stevenson
+
+
+Contents
+
+
+ STORY OF THE DOOR
+
+ SEARCH FOR MR. HYDE
+
+ DR. LANYON’S NARRATIVE
+
+
+STORY OF THE DOOR
+
+{_wrap(GOLDEN_BIRD, 70)}
+
+SEARCH FOR MR. HYDE
+
+{_wrap(ALICE_2, 70)}
+
+DR. LANYON’S NARRATIVE
+
+{_wrap(ALICE_3, 70)}
+"""
+
+# Laid out as Project Gutenberg's Dubliners (pg2814.txt): entries in title case, headings in
+# capitals, and a story that prints its own title as a newspaper headline. A later title
+# stands alone in an earlier story, and another is a line of dialogue.
+DUBLINERS = f"""DUBLINERS
+
+by James Joyce
+
+
+Contents
+
+ Clay
+ A Painful Case
+ Grace
+
+
+
+
+CLAY
+
+
+{_wrap(GOLDEN_BIRD, 70)}
+
+GRACE
+
+{_wrap(ALICE_3, 70)}
+
+
+
+
+A PAINFUL CASE
+
+
+{_wrap(ISHMAEL, 70)}
+
+     A PAINFUL CASE
+
+{_wrap(ALICE_1, 70)}
+
+\u201cGrace!\u201d
+
+{_wrap(ALICE_2, 70)}
+
+
+
+
+GRACE
+
+
+{_wrap(HANS_IN_LUCK, 70)}
+"""
+
+
+@pytest.mark.parametrize(
+    ("text", "titles"),
+    [
+        pytest.param(
+            JEKYLL,
+            ["", "Contents", "STORY OF THE DOOR", "SEARCH FOR MR. HYDE", "DR. LANYON’S NARRATIVE"],
+            id="jekyll",
+        ),
+        # Each title is looked for after the heading of the one before it, and a line in
+        # quotation marks isn't a heading, so the stories start at their own headings.
+        pytest.param(
+            DUBLINERS, ["", "Contents", "CLAY", "A PAINFUL CASE", "GRACE"], id="dubliners"
+        ),
+    ],
+)
+def test_titled_stories_start_where_the_contents_list_says(
+    tmp_path: Path, text: str, titles: list[str]
+) -> None:
+    book = read_txt(_write(tmp_path, text))
+
+    assert titles_of(book) == titles
+    assert clean(book).matter[:2] == (Matter.FRONT, Matter.CONTENTS)
+    _assert_no_words_lost(text, book)
+
+
+def test_a_contents_list_with_a_page_number_after_each_title(tmp_path: Path) -> None:
+    text = (
+        "CONTENTS\n\nTHE GOLDEN BIRD .......... 1\nHANS IN LUCK .......... 9\n\n\n"
+        f"THE GOLDEN BIRD\n\n{GOLDEN_BIRD}\n\nHANS IN LUCK\n\n{HANS_IN_LUCK}\n"
+    )
+
+    book = read_txt(_write(tmp_path, text))
+
+    assert titles_of(book) == ["CONTENTS", "THE GOLDEN BIRD", "HANS IN LUCK"]
+    _assert_no_words_lost(text, book)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # The titles are never headings of their own in the text.
+        "Contents\n\nThe Golden Bird\nHans in Luck\n\n\n"
+        f"{GOLDEN_BIRD} The Golden Bird.\n\n{HANS_IN_LUCK} Hans in Luck.\n",
+        # Only one of three is.
+        "Contents\n\nThe Golden Bird\nHans in Luck\nJorinda\n\n\n"
+        f"THE GOLDEN BIRD\n\n{GOLDEN_BIRD}\n\n{HANS_IN_LUCK}\n",
+        # A "Contents" line with no list under it.
+        f"Contents\n\n\n{GOLDEN_BIRD}\n\nTHE GOLDEN BIRD\n\n{HANS_IN_LUCK}\n",
+    ],
+)
+def test_a_contents_list_that_names_no_headings_leaves_the_book_one_chapter(
+    tmp_path: Path, text: str
+) -> None:
+    book = read_txt(_write(tmp_path, text, "tales.txt"))
+
+    assert titles_of(book) == ["tales"]
+    _assert_no_words_lost(f"tales {text}", book)
+
+
+# --- Project Gutenberg's markup ----------------------------------------------------------------
+
+# Laid out as Project Gutenberg's Pride and Prejudice (pg1342.txt): a picture's caption over
+# blank lines, with the copyright line in brackets of its own inside, _italics_, and raised
+# letters ("M^{r.}"). This is the sweep's cleanup/repro/gutenberg_txt_markup.txt, and more.
+GUTENBERG_MARKUP = """CHAPTER I.
+
+She was reading _The Times._ Then she put it down and looked at _Alice in
+Wonderland._ It was a gift from _her sister._
+
+[Illustration:
+
+“I hope Mr. Bingley will like it”
+
+[_Copyright 1894 by George Allen._]]
+
+It is a truth universally acknowledged, that a single man in possession
+of a good fortune must be in want of a wife.
+
+CHAPTER II.
+
+[Illustration: M^{r.} & M^{rs.} Bennet
+
+[_Copyright 1894 by George Allen._]]
+
+Mr. Bennet was among the earliest of those who waited on Mr. Bingley,
+on the 1_st_ of May.
+
+                            [Illustration:
+
+                                  THE
+                                  END
+                                   ]
+"""
+
+
+def test_an_illustration_over_blank_lines_is_one_caption_and_markup_isnt_read(
+    tmp_path: Path,
+) -> None:
+    book = read_txt(_write(tmp_path, GUTENBERG_MARKUP))
+
+    assert paragraphs_of(book) == [
+        [
+            "She was reading The Times. Then she put it down and looked at Alice in Wonderland. "
+            "It was a gift from her sister.",
+            "[Illustration: “I hope Mr. Bingley will like it” [Copyright 1894 by George Allen.]]",
+            "It is a truth universally acknowledged, that a single man in possession of a good "
+            "fortune must be in want of a wife.",
+        ],
+        [
+            "[Illustration: Mr. & Mrs. Bennet [Copyright 1894 by George Allen.]]",
+            "Mr. Bennet was among the earliest of those who waited on Mr. Bingley, on the 1st "
+            "of May.",
+            "[Illustration: THE END ]",
+        ],
+    ]
+    _assert_no_words_lost(GUTENBERG_MARKUP, book)
+
+    result = clean(book)
+    chunks = [
+        chunk.text for chapter in plan_chunks(result.book, 400, result.kept) for chunk in chapter
+    ]
+    assert not [chunk for chunk in chunks if "Illustration" in chunk or "_" in chunk]
+    assert [removal.rule for removal in result.removed] == ["captions"] * 3
+    # Every word but the captions' is spoken.
+    spoken = [p for i in result.kept for p in result.book.chapters[i].paragraphs]
+    assert spoken == [
+        paragraphs_of(book)[0][0],
+        paragraphs_of(book)[0][2],
+        paragraphs_of(book)[1][1],
+    ]
+
+
+@pytest.mark.parametrize(
+    ("text", "why"),
+    [
+        ("[Illustration:\n\nHe came down to see the place\n\n" + "And more. " * 20, "never closes"),
+        (
+            "[Illustration:\n\n" + "\n\n".join(["A line of the caption."] * 7) + "\n\n]",
+            "over 12 lines",
+        ),
+        ("[Illustration:\n\n" + "word " * 85 + "\n\n]", "over 80 words"),
+        ("[Illustration:\n\nHe came down\n\n] and went home again.", "text after it"),
+    ],
+)
+def test_an_illustration_too_long_or_left_open_is_not_joined(
+    tmp_path: Path, text: str, why: str
+) -> None:
+    # Keeping a doubtful line beats dropping real text: these stay paragraphs of their own.
+    source = f"CHAPTER I.\n\n{text}\n\nThe End.\n"
+
+    book = read_txt(_write(tmp_path, source))
+
+    assert len(paragraphs_of(book)[0]) > 2, why
+    assert paragraphs_of(book)[0][0] == "[Illustration:"
+    _assert_no_words_lost(source, book)
+
+
+def test_an_illustration_around_a_chapter_heading_keeps_the_heading(tmp_path: Path) -> None:
+    # Pride and Prejudice opens its first chapter inside a picture of the book's title.
+    text = (
+        "[Illustration: ·PRIDE AND PREJUDICE·\n\n\n\n\nChapter I.]\n\n\n"
+        f"{ALICE_1}\n\nCHAPTER II.\n\n{ALICE_2}\n"
+    )
+
+    book = read_txt(_write(tmp_path, text))
+
+    assert titles_of(book)[1:] == ["Chapter I.]", "CHAPTER II."]
+    _assert_no_words_lost(text, book)
+
+
+@pytest.mark.parametrize(
+    ("written", "read"),
+    [
+        ("She read _The Times._ Then", "She read The Times. Then"),
+        ("“_Indeed!_” said he, (_see_ p. 3)", "“Indeed!” said he, (see p. 3)"),
+        ("_a phrase that runs\nover two lines._", "a phrase that runs over two lines."),
+        ("the _Times_’s editor", "the Times’s editor"),
+        ("on the 21_st_ of May, at 7_s._ 6_d._", "on the 21st of May, at 7s. 6d."),
+        (
+            "M^{r.} & M^{rs.} Bennet, M^{rs}. Long and y^{e} 1^{st}",
+            "Mr. & Mrs. Bennet, Mrs. Long and ye 1st",
+        ),
+        # Underscores that aren't italics, and powers, are text.
+        (
+            "snake_case, __init__ and Mr. ____ said _ so",
+            "snake_case, __init__ and Mr. ____ said _ so",
+        ),
+        ("varieties a_1 and m_1", "varieties a_1 and m_1"),
+        ("10^{6} and x^{2}", "10^{6} and x^{2}"),
+    ],
+)
+def test_gutenberg_italics_and_raised_letters_are_not_read(
+    tmp_path: Path, written: str, read: str
+) -> None:
+    book = read_txt(_write(tmp_path, f"CHAPTER I. _The Pool of Tears_\n\n{written}\n"))
+
+    assert titles_of(book) == ["CHAPTER I. The Pool of Tears"]
+    assert paragraphs_of(book) == [[read]]
 
 
 # --- Encodings -----------------------------------------------------------------------------

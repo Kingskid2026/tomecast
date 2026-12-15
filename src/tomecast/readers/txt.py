@@ -31,22 +31,32 @@ Plain text has no structure, so this reader finds it:
   line right after one of its kind, or last of three or more of one kind with only blank lines
   between them, is listed too. A list starts no chapters: it's kept as one paragraph, in a
   chapter of its own titled by its "Contents" line (if it has one), so cleanup can flag it.
+- **Titles a contents list names:** in a file with no chapter lines, a "Contents" line over a
+  list of titles without numbers ("THE GOLDEN BIRD", "HANS IN LUCK") makes each title that
+  comes again later, in order, on a line of its own, a chapter, and the list contents.
 - **Paragraphs:** blank lines separate paragraphs, and lines wrapped inside a paragraph are
   joined. A word hyphenated at a line end ("pen-" + "nies") is rejoined only if the book spells
   it whole somewhere else, since most hyphens left at line ends are real ("sea-" + "nymphs").
-  A file with no chapter lines is one chapter, titled by the book's title.
+  An "[Illustration:" whose caption runs over blank lines is one paragraph, so cleanup leaves
+  the whole caption out. A file with no chapter lines, and no titles a contents list names, is
+  one chapter, titled by the book's title.
+- **Markup:** Project Gutenberg's italics ("_The Times._") and raised letters ("M^{r.}") are
+  read as plain text ("The Times.", "Mr.").
 """
 
 from __future__ import annotations
 
+import bisect
 import itertools
 import re
+from collections import Counter
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from tomecast.book import Book
 from tomecast.chunking import normalize_whitespace
+from tomecast.cleanup import CAPTION_MAX_WORDS
 from tomecast.readers._decoding import decode_text, readable_text
 from tomecast.readers._markup import (
     GUTENBERG_END,
@@ -94,6 +104,23 @@ _DASHES = ("\u2014", "\u2013", "/")
 _WORD = re.compile(r"[^\W\d_]+")
 _LAST_WORD = re.compile(r"[^\W\d_]+$")
 _FIRST_WORD = re.compile(r"[^\W\d_]+")
+
+# Project Gutenberg's plain-text markup. An underscore at a word's edge is italics ("_The
+# Times._"), and eSpeak reads "._" as "dot"; so is one between a number and letters ("the
+# 1_st_", read "one saint"). One between letters ("snake_case"), alone, or in a run ("Mr.
+# ____", a blank) is text. "M^{r.}" is a raised "r." ("Mr."); "10^{6}" is a power.
+_ITALIC_MARK = re.compile(r"(?<!\w)_(?=[^\s_])|(?<=[^\s_])_(?!\w)|(?<=\d)_(?=[^\W\d_])")
+_RAISED_LETTERS = re.compile(r"(?<=[^\W_])\^\{([^\W\d_](?:[^\W\d_]|[.'\u2019]){0,5})\}")
+# An illustration, as Gutenberg marks one: "[Illustration: caption]". Its caption may run over
+# blank lines, and it's joined into one paragraph across them when its bracket closes within
+# this many lines (and the caption is short enough for cleanup to call it one).
+_ILLUSTRATION = re.compile(r"\[[ \t]*illustration\b", re.IGNORECASE)
+_MAX_ILLUSTRATION_LINES = 12
+# A contents entry and the heading it names, compared without case or punctuation, and with
+# any page number after the entry ("THE GOLDEN BIRD .... 1") left out.
+_TITLE_WORD = re.compile(r"[^\W_]+")
+_PAGE_NUMBER = re.compile(r"(?:[ \t]+|[ \t]*(?:\.{2,}|\u2026)[ \t]*)\d{1,4}[ \t]*$")
+_OPENING_QUOTES = "\"'\u201c\u2018\u00ab"
 
 # The last line of the "Small Print" license that opens texts from the 1990s.
 _SMALL_PRINT_END = re.compile(r"^[ \t]*\*END\*?[ \t]*THE SMALL PRINT!.*$", re.IGNORECASE | re.M)
@@ -280,17 +307,22 @@ def _events(text: str, book_title: str) -> list[Event]:
     contents = _contents_lists(lines, headings)
     listed = {i for found in contents for i in range(found.first, found.last + 1)}
     chapter_lines = set(headings) - listed or _bare_roman_lines(lines) - listed
+    if not chapter_lines:  # maybe titles without numbers, named by a contents list
+        more, chapter_lines = _contents_of_titles(lines, listed)
+        contents = [*contents, *more]
+        listed |= {i for found in more for i in range(found.first, found.last + 1)}
     # Only a book with chapters has a story to tell its contents apart from.
     titled = {found.heading for found in contents if chapter_lines and found.heading is not None}
     lists = {found.first: found for found in contents}
     ends = {found.last: found for found in contents}
+    bridged = _illustration_gaps(lines, chapter_lines | titled | listed)
     words = _Words(text)
 
     events: list[Event] = []
     paragraph: list[str] = []
 
     def end_paragraph() -> None:
-        joined = normalize_whitespace(_join_wrapped(paragraph, words))
+        joined = normalize_whitespace(_without_markup(_join_wrapped(paragraph, words)))
         paragraph.clear()
         if joined:
             events.append(Block(joined))
@@ -298,7 +330,7 @@ def _events(text: str, book_title: str) -> list[Event]:
     for i, line in enumerate(lines):
         if i in chapter_lines or i in titled:
             end_paragraph()
-            events.append(ChapterStart(normalize_whitespace(line)))
+            events.append(ChapterStart(normalize_whitespace(_without_markup(line))))
         elif i in listed:  # blank lines inside a contents list don't end it
             if i in lists:
                 end_paragraph()
@@ -310,7 +342,7 @@ def _events(text: str, book_title: str) -> list[Event]:
                     events.append(ChapterStart(""))
         elif line.strip():
             paragraph.append(line)
-        else:
+        elif i not in bridged:
             end_paragraph()
     end_paragraph()
     if not chapter_lines and any(isinstance(event, Block) for event in events):
@@ -705,3 +737,150 @@ def _bare_roman_lines(lines: list[str]) -> set[int]:
         if _BARE_ROMAN.fullmatch(line.strip()) and _blank(lines, i - 1) and _blank(lines, i + 1)
     }
     return found if len(found) >= 2 else set()
+
+
+def _without_markup(text: str) -> str:
+    """Text without Project Gutenberg's markup for italics ("_The Times._" is "The Times.")
+    and raised letters ("M^{r.}" is "Mr.")."""
+    if "_" in text:
+        text = _ITALIC_MARK.sub("", text)
+    if "^{" in text:
+        text = _RAISED_LETTERS.sub(r"\1", text)
+    return text
+
+
+def _illustration_gaps(lines: Sequence[str], taken: set[int]) -> set[int]:
+    """The blank lines inside illustrations that run over them, which don't end a paragraph.
+
+    Project Gutenberg often prints a picture as "[Illustration:", a blank line, its caption, a
+    blank line and "[_Copyright 1894 by George Allen._]]". Read as one paragraph, cleanup sees
+    the whole bracket as a caption, where each piece alone would be read aloud. Only a bracket
+    that opens a paragraph and closes at the end of one, within :data:`_MAX_ILLUSTRATION_LINES`
+    lines and ``CAPTION_MAX_WORDS`` words, with no heading or contents list in it (``taken``),
+    is joined: anything else is left as it is.
+    """
+    gaps: set[int] = set()
+    for start, line in enumerate(lines):
+        if not _ILLUSTRATION.match(line.lstrip()) or not _blank(lines, start - 1):
+            continue
+        depth = words = 0
+        for index in range(start, min(start + _MAX_ILLUSTRATION_LINES, len(lines))):
+            text = lines[index]
+            depth += text.count("[") - text.count("]")
+            words += len(text.split())
+            if index in taken or words > CAPTION_MAX_WORDS:
+                break
+            if depth <= 0:
+                if text.rstrip().endswith("]") and _blank(lines, index + 1):
+                    gaps.update(i for i in range(start + 1, index) if _blank(lines, i))
+                break
+    return gaps
+
+
+def _contents_of_titles(lines: Sequence[str], listed: set[int]) -> tuple[list[_Contents], set[int]]:
+    """Find contents lists of titles without numbers ("CONTENTS:", then "THE GOLDEN BIRD",
+    "HANS IN LUCK"…), and the headings in the text that they name, for a book with no
+    numbered headings. Lines in ``listed`` (contents lists found already) are left alone.
+
+    A list runs from the first line under its "Contents" line to two blank lines in a row, or
+    to where its first entry comes again (the first story's heading straight after it). Its
+    entries are looked for after it, in order, each as a heading: a line with blank lines
+    around it that says the same, ignoring case, punctuation and a page number after the entry,
+    and that starts with a capital letter, not a quotation mark. An entry that isn't found is
+    skipped. When at least two entries are found, and at least half of those up to the last
+    one found, the list is contents up to that entry, and each heading found starts a chapter.
+    """
+    starts = [
+        index
+        for index, line in enumerate(lines)
+        if index not in listed and _CONTENTS_HEADING.fullmatch(line.strip())
+    ]
+    found: list[_Contents] = []
+    headings: set[int] = set()
+    for heading, stop in itertools.pairwise([*starts, len(lines)]):
+        entries = _title_entries(lines, heading, stop, listed)
+        if not entries:
+            continue
+        main = _main_entries(lines, entries)
+        named = _named_headings(lines, main, range(entries[-1] + 1, stop), listed)
+        if not named:
+            continue
+        last = max(named)
+        if len(named) >= 2 and len(named) * 2 >= sum(1 for entry in main if entry <= last):
+            found.append(_Contents(heading, entries[0], last))
+            headings.update(named.values())
+    return found, headings
+
+
+def _title_entries(lines: Sequence[str], heading: int, stop: int, listed: set[int]) -> list[int]:
+    """The lines of a list of titles under a "Contents" line (see :func:`_contents_of_titles`)."""
+    entries: list[int] = []
+    blanks = 0
+    for index in range(heading + 1, stop):
+        stripped = lines[index].strip()
+        if not stripped:
+            blanks += 1
+            if entries and blanks >= 2:
+                break
+            continue
+        if (
+            index in listed
+            or len(stripped) > _MAX_CHAPTER_LINE
+            or (entries and _title_key(stripped) == _title_key(lines[entries[0]]))
+        ):
+            break
+        blanks = 0
+        entries.append(index)
+    return entries
+
+
+def _main_entries(lines: Sequence[str], entries: Sequence[int]) -> list[int]:
+    """The entries of a list of titles that aren't part of the one above them: all but those
+    indented further than most of them ("1. HOW THEY WENT TO THE MOUNTAINS" under "THE
+    ADVENTURES OF CHANTICLEER AND PARTLET"). A list whose entries are mostly indented each
+    their own way (centred) has no parts."""
+    indents = [len(text) - len(text.lstrip()) for text in (lines[e].expandtabs() for e in entries)]
+    common, count = Counter(indents).most_common(1)[0]
+    if count * 2 < len(entries):
+        return list(entries)
+    return [entry for entry, indent in zip(entries, indents, strict=True) if indent <= common]
+
+
+def _named_headings(
+    lines: Sequence[str], entries: Sequence[int], where: range, listed: set[int]
+) -> dict[int, int]:
+    """The heading each contents entry names, found in order among the lines ``where``: the
+    first one after the heading of the entry before (see :func:`_contents_of_titles`)."""
+    candidates: dict[str, list[int]] = {}
+    for index in where:
+        stripped = lines[index].strip()
+        if (
+            stripped
+            and index not in listed
+            and len(stripped) <= _MAX_CHAPTER_LINE
+            and _blank(lines, index - 1)
+            and _blank(lines, index + 1)
+            and stripped[0] not in _OPENING_QUOTES
+            and not next((c for c in stripped if c.isalpha()), "a").islower()
+        ):
+            candidates.setdefault(_title_key(stripped), []).append(index)
+    named: dict[int, int] = {}
+    after = where.start - 1
+    for entry in entries:
+        stripped = lines[entry].strip()
+        keys = {_title_key(stripped), _title_key(_PAGE_NUMBER.sub("", stripped))} - {""}
+        places = [
+            places[position]
+            for key in keys
+            if (places := candidates.get(key))
+            and (position := bisect.bisect_right(places, after)) < len(places)
+        ]
+        if places:
+            named[entry] = after = min(places)
+    return named
+
+
+def _title_key(text: str) -> str:
+    """A title as a contents entry and its heading are compared: its words and numbers, in
+    lowercase ("Dr. Lanyon's Narrative" is "dr lanyon s narrative")."""
+    return " ".join(_TITLE_WORD.findall(text.casefold()))
