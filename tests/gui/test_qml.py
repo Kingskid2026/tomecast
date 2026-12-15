@@ -1436,6 +1436,45 @@ def test_try_any_word(app_window: Window, messages: Messages) -> None:
     assert_clean(messages)
 
 
+def test_try_any_word_stop_stops_after_an_edit(app_window: Window, messages: Messages) -> None:
+    # PR #123 review: with the field edited while it played, the button that reads "Stop"
+    # started the new text instead of stopping. Enter is what plays the edited text.
+    backend = app_window.backend
+    app_window.show("names")
+    button = app_window.get("tryButton")
+    app_window.click("tryField")
+    _type(app_window, "Della")
+    QTest.keyClick(app_window.window, Qt.Key.Key_Return)
+    app_window.settle()
+    assert backend.property("tryPlaying") is True
+    assert button.property("text") == "Stop"
+
+    QTest.keyClick(app_window.window, Qt.Key.Key_End)
+    _type(app_window, " Young")
+    assert button.property("text") == "Stop"  # still playing "Della"
+    backend.calls.clear()
+    app_window.click(button)
+    assert backend.calls == [("playText", ("",))]  # stop, and nothing new to voice
+    assert backend.property("tryPlaying") is False
+    assert (button.property("glyph"), button.property("text")) == ("play", "Hear it")
+
+    # Enter plays the edited text, and Enter after another edit plays that.
+    app_window.click("tryField")
+    QTest.keyClick(app_window.window, Qt.Key.Key_End)
+    QTest.keyClick(app_window.window, Qt.Key.Key_Return)
+    app_window.settle()
+    QTest.keyClick(app_window.window, Qt.Key.Key_End)
+    _type(app_window, "s")
+    QTest.keyClick(app_window.window, Qt.Key.Key_Return)
+    app_window.settle()
+    assert backend.calls[1:] == [("playText", ("Della Young",)), ("playText", ("Della Youngs",))]
+    assert backend.property("tryPlaying") is True
+    app_window.click(button)  # and the button stops it
+    assert backend.calls[-1] == ("playText", ("",))
+    assert backend.property("tryPlaying") is False
+    assert_clean(messages)
+
+
 def test_names_without_an_audio_player(app_window: Window, messages: Messages) -> None:
     app_window.backend.set_preview_available(False)
     app_window.show("names")

@@ -7,11 +7,11 @@ Slow work (reading a book, voicing a preview, converting) runs on the
 
 from __future__ import annotations
 
-import configparser
 import errno
 import itertools
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -215,6 +215,10 @@ def system_reduce_motion() -> bool:
     return _kde_animations_off() or _gnome_animations_off()
 
 
+# KConfig's markers at the end of a group line or a key, such as [$i] (locked) or [$e].
+_KDE_MARKERS = re.compile(r"(?:\[\$[a-z]*\])+$")
+
+
 def _kde_animations_off() -> bool:
     """True if KDE's animation speed is set to instant: ``AnimationDurationFactor=0`` in the
     ``[KDE]`` group of ``$XDG_CONFIG_HOME/kdeglobals`` (``~/.config/kdeglobals``). A file that
@@ -224,16 +228,26 @@ def _kde_animations_off() -> bool:
         text = path.read_text(encoding="utf-8", errors="replace")
     except (OSError, RuntimeError, KeyError):  # RuntimeError, KeyError: no home folder
         return False
-    # KDE's files can repeat keys and groups, have keys before the first group and use % and
-    # ; freely, so read them leniently.
-    parser = configparser.ConfigParser(
-        interpolation=None, strict=False, allow_no_value=True, comment_prefixes=("#",)
-    )
+    # Line by line, as KConfig reads it, so one odd line elsewhere in the file changes nothing.
+    # "#" starts a comment. Groups and keys can repeat, and the last value counts. Keys can come
+    # before the first group. A group or a key can end in markers such as [$i] (locked) or
+    # [$e]. [KDE][Style] is another group, and AnimationDurationFactor[de] another key.
+    in_kde = False
+    factor = None
+    for raw in text.split("\n"):  # only \n ends a line, as in KConfig
+        line = raw.strip()
+        if line.startswith("#"):
+            continue
+        if line.startswith("["):
+            if line.endswith("]"):  # KConfig skips a group line that isn't closed
+                in_kde = _KDE_MARKERS.sub("", line) == "[KDE]"
+            continue
+        key, equals, value = line.partition("=")
+        if in_kde and equals and _KDE_MARKERS.sub("", key.strip()) == "AnimationDurationFactor":
+            factor = value.strip()
     try:
-        parser.read_string("[<top>]\n" + text)
-        factor = parser.get("KDE", "AnimationDurationFactor", fallback=None)
         return factor is not None and float(factor) == 0
-    except (configparser.Error, ValueError):
+    except ValueError:
         return False
 
 

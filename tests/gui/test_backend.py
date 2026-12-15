@@ -892,6 +892,24 @@ def kde_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
             "\udcff\n[KDE]\nAnimationDurationFactor=0\nSingleClick=false\n",
             True,
         ),
+        # One odd line elsewhere doesn't hide the setting: an empty key, a group line that
+        # isn't closed, a key with no value, a stray "[", a line separator inside a value.
+        ("[General]\n=oops\n[KDE]\nAnimationDurationFactor=0\n", True),
+        ("[KDE]\n[General\nAnimationDurationFactor=0\n", True),  # still in [KDE]
+        ("[General]\nflag\n[ oops\nx[=1\nName=a [Icons]\n[KDE]\nAnimationDurationFactor=0\n", True),
+        ("  [KDE]  \r\n  AnimationDurationFactor = 0  \r\n", True),  # spaces and CRLF
+        # KConfig's markers: [$i] locks a group or a key, [$e] expands a value.
+        ("[KDE][$i]\nAnimationDurationFactor=0\n", True),
+        ("[KDE]\nAnimationDurationFactor[$i]=0\n", True),
+        ("[KDE]\nAnimationDurationFactor[$ie]=0\n", True),
+        ("[$i]\n[KDE]\nAnimationDurationFactor=0\n", True),  # the whole file locked
+        ("[KDE]\n[$i]\nAnimationDurationFactor=0\n", False),  # no group: not [KDE]
+        # Another group, another key, another value.
+        ("[KDE][Style]\nAnimationDurationFactor=0\n", False),
+        ("[KDE]\nAnimationDurationFactor[de]=0\n", False),
+        ("[KDE]\nanimationdurationfactor=0\n", False),  # KConfig keys are case-sensitive
+        ("[KDE]\n# AnimationDurationFactor=0\n", False),
+        ("[KDE]\nAnimationDurationFactor=0\nAnimationDurationFactor=1\n", False),  # last counts
     ],
 )
 def test_reduce_motion_follows_kdes_animation_speed(
@@ -2891,6 +2909,30 @@ def test_try_any_word_plays_text_edited_while_it_plays(
     backend.playText(" Della Young ")  # the same text again: stops it
     assert backend.tryPlaying is False and backend._playback is None
     assert engines.texts == ["Della", "Della Young"]
+
+
+def test_try_any_word_stops_on_an_empty_text(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
+) -> None:
+    # PR #123 review: the button reads "Stop" while TRY ANY WORD plays, and sends "" then,
+    # so a press stops even after the field was edited. An empty text voices nothing.
+    engines = Engines()
+    backend = make_backend(engines, player=_sleepy_player(tmp_path))
+    backend.playText("Della")
+    qtbot.waitUntil(lambda: backend._playback is not None)
+    backend.playText("")
+    assert backend.tryPlaying is False and backend._playback is None
+    # While it's still being voiced, too: the voicing that finishes later isn't played.
+    backend.playText("Della Young")
+    assert backend.tryPlaying is True and backend._playback is None
+    backend.playText("  ")
+    assert backend.tryPlaying is False
+    qtbot.waitUntil(lambda: engines.texts == ["Della", "Della Young"])
+    qtbot.wait(200)
+    assert backend.tryPlaying is False and backend._playback is None
+    # With nothing playing, an empty text does nothing at all.
+    backend.playText("")
+    assert backend.tryPlaying is False and engines.texts == ["Della", "Della Young"]
 
 
 def test_the_voice_preview_uses_the_fixes_too(
