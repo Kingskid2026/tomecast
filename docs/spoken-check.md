@@ -14,25 +14,49 @@ Kokoro doesn't need this: it loses nothing beyond the recogniser's own noise.
 
 ## Which recogniser
 
-**Chosen: Moonshine Streaming Tiny (Q8_0, 60 MB, MIT), run by the audio.cpp server Tomecast already ships.** Pinned as `RECOGNISER` in `manifest.py`: `Moonshine-Streaming-GGUF/moonshine-streaming-tiny-q8_0.gguf` from [`audio-cpp/audio.cpp-gguf`](https://huggingface.co/audio-cpp/audio.cpp-gguf) at revision `d10b30545a7488e023baf7e34833c26a431734d7`, 60,409,088 bytes, SHA-256 `0f795f14924dbfe40d2ee0e220382c9b23cd9e89064c6ffb97e236d81f1d7020`. It caught every skip the bigger models caught, runs at 30–40× real time on 4 CPU threads in 189 MB, and needs no new engine: only one more pinned model file. Moonshine Small and Parakeet are the fallbacks if Tiny's extra false alarms turn out to matter on more text (Small: 0 false alarms but 4× slower; Parakeet: 25 languages but 0.9 GB and 3 GB of memory).
+**Chosen: Moonshine Streaming Tiny (Q8_0, 60 MB, MIT), on the CPU, 2 threads, run by the audio.cpp engine Tomecast already ships.** Pinned as `RECOGNISER` in `manifest.py`: `Moonshine-Streaming-GGUF/moonshine-streaming-tiny-q8_0.gguf` from [`audio-cpp/audio.cpp-gguf`](https://huggingface.co/audio-cpp/audio.cpp-gguf) at revision `d10b30545a7488e023baf7e34833c26a431734d7`, 60,409,088 bytes, SHA-256 `0f795f14924dbfe40d2ee0e220382c9b23cd9e89064c6ffb97e236d81f1d7020`.
 
-All numbers measured on this laptop with **4 CPU threads, no graphics card**, on the same 43 minutes of Ming and Kokoro audio (see "How it was measured" for the load the machine was under). Speed is audio time ÷ wall time; "4 cores" is the same with four free cores.
+It caught every skip, deliberate or Ming's own, and it is the only one that caught all 86 real skips of the November set. It is as fast as the fastest (about 95× real time on 4 threads, 66× on 2), and the smallest in memory (185 MB) of the ones that are. It needs no new engine and no attribution. Its cost is a few more false alarms than Cohere Transcribe 2 Nano: about 1 clean Ming chunk in 100 (6 of 818 clean chunks in all), each costing a regenerate. Cohere Nano had 1 in 818, but takes 8× the CPU, 5× the memory and a 544 MB download; it is the alternative if false alarms turn out to matter on more books.
 
-| Option | Licence | Download | CPU speed (wall / 4 cores) | Peak memory | Skips caught / false alarms | Packaging |
+### Measured on audio.cpp 0.9.8 (14–15 December)
+
+Two sets, the same for every recogniser (see "How it was measured"):
+
+- **Deliberate skips:** 125 chunks of *The Gift of the Magi* (public domain), as Tomecast chunks it, each voiced as written ("full") and with words cut from the text sent to the voice ("short"): 2, 3 or 4–5 words from the middle, the last 2–3 words, or 1 word, 25 of each. Voiced by Ming (UK_George and US_Emma, seed 42) and by Kokoro (af_heart and bm_george): 500 chunks, 41 minutes. The check is given the text as written, so a short chunk is a skip. Ming also skipped words on its own in 12 of its 125 full chunks; those count as skips too.
+- **The November set:** the 376 real Ming and Kokoro chunks of *Alice* chapter I, 86 with real skips (labels below).
+
+| Recogniser (Q8_0) | Licence | Download | Deliberate skips (2+ words, or the end) | Ming's own skips | Nov. real skips | False alarms: new Ming · new Kokoro · Nov. | CPU per second of audio, 4 / 2 threads | Speed, 4 / 2 threads | Peak memory |
+|---|---|---|---|---|---|---|---|---|---|
+| **Moonshine Streaming Tiny** | **MIT** | **60 MB** | **200/200** | **12/12** | **86/86** | **2/113 · 2/125 · 2/290** | **39 / 29 ms** | **95× / 66×** | **185 MB** |
+| Citrinet | CC-BY-4.0 | 41 MB | 200/200 | 12/12 | 85/86 | 2/113 · 2/125 · 2/290 | 39 / 30 ms | 100× / 63× | 253 MB |
+| NeMo Conformer-CTC Small | CC-BY-4.0 | 85 MB, no official GGUF (converted here) | 200/200 | 12/12 | 85/86 | 3/113 · 0/125 · 3/290 | 41 ms | 96× | 716 MB |
+| IBM Granite Speech 5.0 470M TurboCTC | Apache-2.0 | 505 MB | 200/200 | 12/12 | 85/86 | 3/113 · 5/125 · 2/290 | 145 / 148 ms | 27× / 13× | 777 MB |
+| Cohere Transcribe 2 Nano (`cohere_asr2`) | Apache-2.0 | 544 MB | 200/200 | 12/12 | 85/86 | 0/113 · 0/125 · 1/290 | 313 / 189 ms | 12× / 10× | 932 MB |
+| Moonshine Streaming Small (new set only) | MIT | 301 MB | 200/200 | 12/12 | (Nov.: 86/86) | 2/113 · 2/125 · – | 235 ms | 17× | 443 MB |
+| Parakeet TDT 0.6B v3 (every third chunk of the new set) | CC-BY-4.0 | 916 MB | 66/66 | 4/4 | (Nov.: 86/86) | 0/38 · 0/42 · – | 248 ms | 15× | 3.0 GB |
+
+- **Single words** cut from the text are flagged only now and then (Moonshine Tiny: 6 of 25 for Ming, 2 of 25 for Kokoro), as the rule intends: a recogniser drops short words on its own about as often.
+- **Thread count doesn't change what is heard:** every recogniser wrote the same transcripts at 2 and 4 threads. Two threads use less CPU per second of audio, and Moonshine Tiny at 2 threads still takes about 0.08 s for a 5-second chunk.
+- **The false alarms are words a recogniser hears differently** (Moonshine Tiny: *your hot* for *yer hat*, *red* for *read: "Mme.*, *out of* for *down a*, *exocult* for *a waistcoat*). On the November set its two were one voice and seed each; the same text with other voices and seeds passed, so a new seed should clear them. One that never clears ends with Kokoro reading that chunk, and the user is told.
+- **The one November skip the others missed** is Ming slurring *sitting by her sister* (US_James): on 0.9.8 only Moonshine Tiny still hears it as wrong (*sitting my vress sister*), and the November labels, read by hand, count it as a skip.
+- **Licences:** all allowed (no GPL, AGPL or non-commercial terms). CC-BY-4.0 models (Citrinet, Conformer-CTC, Parakeet) would need an attribution line in `THIRD_PARTY.md`; Moonshine (MIT) is listed there too. Niagara (also in audio.cpp, English) was ruled out: Applied Brain Research's own licence. NeMo Conformer-CTC has no official GGUF, so Tomecast would have to host a converted file.
+- **Upstream's 0.9.8 Linux binary** (`audio-v0.9.8-bin-ubuntu-x64-vulkan`, not the `-portable` one) crashes with an illegal instruction (`ggml_vec_dot_f16`) on this laptop's AMD Ryzen AI CPU when Moonshine or Cohere run on its CPU backend: it was built for a newer instruction set. The `-portable` build picks the CPU's own code at run time and works; these numbers come from it. Tomecast's own builds target any CPU with AVX2, and the integration test ran Moonshine Tiny on Tomecast's 0.9.4 build (`audiocpp-v0.9.4-tc1`).
+- **Moonshine Streaming is English-only**, so a book in another language is refused for a voice that needs the check (see "Not done yet").
+
+### The first comparison (audio.cpp 0.9.4, 10 November)
+
+On the November set only, 4 CPU threads, a laptop loaded to a load average of 20–50 (so slower than above):
+
+| Option | Licence | Download | CPU speed (wall / 4 free cores) | Peak memory | Skips caught / false alarms | Packaging |
 |---|---|---|---|---|---|---|
-| **audio.cpp + Moonshine Streaming Tiny Q8_0** | audio.cpp Apache-2.0; model MIT | **60 MB** | **30.6× / 40.9×** | **189 MB** | **86/86 · 2/290** | One GGUF from `audio-cpp/audio.cpp-gguf`, pinned by revision and SHA-256 like Kokoro and Ming. Same `audiocpp_server` (`moonshine_asr` family) |
+| audio.cpp + Moonshine Streaming Tiny Q8_0 | Apache-2.0; MIT | 60 MB | 30.6× / 40.9× | 189 MB | 86/86 · 2/290 | One GGUF, same `audiocpp_server` |
 | audio.cpp + Moonshine Streaming Small Q8_0 | Apache-2.0; MIT | 301 MB | 7.7× / 9.7× | 430 MB | 86/86 · 0/290 | Same |
 | audio.cpp + Canary 180M Flash Q8_0 | Apache-2.0; CC-BY-4.0 | 249 MB | 4.1× / 5.9× | 467 MB | 83/86 · 0/290 | Same |
-| audio.cpp + Parakeet TDT 0.6B v3 Q8_0 (what the Ming tests used) | Apache-2.0; CC-BY-4.0 | 916 MB | 4.1× / 5.9× | 2.98 GB | 86/86 · 1/290 | Same |
-| whisper.cpp v1.9.5 + Whisper base.en Q8_0 | MIT; MIT | 82 MB model + a second engine | 1.4× / 2.6× | – | 3/3 · 0/57 (60 chunks) | A second C++ engine: no official Linux binaries, so Tomecast would have to build, pin and self-check it like audio.cpp (#27) |
-| sherpa-onnx 2.0.1 + Parakeet TDT 0.6B v3 int8 | Apache-2.0; CC-BY-4.0 | 671 MB model + 4 MB wheel + `sherpa-onnx-core` (43 MB installed) | 4.4× (60 chunks) / – | 1.25 GB | 3/3 · 0/57 (60 chunks) | A PyPI dependency (wheels for Linux, Windows and macOS) plus four ONNX files pinned by SHA-256. Same model as audio.cpp's Parakeet at the same speed, in a second runtime |
+| audio.cpp + Parakeet TDT 0.6B v3 Q8_0 | Apache-2.0; CC-BY-4.0 | 916 MB | 4.1× / 5.9× | 2.98 GB | 86/86 · 1/290 | Same |
+| whisper.cpp v1.9.5 + Whisper base.en Q8_0 | MIT; MIT | 82 MB + a second engine | 1.4× / 2.6× | – | 3/3 · 0/57 (60 chunks) | A second C++ engine to build, pin and self-check |
+| sherpa-onnx 2.0.1 + Parakeet TDT 0.6B v3 int8 | Apache-2.0; CC-BY-4.0 | 671 MB + a 4 MB wheel + 43 MB core | 4.4× (60 chunks) / – | 1.25 GB | 3/3 · 0/57 (60 chunks) | A PyPI dependency plus four ONNX files |
 
-Notes:
-
-- **Whisper is slow on short chunks** because it always encodes a 30-second window: a 6-second chunk costs as much as 30 seconds of audio. Whisper small.en (264 MB) would be about 3× slower again; it didn't fit the time box.
-- **Canary**'s decoder writes the most likely English, which is the wrong instinct here: it "heard" *sitting by her sister* where Ming had slurred it, and missed 3 skips.
-- **Licences:** all allowed (no GPL or AGPL). CC-BY-4.0 (Parakeet, Canary) needs an attribution line in `THIRD_PARTY.md`. Niagara (also in audio.cpp, English) was ruled out: Applied Brain Research's own licence, not an open-source one.
-- **Moonshine Streaming is English-only.** See "Wiring it in" for other languages.
+Whisper is slow on short chunks because it always encodes a 30-second window. Canary's decoder writes the most likely English, the wrong instinct here: it "heard" *sitting by her sister* where Ming had slurred it, and missed 3 skips.
 
 ## Comparing the words
 
@@ -60,9 +84,9 @@ Words the recogniser heard that weren't written (a repeated "oh dear", a filler)
 
 A single missing word is not enough on its own. Recognisers drop or merge short words now and then (*I shall* heard as *she'll*), and Kokoro, which doesn't skip, shows exactly that noise. Ming's real skips are bigger: of the 86 below, 5 lost 2 words, 14 lost 3, 40 lost 4, 24 lost 5, 2 lost 6 and 1 lost 11. So there is a clear gap between the two.
 
-### Measured accuracy
+### Measured accuracy (the November set)
 
-376 chunks (352 Ming, 24 Kokoro); 86 Ming chunks skipped words (labels: see "How it was measured"). **None of the 86 was flagged by `audio_problem`.**
+The 0.9.8 results, with deliberate skips, are under "Which recogniser". The November set: 376 chunks (352 Ming, 24 Kokoro); 86 Ming chunks skipped words (labels: see "How it was measured"). **None of the 86 was flagged by `audio_problem`.**
 
 | Recogniser | Skips caught | False alarms on good chunks | Kokoro chunks flagged |
 |---|---|---|---|
@@ -116,23 +140,22 @@ No seed is used twice for one chunk, and seeds stay in a signed 32-bit range. Th
 
 ## What it costs per book
 
-For a 3-hour book (10,800 s of audio). "Wall" is what this loaded laptop gave; "4 cores" is the same engine with four free cores (see "How it was measured").
+For a 3-hour book (10,800 s of audio), on the 0.9.8 measurements above (load average 7–12 from other jobs).
 
-**Listening, on the CPU, 4 threads:**
+**Listening, on the CPU:**
 
-| Recogniser | Wall | 4 cores |
+| Recogniser | 2 threads | 4 threads |
 |---|---|---|
-| **Moonshine Tiny** (recommended) | **5.9 min** (30.6×) | **4.4 min** (40.9×) |
-| Moonshine Small | 23 min (7.7×) | 19 min (9.7×) |
-| Parakeet TDT 0.6B v3 | 44 min (4.1×) | 31 min (5.9×) |
+| **Moonshine Tiny** (chosen) | **2.7 min** (66×), 5 CPU-minutes | **1.9 min** (95×), 7 CPU-minutes |
+| Granite 5.0 TurboCTC | 14 min (13×) | 6.7 min (27×) |
+| Cohere Transcribe 2 Nano | 17 min (10×) | 15 min (12×) |
+| Parakeet TDT 0.6B v3 | – | 12 min (15×) |
 
-**Regenerating:** in these runs 5% (fresh text at the defaults) to 18% (the drop scan) of Ming's chunks skipped. At about 10%, the retry plan voices about 18% more audio in all (one reseed for every failing chunk, then pieces for the three in four the reseed doesn't fix). With Ming at 5.4× real time on the NVIDIA card (34 min for this book), that is **about 6 more minutes**, plus listening to the retries.
+**Regenerating:** Ming skipped words in 10% of fresh chunks here (12 of 125, seed 42), as in November (5% on fresh text to 18% on the drop scan). At about 10%, the retry plan voices about 18% more audio in all (one reseed for every failing chunk, then pieces for the three in four the reseed doesn't fix). With Ming at 5.4× real time on the NVIDIA card (CUDA, 10 November: 34 minutes for this book), that is **about 6 more minutes**, plus listening to the retries. Chunks nothing fixes are read by Kokoro on the CPU, a few seconds each.
 
-**With Ming on the graphics card,** listening runs beside it on the CPU: chunk *n* is checked while chunk *n + 1* is voiced. Ming makes about 4–6.5 s of audio per second, and Moonshine Tiny listens at 30–40× on 4 threads, so it keeps up while using **about 15% of four cores**, adding **no wall time** beyond the last chunk. That matters because Ming's own loop is host-bound and slows down when the CPU is busy (about 15% on CUDA under heavy load, in the 10 November tests). Parakeet on the CPU couldn't keep up with Ming at 5–6.5× and would compete with it for the CPU.
+**With Ming on the graphics card,** the recogniser runs on the CPU, one chunk at a time after the voice (see "Not done yet" for listening beside it). At 2 threads it adds about 2.7 minutes to the book's 34. Listening beside the voice would hide even that, using about a seventh of two cores: worth doing, because Ming's own loop is host-bound and slows down when the CPU is busy (about 15% on CUDA under heavy load, in the 10 November tests).
 
-**Listening on a graphics card:** not measured today (the cards were in use). Earlier runs scored Ming chunks with Parakeet on the AMD 860M through Vulkan at about 39× real time, model load included (1,518 s of audio in 39 s), which would be about 4.6 minutes for this book, beside Ming on the NVIDIA card. On the same card as Ming, Parakeet's Q8 file is 0.9 GB next to Ming's 1.45 GB. Moonshine Tiny on the CPU is fast enough that a card isn't needed for it.
-
-**On a computer without a usable graphics card,** Ming itself is the bottleneck by far; Moonshine Tiny adds 4–6 minutes per 3-hour book and 189 MB of memory, against Parakeet's 30–45 minutes and 3 GB.
+**On a computer without a usable graphics card,** Ming itself is the bottleneck by far; Moonshine Tiny adds 2–3 minutes per 3-hour book and under 200 MB of memory.
 
 ## How it's wired
 
@@ -146,13 +169,23 @@ For a 3-hour book (10,800 s of audio). "Wall" is what this loaded laptop gave; "
 
 Not done yet:
 
-- **Listening beside the voice.** Chunk *n* is checked before chunk *n + 1* is voiced. Listening to chunk *n* while the voice makes chunk *n + 1* would take it off the critical path; as it is, listening adds its own time to the book: about 6 minutes per 3-hour book at 4 threads on the November measurements below.
+- **Listening beside the voice.** Chunk *n* is checked before chunk *n + 1* is voiced. Listening to chunk *n* while the voice makes chunk *n + 1* would take it off the critical path; as it is, listening adds its own time to the book: about 2.7 minutes per 3-hour book at 2 threads.
 - **Previews** (the voice screen, the Names step's listen button, the command line's preview) aren't checked, so a preview can play a skip the conversion would have fixed.
 - **The note after a resume.** A book stopped and started again reuses the chunks Kokoro read, but the second run doesn't know about them, so its note leaves them out.
 - **Other languages.** The recogniser is English-only; a book in another language is refused for a voice that needs the check. Ming speaks English and Chinese.
 - **Cancel** is checked between chunks, so it waits for one chunk's retry plan (at most a few syntheses).
 
 ## How it was measured
+
+**On audio.cpp 0.9.8 (14–15 December):**
+
+- **The deliberate-skip set:** *The Gift of the Magi* read and chunked by Tomecast itself (`read_book`, text prep, 200-character chunks): 156 chunks, of which the 125 with 7 words or more each got one cut, by a fixed random seed. Ming (Q8_0, upstream's 0.9.8 Vulkan build on the NVIDIA card, template `ip`, seed 42) voiced each chunk in one of two voices, alternating, and Kokoro (Q8_0, CPU) in one of two. 500 chunks were voiced in all: the full and the short version of each of the 125, by Ming and by Kokoro.
+- **Recognisers:** upstream's 0.9.8 `-portable` Vulkan build, on its CPU backend with every graphics device hidden. Each recogniser heard every chunk of both sets at 4 threads (Moonshine Small and Parakeet only the new set, Parakeet every third chunk) and every fifth chunk again at 2 threads. CPU time is the server process's own, from `/proc`; speed is audio time ÷ wall time; memory is the process's peak resident size.
+- **Load:** other jobs kept the load average at 7–12 (16 threads), under the shared benchmark lock, so nothing else heavy ran at the same time.
+- **Labels for the new set:** a short chunk with 2 or more words cut, or its end cut, is a skip; a Kokoro chunk as written is clean; a Ming chunk as written is a skip when most of Cohere Nano, Granite and Moonshine Small flag it. Every chunk any recogniser disagreed on was read by hand from all seven transcripts: one label was changed (a Ming chunk 5 of 7 heard whole, *"…only $1.87 with which to buy Jim a present"*). The 12 skips that remain were heard the same way by every recogniser (*"sobs, sniffles, and smiles"* without *"and smiles"*; *"said Della"* missing after a quote, twice).
+- **The integration test** (`tests/test_recogniser_integration.py`, opt-in) ran Moonshine Tiny through `RecogniserServer` on Tomecast's own 0.9.4 engine build and passed.
+
+**On audio.cpp 0.9.4 (10 November):**
 
 - **Audio:** 376 chunks already on disk from the Ming tests of 8 and 10 November (`ming-test/runs/`): the drop scan (24 chunks × 4 Ming voices × seeds 42 and 7, plus the same 24 chunks from Kokoro af_heart as a control), 60 fresh chunks at the default settings, and the 100 chunks of the mitigation test. 43 minutes of audio, from *Alice's Adventures in Wonderland* (public domain), each chunk at most 200 characters after Tomecast's text prep.
 - **Engines:** audio.cpp v0.9.4's official CPU build (the families above), whisper.cpp v1.9.5 built here for the CPU, sherpa-onnx 2.0.1 from PyPI. All with **4 threads, CPU only**: no graphics card was used.
