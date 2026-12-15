@@ -20,6 +20,7 @@ from pdf_factory import (
     LEADING,
     MARGIN,
     PAGE_HEIGHT,
+    PAGE_WIDTH,
     SAMPLE_AUTHOR,
     SAMPLE_CHAPTERS,
     SAMPLE_TITLE,
@@ -52,6 +53,7 @@ from tomecast.readers.pdf import (
     _without_gutenberg_boilerplate,
     read_pdf,
 )
+from tomecast.textprep import rules_for
 
 # --- The known pages ---------------------------------------------------------------------------
 
@@ -1402,6 +1404,43 @@ def test_a_plain_numbered_note_needs_a_raised_marker_or_a_rule(
         assert ("footnotes", "Della is the wife of James Dillingham Young.") in removed
 
 
+@pytest.mark.parametrize(
+    ("rule_under", "a_note"),
+    [
+        ("header", False),  # the rule under a running head, far above
+        ("nothing", True),  # a rule right over the note
+    ],
+)
+def test_with_no_text_over_small_type_only_a_rule_close_above_makes_it_notes(
+    tmp_path: Path, rule_under: str, a_note: bool
+) -> None:
+    """Small numbered exercises that are all a page holds have no line above them, so any
+    rule over them could be the footnote rule. Only one close above them is: the rule under
+    the running head, high above them, doesn't make them notes."""
+    first = PageBuilder()
+    first.paragraph([plain(line) for line in NOTE_PAGE]).footer("1")
+    second = PageBuilder()
+    second.header("EUCLID'S ELEMENTS")
+    if rule_under == "header":
+        second.rule(PAGE_HEIGHT - 38, width=PAGE_WIDTH - 2 * MARGIN)
+        second.y = 200
+        for text in EXERCISES[:3]:
+            second.line(text, size=9)
+    else:
+        second.rule(NOTE_RULE_Y)
+        second.footnotes(["1. Della is the wife of James Dillingham Young."])
+    second.footer("2")
+    book = read_pdf(build_pdf(tmp_path / "ruled.pdf", [first.page, second.page]))
+    result = clean(book, CleanupOptions(footnotes="drop"))
+
+    notes = [r.text for r in result.removed if r.rule == "footnotes"]
+    if a_note:
+        assert notes == ["Della is the wife of James Dillingham Young."]
+    else:
+        assert notes == []
+        _assert_every_sentence(_spoken_text(result), [NOTE_PAGE_TEXT, *EXERCISES[:3]])
+
+
 def test_a_number_without_words_is_not_a_note_label(tmp_path: Path) -> None:
     """A display formula in small type leaves a row of its exponents on a line of their own
     ("1 1 1") when its letters aren't in the PDF's text. It starts with a number, and the
@@ -1513,9 +1552,34 @@ def test_exponents_and_fractions_are_kept(tmp_path: Path) -> None:
             "the rent grew as the square of the floor. A furnished flat at $8 per week was "
             "dear at a price of 3^4 cents. On the hypotenuse AB^2 = AC^2 + BC^2, and "
             "(a + b)^2 is more.",
-            "The first is expressed by 8/9, the second",
+            "The first is expressed by 8\u20449, the second",
         )),
     ]  # fmt: skip
+    assert result.removed == ()
+
+
+def test_exponents_and_stacked_fractions_are_said_as_they_are_written(tmp_path: Path) -> None:
+    """Through text prep, a stacked fraction is a fraction whatever its numbers: an improper
+    one, or one over more than 10, is not a month and a day ("x is 3/2" was "x is March
+    second"). An exponent's "^" (silent in eSpeak) is left as it is, and its numbers read as
+    numbers: nothing turns into a date or goes missing."""
+    page = PageBuilder()
+    page.paragraph(["The flat measured 10^6^ square inches, and if y = x^2^ then the rent",
+                    "grew as the square of the floor, while AB^2^ = AC^2^ + BC^2^."])  # fmt: skip
+    page.fraction("so that x is", "3", "2", ", and", y=page.y - LEADING)
+    page.fraction("while y is", "11", "16", ", of the whole length,", y=page.y - 2 * LEADING)
+    page.fraction("and z is", "7", "3", ", and", y=page.y - 3 * LEADING)
+    page.fraction("the rent rose by 3", "1", "2", " dollars.", y=page.y - 4 * LEADING)
+    result = clean(read_pdf(build_pdf(tmp_path / "said.pdf", [page.page])))
+
+    rules = rules_for("en")
+    said = [rules.body(paragraph) for _, paragraphs in spoken(result) for paragraph in paragraphs]
+    assert said == [
+        "The flat measured ten^six square inches, and if y = x^two then the rent grew as the "
+        "square of the floor, while AB^two = AC^two + BC^two. so that x is three halves, and "
+        "while y is eleven sixteenths, of the whole length, and z is seven thirds, and the rent "
+        "rose by three and a half dollars."
+    ]
     assert result.removed == ()
 
 

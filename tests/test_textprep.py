@@ -375,6 +375,66 @@ def test_mixed_fractions_written_with_a_hyphen(written: str, spoken: str) -> Non
     assert say(written) == spoken
 
 
+# The PDF reader writes a stacked fraction with the fraction slash (U+2044). Written "3/2" or
+# "11/16", an improper fraction or one over more than 10 read as a date: "x is March second".
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        ("so that x is 3\u20442, and y is 11\u204416,", "so that x is three halves, and y is "
+         "eleven sixteenths,"),
+        ("y = x\u2212 3\u20442 and \u03b8\u2212 5\u20443, \u03b8\u2212 6\u20445",
+         "y = x\u2212 three halves and \u03b8\u2212 five thirds, \u03b8\u2212 six fifths"),
+        ("= 7\u20443 and I = 4\u20443", "= seven thirds and I = four thirds"),
+        ("on 3\u204416 and 12\u204425", "on three sixteenths and twelve twenty-fifths"),
+        ("the 1\u204430 th of a right angle", "the one thirtieth of a right angle"),
+        ("the 1\u204430th part, 2\u20445ths", "the one thirtieth part, two fifths"),
+        ("1\u2044100 of a second, 1\u20441000", "one one hundredth of a second, one one "
+         "thousandth"),
+        # "over" reads better for a big denominator, 0 or 1, and a big improper fraction.
+        ("355\u2044113, 5\u20441 and 0\u20440", "three hundred fifty-five over one hundred "
+         "thirteen, five over one and zero over zero"),
+        ("200\u20444 = 50\u20441, 24\u20447", "two hundred over four = fifty over one, "
+         "twenty-four over seven"),
+        # A whole number and a space before it: a mixed fraction.
+        ("3 1\u20442 feet and 3 10\u204471", "three and a half feet and three and ten "
+         "seventy-firsts"),
+        ("2 125\u2044128", "two and one hundred twenty-five over one hundred twenty-eight"),
+        ("3 7\u20443", "three seven thirds"),
+        # ...but not an inverse cosine, an exponent, money, a number grouped with spaces, or
+        # before a letter the fraction is stuck to.
+        ("cos\u22121 11\u204416", "cos\u2212one eleven sixteenths"),
+        ("sinh^2 1\u20442u", "sinh^two one half u"),
+        ("$3 1\u20442", "three dollars one half"),
+        ("10 000 1\u20442", "ten thousand one half"),
+        ("dx 27 1\u20442x^3 + 1\u20444x^6.", "dx twenty-seven one half x^three + one quarter "
+         "x^six."),
+        ("1\u20442n(n+1) and 4\u20443\u03c0r", "one half n(n+one) and four thirds \u03c0r"),
+    ],
+)  # fmt: skip
+def test_a_fraction_with_the_fraction_slash_is_never_a_date(written: str, spoken: str) -> None:
+    assert say(written) == spoken
+    assert "\u2044" not in say(written)
+
+
+# The PDF reader writes an exponent with "^" ("10⁶" as "10^6", "p³/27" as "p^3/27"). eSpeak
+# doesn't say "^", and the numbers read as numbers. One right after "^" starts no date or
+# fraction: "p^3/27" was "p^March twenty-seventh".
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        ("The flat measured 10^6 square inches", "The flat measured ten^six square inches"),
+        ("if y = x^2 then", "if y = x^two then"),
+        ("AB^2 = AC^2 + BC^2, and (a + b)^2 is", "AB^two = AC^two + BC^two, and (a + b)^two is"),
+        ("d^2y and 3^4 cents", "d^two y and three^four cents"),
+        ("R = p^3/27 + q^2/4 is", "R = p^three slash twenty-seven + q^two slash four is"),
+        ("the sum is \u03c0^2/6", "the sum is \u03c0^two slash six"),
+        ("x^2 1/2 and x^1/2", "x^two one half and x^one slash two"),
+    ],
+)
+def test_an_exponent_written_with_a_caret_reads_its_numbers(written: str, spoken: str) -> None:
+    assert say(written) == spoken
+
+
 # A three-digit and a four-digit number joined by a hyphen were always a phone number, so a
 # range was read digit by digit: "five zero zero, one zero zero zero feet" (TP-05).
 @pytest.mark.parametrize(
@@ -886,6 +946,7 @@ def test_every_word_around_a_date_is_said_once() -> None:
         ("See vol. iii. p. 45, Book ii. chap. iv. " * 2_000),
         "Groups: " + " ".join("123" for _ in range(10_000)),
         "Sizes: " + ", ".join(f"{n % 12 + 1}/{n % 50 + 13}" for n in range(10_000)),
+        "Stacked: " + " ".join(f"{n % 9} {n % 12 + 1}\u2044{n % 50 + 13}" for n in range(10_000)),
         "Ranges: " + " and ".join(f"{n % 900 + 100}-3456" for n in range(10_000)),
         "Primes: " + ",".join(str(n % 30 + 1) for n in range(10_000)) + "\u2032",
         "Lakhs: " + ",".join("11" for _ in range(10_000)) + ",111",
@@ -911,6 +972,7 @@ def test_every_word_around_a_date_is_said_once() -> None:
         "lowercase",
         "groups",
         "fractions",
+        "fraction slashes",
         "ranges",
         "primes",
         "lakhs",

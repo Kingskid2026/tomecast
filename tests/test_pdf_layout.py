@@ -532,7 +532,7 @@ def test_monospaced_words_are_cut_where_the_lines_put_spaces(tmp_path: Path) -> 
 def numbers_page() -> PdfPage:
     """Raised numbers the line builder writes its own way: exponents ("10^6", "x^2"), a raised
     number after a year that may be a marker ("1905¹ and"), whose plain-numbered note is under
-    it, and stacked fractions ("8/9", and "3 1/2" after a whole number)."""
+    it, and stacked fractions ("8⁄9", and "3 1⁄2" after a whole number)."""
     page = PageBuilder()
     page.paragraph(
         [
@@ -554,7 +554,7 @@ def numbers_boxes() -> list[Region]:
 
 def test_raised_numbers_written_their_own_way_pass_the_check(tmp_path: Path) -> None:
     """The page isn't left to the rules because a line reads "10^6" where the page has the
-    word "106", or "3 1/2" where it has "3", "1" and "2". It reads as the rules read it."""
+    word "106", or "3 1⁄2" where it has "3", "1" and "2". It reads as the rules read it."""
     path = build_pdf(tmp_path / "numbers.pdf", [numbers_page()])
     layout = HeronLayout(FakeDetector([numbers_boxes()]))
 
@@ -565,7 +565,7 @@ def test_raised_numbers_written_their_own_way_pass_the_check(tmp_path: Path) -> 
     assert text == (
         "The flat measured 10^6 square inches, and if y = x^2 then the rent grew as the square "
         "of the floor. Einstein published it in 1905 and Bohr replied soon after that. "
-        "The first is expressed by 8/9, the second and the rent rose by 3 1/2 dollars."
+        "The first is expressed by 8\u20449, the second and the rent rose by 3 1\u20442 dollars."
     )
     rules = clean(read_pdf(path))
     assert text == " ".join(p for chapter in rules.book.chapters for p in chapter.paragraphs)
@@ -586,8 +586,8 @@ def test_the_check_catches_a_lost_digit_in_a_fraction(tmp_path: Path) -> None:
     document.close()
     check_words(words, result)  # as built, every word is there
 
-    line = next(line for block in result.blocks for line in block.lines if "8/9" in line.text)
-    line.text = line.text.replace("8/9", "8/")  # the 9 goes missing
+    line = next(line for block in result.blocks for line in block.lines if "8\u20449" in line.text)
+    line.text = line.text.replace("8\u20449", "8\u2044")  # the 9 goes missing
 
     with pytest.raises(LayoutMismatch, match="9"):
         check_words(words, result)

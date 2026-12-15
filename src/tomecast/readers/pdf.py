@@ -17,8 +17,9 @@ the book from where the characters are:
 4. **Lines → blocks:** lines are grouped into blocks (paragraphs) by size changes, wide gaps
    and indents. Small raised characters ("Della¹", "Della[1]") are footnote markers and get
    wrapped in :data:`~tomecast.book.MARKER_START` and :data:`~tomecast.book.MARKER_END`,
-   unless they are an exponent ("10⁶" reads "10^6"), the top of a stacked fraction ("8/9"),
-   or a label in round brackets ("f⁽ᵏ⁾(x)" reads "f(k)(x)").
+   unless they are an exponent ("10⁶" reads "10^6"), the top of a stacked fraction ("8⁄9",
+   with the fraction slash, which text prep always reads as a fraction), or a label in round
+   brackets ("f⁽ᵏ⁾(x)" reads "f(k)(x)").
 5. **Roles:** small text at the foot of a page is a footnote if it shows it: it starts with a
    raised marker, or with a plain label ("1. ") that a raised marker in the page's text or a
    rule drawn above it confirms. Text noticeably larger than the body is a heading; rows of
@@ -91,6 +92,7 @@ HEADING_RATIO = 1.15  # text this much larger than the body is a heading
 CHAPTER_RATIO = 1.25  # and this much larger starts a chapter
 FOOTNOTE_RATIO = 0.9  # footnotes are set smaller than the body
 RULE_THICKNESS = 2.0  # points: a path this thin and at least 3 ems wide is a rule
+RULE_REACH_EMS = 4.0  # with no text over a footnote, its rule is at most this far above it
 FRONT_PAGE_WORDS = 150  # pages this short before the first chapter are sections of their own
 COVER_IMAGE_SHARE = 0.5  # the first page is the cover if pictures fill this much of it
 COVER_WIDTH = 600  # pixels
@@ -176,6 +178,10 @@ _MARKER = re.compile(f"{MARKER_START}([^{MARKER_END}]*){MARKER_END}")
 _MAYBE_START = "\ue002"
 _MAYBE_END = "\ue003"
 _MAYBE = re.compile(f"{_MAYBE_START}([^{_MAYBE_END}]*){_MAYBE_END}")
+# Between the top and bottom of a stacked fraction: the fraction slash (U+2044), not "/".
+# Text prep reads "3/2" or "11/16" as a date (March 2nd, November 16th) where it can be one,
+# but always reads "3⁄2" as a fraction ("three halves").
+FRACTION_SLASH = "\u2044"
 # Signs after which a raised number is an exponent: equals, plus, minus, times, divided by,
 # less and greater than, plus or minus, not equal, approximately, identical, similar.
 _OPERATORS = frozenset(
@@ -691,7 +697,7 @@ def _line_text(segments: Sequence[_Segment], size: float, baseline: float) -> st
 
     Small raised characters are footnote markers ("Della¹"), wrapped in marker brackets, or
     a number's exponent ("10⁶" reads "10^6", see :func:`_raised`), or the top of a stacked
-    fraction (an 8 over a 9 reads "8/9").
+    fraction (an 8 over a 9 reads "8⁄9", with :data:`FRACTION_SLASH`).
     """
     chars: list[_Char] = []
     spaced: list[bool] = []  # whether a space comes before each character
@@ -724,9 +730,9 @@ def _line_text(segments: Sequence[_Segment], size: float, baseline: float) -> st
         attached = bool(text) and not space
         bottom = _denominator(chars, spaced, index, end, size)
         if bottom is not None and not (attached and not text[-1].isdigit()):
-            # A stacked fraction, apart from a whole number before it ("3 1/2").
+            # A stacked fraction, apart from a whole number before it ("3 1⁄2").
             digits, end = bottom
-            text += (space or (" " if attached else "")) + f"{run}/{digits}"
+            text += (space or (" " if attached else "")) + f"{run}{FRACTION_SLASH}{digits}"
         else:
             after = chars[end].text[:1] if end < len(chars) else ""
             # A subscript stacked under the run ("x₁²") touches it, whatever the gap says.
@@ -1340,10 +1346,15 @@ def _marker_keys(marker: str) -> list[str]:
 def _ruled(block: _PageBlock, above: _Line | None, left: float, rules: Sequence[_Rule]) -> bool:
     """Whether a rule is drawn between ``block`` and the line ``above`` it, starting at the
     column's ``left`` edge and at least 3 ems long: the rule that sets footnotes apart.
-    Underlines (just under a line) and fraction bars (inside a formula) don't count."""
+    Underlines (just under a line) and fraction bars (inside a formula) don't count. With no
+    line above it in its column, the rule must be close over it (within ``RULE_REACH_EMS``
+    of its first baseline): the rule under a running head, high above, sets off no notes."""
     first = block.lines[0]
     low = first.baseline + 0.7 * first.size
-    high = above.baseline - 0.3 * above.size if above is not None else math.inf
+    if above is not None:
+        high = above.baseline - 0.3 * above.size
+    else:
+        high = first.baseline + RULE_REACH_EMS * first.size
     return any(
         low <= rule.y <= high and rule.x0 <= left + first.size and rule.x1 >= left + 3 * first.size
         for rule in rules

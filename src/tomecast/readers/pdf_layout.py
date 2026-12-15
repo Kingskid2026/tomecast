@@ -45,6 +45,7 @@ from tomecast.readers.pdf import (
     _MAYBE_START,
     _NOTE_START,
     BAND_SHARE,
+    FRACTION_SLASH,
     _Char,
     _first_letter_is_lowercase,
     _gap,
@@ -176,8 +177,10 @@ def page_words(chars: Sequence[_Char]) -> list[_Word]:
 
 # What the line builder adds to a line's text: the brackets around a footnote marker and
 # around a raised number not yet settled as a marker or an exponent, an exponent's "^"
-# ("10⁶" reads "10^6") and a stacked fraction's "/" ("8/9").
-_ADDED = str.maketrans("", "", f"{MARKER_START}{MARKER_END}{_MAYBE_START}{_MAYBE_END}^/")
+# ("10⁶" reads "10^6") and a stacked fraction's slash ("8⁄9", see FRACTION_SLASH).
+_ADDED = str.maketrans(
+    "", "", f"{MARKER_START}{MARKER_END}{_MAYBE_START}{_MAYBE_END}^{FRACTION_SLASH}"
+)
 
 
 def _tokens(text: str) -> list[str]:
@@ -531,9 +534,9 @@ def check_words(words: Sequence[_Word], result: PageLayoutResult) -> None:
     exactly once, and that the header and footer words plus those make up the whole page.
 
     The line builder writes some raised numbers its own way ("10⁶" as "10^6", a stacked 8
-    over 9 as "8/9", "3 1/2" with a space before the fraction), so the words are compared
+    over 9 as "8⁄9", "3 1⁄2" with a space before the fraction), so the words are compared
     without those marks, and words with a digit in them may be cut differently ("8" and
-    "9," on the page, "8/9," in the line) as long as they hold the same characters.
+    "9," on the page, "8⁄9," in the line) as long as they hold the same characters.
 
     Raises:
         LayoutMismatch: naming a few of the words that are missing or doubled.
