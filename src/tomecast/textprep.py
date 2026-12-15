@@ -25,9 +25,11 @@ the letters eSpeak's English reads out by code ("ṛ", "ễ", "ǎ", polytonic Gr
 their base letters, after the pronunciation fixes, so a list can still say how "Kṛṣṇa" sounds
 (:func:`tomecast.marks.folded`).
 
-Language comes from the book. English has rules (:mod:`tomecast.textprep_en`); a book in a
-language without rules is voiced as written, apart from the pronunciation lists. A new language
-plugs in by adding an object with ``heading`` and ``body`` methods to :data:`RULES`.
+Language comes from the book (or ``--language``), however it writes it: "en-GB", "eng" and
+"English" are all English (:func:`tomecast.language.normalize_language`). English has rules
+(:mod:`tomecast.textprep_en`); a book in a language without rules is voiced as written, apart
+from the pronunciation lists. A new language plugs in by adding an object with ``heading`` and
+``body`` methods to :data:`RULES`.
 """
 
 from __future__ import annotations
@@ -39,6 +41,7 @@ from dataclasses import dataclass, field
 from typing import Protocol
 
 from tomecast.book import Chapter
+from tomecast.language import normalize_language
 from tomecast.marks import folded, normalised, speakable
 from tomecast.pronunciations import Pronunciations
 from tomecast.textprep_en import NUMBERED_I_BEFORE, ROMAN_PATTERN, EnglishRules, roman_value
@@ -72,18 +75,16 @@ class PassthroughRules:
         return text
 
 
-# Language code (the part before any "-") to its rules.
+# Language code (two letters, as tomecast.language.normalize_language gives it) to its rules.
 RULES: dict[str, TextRules] = {"en": EnglishRules()}
 _PASSTHROUGH = PassthroughRules()
 
 
 def rules_for(language: str | None) -> TextRules:
-    """The rules for a book's language code (``"en"``, ``"en-GB"``...). Books that don't
-    say what language they are in are treated as English."""
-    if not language:
-        return RULES["en"]
-    primary = language.lower().replace("_", "-").split("-")[0]
-    return RULES.get(primary, _PASSTHROUGH)
+    """The rules for a book's language, however the book writes it (``"en"``, ``"en-GB"``,
+    ``"eng"``, ``"English"``: :func:`tomecast.language.normalize_language`). Books that don't
+    say what language they are in (no language, or ``"und"``) are treated as English."""
+    return RULES.get(normalize_language(language) or "en", _PASSTHROUGH)
 
 
 _ROMAN_WORD = re.compile(ROMAN_PATTERN)

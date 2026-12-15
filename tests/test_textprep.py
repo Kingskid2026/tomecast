@@ -2664,10 +2664,30 @@ def test_a_chapter_with_no_title_has_only_paragraphs() -> None:
 @pytest.mark.parametrize(
     ("language", "is_english"),
     [(None, True), ("", True), ("en", True), ("en-GB", True), ("EN_us", True),
-     ("fr", False), ("zh-CN", False), ("de", False)],
+     ("eng", True), ("English", True), (" en", True), ("und", True),
+     ("fr", False), ("fra", False), ("French", False), ("zh-CN", False), ("de", False)],
 )  # fmt: skip
 def test_rules_come_from_the_books_language(language: str | None, is_english: bool) -> None:
     assert (rules_for(language) is rules_for("en")) is is_english
+
+
+@pytest.mark.parametrize("language", ["eng", "English", " en", "en-GB", "ENG", "und", None])
+def test_every_way_of_writing_english_gets_the_english_rules(language: str | None) -> None:
+    """ISO 639-2's "eng" (common in EPUB metadata), the name, a stray space, and "und"
+    (undetermined, like a book that doesn't say) all get the English rules, losing no word."""
+    written = "Dr. Smith paid $5.50 on 4 July 1776."
+    spoken = TextPrep.for_language(language).body(written)
+    assert spoken == (
+        "Doctor Smith paid five dollars and fifty cents on the fourth of July, "
+        "seventeen seventy-six."
+    )
+    assert words_lost(written, spoken, rules_for("en").consumed_words) == []
+
+
+@pytest.mark.parametrize("language", ["fr", "fra", "French", "fr-CA"])
+def test_another_language_however_written_is_voiced_as_written(language: str) -> None:
+    written = "Dr. Smith paid $5.50 on 4 July 1776."
+    assert TextPrep.for_language(language).body(written) == written
 
 
 def test_languages_without_rules_are_voiced_as_written() -> None:

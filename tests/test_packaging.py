@@ -905,7 +905,8 @@ def test_tag_text_is_capped_at_a_word(value: str, limit: int, expected: str) -> 
         ("eng", "eng"),  # already ISO 639-2
         ("fra", "fra"),
         ("xx", ""),  # not one we know: no tag
-        ("english", ""),
+        ("english", "eng"),  # an English name, read as text prep and routing read it
+        ("French", "fre"),
         ("", ""),
         (None, ""),
     ],
