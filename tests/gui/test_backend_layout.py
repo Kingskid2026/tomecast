@@ -285,8 +285,9 @@ def test_choose_a_voice_waits_for_the_pass(
     assert backend.screen == "voice"
 
 
+@pytest.mark.parametrize("back_first", [True, False])
 def test_opening_another_book_stops_the_pass(
-    qtbot: QtBot, backend: Backend, tmp_path: Path, fake_pass: Pass
+    qtbot: QtBot, backend: Backend, tmp_path: Path, fake_pass: Pass, back_first: bool
 ) -> None:
     held = Held()
     fake_pass.detector = held
@@ -294,13 +295,16 @@ def test_opening_another_book_stops_the_pass(
     backend.setAiLayout(True)
     assert held.holding.wait(PASS_TIMEOUT / 1000)
 
-    backend.goTo("drop")
+    if back_first:  # Back to the drop screen closes the book, and stops the pass with it
+        backend.goTo("drop")
+        assert backend.aiLayoutBusy is False
+        assert backend.aiLayout is False
     backend.openBook(_url(_short_book(tmp_path)))
 
     assert backend.aiLayoutBusy is False
     held.release.set()
-    qtbot.waitUntil(lambda: backend.screen == "chapters", timeout=PASS_TIMEOUT)
-    assert backend.bookTitle == "Short Book"
+    qtbot.waitUntil(lambda: backend.bookTitle == "Short Book", timeout=PASS_TIMEOUT)
+    assert backend.screen == "chapters"
     assert backend.aiLayout is False
     assert backend.aiLayoutNote == ""
     assert held.pages == 2
@@ -434,13 +438,17 @@ def test_the_note_leaves_the_download_while_the_model_loads(
     assert backend.aiLayoutNote.startswith("LAYOUT READ BY AI · 7 PAGES")
 
 
+@pytest.mark.parametrize("leave", ["convert another", "back"])
 def test_convert_another_forgets_the_pass(
-    qtbot: QtBot, backend: Backend, tmp_path: Path, fake_pass: Pass
+    qtbot: QtBot, backend: Backend, tmp_path: Path, fake_pass: Pass, leave: str
 ) -> None:
     _open(qtbot, backend, _magi(tmp_path))
     _read_with_ai(qtbot, backend)
 
-    backend.convertAnother()
+    if leave == "back":  # Back to the drop screen closes the book too (#114)
+        backend.goTo("drop")
+    else:
+        backend.convertAnother()
 
     assert (backend.aiLayout, backend.aiLayoutNote, backend.aiLayoutPages) == (False, "", 0)
     _open(qtbot, backend, _magi(tmp_path))
