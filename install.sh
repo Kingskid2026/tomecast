@@ -2,23 +2,38 @@
 # Tomecast installer: https://github.com/Kingskid2026/tomecast
 #
 #   curl -fsSL https://raw.githubusercontent.com/Kingskid2026/tomecast/main/install.sh | sh
+#   wget -qO- https://raw.githubusercontent.com/Kingskid2026/tomecast/main/install.sh | sh
 #
 # What this does (no sudo, everything stays in your home folder):
-#   1. Installs uv, the Python tool manager, into ~/.local/bin if you don't have it (or
+#   1. Checks that this system can run Tomecast: Linux with glibc 2.34 or newer.
+#   2. Installs uv, the Python tool manager, into ~/.local/bin if you don't have it (or
 #      where you've asked for it: UV_INSTALL_DIR, XDG_BIN_HOME or XDG_DATA_HOME/../bin).
 #      uv adds that folder to your PATH in your shell's startup file.
-#   2. Uses uv to install Tomecast from PyPI. uv downloads a suitable Python if needed.
-#   3. Runs `tomecast --version` to check that it worked, and makes sure the `tomecast`
+#   3. Uses uv to install Tomecast from PyPI, on uv's own copy of Python (it downloads one the
+#      first time), never your distro's, so a distro upgrade can't take Python away from it.
+#      If pipx or pip installed a `tomecast` command before, this one replaces it.
+#   4. Runs `tomecast --version` to check that it worked, and makes sure the `tomecast`
 #      command will be on your PATH in new terminals.
-#   4. Adds Tomecast to your app launcher (GNOME, KDE, Hyprland launchers and others) and to
+#   5. Adds Tomecast to your app launcher (GNOME, KDE, Hyprland launchers and others) and to
 #      the "Open with" menu for EPUB files, by writing two small files under ~/.local/share.
 #
+# Run it again any time to update. Running it again after a distro upgrade is safe, and fixes
+# a Tomecast that stopped starting after one.
 # Tomecast downloads its voice engines and models later, on first launch, after asking.
 set -eu
 
 UV_VERSION="0.13.7"
+# PyPI still has two early previews (0.0.1 and 0.0.2) that run on Python 3.11 and need no Qt.
+# Without a floor, uv falls back to them where the real thing can't install.
+MIN_VERSION="0.2"
+# uv's own Python, not the distro's: the newest version the whole of Tomecast (the optional
+# layout add-on's ONNX Runtime included) has builds for, and the tests cover.
+PYTHON_VERSION="3.14"
+# Qt (PySide6) needs it; README.md lists the distros that have it.
+MIN_GLIBC="2.34"
 # CI points this at a local checkout to test unreleased code.
-PACKAGE="${TOMECAST_PACKAGE:-tomecast}"
+PACKAGE="${TOMECAST_PACKAGE:-tomecast>=$MIN_VERSION}"
+HELP="https://github.com/Kingskid2026/tomecast#install"
 
 say() { printf 'tomecast-install: %s\n' "$1"; }
 fail() {
@@ -26,7 +41,33 @@ fail() {
     exit 1
 }
 
+# Whether version $1 (2.28, 0.2.0, 0.3.0rc1, 2.39.9000) is at least $2, by its first two numbers.
+at_least() {
+    have_major="${1%%.*}" want_major="${2%%.*}"
+    have_minor="${1#"$have_major"}" want_minor="${2#"$want_major"}"
+    have_minor="${have_minor#.}" want_minor="${want_minor#.}"
+    have_minor="${have_minor%%[!0-9]*}" want_minor="${want_minor%%[!0-9]*}"
+    case "$have_major.${have_minor:-0}.$want_major.${want_minor:-0}" in
+        *[!0-9.]* | *..* | .*) return 1 ;;
+    esac
+    [ "$have_major" -gt "$want_major" ] ||
+        { [ "$have_major" -eq "$want_major" ] && [ "${have_minor:-0}" -ge "${want_minor:-0}" ]; }
+}
+
 [ "$(uname -s)" = "Linux" ] || fail "Tomecast only supports Linux."
+
+# glibc's ldd ends its first line with the version ("ldd (GNU libc) 2.39"); musl's says "musl".
+libc="$(ldd --version 2>&1 | head -n 1)" || true
+case "$libc" in
+    *musl*) fail "Tomecast doesn't support musl systems such as Alpine yet. See $HELP" ;;
+esac
+glibc="${libc##* }"
+case "$glibc" in
+    [0-9]*.[0-9]*)
+        at_least "$glibc" "$MIN_GLIBC" ||
+            fail "Tomecast needs glibc $MIN_GLIBC or newer (this system has $glibc). See $HELP"
+        ;;
+esac
 
 download() {
     if command -v curl >/dev/null 2>&1; then
@@ -61,20 +102,77 @@ else
     UV="$(installed_uv)" || fail "uv did not install correctly. See https://docs.astral.sh/uv/ for help."
 fi
 
-# uv remembers PyPI's package list for a few minutes; these flags ask again for Tomecast only,
-# so a release published moments ago is picked up. Older uv versions get the plain command.
-if "$UV" tool list 2>/dev/null | grep -q '^tomecast '; then
-    say "Tomecast is already installed; upgrading it"
-    "$UV" tool upgrade --reinstall-package tomecast tomecast 2>/dev/null || "$UV" tool upgrade tomecast
+TOOL_DIR="$("$UV" tool dir)"
+BIN_DIR="$("$UV" tool dir --bin)"
+
+# Who installed a tomecast command, unless uv did (uv's is a link into its tool folder): pipx
+# links it from a folder of its own, and pip --user writes a Python script.
+installed_by() {
+    if [ -L "$1" ]; then
+        case "$(readlink "$1")" in
+            "$TOOL_DIR"/*) return 1 ;;
+            *pipx/venvs/*) echo pipx ;;
+            *) echo other ;;
+        esac
+    elif head -n 1 "$1" 2>/dev/null | grep -q python; then
+        echo pip
+    else
+        echo other
+    fi
+}
+
+# What to run to remove a copy that pipx or pip installed.
+uninstall_command() {
+    case "$1" in
+        pipx) echo "pipx uninstall tomecast" ;;
+        pip) echo "python3 -m pip uninstall tomecast" ;;
+    esac
+}
+
+if [ -e "$BIN_DIR/tomecast" ] || [ -L "$BIN_DIR/tomecast" ]; then
+    if by="$(installed_by "$BIN_DIR/tomecast")"; then
+        case "$by" in
+            pipx) say "replacing the tomecast command pipx installed; run '$(uninstall_command pipx)' to remove its old copy" ;;
+            # pip's uninstall deletes the command by name, so it would take this one too.
+            pip) say "replacing the tomecast command pip installed; to remove its old copy, run '$(uninstall_command pip)' and then this installer again" ;;
+            *) say "replacing $BIN_DIR/tomecast, which uv didn't install" ;;
+        esac
+        say "installing Tomecast"
+    else
+        say "Tomecast is already installed; upgrading it"
+    fi
 else
     say "installing Tomecast"
-    "$UV" tool install --refresh-package tomecast "$PACKAGE" 2>/dev/null || "$UV" tool install "$PACKAGE"
 fi
 
-BIN_DIR="$("$UV" tool dir --bin)"
-"$BIN_DIR/tomecast" --version >/dev/null || fail "Tomecast installed, but didn't start. Please open an issue."
+# Install and update in one: --force builds the tool's environment afresh, so an install on
+# a Python that's gone (removed by a distro upgrade) or too old to update (3.11) is rebuilt,
+# and it replaces a tomecast command that uv didn't install. Only uv's own Python, which it
+# downloads if needed: Fedora's packaged uv is set to prefer the system's Python, and to
+# download one only when asked.
+install_tomecast() {
+    UV_PYTHON_PREFERENCE=only-managed UV_PYTHON_DOWNLOADS=automatic \
+        "$UV" tool install --force --upgrade --python "$PYTHON_VERSION" "$@" "$PACKAGE"
+}
+# uv remembers PyPI's package list for a few minutes; this flag asks again for Tomecast only,
+# so a release published moments ago is picked up. Older uv versions get the plain command.
+install_tomecast --refresh-package tomecast 2>/dev/null || install_tomecast ||
+    fail "uv couldn't install Tomecast (its message is above). See $HELP"
 
-say "done! $("$BIN_DIR/tomecast" --version) is installed."
+version="$("$BIN_DIR/tomecast" --version)" || fail "Tomecast installed, but didn't start. Please open an issue."
+at_least "${version##* }" "$MIN_VERSION" ||
+    fail "uv installed $version, but Tomecast $MIN_VERSION or newer is needed. Please open an issue."
+
+say "done! $version is installed."
+
+# Another tomecast command earlier on PATH would run instead of this one.
+if found="$(command -v tomecast)" && by="$(installed_by "$found")"; then
+    if [ "$by" = other ]; then
+        say "note: 'tomecast' runs $found, which isn't this one. Remove it, or run $BIN_DIR/tomecast."
+    else
+        say "note: 'tomecast' runs an older copy that $by installed, at $found. Run '$(uninstall_command "$by")' to remove it."
+    fi
+fi
 
 # Add Tomecast to the app launcher and the EPUB "Open with" menu. Optional: never fails the install.
 if "$BIN_DIR/tomecast" desktop-entry install >/dev/null 2>&1; then

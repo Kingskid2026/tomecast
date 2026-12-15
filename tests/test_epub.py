@@ -312,6 +312,114 @@ def test_toc_entries_for_illustrations_dont_split_a_chapter(
     )
 
 
+# Public-domain text: Jane Austen, Pride and Prejudice (1813), as Project Gutenberg's #1342
+# sets it, with Hugh Thomson's illustrations (1894).
+BENNET = "MR. BENNET was among the earliest of those who waited on Mr. Bingley."
+INTENDED = (
+    "He had always intended to visit him, though to the last always assuring his wife that he "
+    "should not go."
+)
+TRUTH = (
+    "IT is a truth universally acknowledged, that a single man in possession of a good fortune "
+    "must be in want of a wife."
+)
+GUTENBERG_CAPTIONS = f"""
+    <h2 id="pgepubid00010"><a id="CHAPTER_II"/><img alt="" src="i_005_a.jpg"/><br/>
+    <span class="caption">
+    I hope Mr. Bingley will like it.
+    </span><br/><br/>CHAPTER II.</h2>
+    <p>{BENNET}</p>
+    <div class="figcenter" role="figure" aria-labelledby="caption9">
+    <img alt="" src="i_006.jpg"/>
+    <div class="caption" id="caption9">
+    <div class="blockquot"><p>“He came down to see the place”</p></div>
+    <p>[<i>Copyright 1894 by George Allen.</i>]</p></div>
+    </div>
+    <p>{INTENDED}</p>
+"""
+
+
+@pytest.mark.parametrize("version", [2, 3])
+def test_captions_are_tagged_and_kept_out_of_chapter_titles(
+    tmp_path: Path, version: Literal[2, 3]
+) -> None:
+    """Project Gutenberg sets a picture's caption in a figure, and a chapter's picture and its
+    caption in the chapter's heading, so its table of contents titles the chapter "I hope Mr.
+    Bingley will like it. CHAPTER II.". The captions are tagged, so cleanup leaves them out
+    (and every word of the story in), the caption in the heading comes after it, and the
+    title is the heading's own text."""
+    pages = [
+        Page(
+            "c1.xhtml",
+            '<h2 id="c1">Chapter I.</h2><figure><img alt="" src="i_001.jpg"/>'
+            f"<figcaption>Mr. &amp; Mrs. Bennet</figcaption></figure><p>{TRUTH}</p>",
+        ),
+        Page("c2.xhtml", GUTENBERG_CAPTIONS),
+    ]
+    toc = [
+        NavPoint("Chapter I.", "c1.xhtml#c1"),
+        NavPoint("I hope Mr. Bingley will like it. CHAPTER II.", "c2.xhtml#pgepubid00010"),
+    ]
+
+    book = read_epub(build_epub(tmp_path / "book.epub", pages, version=version, toc=toc))
+
+    assert book.chapters == (
+        Chapter("Chapter I.", ("Mr. & Mrs. Bennet", TRUTH)),
+        Chapter(
+            "CHAPTER II.",
+            (
+                "I hope Mr. Bingley will like it.",
+                BENNET,
+                "“He came down to see the place”",
+                "[Copyright 1894 by George Allen.]",
+                INTENDED,
+            ),
+        ),
+    )
+    cleaned = clean(book)
+    assert cleaned.book.chapters == (
+        Chapter("Chapter I.", (TRUTH,)),
+        Chapter("CHAPTER II.", (BENNET, INTENDED)),
+    )
+    assert [removal.text for removal in cleaned.removed if removal.rule == "captions"] == [
+        "Mr. & Mrs. Bennet",
+        "I hope Mr. Bingley will like it.",
+        "“He came down to see the place”",
+        "[Copyright 1894 by George Allen.]",
+    ]
+    assert clean(book, CleanupOptions(captions=False)).book.chapters == book.chapters
+
+
+def test_a_chapter_title_is_trimmed_only_of_its_own_headings_caption(tmp_path: Path) -> None:
+    """Without a table of contents, a file is titled by its heading, which no longer holds
+    its caption. A picture before the heading doesn't get in the way, and a table of contents
+    title that isn't the heading and its caption is kept."""
+    heading = (
+        '<h2 id="h"><img alt="" src="i.jpg"/><span class="caption">He rode a black horse.</span>'
+        "<br/>CHAPTER III.</h2><p>NOT all that Mrs. Bennet could ask on the subject was "
+        "sufficient.</p>"
+    )
+    plate = '<figure><img alt="" src="p.jpg"/><figcaption>Mr. Bingley</figcaption></figure>'
+    pages = [Page("c3.xhtml", heading)]
+    without_toc = read_epub(build_epub(tmp_path / "a.epub", pages))
+    after_a_plate = read_epub(
+        build_epub(
+            tmp_path / "b.epub",
+            [Page("c3.xhtml", plate + heading)],
+            toc=[NavPoint("He rode a black horse. CHAPTER III.", "c3.xhtml")],
+        )
+    )
+    other_title = read_epub(
+        build_epub(tmp_path / "c.epub", pages, toc=[NavPoint("He rode a horse. III.", "c3.xhtml")])
+    )
+
+    assert [chapter.title for chapter in without_toc.chapters] == ["CHAPTER III."]
+    assert [chapter.title for chapter in after_a_plate.chapters] == ["CHAPTER III."]
+    assert after_a_plate.chapters[0].paragraphs[:2] == ("Mr. Bingley", "He rode a black horse.")
+    assert [chapter.title for chapter in other_title.chapters] == ["He rode a horse. III."]
+    assert other_title.chapters[0].paragraphs[:2] == ("CHAPTER III.", "He rode a black horse.")
+
+
 @pytest.mark.parametrize("version", [2, 3])
 def test_chapter_headings_under_a_picture_of_their_title_still_start_chapters(
     tmp_path: Path, version: Literal[2, 3]
@@ -761,6 +869,45 @@ def test_page_numbers_and_gutenberg_boilerplate_are_skipped(tmp_path: Path) -> N
         "Old style page number.",
         "Accessible break.",
     ]
+
+
+def test_a_page_marker_holding_more_than_a_page_number_is_read(tmp_path: Path) -> None:
+    """A page-break marker holds a page's label at most. A malformed book that wraps real
+    paragraphs or words in one has them read; real page numbers are still skipped."""
+    wrapped = (
+        "This whole paragraph sits inside a page-break wrapper and is real book text that a "
+        "listener needs to hear."
+    )
+    body = f"""
+        <h1 id="c1">Chapter One</h1>
+        <p>First paragraph.</p>
+        <div epub:type="pagebreak" id="page5" title="5"><p id="inside">{wrapped}</p></div>
+        <p>Last paragraph.</p>
+        <p>A real <span epub:type="pagebreak" id="page12" title="12">12</span>page break.</p>
+        <p>An empty <span epub:type="pagebreak" id="page13" title="13"/>page break.</p>
+        <p>Project<span class="pagenum"><a id="Page_14">[Pg 14]</a></span> Gutenberg's.</p>
+        <p>Words <span role="doc-pagebreak">that are wrongly tagged as a page break</span> stay.</p>
+        <p>So do <span class="pagenum">words wrongly tagged as a page number</span> here.</p>
+    """
+    toc = [NavPoint("Chapter One", "book.xhtml#c1"), NavPoint("Inside", "book.xhtml#inside")]
+
+    book = read_epub(build_epub(tmp_path / "book.epub", [Page("book.xhtml", body)], toc=toc))
+
+    assert book.chapters == (
+        Chapter("Chapter One", ("First paragraph.",)),
+        Chapter(
+            "Inside",
+            (
+                wrapped,
+                "Last paragraph.",
+                "A real page break.",
+                "An empty page break.",
+                "Project Gutenberg's.",
+                "Words that are wrongly tagged as a page break stay.",
+                "So do words wrongly tagged as a page number here.",
+            ),
+        ),
+    )
 
 
 def test_toc_entries_pointing_into_skipped_boilerplate_start_no_chapter(tmp_path: Path) -> None:

@@ -16,13 +16,15 @@ what browsers do (the WHATWG Encoding Standard) where it matters for books:
   (0x85 is "…"), and the five bytes it leaves undefined become C1 control characters.
 
 :func:`readable_text` then removes what is never meant to be read: NUL and the other control
-characters, and U+FFFD.
+characters, U+FFFD, and the two private-use characters Tomecast marks footnote markers with.
 """
 
 from __future__ import annotations
 
 import codecs
 import re
+
+from tomecast.book import MARKER_END, MARKER_START
 
 _BYTE_ORDER_MARKS = (
     (codecs.BOM_UTF8, "utf-8"),
@@ -67,8 +69,12 @@ _META_CHARSET = re.compile(rb"""<meta[^>]*?charset\s*=\s*["']?([A-Za-z0-9._:-]+)
 # Characters that are never read aloud, and are removed: C0 control characters other than
 # whitespace (which becomes spaces and line breaks later), DEL, and U+FFFD (what a decoder
 # leaves for bytes it couldn't read). A NUL matters most: the voice engine reads text as a C
-# string, so a NUL would silently end the chunk there.
-_UNREADABLE = re.compile(r"[\x00-\x08\x0e-\x1b\x7f\ufffd]")
+# string, so a NUL would silently end the chunk there. MARKER_START and MARKER_END (U+E000 and
+# U+E001, in Unicode's private-use area) go too: readers put them around a footnote marker, and
+# cleanup removes everything between them. A book's own text can hold them (from a medieval or
+# an icon font), so they're removed before any reader adds its markers, or the words between
+# two of them would be lost.
+_UNREADABLE = re.compile(rf"[\x00-\x08\x0e-\x1b\x7f\ufffd{MARKER_START}{MARKER_END}]")
 # C1 control characters (U+0080 to U+009F) are never real text. They're Windows-1252
 # punctuation decoded as Latin-1 (a "&#146;" in XHTML, or a file converted badly), so each
 # becomes the punctuation it stands for. The five that Windows-1252 leaves undefined are removed.

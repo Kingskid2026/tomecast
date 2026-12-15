@@ -11,6 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "src"
 INTEGRATION = ROOT / ".github" / "workflows" / "integration.yml"
+CI = ROOT / ".github" / "workflows" / "ci.yml"
 
 
 def filter_patterns() -> list[str]:
@@ -108,7 +109,7 @@ def test_a_real_conversion_runs_for_everything_the_command_line_runs() -> None:
 def test_a_real_conversion_runs_for_the_installer_the_dependencies_and_the_checks() -> None:
     patterns = filter_patterns()
     workflow = INTEGRATION.read_text(encoding="utf-8")
-    scripts = set(re.findall(r"\.github/scripts/[\w.-]+\.py", workflow))
+    scripts = set(re.findall(r"\.github/scripts/[\w.-]+\.(?:py|sh)", workflow))
     assert scripts  # the scripts the jobs run
 
     for path in ["install.sh", "pyproject.toml", "uv.lock", ".github/workflows/integration.yml"]:
@@ -126,3 +127,53 @@ def test_the_windows_own_code_and_the_docs_dont_start_the_slow_job() -> None:
     assert not runs_for("README.md", patterns)
     assert not runs_for("docs/architecture.md", patterns)
     assert not runs_for("tests/test_cli.py", patterns)
+
+
+def job(workflow: Path, name: str) -> str:
+    """One job in a workflow, from ``  name:`` to the next job, without its comments."""
+    text = workflow.read_text(encoding="utf-8")
+    match = re.search(rf"^  {name}:\n(.*?)(?=^  [\w-]+:\n|\Z)", text, re.MULTILINE | re.DOTALL)
+    assert match, name
+    lines = match.group(1).splitlines(keepends=True)
+    return "".join(line for line in lines if not line.lstrip().startswith("#"))
+
+
+# INST-11: CI didn't cover what users get. The unit tests stopped at Python 3.14 (uv picks 3.15
+# on a fresh Fedora 45, Ubuntu or Debian), the conversions at Fedora 44, and the installer only
+# ran in images with no python3 of their own and from a checkout, never from PyPI.
+
+
+def test_the_unit_tests_run_on_every_python_from_3_12_to_3_15() -> None:
+    matrix = re.search(r"python: \[(.*)\]", job(CI, "test"))
+    assert matrix
+    assert re.findall(r'"([\d.]+)"', matrix.group(1)) == ["3.12", "3.13", "3.14", "3.15"]
+
+
+def test_a_real_conversion_runs_on_fedora_45() -> None:
+    assert "- image: fedora:45\n" in job(INTEGRATION, "convert")
+
+
+def test_the_installer_runs_beside_the_distros_own_python_and_uv() -> None:
+    install = job(CI, "install")
+    for image, packages in [
+        ("debian:12", "python3"),
+        ("fedora:45", "python3"),
+        ("fedora:45", "uv"),
+    ]:
+        assert re.search(
+            rf"- image: {image}\n            has: .*\n            prep: .*install .*\b{packages}\b",
+            install,
+        ), (image, packages)
+    # Every install is checked to run on uv's own Python, after a second run on top of the first.
+    assert install.count("sh /tmp/tomecast/install.sh") == 2
+    assert "check-managed-python.sh" in install
+
+
+def test_the_installer_is_tried_against_pypi_every_week() -> None:
+    assert re.search(r"schedule:\n    - cron:", INTEGRATION.read_text(encoding="utf-8"))
+    pypi = job(INTEGRATION, "pypi")
+    assert "TOMECAST_PACKAGE" not in pypi
+    assert "debian:12" in pypi and "python3" in pypi
+    assert "sh /src/install.sh" in pypi
+    assert "MIN_VERSION" in pypi and "sort --version-sort --check" in pypi
+    assert "check-managed-python.sh" in pypi
