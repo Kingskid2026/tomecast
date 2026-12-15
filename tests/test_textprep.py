@@ -207,7 +207,7 @@ def test_ranges_and_phone_numbers(written: str, spoken: str) -> None:
         ("Use a 3/16 bit and a 5/32 bit.",
          "Use a three sixteenths bit and a five thirty-seconds bit."),
         ("a 7/16-inch hole", "a seven sixteenths-inch hole"),
-        ("7/16 in. thick", "seven sixteenths in. thick"),
+        ("7/16 in. thick", "seven sixteenths inch thick"),  # the units step says "in." too
         ("cut 3/16 deep", "cut three sixteenths deep"),
         ("Bits: 3/16, 5/16, 7/16.", "Bits: three sixteenths, five sixteenths, seven sixteenths."),
         ("x = 5/13", "x = five thirteenths"),
@@ -265,7 +265,7 @@ def test_without_that_context_a_bigger_denominator_reads_as_before(
     [
         (
             "Add 1-1/2 oz. of salt and boil for 4-1/2 hours.",
-            "Add one and a half oz. of salt and boil for four and a half hours.",
+            "Add one and a half ounces of salt and boil for four and a half hours.",
         ),
         ("7-1/2 to 11", "seven and a half to eleven"),
         ("2-3/4 inches", "two and three quarters inches"),
@@ -295,7 +295,7 @@ def test_mixed_fractions_written_with_a_hyphen(written: str, spoken: str) -> Non
         ("A range of 100-1000 pages.", "A range of one hundred to one thousand pages."),
         ("From 999-1001 there was peace.",
          "From nine hundred ninety-nine to one thousand one there was peace."),
-        ("A 200-1000 mm lens.", "A two hundred to one thousand mm lens."),
+        ("A 200-1000 mm lens.", "A two hundred to one thousand millimetre lens."),
         ("a call for 300-1200 volunteers", "a call for three hundred to one thousand two hundred "
          "volunteers"),
         ("the number of men, 500-1000,", "the number of men, five hundred to one thousand,"),
@@ -1255,6 +1255,12 @@ def test_latin_and_references(written: str, spoken: str) -> None:
         ("A 12 oz. glass", "A twelve ounce glass"),
         ("a 5 ft. 10 in. man", "a five foot ten inch man"),
         ("a 1\u00bd lb. loaf", "a one and a half pound loaf"),
+        # ...and so is the end of a range after "a".
+        ("a 5-10 lb. bag", "a five to ten pound bag"),
+        ("a 2 to 3 ft. drop", "a two to three foot drop"),
+        ("a 10 x 12 ft. room", "a ten x twelve foot room"),
+        ("a 70-200mm lens", "a seventy to two hundred millimetre lens"),
+        ("It was 200-1000 mm long.", "It was two hundred to one thousand millimetres long."),
         ("Malta 2 lb.", "Malta two pounds."),
         ("a mountain 500 ft. high", "a mountain five hundred feet high"),
         # Stone, the British weight: with a space and its full stop, and not an ordinal.

@@ -1611,9 +1611,11 @@ def _is_unit(match: re.Match[str]) -> bool:
 _TYPE_WORDS = frozenset("type font fonts typeface print letters letter text size leading".split())
 # After "a" or "an", the amount describes the word after it, and the unit is said in the
 # singular: "a 12 in. ruler" is "a twelve inch ruler", "a 5 ft. 10 in. man" "a five foot ten
-# inch man".
+# inch man". So it is at the end of a range: "a 5-10 lb. bag", "a 2 to 3 ft. drop", "a 10 x 12
+# ft. room".
 _A_BEFORE_AMOUNT = re.compile(
-    rf"(?<![\w'.])[Aa]n?\s+(?:[\d{_FRACTION_CHARACTERS}]\S*?\s?(?:{_UNIT_NAMES})\.?\s+)*$"
+    rf"(?<![\w'.])[Aa]n?\s+(?:[\d{_FRACTION_CHARACTERS}][^\s\-\u2013\u2014]*?"
+    rf"(?:\s?(?:{_UNIT_NAMES})\.?)?(?:\s*[-\u2013\u2014]\s*|\s+(?:to|or|by|x)\s+|\s+))*$"
 )
 
 
