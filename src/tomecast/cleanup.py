@@ -1033,10 +1033,14 @@ def _kind_by_title(chapter: Chapter, book_title: str, book_words: int) -> Matter
             return kind if _looks_like(kind, chapter, book_words) else None
     if words >= FRONT_MATTER_WORDS:
         return None  # a preface, an essay or a story, whatever its title
-    if _SHORT_FRONT_TITLE.search(chapter.title) or (
-        _comparable(chapter.title) and _comparable(chapter.title) == _comparable(book_title)
-    ):
+    if _SHORT_FRONT_TITLE.search(chapter.title):
         return Matter.FRONT
+    if (
+        _comparable(chapter.title)
+        and _comparable(chapter.title) == _comparable(book_title)
+        and not _has_prose(chapter)
+    ):
+        return Matter.FRONT  # a half-title page, not the text's opening paragraph under it
     return None
 
 
@@ -1103,16 +1107,21 @@ def _is_short_preface(chapter: Chapter) -> bool:
 def _front_by_look(chapter: Chapter, book_title: str, authors: Sequence[str]) -> Matter | None:
     """What a short section in the opening run is, when its title and text don't say outright.
 
-    It's front matter if it's empty or untitled, if it reads like a title page (its title is
-    the book's title or part of it, the author's name or a credit line such as "by Lewis
-    Carroll"; it opens with the book's title, the author or "BY MARK TWAIN"), or if it's an
-    e-book producer's note. A section that opens with a heading the reader missed
-    ("CONTENTS") is what the heading says. Anything else, such as a short poem or prologue,
-    is part of the book.
+    It's front matter if it's empty or untitled (not when its title starts in lowercase and
+    isn't a credit line: that's text carried on from a line before, taken for a heading), if
+    it reads like a title page (its title is the book's title or part of it, the author's
+    name or a credit line such as "by Lewis Carroll"; it opens with the book's title, the
+    author or "BY MARK TWAIN"), or if it's an e-book producer's note. A section that opens
+    with a heading the reader missed ("CONTENTS") is what the heading says. A section with a
+    paragraph of prose doesn't read like a title page, whatever its title: a fact sheet's
+    opening paragraph under its title is its text. Anything else, such as a short poem or
+    prologue, is part of the book.
     """
     if _words(chapter) >= FRONT_MATTER_WORDS:
         return None
     if not chapter.title or _words(chapter) == 0:
+        if _starts_lowercase(chapter.title) and not _is_credit(chapter.title):
+            return None  # text carried on from the line before, read as a title: not one
         return Matter.FRONT
     opening = chapter.paragraphs[0]
     if len(opening.split()) <= 4:
@@ -1121,6 +1130,8 @@ def _front_by_look(chapter: Chapter, book_title: str, authors: Sequence[str]) ->
             return kind
     if _PRODUCER_NOTE.search(" ".join((chapter.title, *chapter.paragraphs))):
         return Matter.FRONT
+    if _has_prose(chapter):
+        return None  # a title page has no paragraph of prose: this is the text's opening
     book = _word_list(book_title)
     names = [name for name in map(_word_list, authors) if name]
     title = _word_list(chapter.title)

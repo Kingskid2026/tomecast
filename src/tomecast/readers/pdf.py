@@ -23,19 +23,22 @@ the book from where the characters are:
    apart from the lines they sit beside: numbers as page furniture, sidenotes as notes.
    Words in the margin set on the baselines of the text's lines (a speaker's name, a stage
    direction) are labels, read with the line they're on, and so are numbers there that
-   don't count up with the lines (a date) or that mostly start entries (a chronology's
-   years, a list's numbers). A label before a line starts a block.
+   don't count up with the lines (a date or a chronology's years: line numbers that skip
+   lines count in fives) or that mostly start entries (a list's numbers). A label before a
+   line starts a block.
 4. **Columns:** clear vertical gaps that hardly any narrow segment covers split the page into
    columns, two or more. Lines that cross a gap (a title over the columns, a short heading
    centred over the gutter) split the page into bands that are read in turn; within a band
    of columns they're read left to right, each top to bottom.
 5. **Lines → blocks:** lines are grouped into blocks (paragraphs) by size changes, wide gaps,
-   indents, a flush line after a short one that ended a sentence, and a flush line after a
-   centred title. Small raised characters ("Della¹", "Della[1]") are footnote markers and get
-   wrapped in :data:`~tomecast.book.MARKER_START` and :data:`~tomecast.book.MARKER_END`,
-   unless they are an exponent ("10⁶" reads "10^6"), the top of a stacked fraction ("8⁄9",
-   with the fraction slash, which text prep always reads as a fraction), or a label in round
-   brackets ("f⁽ᵏ⁾(x)" reads "f(k)(x)").
+   indents, a flush line after a short one that ended a sentence (where paragraphs don't
+   start with an indent), and a flush line after a centred title. Text set narrower than the
+   column (beside a figure) isn't a run of one-line paragraphs. Small raised characters
+   ("Della¹", "Della[1]") are footnote markers and get wrapped in
+   :data:`~tomecast.book.MARKER_START` and :data:`~tomecast.book.MARKER_END`, unless they are
+   an exponent ("10⁶" reads "10^6"), the top of a stacked fraction ("8⁄9", with the fraction
+   slash, which text prep always reads as a fraction), or a label in round brackets
+   ("f⁽ᵏ⁾(x)" reads "f(k)(x)").
 6. **Roles:** small text at the foot of a page is a footnote if it shows it: it starts with a
    raised marker, or with a plain label ("1. ") that a raised marker in the page's text or a
    rule drawn above it confirms. Text noticeably larger than the body, or a centred title in
@@ -148,6 +151,9 @@ DROP_CAP_RATIO = 1.6  # an initial this many times the size of the text beside i
 MARGIN_GAP_EMS = 2.0  # a line number this far from its line's text is in the margin
 LABEL_BASELINE_EMS = 0.2  # a label in the margin is this close to a line's baseline
 TABLE_WORDS = 2.5  # cells of running text hold this many words or more, on average
+INDENT_EMS = 5.0  # a paragraph's first line is indented less than this; text set further in
+# is set narrower (beside a figure), or a quote
+LINE_NUMBER_STEP = 5  # line numbers not on every line come every fifth line (5, 10, 15)
 
 # Characters to read as something else, or not at all.
 _HYPHEN_CODES = {0x02, 0xFFFE}  # PDFium's marks for a hyphen at the end of a line
@@ -1652,7 +1658,9 @@ class _Number:
 def _counting_up(candidates: Sequence[_Number]) -> list[_Segment]:
     """The line numbers among ``candidates`` (top to bottom): two or more in a row on the
     same side, lined up, counting up down the page about as fast as the rows do (5, 10, 15
-    every fifth row, or one on every row counting up by one).
+    every fifth row, or one on every row counting up by one). Numbers that skip rows count
+    in fives (LINE_NUMBER_STEP), as line numbers do: a chronology's years (1801, 1803, 1805
+    every other line) don't, so they're never line numbers, however their entries end.
 
     A lone number isn't one, and neither are numbers that don't keep pace with the lines
     (dates in the margin), or numbers that start entries: a chronology's years (1801, 1803,
@@ -1681,8 +1689,16 @@ def _counting_up(candidates: Sequence[_Number]) -> list[_Segment]:
                 lined_up = min(abs(here.x0 - there.x0), abs(here.x1 - there.x1)) < here.size
                 step, rows = number.value - last.value, number.row - last.row
                 # A count up by one is a number on every line; on every other line it's
-                # a list's items, not lines.
-                in_step = rows == 1 if step == 1 else step > 1 and 0.5 * step <= rows <= 2.5 * step
+                # a list's items, not lines. Line numbers that skip lines count in fives
+                # (5, 10, 15, or 10, 20, 30); years don't (1801, 1803, 1805).
+                in_step = (
+                    rows == 1
+                    if step == 1
+                    else step % LINE_NUMBER_STEP == 0
+                    and number.value % LINE_NUMBER_STEP == 0
+                    and last.value % LINE_NUMBER_STEP == 0
+                    and 0.5 * step <= rows <= 2.5 * step
+                )
                 if lined_up and in_step:
                     run.append(number)
                     continue
@@ -1721,9 +1737,11 @@ def _heading_over(
 ) -> bool:
     """Whether the row ``above`` the entry ``text`` (on row ``index`` of ``rows``), whose
     segment over the entry that ends furthest right is ``last``, is a heading over it: in
-    other type than the entry ("Chief Events" in bigger type), or centred over the text in
-    the entry's type ("CHRONOLOGY" in bold) when the entry's line isn't (in centred verse,
-    every line is)."""
+    other type than the entry ("Chief Events" in bigger type), or centred in the entry's
+    type ("CHRONOLOGY" in bold) when the entry's line isn't (in centred verse, every line
+    is). Centred is measured between the outermost segments in that type, the hanging
+    numbers included. That can take a line of text above for a heading, but the mistake
+    only keeps a number as text, never drops one."""
     if abs(last.size - text.size) > 0.05 * text.size:
         return True
     same = [s for row in rows for s in row if abs(s.size - text.size) <= 0.05 * text.size]
@@ -2147,11 +2165,30 @@ def _unit_blocks(lines: Sequence[_Line], page: int, unit: int) -> list[_PageBloc
         if b.x0 <= left + 0.8 * b.size and 0 < a.baseline - b.baseline <= 1.4 * pitch
     ]
     verse = not justified and 2 * sum(fitted) > len(fitted)
+    # Paragraphs marked by an indented first line (a full line, with a flush one under it)
+    # aren't set flush, so a short line in them doesn't end one.
+    indents = any(
+        left + 0.8 * a.size < a.x0 < left + INDENT_EMS * a.size
+        and a.x1 >= right - 2.5 * a.size
+        and b.x0 <= left + 0.8 * b.size
+        and abs(a.size - b.size) <= 0.1 * a.size
+        and 0 < a.baseline - b.baseline <= 1.4 * pitch
+        for a, b in itertools.pairwise(main)
+    )
+    narrow = _narrower_lines(lines, left, pitch)
     blocks: list[_PageBlock] = []
     current: list[_Line] = []
     for line in lines:
         if current and _starts_block(
-            current, line, pitch, left, right, justified=justified, verse=verse
+            current,
+            line,
+            pitch,
+            left,
+            right,
+            justified=justified,
+            verse=verse,
+            flush=not indents,
+            narrower=id(line) in narrow,
         ):
             blocks.append(_PageBlock(current, page, unit))
             current = []
@@ -2195,13 +2232,20 @@ def _starts_block(
     *,
     justified: bool,
     verse: bool,
+    flush: bool,
+    narrower: bool,
 ) -> bool:
     """Whether ``line`` starts a new block after the lines in ``current``.
 
-    Paragraphs set flush, with no space between them (as browsers print web pages), are
+    Paragraphs set ``flush``, with no space between them (as browsers print web pages), are
     told apart by their last line: one that ends a sentence well short of the right edge,
     where text is justified, or (in ragged text) short enough that the next line's first
-    word would have fitted on it. Not in ``verse``, where every line is broken like that.
+    word would have fitted on it. Not in ``verse``, where every line is broken like that,
+    and not where paragraphs start with an indent.
+
+    A line set ``narrower`` than the column (see :func:`_narrower_lines`), as beside a
+    figure, ends short of the column's edge, and so does the line above it: that doesn't
+    make each one a paragraph.
     """
     previous = current[-1]
     size = max(previous.size, line.size)
@@ -2218,7 +2262,7 @@ def _starts_block(
     indented = line.x0 > left + 0.8 * size
     if indented and line.x0 > previous.x0 + 0.8 * size:
         return True  # an indented first line after a full one
-    if indented and previous.x1 < right - 2.5 * size:
+    if indented and not narrower and previous.x1 < right - 2.5 * size:
         return True  # an indented line after a short one: one-line paragraphs, dialogue
     if not indented and _is_centred(previous, left, right):
         return True  # flush text after a centred title
@@ -2226,7 +2270,8 @@ def _starts_block(
     # a figure isn't all short), else the column's.
     edge = max(line.x1, *(before.x1 for before in current)) if len(current) > 1 else right
     if (
-        not indented
+        flush
+        and not indented
         and previous.x1 < edge - 2.5 * size
         and (justified or (not verse and previous.x1 + 0.3 * size + _first_word_width(line) < edge))
         and _SENTENCE_END.search(_MARKER_SPAN.sub("", previous.text))
@@ -2234,6 +2279,36 @@ def _starts_block(
         return True  # paragraphs set flush with no space between them: a short line ends one
     # Back to the margin after indented lines that weren't a first-line indent (a quote).
     return len(current) > 1 and line.x0 < previous.x0 - 0.8 * size
+
+
+def _narrower_lines(lines: Sequence[_Line], left: float, pitch: float) -> set[int]:
+    """The lines (by id) of text set narrower than the column, as beside a figure: three
+    lines or more in a row, a line apart and in one size, all starting further in than a
+    paragraph's first line is indented (INDENT_EMS) and level with each other (the first
+    may be indented from the rest). Centred lines, each starting somewhere else, aren't."""
+    narrow: set[int] = set()
+    run: list[_Line] = []
+
+    def finish() -> None:
+        if len(run) >= 3:
+            edge = statistics.median(line.x0 for line in run[1:])
+            level = [line for line in run[1:] if abs(line.x0 - edge) <= 0.5 * line.size]
+            if len(level) == len(run) - 1:
+                narrow.update(id(line) for line in level)
+
+    for line in lines:
+        deep = line.x0 >= left + INDENT_EMS * line.size
+        follows = bool(run) and (
+            abs(run[-1].size - line.size) <= 0.1 * line.size
+            and 0 < run[-1].baseline - line.baseline <= 1.4 * pitch
+        )
+        if deep and follows:
+            run.append(line)
+            continue
+        finish()
+        run = [line] if deep else []
+    finish()
+    return narrow
 
 
 def _labelled(line: _Line) -> bool:

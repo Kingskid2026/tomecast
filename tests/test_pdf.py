@@ -2985,6 +2985,7 @@ INTRODUCTION = "Among the chief events of the first years of the century were"
     "case",
     [
         "an-entry-without-a-full-stop",
+        "no-entry-with-a-full-stop",
         "an-introduction-without-one",
         "under-a-heading-in-bigger-type",
         "under-a-title-centred-in-body-type",
@@ -2999,13 +3000,16 @@ def test_a_chronology_keeps_its_years_though_a_line_above_one_runs_on(
     sentence at least half the time, so years that mostly start entries aren't line numbers.
     A heading over the first entry isn't a line that runs on into it, whether it's in bigger
     type or centred in the entries' own type, so the years under one are kept even when
-    there are only two of them."""
+    there are only two of them. And years every other line don't count in fives, as line
+    numbers that skip lines do, so they're kept even when no entry ends a sentence."""
     entries = list(ENTRIES)
     page = PageBuilder()
     opening: tuple[str, ...] = ()
     font = "regular"
     if case == "an-entry-without-a-full-stop":
         entries[1] = (entries[1][0], entries[1][1].removesuffix("."))
+    elif case == "no-entry-with-a-full-stop":
+        entries = [(first, second.removesuffix(".")) for first, second in entries]
     elif case == "an-introduction-without-one":
         page.line(INTRODUCTION, x=MARGIN + 54)
         opening = (INTRODUCTION,)
@@ -3233,6 +3237,64 @@ def test_flush_paragraphs_in_ragged_text_end_where_the_next_word_would_have_fitt
         "One dollar and eighty-seven cents. That was all. And sixty cents of it was in pennies.",
         "Pennies saved one and two at a time by bulldozing the grocer and the vegetable man "
         "and the butcher. Until one’s cheeks burned with the silent imputation of parsimony.",
+    )
+
+
+def test_text_set_narrower_beside_a_picture_is_one_paragraph_and_read(tmp_path: Path) -> None:
+    """A paragraph set narrower beside a picture (as a fact sheet sets its opening beside
+    its banner photo) starts every line well in from the column's left edge, and its ragged
+    lines end short of where the full lines below reach. That doesn't make each line a
+    one-line paragraph: lines indented more than a paragraph's first line, and no further
+    than the line above, are a narrower measure. Under a title that is the book's own, the
+    opening is the text, not a half-title page: it has a paragraph of prose, so it's read."""
+    page = PageBuilder()
+    page.heading(FLUSH_TITLE, size=16)
+    narrow_x, right = MARGIN + 110, PAGE_WIDTH - MARGIN
+    lines = _typeset_lines(FLUSH_PARAGRAPHS[0], right - narrow_x - 18)
+    top = page.y
+    page.picture(MARGIN, top - len(lines) * LEADING, 100, len(lines) * LEADING + BODY_SIZE)
+    for number, text in enumerate(lines):
+        page.line(text, x=narrow_x + (18 if number == 0 else 0), font="typeset")
+    full = _typeset_lines(FLUSH_PARAGRAPHS[1], right - MARGIN)
+    for number, text in enumerate(full):
+        if number + 1 < len(full):
+            page.page.lines.append(justified_line(MARGIN, page.y, text, right - MARGIN))
+            page.y -= LEADING
+        else:
+            page.line(text, font="typeset")
+    # Lines beside the picture end well short of the full lines' edge (and of each other).
+    ends = [narrow_x + (18 if n == 0 else 0) + typeset_width(t) for n, t in enumerate(lines)]
+    assert sum(end < right - 2.5 * BODY_SIZE for end in ends[:-1]) >= 2
+    path = build_pdf(tmp_path / "narrow.pdf", [page.page], title=FLUSH_TITLE)
+
+    book = read_pdf(path)
+    result = clean(book)
+
+    assert [join_lines(block.lines) for block in book.raw[0].blocks] == list(FLUSH_PARAGRAPHS[:2])
+    assert [(c.title, c.paragraphs) for c in result.book.chapters] == [
+        (FLUSH_TITLE, FLUSH_PARAGRAPHS[:2])
+    ]
+    assert result.skipped == frozenset()
+
+
+def test_a_short_line_in_indented_paragraphs_does_not_end_one(tmp_path: Path) -> None:
+    """Where paragraphs start with an indent, the rule for paragraphs set flush (a short
+    line that ends a sentence ends one) doesn't apply: in ragged text, a line can end a
+    sentence well short of the edge with the next sentence's first word on the next line."""
+    page = PageBuilder()
+    page.paragraph(["One dollar and eighty-seven cents. That was all. And sixty",
+                    "cents of it was in pennies.",
+                    "Pennies saved one and two at a time by bulldozing the grocer",
+                    "and the vegetable man."])  # fmt: skip
+    page.paragraph(["Della finished her cry and attended to her cheeks with the",
+                    "powder rag."])  # fmt: skip
+    path = build_pdf(tmp_path / "indented.pdf", [page.page])
+
+    assert read_pdf(path).chapters[0].paragraphs == (
+        "One dollar and eighty-seven cents. That was all. And sixty cents of it was in "
+        "pennies. Pennies saved one and two at a time by bulldozing the grocer and the "
+        "vegetable man.",
+        "Della finished her cry and attended to her cheeks with the powder rag.",
     )
 
 
