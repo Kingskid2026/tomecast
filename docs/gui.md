@@ -12,7 +12,7 @@ src/tomecast/gui/
   app.py           QGuiApplication, fonts, theme, image provider, QML engine, loads qml/Main.qml
   backend.py       Backend: the one QObject QML talks to (registered as the singleton `Backend`)
   models.py        ChapterModel (QAbstractListModel) for the chapter list
-  worker.py        ConversionWorker: runs downloads and convert_book() on a long-lived QThread
+  worker.py        ConversionWorker: runs downloads, book reading (and the AI layout pass) and convert_book() on a long-lived QThread
   fixes.py         FixLists: the book's and the global pronunciation list, as the Names screen edits them
   dots.py          render_dots(): images to Night Studio dots (pure Qt, no Pillow)
   dotgrid.py       DotGrid: the sentence grid as one painted QML item
@@ -35,7 +35,7 @@ src/tomecast/gui/
 
 ## Rules
 
-- **Threads:** `convert_book()`, downloads, book reading (with the name finder and reading the two pronunciation lists) and voicing previews run on a `QThread` that lives for the whole job, never on the GUI thread. Saving a change to a pronunciation list (a few hundred bytes) happens on the GUI thread, so a problem shows in the banner at once. The engine's "stop when Tomecast dies" signal fires when the *thread* that started it exits, so the engine must be started from that long-lived thread. Workers talk to the GUI only through Qt signals (queued connections). QML never sees worker objects.
+- **Threads:** `convert_book()`, downloads, book reading (with the name finder and reading the two pronunciation lists), the AI layout pass and voicing previews run on a `QThread` that lives for the whole job, never on the GUI thread. Saving a change to a pronunciation list (a few hundred bytes) happens on the GUI thread, so a problem shows in the banner at once. The engine's "stop when Tomecast dies" signal fires when the *thread* that started it exits, so the engine must be started from that long-lived thread. Workers talk to the GUI only through Qt signals (queued connections). QML never sees worker objects.
 - **Light on resources:** nothing animates continuously while converting. `DotGrid` repaints only when `done` changes, and then only the rows whose dots changed; screen changes animate for 150–400 ms. A system "reduce motion" setting (or `Backend.reduceMotion`) turns animations off.
 - **No new heavy dependencies:** PySide6-Essentials only (no QtMultimedia, no Pillow). The voice preview plays through the system's player (`pw-play`, then `paplay`, then `aplay`).
 - **Accessibility:** every control has `Accessible.name`; keyboard focus is visible (2 px accent outline); text meets 4.5:1.
@@ -53,7 +53,8 @@ Every property has a `<name>Changed` notify signal. Lists are plain JS arrays of
 | `screen` | string | `"drop"`, `"chapters"`, `"voice"`, `"names"`, `"converting"` or `"done"` |
 | `themeSetting` | string | `"system"`, `"dark"` or `"light"` (saved between runs) |
 | `theme` | string | the effective theme: `"dark"` or `"light"` |
-| `reduceMotion` | bool | true when animations should be skipped |
+| `reduceMotion` | bool | true when animations should be skipped: `TOMECAST_REDUCE_MOTION=1`, GNOME's `enable-animations` off (asked through `gsettings`), or KDE's animation speed set to instant (`AnimationDurationFactor=0` in the `[KDE]` group of `$XDG_CONFIG_HOME/kdeglobals`, `~/.config/kdeglobals` by default. The file is read line by line, as KDE reads it, so an odd line elsewhere in it doesn't hide the setting, and KDE's `[$i]` lock markers after the group or the key are fine. A missing or unreadable file counts as no). Read once at start (`system_reduce_motion()`) |
+| `engineLabel` | string | the drop screen's footer, `"KOKORO 82M · AUDIO.CPP 0.9.8 · EVERYTHING STAYS ON THIS COMPUTER"`, with the version from `manifest.AUDIOCPP_VERSION`, so it follows the pinned engine. A constant, so no notify signal |
 | `hardwareLabel` | string | what is voicing. `"CPU · 8 THREADS"` on the CPU, or the graphics card's short name (`short_name()`: `"NVIDIA RTX PRO 1000"`) when it is available, switched on and known. Once the speed of that hardware is known it ends `" · ABOUT 19.8× REAL TIME"` (`"CPU · ABOUT 4.7× REAL TIME"` on the CPU): from the speed test at start-up (see "The speed test" below), then from what a conversion measured, which replaces it for the rest of the session. Each device keeps its own speed, so switching `useGpu` shows the other one's (or none) |
 | `gpuAvailable` | bool | true when `vulkan_possible()` was true at start: a Vulkan loader and a graphics device exist. `VoiceScreen.qml` shows the "Use graphics card" row only then |
 | `useGpu` | bool | the "Use graphics card" choice, default true, saved between runs (`QSettings` key `useGpu`). It has an effect only while `gpuAvailable` is true |
@@ -65,7 +66,7 @@ Every property has a `<name>Changed` notify signal. Lists are plain JS arrays of
 |---|---|
 | `setThemeSetting(name)` | switch the theme |
 | `setUseGpu(on)` | use the graphics card (through the driver already installed) or the CPU. Saved. Refreshes `downloadNote` and `hardwareLabel` |
-| `goTo(screen)` | move between screens that are allowed from here (back buttons, and Next): `"voice"` from chapters, done or names; `"names"` only from voice, and only when `names` isn't empty |
+| `goTo(screen)` | move between screens that are allowed from here (back buttons, and Next): `"voice"` from chapters, done or names; `"names"` only from voice, and only when `names` isn't empty. `"drop"` (the chapters screen's Back) closes the book, as `convertAnother()` does: the drop screen is where no book is loaded yet. A book still being read is dropped too |
 | `chooseBookFolder()` → string | the folder the file dialog should open in (last used, else `~`) |
 | `dismissError()` | clear `errorMessage` |
 
@@ -84,9 +85,15 @@ Every property has a `<name>Changed` notify signal. Lists are plain JS arrays of
 | `bookHasPages` | bool | the open book is laid out in pages (a PDF), so it can have page numbers and running headers. `ChaptersScreen.qml` shows "Skip page numbers" only when this is true |
 | `skipPageNumbers` | bool | leave out page numbers and running headers and footers (the `page-numbers` cleanup rule). On by default; not saved between runs |
 | `footnotesAtEnd` | bool | read footnote text at the end of its chapter instead of leaving it out (`footnotes="end"`). Off by default; not saved between runs |
+| `aiLayout` | bool | "Read complex layouts with AI" (the Docling Heron pass, issue #12): the rows come from the pass's reading of the PDF. On while it reads, too. Off by default; not saved between runs |
+| `aiLayoutNote` | string | the note under the switches (design 3A). Off: `"COMPLEX LAYOUTS · AN AI MODEL READS COLUMNS, BOXES AND FOOTNOTES · HERON · 171 MB DOWNLOAD ONCE · APACHE 2.0"` (the size is left out once the model is downloaded). While it works: `"DOWNLOADING THE LAYOUT MODEL ONCE · 45% OF 171 MB"`, then `"READING THE LAYOUT · PAGE 37 OF 192 · ABOUT 2 MIN LEFT"` (the time after 3 pages). Done: `"LAYOUT READ BY AI · 192 PAGES · FOUND 186 HEADERS AND FOOTERS, 41 FOOTNOTES AND 12 PICTURE CAPTIONS"`, plus `" · 3 PAGES READ THE USUAL WAY"` if the model's boxes couldn't be trusted on some. `""` for a book without pages |
+| `aiLayoutBusy` | bool | the pass is downloading its model or reading pages. "Choose a voice" waits while it's true |
+| `aiLayoutPages`, `aiLayoutPagesDone` | int | the PDF's pages, and how many the pass has read (the dots under the note) |
 | `selectionSummary` | object | `{sections, words, audio, make}`: ready-to-show uppercase strings, as in the mockup. `audio` is the length of the finished book, so it shrinks as the speed goes up; `make` is the time to voice it, which stops shrinking above 1.5× because the voice never speaks faster than that. It is recomputed when the speed changes ("12 OF 15 SECTIONS", "26,371 WORDS", "ABOUT 2 H 47 MIN OF AUDIO", "ABOUT 36 MIN TO MAKE HERE") |
 
 `ChapterModel` roles: `title` (without a leading "Chapter N."; rows show titles only, no index numbers), `wordsLabel` (`"2,181"`), `minutesLabel` (`"14 min"`, `"<1 min"`), `meterLit` (0–17 dots), `frontMatter` (bool: front or back matter, which "Skip front matter" unticks), `matterLabel` (`"FRONT MATTER"` before the story, `"BACK MATTER"` after it, `""` otherwise; a flagged section between two read ones, such as the contents after a preface, goes with the nearer end; the tag after the title shows it), `selected` (bool, editable).
+
+A title loses a leading "Chapter N." and a bare number ("IV. ", "12. "). A lone numeral letter ("I. ", "V. ") is dropped only when at least two of the book's titles start with a bare number, and never before another initial, so "C. S. Lewis Remembered", "M. Poirot Explains" and "L. Frank Baum" keep their first initial in the rows, their accessible names and the converting screen's chapter label.
 
 | Slot | Does |
 |---|---|
@@ -95,10 +102,14 @@ Every property has a `<name>Changed` notify signal. Lists are plain JS arrays of
 | `setSkipFrontMatter(on)` | |
 | `setSkipPageNumbers(on)` | cleans the book again with the new switch and refreshes the chapter list (see below) |
 | `setFootnotesAtEnd(on)` | the same, for footnotes |
+| `setAiLayout(on)` | on: read the PDF again with the AI layout pass on the worker (`LayoutJob`), downloading the model first if it's missing (ticking the switch is the asking: its note gives the model, the size and the licence), unless it was read already. Off: back to the rules' reading at once, stopping a pass in progress. Only for books with pages; does nothing while a book is read or converted. Without the `layout` extra it shows the command that adds it in the error banner and stays off |
+| `stopAiLayout()` | Stop: the pass ends before its next page (or mid-download), the switch goes off and the rows stay as the rules read them |
 
-**Cleanup.** The worker reads the book with `read_book()` and sends it as read (for a PDF, with its layout in `Book.raw`). The backend keeps that and runs `tomecast.cleanup.clean()` on the GUI thread, with `page_numbers=skipPageNumbers`, `footnotes="end"` if `footnotesAtEnd` else `"drop"`, and `skip=frozenset()`: front and back matter is found (`CleanupResult.matter`) but not removed, because "Skip front matter" unticks those rows instead, so they can be ticked again. Cleaning doesn't parse the PDF again, so it's quick: about 35 ms for a 360-page book (reading that book takes about 2.5 s). When `setSkipPageNumbers` or `setFootnotesAtEnd` changes a switch, the book is cleaned again and the rows replaced; a row that is still the same section (same position, title and front-matter flag) keeps its tick. `startConversion` sends the cleaned book. Front and back matter rules are in docs/architecture.md ("Cleanup").
+**Cleanup.** The worker reads the book with `read_book()` and sends it as read (for a PDF, with its layout in `Book.raw`). The backend keeps that and runs `tomecast.cleanup.clean()` on the GUI thread, with `page_numbers=skipPageNumbers`, `footnotes="end"` if `footnotesAtEnd` else `"drop"`, and `skip=frozenset()`: front and back matter is found (`CleanupResult.matter`) but not removed, because "Skip front matter" unticks those rows instead, so they can be ticked again. Cleaning doesn't parse the PDF again, so it's quick: about 35 ms for a 360-page book (reading that book takes about 2.5 s). When `setSkipPageNumbers` or `setFootnotesAtEnd` changes a switch, the book is cleaned again and the rows replaced. The ticks the user set survive a re-clean. Each row the user ticked or unticked is found again by its title and the first words of its text (then by either one alone, counting rows that share it), not by its position. So a section that appears or goes away above it doesn't move the tick to another row. Rows the user didn't touch get the new defaults. Turning "Skip front matter" on or off sets every front and back matter row, and those rows follow the switch again. `startConversion` sends the cleaned book. Front and back matter rules are in docs/architecture.md ("Cleanup").
 
-The switches sit above the chapter list in a `Flow`, as in `Chapters.dc.html`: "Skip page numbers", "Skip front matter", "Read footnotes at chapter end", each a `CheckRow`, wrapping with 24 px between switches and 10 px between rows (the Flow's spacing is 10, and the first two switches sit in slots 14 px wider than themselves). Their object names are `skipPageNumbersSwitch`, `skipFrontMatterSwitch` and `footnotesAtEndSwitch`.
+The switches sit above the chapter list in a `Flow`, as in `Chapters.dc.html`: "Skip page numbers", "Skip front matter", "Read footnotes at chapter end" and, for a PDF, "Read complex layouts with AI" (the maintainer's design 3A, `layout-A.html`), each a `CheckRow`, wrapping with 24 px between switches and 10 px between rows (the Flow's spacing is 10, and every switch but the last sits in a slot 14 px wider than itself). Their object names are `skipPageNumbersSwitch`, `skipFrontMatterSwitch`, `footnotesAtEndSwitch` and `aiLayoutSwitch`.
+
+**The AI layout pass.** Under the switches, 6 px down (the mockup's `margin-top: -14px` against the column's 20 px spacing), `aiLayoutStatus` holds the note (`aiLayoutNote`, Plex Mono 11 px, muted; in the text colour while the pass works) and, while it works, `aiLayoutProgress`: one dot per page (`aiLayoutDots`, a `SentenceGrid` in the room Stop leaves, at most 560 px, so 70 dots to a row) and a plain `TagButton` "Stop" (`aiLayoutStop`) 16 px to its right. The worker downloads the model through `layout_pass.download` (the data folder's install lock, the pinned SHA-256) and reads with `layout_pass.read_with_layout`, which asks before each page whether to stop (Stop sets the job's `threading.Event`, as do opening another book, Back to the drop screen, "Convert another" and closing the window). It sends `layoutProgress(job, LayoutUpdate)` and then `layoutRead(job, LayoutRead)`: the book as the pass read it and the names found in it. The backend keeps both readings and both name lists, so unticking goes back to the rules' reading at once and ticking again needs no second pass; either way the book is cleaned with the switches as they are and the rows rebuilt keeping their ticks, as for the other switches. It uses as many CPU threads as the voice, at most 4. Pages the model's boxes couldn't be trusted on are read by the rules (no text lost) and counted in the done note.
 
 ### Voice
 
@@ -120,7 +131,7 @@ The switches sit above the chapter list in a `Flow`, as in `Chapters.dc.html`: "
 |---|---|
 | `setVoice(id)`, `setSpeed(value)` | |
 | `setOutputFormat(name)` | `"m4b"` or `"mp3"`; anything else is ignored. Saved |
-| `togglePreview()` | voice `previewText` with the chosen voice and speed, then play it; again to stop. Above 1.5× the preview is also time-stretched, so it sounds like the book will (see the architecture notes on speed). Like every player in the window it says the text as the book would: the pronunciation fixes, then the language's rules (what `tomecast preview` does), while `previewText` stays as written |
+| `togglePreview()` | voice `previewText` with the chosen voice and speed, then play it; again to stop. The round button (`previewButton`) is named "Play preview", or "Stop preview" while it plays, since a press stops it and the next starts from the beginning (its glyph stays design.md's play/pause). Above 1.5× the preview is also time-stretched, so it sounds like the book will (see the architecture notes on speed). Like every player in the window it says the text as the book would: the pronunciation fixes, then the language's rules (what `tomecast preview` does), while `previewText` stays as written |
 | `startConversion()` | write `<book folder>/<book title>.m4b` (with `outputFormat == "mp3"`: the folder `<book folder>/<book title>/`) and go to `"converting"`. It does nothing while `loading` is true (Start is disabled then), because the book being read would replace this one. The job carries the **whole book** plus `chapters`, the indices of the ticked rows (see "Ticked sections and resuming" below). |
 
 `VoiceScreen.qml`'s primary button is **Next** (`voiceNextButton`, `goTo("names")`) when `names` isn't empty, and **Start converting** (`startConvertingButton`) when it is, so a book without names skips the Names step. `downloadNote` shows above whichever it is.
@@ -144,9 +155,9 @@ The Names step (design.md, "Screens") comes after Voice for books where the name
 | `removeFix(scope, word)` | remove the fix for `word` from the book's list (`"book"`) or the global one (`"all"`) |
 | `toggleFixScope(scope, word)` | move the fix to the other list (the THIS BOOK / EVERY BOOK pill): it is written to the other file first, then removed from this one |
 | `playName(word)` | voice `word` with the fixes, in the chosen voice and speed, and play it; again to stop |
-| `playText(text)` | the same for any text (TRY ANY WORD) |
+| `playText(text)` | the same for any text (TRY ANY WORD). Again with the same text (spaces at the ends aside) stops it; other text, such as the field edited while it plays and Enter pressed, plays the new text instead, and `tryPlaying` stays true. An empty text plays nothing, so it only stops what plays. Enter in `tryField` sends the field's text. `tryButton` reads "Stop" while it plays, and then sends `""`, so a press stops it even after the field was edited; otherwise it reads "Hear it" and sends the field's text |
 
-**Playing.** The preview, the rows' buttons and TRY ANY WORD share one path (`PreviewJob` on the worker, then the system player, as `togglePreview`): only one thing plays at a time, pressing another button switches to it, pressing the same one again stops it, and changing screen, voice or speed stops it too. Each voiced text is cached by voice, speed and the text as spoken, so a changed fix is voiced afresh.
+**Playing.** The preview, the rows' buttons and TRY ANY WORD share one path (`PreviewJob` on the worker, then the system player, as `togglePreview`): only one thing plays at a time, pressing another button switches to it, pressing the same one again stops it (Enter in TRY ANY WORD's field after an edit plays the new text instead), and changing screen, voice or speed stops it too. Each voiced text is cached by voice, speed and the text as spoken, so a changed fix is voiced afresh.
 
 **Saving** (`gui/fixes.py`). Each list is kept as its file's text. A change re-reads the file first (so lines added in an editor meanwhile are kept), applies `pronunciations.edit` and saves it with `pronunciations.save`: a temporary file next to it, moved into place, a symbolic link followed, the file's permissions kept, and a list left empty removed rather than kept as an empty file. If the book's folder (or the data folder) can't be written, the banner says so in a sentence ("Tomecast couldn't save alice.pronunciations.txt in /books (permission denied). The change works until you close Tomecast.") and the change is kept for the session. A list that exists but can't be read is never written, and the banner says so when the book opens, so its fixes aren't missed only after a long conversion: *"Tomecast couldn't read alice.pronunciations.txt (it isn't UTF-8 text), so its fixes won't be used. Save it as UTF-8 text, then open the book again."* (or "…(permission denied)… Check its permissions…"). The list for every book is named by its path in the data folder. A fix change that works clears a banner an earlier fix change put up.
 
@@ -193,6 +204,8 @@ A book that finishes reading while a conversion runs (a drop that started before
 - A download that couldn't connect, or broke off: *"Tomecast couldn't download the Kokoro voice model (82M, 8-bit). Check the internet connection, then press Start again."* (`DownloadError.asset_name`, with the reason as its cause). One the server refused says its HTTP error and "Try again later."
 - Anything else is the error's own message, as a sentence.
 
+The AI layout pass's download uses the same sentences, ending "then turn on Read complex layouts with AI again" instead of "then press Start again" (`failure_sentence(..., again=LAYOUT_AGAIN)`).
+
 ### Ticked sections and resuming
 
 `convert_book(book, engine, output, *, workdir, chapters=None, overwrite=True, ...)` takes the **whole** book and `chapters`, the indices into `book.chapters` to voice (`None`: all). Chunk IDs (`cNNN-…`) always use the chapter's index in the whole book, so the same chapter has the same chunk files whichever sections are ticked, and a run from the command line and a run from the window reuse each other's work. The M4B gets only the chosen chapters, in book order. Progress reports `chapter_index` as the position among the chosen chapters (so it indexes the converting screen's labels), and `chunks_total` counts only their chunks. The worker hands `convert_book` its speed meter (`_Meter`) wrapped around the engine, and the meter passes the engine's `voice_speed` and `tempo` on, so a book from the window above 1.5× gets the same time-stretch as one from the command line (and the same length check).
@@ -213,7 +226,7 @@ The window passes `overwrite=False` and `format=outputFormat`. For MP3, `startCo
 | Slot | Does |
 |---|---|
 | `openOutputFolder()` | open the folder in the file manager (for an MP3 run, the folder of MP3 files itself; for an M4B, the folder holding the file) |
-| `convertAnother()` | back to `"drop"`, keeping voice and speed |
+| `convertAnother()` | back to `"drop"` with no book (as `goTo("drop")`), keeping voice and speed |
 
 ### The graphics card
 
@@ -270,4 +283,4 @@ One `QQuickPaintedItem`. It repaints only when a property changes, and draws in 
 
 - Headless: `QT_QPA_PLATFORM=offscreen` (set in `tests/gui/conftest.py`, together with an empty `QT_QPA_PLATFORMTHEME` so the desktop's theme plugin can't leak a colour scheme in; the backend fixture also replaces `system_reduce_motion`, so the real `gsettings` never runs), using pytest-qt's `qtbot`.
 - The backend is tested with a fake engine (`tests/test_convert.py` has the pattern): a whole conversion through the backend, with pause, cancel and resume.
-- `scripts/gui_screenshots.py` renders every screen in both themes to PNG, from a demo backend with Alice in Wonderland's real numbers, so the window can be compared with the mockups without a display.
+- `scripts/gui_screenshots.py` renders every screen in both themes to PNG, from a demo backend with Alice in Wonderland's real numbers, so the window can be compared with the mockups without a display. Some screens are also drawn in other states (`VARIANTS`: the chapters screen with the AI layout pass reading and done); `--screens` picks screens and `--height` draws at a fixed window height.

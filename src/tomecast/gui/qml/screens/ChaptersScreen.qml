@@ -1,5 +1,7 @@
 // Chapters: the cover and summary, the skip switches, and a spec table of sections
 // (Chapters.dc.html). Narrow windows drop the word count and the meter from the rows.
+// A PDF also gets "Read complex layouts with AI" among the switches, with its note under
+// them (the maintainer's design 3A, layout-A.html).
 import QtQuick
 import QtQuick.Layouts
 import TomecastNative
@@ -33,7 +35,8 @@ ScreenPage {
             objectName: "chooseVoiceButton"
             variant: "filled"
             text: "Choose a voice"
-            enabled: !page.nothingSelected
+            // It waits for the AI layout pass, which may rebuild the rows.
+            enabled: !page.nothingSelected && !Backend.aiLayoutBusy
             onClicked: Backend.goTo("voice")
         }
     }
@@ -158,11 +161,82 @@ ScreenPage {
                     }
                 }
 
+                Item {
+                    implicitWidth: footnotesAtEnd.implicitWidth + switches.extraGap
+                    implicitHeight: footnotesAtEnd.implicitHeight
+
+                    CheckRow {
+                        id: footnotesAtEnd
+                        objectName: "footnotesAtEndSwitch"
+                        text: "Read footnotes at chapter end"
+                        checked: Backend.footnotesAtEnd
+                        onClicked: Backend.setFootnotesAtEnd(!Backend.footnotesAtEnd)
+                    }
+                }
+
                 CheckRow {
-                    objectName: "footnotesAtEndSwitch"
-                    text: "Read footnotes at chapter end"
-                    checked: Backend.footnotesAtEnd
-                    onClicked: Backend.setFootnotesAtEnd(!Backend.footnotesAtEnd)
+                    // Only PDFs: the AI layout pass reads pages. Its note (below) gives the
+                    // model, its size and its licence, so ticking it is the consent.
+                    objectName: "aiLayoutSwitch"
+                    visible: Backend.bookHasPages
+                    text: "Read complex layouts with AI"
+                    checked: Backend.aiLayout
+                    onClicked: Backend.setAiLayout(!Backend.aiLayout)
+                }
+            }
+
+            // The AI layout pass's note, 6 px under the switches (the mockup's margin-top of
+            // -14 px against the column's 20): what it is, then how far it has got (in the
+            // text colour, with a dot per page and Stop), then what it found.
+            ColumnLayout {
+                id: layoutStatus
+                objectName: "aiLayoutStatus"
+                Layout.fillWidth: true
+                Layout.topMargin: -14
+                visible: Backend.bookHasPages && Backend.aiLayoutNote !== ""
+                spacing: 8
+
+                MonoLabel {
+                    objectName: "aiLayoutNote"
+                    Layout.fillWidth: true
+                    text: Backend.aiLayoutNote
+                    color: Backend.aiLayoutBusy ? Theme.text : Theme.muted
+                    size: 11
+                    wrapMode: Text.Wrap
+                }
+
+                RowLayout {
+                    objectName: "aiLayoutProgress"
+                    Layout.fillWidth: true
+                    visible: Backend.aiLayoutBusy
+                    spacing: 16
+
+                    // One dot per page, in the room Stop leaves, up to 560 px (70 to a row),
+                    // as the mockup's dots (flex: 1, max-width: 560px).
+                    SentenceGrid {
+                        objectName: "aiLayoutDots"
+                        Layout.alignment: Qt.AlignTop
+                        Layout.topMargin: 4
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: pitch
+                        Layout.preferredWidth: 560
+                        Layout.maximumWidth: 560
+                        Layout.preferredHeight: implicitHeight
+                        availableWidth: width
+                        total: Backend.aiLayoutPages
+                        done: Backend.aiLayoutPagesDone
+                        Accessible.name: Backend.aiLayoutPagesDone + " of "
+                                         + Backend.aiLayoutPages + " pages read"
+                    }
+
+                    TagButton {
+                        objectName: "aiLayoutStop"
+                        Layout.alignment: Qt.AlignTop
+                        plain: true
+                        text: "Stop"
+                        Accessible.name: "Stop reading the layout"
+                        onClicked: Backend.stopAiLayout()
+                    }
                 }
             }
 

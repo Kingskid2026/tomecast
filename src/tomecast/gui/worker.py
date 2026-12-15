@@ -31,7 +31,7 @@ from typing import Literal, Protocol
 
 from PySide6.QtCore import QObject, QThread, Signal, Slot
 
-from tomecast import listen_back, voices
+from tomecast import layout_pass, listen_back, voices
 from tomecast.audio import concatenate_wavs, wav_info
 from tomecast.book import Book
 from tomecast.chunking import Chunk, CoverageError, chunk_paragraphs
@@ -81,6 +81,8 @@ from tomecast.pronunciations import (
     load_for_book,
 )
 from tomecast.readers import InvalidEbookError, read_book
+from tomecast.readers.heron import DEFAULT_THREADS as LAYOUT_THREADS
+from tomecast.readers.heron import LayoutUnavailable
 from tomecast.speed import Speeds, probe
 from tomecast.spoken_check import UncheckableTextError, not_the_builds_fault
 from tomecast.textprep import TextPrep
@@ -245,6 +247,17 @@ class PreviewJob:
 
 
 @dataclass(frozen=True, slots=True)
+class LayoutJob:
+    """Read a PDF again with the AI layout pass (issue #12), downloading its model first if
+    it's missing: ticking "Read complex layouts with AI" is the asking."""
+
+    job: int
+    path: Path
+    stop: threading.Event  # set by Stop (or by opening another book): stops before the next page
+    threads: int = LAYOUT_THREADS
+
+
+@dataclass(frozen=True, slots=True)
 class ConvertJob:
     job: int
     book: Book  # the whole book, so chunk IDs match a run from the command line
@@ -264,7 +277,7 @@ class ConvertJob:
     cpu_speedup: float | None = None
 
 
-Job = ReadJob | ScanJob | PreviewJob | ConvertJob
+Job = ReadJob | ScanJob | PreviewJob | LayoutJob | ConvertJob
 
 
 # --- Results (worker → window) ---------------------------------------------------------------
@@ -277,6 +290,26 @@ class BookRead:
     book: Book
     names: tuple[Name, ...] = ()  # find_book_names(), most frequent first
     fixes: FixLists | None = None  # handed over to the window, which owns it from then on
+
+
+@dataclass(frozen=True, slots=True)
+class LayoutUpdate:
+    """How far the AI layout pass has got: the download first (if the model is missing), then
+    the pages."""
+
+    pages_done: int
+    pages: int
+    seconds_left: float | None = None  # once measurable
+    downloaded: int | None = None  # bytes of the model so far, while it downloads
+    download_size: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class LayoutRead:
+    """A PDF read with the AI layout pass, and the names its Names screen lists."""
+
+    result: layout_pass.LayoutResult
+    names: tuple[Name, ...] = ()  # find_book_names() on the book as the pass read it
 
 
 @dataclass(frozen=True, slots=True)
@@ -472,6 +505,8 @@ class ConversionWorker(QObject):
     # off says nothing about the card.
     deviceChosen = Signal(str, bool)
     speedsKnown = Signal(object)  # Speeds, from the start-up scan
+    layoutProgress = Signal(int, object)  # job, LayoutUpdate
+    layoutRead = Signal(int, object)  # job, LayoutRead
 
     def __init__(
         self,
@@ -483,9 +518,11 @@ class ConversionWorker(QObject):
         device_scanner: DeviceScanner = scan_devices,
         speed_probe: SpeedProbe = probe_speeds,
         engine_check: SelfCheckFor | None = None,
+        make_layout: layout_pass.LayoutFactory = layout_pass.default_layout,
     ) -> None:
         super().__init__()
         self._engine_factory = engine_factory
+        self._make_layout = make_layout
         self._assets_for = assets
         self._root = data_root
         self._system_check = system_check
@@ -517,6 +554,8 @@ class ConversionWorker(QObject):
                 self._scan(job)
             elif isinstance(job, PreviewJob):
                 self._preview(job)
+            elif isinstance(job, LayoutJob):
+                self._layout(job)
             else:
                 self._convert(job)
         except Exception as error:  # the worker must outlive any bug in a job
@@ -570,6 +609,64 @@ class ConversionWorker(QObject):
             ListFile.read(book_list_path(job.path)), ListFile.read(global_list_path(self._root))
         )
         self.bookRead.emit(job.job, BookRead(book, tuple(find_book_names(book)), fixes))
+
+    # --- The AI layout pass (PDFs) -------------------------------------------------------
+
+    def _layout(self, job: LayoutJob) -> None:
+        """Download the layout model if it's missing, then read the PDF again with the pass,
+        reporting each page. Stop (``job.stop``) or closing the window ends it before the
+        next page, or mid-download, and nothing is sent back."""
+
+        def cancelled() -> bool:
+            return job.stop.is_set() or self._stopping.is_set()
+
+        pages = layout_pass.page_count(job.path)
+
+        def on_download(asset: Asset, number: int, count: int) -> ProgressCallback:
+            shown = -1
+
+            def show(done: int, total: int) -> None:
+                nonlocal shown
+                if cancelled():
+                    raise Cancelled  # stops the download; nothing half-done is kept
+                percent = min(100, 100 * done // total) if total else 100
+                if percent != shown:  # the label changes once per percent
+                    shown = percent
+                    self.layoutProgress.emit(job.job, LayoutUpdate(0, pages, None, done, total))
+
+            show(0, asset.size)
+            return show
+
+        def on_page(done: int, total: int, seconds_left: float | None) -> None:
+            self.layoutProgress.emit(job.job, LayoutUpdate(done, total, seconds_left))
+
+        try:
+            self.layoutProgress.emit(job.job, LayoutUpdate(0, pages))
+            layout_pass.download(self._root, on_download=on_download, cancelled=cancelled)
+            # The label goes from the download to the pages while the model loads.
+            self.layoutProgress.emit(job.job, LayoutUpdate(0, pages))
+            result = layout_pass.read_with_layout(
+                job.path,
+                self._root,
+                threads=job.threads,
+                on_page=on_page,
+                cancelled=cancelled,
+                make_layout=self._make_layout,
+            )
+        except Cancelled:
+            return  # the window has already put the switch back
+        except (LayoutUnavailable, DownloadError) as error:
+            # A full disk or a download that couldn't connect gets the plain sentence.
+            sentence = failure_sentence(error, job.path.parent, self._root, again=LAYOUT_AGAIN)
+            self.failed.emit(job.job, sentence)
+            return
+        except InvalidEbookError as error:
+            self.failed.emit(job.job, _as_sentence(str(error), capitalize=False))
+            return
+        except OSError as error:
+            self.failed.emit(job.job, f"Couldn't open {job.path.name}: {error.strerror or error}.")
+            return
+        self.layoutRead.emit(job.job, LayoutRead(result, tuple(find_book_names(result.book))))
 
     # --- Voice preview -------------------------------------------------------------------
 
@@ -981,25 +1078,33 @@ _DISK_FULL = frozenset({errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)})
 _FFMPEG_DISK_FULL = ("No space left on device", "Disk quota exceeded")
 _BOOK_FOLDER = "the book's folder"
 _DATA_FOLDER = "Tomecast's data folder"
+# How to try again, at the end of the advice.
+START_AGAIN = "press Start again"
+LAYOUT_AGAIN = "turn on Read complex layouts with AI again"
 
 
-def failure_sentence(error: BaseException, book_folder: Path, data_folder: Path) -> str:
+def failure_sentence(
+    error: BaseException, book_folder: Path, data_folder: Path, *, again: str = START_AGAIN
+) -> str:
     """The banner's message for a conversion that stopped with ``error``.
 
     A full disk, ffmpeg failing and a download that couldn't connect each get one plain
     sentence that says what happened and what to do; the error's full text (ffmpeg's last
     lines, say) goes to the log on stderr instead. Anything else is the error's own message
     as a sentence. ``book_folder`` is where the audiobook is written, ``data_folder`` is
-    Tomecast's own (the work folders and downloads).
+    Tomecast's own (the work folders and downloads). ``again`` is how to try again (the AI
+    layout pass's download is tried again from its switch, not with Start).
     """
-    sentence = _plain_failure(error, book_folder, data_folder)
+    sentence = _plain_failure(error, book_folder, data_folder, again)
     if sentence is None:
         return _as_sentence(str(error))
     _log.error("The conversion stopped: %s", error)
     return sentence
 
 
-def _plain_failure(error: BaseException, book_folder: Path, data_folder: Path) -> str | None:
+def _plain_failure(
+    error: BaseException, book_folder: Path, data_folder: Path, again: str
+) -> str | None:
     ffmpeg = error if isinstance(error, PackagingError) and error.exit_code is not None else None
     full = _disk_full(error)
     if full is not None or (
@@ -1013,7 +1118,7 @@ def _plain_failure(error: BaseException, book_folder: Path, data_folder: Path) -
             place = (_BOOK_FOLDER, book_folder) if packaging else (_DATA_FOLDER, data_folder)
         label, folder = place
         where = f"for {label} ({folder})" if label else f"in {folder}"
-        return f"There isn't enough free space {where}. Free some space, then press Start again."
+        return f"There isn't enough free space {where}. Free some space, then {again}."
     if ffmpeg is not None:
         return (
             "Tomecast couldn't put the audiobook together "
@@ -1033,7 +1138,7 @@ def _plain_failure(error: BaseException, book_folder: Path, data_folder: Path) -
         ):  # fmt: skip
             return (
                 f"Tomecast couldn't download the {error.asset_name}. Check the internet "
-                "connection, then press Start again."
+                f"connection, then {again}."
             )
     return None
 

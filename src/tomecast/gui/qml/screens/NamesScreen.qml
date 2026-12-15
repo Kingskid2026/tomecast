@@ -416,7 +416,9 @@ ScreenPage {
                     text: !Backend.previewAvailable
                           ? "Unavailable: no audio player was found (pw-play, paplay or aplay)"
                           : Backend.tryPlaying ? "Stop" : "Hear it"
-                    onClicked: Backend.playText(tryField.text)
+                    // While it plays the button says Stop, so it stops, even if the field
+                    // was edited: an empty text plays nothing. Enter plays the new text.
+                    onClicked: Backend.playText(Backend.tryPlaying ? "" : tryField.text)
                 }
             }
 

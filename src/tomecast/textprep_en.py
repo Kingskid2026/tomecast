@@ -13,7 +13,10 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections.abc import Callable
+from fractions import Fraction
 from itertools import pairwise
+from math import gcd
+from typing import NamedTuple
 
 # --- Number words ---------------------------------------------------------------------------
 
@@ -518,11 +521,131 @@ _CURRENCIES = {
     "€": ("euro", "euros", "cent", "cents"),
     "¥": ("yen", "yen", None, None),
 }
+# The vulgar fractions: ¼ ½ ¾, and the Number Forms block (⅐ to ⅞).
+_VULGAR_CHARS = "\u00bc-\u00be\u2150-\u215e"
+# The scales newspapers glue to an amount: "$5m", "$10k", "£2bn", "$1.5tn", and finance's
+# "$5mm" (a million). A single letter can also come after a space: "$5 m".
+_SCALE_LETTERS = {
+    "k": "thousand", "m": "million", "mn": "million", "mm": "million", "b": "billion",
+    "bn": "billion", "tn": "trillion",
+}  # fmt: skip
+_SCALE_VALUES = {"hundred": 100, "thousand": 10**3, "million": 10**6, "billion": 10**9,
+                 "trillion": 10**12}  # fmt: skip
+
+
+def _amount(name: str) -> str:
+    """The pattern for an amount after a currency sign, with its groups named ``name_...``:
+    "5", "1,250.50", ".50" (no whole part), "1½", and a scale ("3.5 million", "5m", "2bn",
+    "5mm", "5 m")."""
+    return (
+        rf"(?=\.?\d)(?P<{name}_whole>{_NUMBER})?"
+        rf"(?:\.(?P<{name}_frac>\d+)|\s?(?P<{name}_vulgar>[{_VULGAR_CHARS}]))?"
+        rf"(?:\s?(?P<{name}_scale>(?i:{'|'.join(_SCALE_VALUES)}))\b"
+        rf"|\s?(?P<{name}_short>mn|bn|Bn|BN|tn|mm|MM)(?!\w)|(?P<{name}_letter>[kKmMbB])(?!\w)"
+        # Not a capital that is an initial: "$5 M. Poirot".
+        rf"|\s(?P<{name}_spaced>[km]|[KM](?!\.\s+[A-Z]))(?![\w'\u2019&-]|\.\w))?"
+    )
+
+
+# One amount, or a range of two: "$5", "$3.5M", "$5-10", "$5-$10", "£2-3bn".
 _CURRENCY = re.compile(
-    rf"(?<![\w$£€¥])(?P<sym>[$£€¥])\s?(?P<whole>{_NUMBER})"
-    r"(?:\.(?P<frac>\d+))?(?:\s?(?P<scale>(?i:hundred|thousand|million|billion|trillion))\b)?"
+    rf"(?<![\w$£€¥])(?P<sym>[$£€¥])\s?(?P<a>{_amount('a')})"
+    rf"(?:(?P<dash>\s?[-\u2013]\s?(?:(?P=sym)\s?)?)(?P<b>{_amount('b')})(?![\w-]|[.,]\d|\s?%))?"
 )
-_PERCENT = re.compile(rf"(?<![\w.,/])(?P<whole>{_NUMBER})(?:\.(?P<frac>\d+))?\s?%")
+_PERCENT = re.compile(
+    rf"(?<![\w.,/])(?:(?P<whole>{_NUMBER})(?:\.(?P<frac>\d+))?|\.(?P<lead>\d+))\s?%"
+)
+
+
+def _vulgar_value(character: str) -> tuple[int, int]:
+    """``"½"`` -> ``(1, 2)``, ``"⅜"`` -> ``(3, 8)``."""
+    value = Fraction(unicodedata.numeric(character)).limit_denominator(16)
+    return value.numerator, value.denominator
+
+
+def _and_a_fraction(numerator: int, denominator: int) -> str:
+    """The fraction after a whole number and "and": "a half", "a quarter", "three eighths"."""
+    return {(1, 2): "a half", (1, 4): "a quarter"}.get(
+        (numerator, denominator), _fraction_words(numerator, denominator)
+    )
+
+
+def _point(digits: str) -> str:
+    """``"50"`` (written ".50") -> ``"point five zero"``."""
+    return "point " + digit_words(digits)
+
+
+class _Amount(NamedTuple):
+    """One amount of money as written, its scale said in full ("m" is "million")."""
+
+    whole: str | None
+    fraction: str | None
+    vulgar: str | None
+    scale: str | None
+
+    @classmethod
+    def found(cls, match: re.Match[str], name: str) -> _Amount | None:
+        if match[name] is None:
+            return None
+        scale = match[f"{name}_scale"]
+        short = match[f"{name}_short"] or match[f"{name}_letter"] or match[f"{name}_spaced"]
+        if short:
+            scale = _SCALE_LETTERS[short.lower()]
+        return cls(
+            match[f"{name}_whole"],
+            match[f"{name}_frac"],
+            match[f"{name}_vulgar"],
+            scale.lower() if scale else None,
+        )
+
+    @property
+    def digits(self) -> str:
+        return (self.whole or "0").replace(",", "")
+
+    def number(self) -> str:
+        """The amount without its unit: "three point five", "one and a half"."""
+        if self.vulgar:
+            fraction = _and_a_fraction(*_vulgar_value(self.vulgar))
+            return f"{spoken_number(self.digits)} and {fraction}"
+        if self.whole is None:
+            return _point(self.fraction or "")
+        return spoken_number(self.whole, self.fraction)
+
+    def value(self, scale: str | None) -> Fraction:
+        value = Fraction(int(self.digits))
+        if self.fraction:
+            value += Fraction(int(self.fraction), 10 ** len(self.fraction))
+        if self.vulgar:
+            value += Fraction(*_vulgar_value(self.vulgar))
+        return value * _SCALE_VALUES.get(self.scale or scale or "", 1)
+
+    def has_cents(self, symbol: str) -> bool:
+        """True if it is said in units and cents: "$5.50", "$.50"."""
+        return (
+            self.fraction is not None
+            and len(self.fraction) <= 2
+            and not self.scale
+            and _CURRENCIES[symbol][2] is not None
+            and len(self.digits) < 15
+        )
+
+    def said(self, symbol: str, describes: bool = False) -> str:
+        """The amount with its unit. ``describes``: it describes the next word, so it takes
+        the singular ("a five million dollar deal", "an eight-dollar flat")."""
+        one, many, cent_one, cent_many = _CURRENCIES[symbol]
+        if self.has_cents(symbol):
+            cents, units = int((self.fraction or "").ljust(2, "0")), int(self.digits)
+            parts = []
+            if units or not cents:
+                parts.append(f"{cardinal(units)} {one if units == 1 else many}")
+            if cents:
+                parts.append(f"{cardinal(cents)} {cent_one if cents == 1 else cent_many}")
+            return " and ".join(parts)
+        if describes and self.whole and not (self.fraction or self.vulgar or self.scale):
+            return f"{spoken_number(self.whole)}-{one}"
+        scale = f" {self.scale}" if self.scale else ""
+        is_one = self.digits == "1" and not (self.fraction or self.vulgar or self.scale)
+        return f"{self.number()}{scale} {one if is_one or describes else many}"
 
 
 # "an $8 flat" is "an eight-dollar flat": after a/an, a whole amount describing the next
@@ -536,39 +659,586 @@ _WORD_AFTER = re.compile(r"\s+([a-z][a-z'\u2019-]*)")  # \u2019: a curly apostro
 
 
 def _describes_next_word(text: str, match: re.Match[str]) -> bool:
-    if not _ARTICLE_BEFORE.search(text[: match.start()]):
+    # Only a little way back, so a paragraph of prices takes time in proportion to its length.
+    if not _ARTICLE_BEFORE.search(text, max(0, match.start() - 20), match.start()):
         return False
     after = _WORD_AFTER.match(text, match.end())
     return after is not None and after.group(1).lower() not in _NOT_A_NOUN
 
 
+def _money_range(symbol: str, first: _Amount, second: _Amount, describes: bool) -> str | None:
+    """A range of money: ``"$5-10"`` -> "five to ten dollars", ``"$5m-$10m"`` -> "five to ten
+    million dollars". ``None`` if the second amount isn't bigger, so it isn't a range
+    ("$10-5")."""
+    if first.value(second.scale) >= second.value(None):
+        return None
+    if first.has_cents(symbol) or second.has_cents(symbol):
+        return f"{first.said(symbol)} to {second.said(symbol)}"
+    one, many = _CURRENCIES[symbol][:2]
+    differs = first.scale and first.scale != second.scale
+    lead = first.number() + (f" {first.scale}" if differs else "")
+    tail = second.number() + (f" {second.scale}" if second.scale else "")
+    return f"{lead} to {tail} {one if describes else many}"
+
+
 def _currency(text: str) -> str:
     def replace(match: re.Match[str]) -> str:
-        one, many, cent_one, cent_many = _CURRENCIES[match["sym"]]
-        whole, fraction, scale = match["whole"], match["frac"], match["scale"]
-        if not scale and not fraction and _describes_next_word(text, match):
-            return f"{spoken_number(whole)}-{one}"
-        if scale:
-            return f"{spoken_number(whole, fraction)} {scale.lower()} {many}"
-        digits = whole.replace(",", "")
-        if fraction and len(fraction) <= 2 and cent_one is not None and len(digits) < 15:
-            cents = int(fraction.ljust(2, "0"))
-            dollars = int(digits)
-            parts = []
-            if dollars or not cents:
-                parts.append(f"{cardinal(dollars)} {one if dollars == 1 else many}")
-            if cents:
-                parts.append(f"{cardinal(cents)} {cent_one if cents == 1 else cent_many}")
-            return " and ".join(parts)
-        spoken = spoken_number(whole, fraction)
-        is_one = digits == "1" and not fraction
-        return f"{spoken} {one if is_one else many}"
+        symbol = match["sym"]
+        first, second = _Amount.found(match, "a"), _Amount.found(match, "b")
+        assert first is not None  # the pattern always has a first amount
+        describes = _describes_next_word(text, match)
+        spoken = None
+        if second is not None:
+            spoken = _money_range(symbol, first, second, describes)
+            if spoken is None:  # "$10-$5": two amounts, not a range
+                spoken = first.said(symbol) + match["dash"].replace(symbol, "")
+                spoken += second.said(symbol) if symbol in match["dash"] else match["b"]
+        if spoken is None:
+            spoken = first.said(symbol, describes)
+        # "$5apiece" is "five dollars apiece", not "five dollarsapiece".
+        following = match.string[match.end() : match.end() + 1]
+        return spoken + " " if following.isalpha() else spoken
 
     return _CURRENCY.sub(replace, text)
 
 
 def _percentages(text: str) -> str:
-    return _PERCENT.sub(lambda m: spoken_number(m["whole"], m["frac"]) + " percent", text)
+    def replace(match: re.Match[str]) -> str:
+        if match["lead"]:
+            return _point(match["lead"]) + " percent"
+        return spoken_number(match["whole"], match["frac"]) + " percent"
+
+    return _PERCENT.sub(replace, text)
+
+
+# --- Pre-decimal British money ----------------------------------------------------------------
+
+# Twelve pence to the shilling and twenty shillings to the pound: "£3 10s. 6d." is "three
+# pounds ten shillings and sixpence". "s" and "d" are only read as money where the text says so:
+# after a £ or each other, with a fraction ("1½d."), or with a money signal (_money_signal).
+
+# Pence: "6", "1½", "7 1/3" or "½".
+_PENCE = rf"\d{{1,3}}(?:\s?[{_VULGAR_CHARS}]|\s\d{{1,2}}/\d{{1,2}})?|[{_VULGAR_CHARS}]"
+_PENCE_PARTS = re.compile(rf"(?P<w>\d+)?\s?(?:(?P<v>[{_VULGAR_CHARS}])|(?P<n>\d+)/(?P<d>\d+))?")
+# Not part of a bigger number ("1,000s", "1.5d"), a word ("B-52s"), or a price in another
+# currency.
+_NOT_IN_A_NUMBER = r"(?<![\w$£€¥./'\u2019-])(?<!\d,)"
+# "£3 10s. 6d.", "£3. 10s.", "£ 2:10s.", "3l. 10s. 6d.", "10s. 6d.", "6s:3d.", "1s, 6d.", "20s".
+_SHILLINGS = re.compile(
+    rf"{_NOT_IN_A_NUMBER}"
+    rf"(?:£\s?(?P<pounds>{_NUMBER})(?:\s*[,:]\s*|\.?\s+)|(?P<l>{_NUMBER})\s?l\.\s*)?"
+    rf"(?P<shillings>\d{{1,3}})s\b(?P<s_dot>\.?)"
+    rf"(?:\s?[,:]?\s?(?P<pence>{_PENCE})d\b(?P<d_dot>\.?))?"
+)
+# Pounds, shillings and pence with colons: "£ 3:17:10½", "£ 1:18:3½d.", "£5,375,027:17 10d.".
+_POUNDS_COLONS = re.compile(
+    rf"(?<![\w$£€¥])£\s?(?P<pounds>{_NUMBER})\s?:\s?(?P<shillings>\d{{1,2}})(?!\d)"
+    rf"(?:\s?:\s?(?P<pence>{_PENCE})(?:d\b(?P<d_dot>\.?)|(?![\w/]))"
+    rf"|\s(?P<spaced_pence>{_PENCE})d\b(?P<spaced_dot>\.?))?"
+)
+_PENCE_ALONE = re.compile(rf"{_NOT_IN_A_NUMBER}(?P<pence>{_PENCE})d\b(?P<d_dot>\.?)")
+# "2/6" is two shillings and sixpence, said "two and six"; "2/-" is two shillings.
+_SLASHED_MONEY = re.compile(r"(?<![\w./£$-])(?P<s>\d{1,2})/(?P<d>\d{1,2}|-)(?![\w/]|\.\d)")
+# Words right before a price: "cost 2s.", "Average cost, 1s. 3d.", "worth 9d".
+# "at" and "for" aren't among them: "at 7/2" is odds and "for 30s" is often seconds, and nor
+# is "spent": "She spent 30s on it" is seconds too.
+_PRICE_WORDS = frozenset(
+    (
+        "cost costs costing price priced prices paid pay pays paying worth earn earns earned "
+        "earning fetch fetches fetched sold sell sells charge charges charged owe owes owed "
+        "lent wages wage salary rent fee fees fare fine fined bounty duty tax value valued bill "
+        "sum sums toll penalty"
+    ).split()
+)
+# Words anywhere earlier in the sentence that make an amount with its full stop a price:
+# "Average cost for this quantity, 2s.", "The bill was 30s.". Only words that are nearly always
+# about money, in small letters ("Bill ran it in 30s." is a name): "worth noting", "heart
+# rate", "in charge", "its value", "sold out" and "a fine day" are about something else.
+_SENTENCE_PRICE_WORDS = frozenset(
+    (
+        "cost costs costing price priced prices paid earn earns earned earning wages salary "
+        "fee fees fare bounty bill sum"
+    ).split()
+)
+# "at the rate of 12s.", "a rate of 5s. a week", but not "a heart rate of 50s.".
+_RATE_OF_BEFORE = re.compile(r"\b(?:at|the|a)\s+rate\s+of\s+$", re.IGNORECASE)
+# A full stop, question or exclamation mark that ends a sentence: a capital comes next.
+_SENTENCE_BREAK = re.compile(r"[.!?][\"')\]\u201d\u2019]*\s+(?=[\"'(\[\u201c\u2018]*[A-Z])")
+# What a price is given per, right after it: "20s a week", "5s. a-week", "at 4s. the
+# bushel", "2s. in the pound", "28s. for the quarter", "6d. each".
+_RATE_UNITS = (
+    "week day year month quarter hour night head piece pound lb yard ton load bushel peck "
+    "gallon quart pint dozen hundred hundredweight cwt score acre mile man ounce oz"
+).split()
+# In small letters: in "The data are 1d. Each row is a sample." the sentence has ended.
+_RATE_AFTER = re.compile(
+    r"\s+(?:per|each|apiece|a-piece"
+    rf"|(?:(?:in|for|by)\s+)?(?:a|an|the|every)[\s-]+(?:{'|'.join(_RATE_UNITS)}))\b"
+)
+# A pound amount joined to this one: "£1 and 10/6", "£50, 30s.". (£ alone isn't enough:
+# "He paid £5 and we met on 10/6.")
+_POUNDS_BEFORE = re.compile(rf"£\s?(?:{_NUMBER})(?:\s*,\s*|\.?\s+)(?:(?:and|or|plus)\s+)?$")
+# Words that make "20s" a decade or an age: "the 20s", "her early 30s", "his mid-40s".
+_DECADE_WORDS = frozenset(
+    "the his her their my your our its whose early mid late roaring low high upper lower".split()
+)
+# Words that count the "6s" after them, so they are sixes: "He rolled two 6s."
+_COUNT_WORDS = frozenset(
+    "two three four five six seven eight nine ten eleven twelve twenty hundred dozen several "
+    "few many both pair".split()
+)
+# Words that often come after a price: "paid 3d for it", "3d a pound", "cost 3d more".
+_PRICE_FOLLOWERS = frozenset(
+    "for to and or a an the each per apiece more less than in on at of was were is are only too "
+    "extra".split()
+)
+# Words before "10/6" that make it a date, not ten and six: "we met on 10/6".
+_DATE_WORDS = frozenset("on since until till dated date".split())
+# A decade listed before this one: "the 50s and 60s", "the 1920s, 30s".
+_LISTED_DECADE = re.compile(
+    r"(?P<item>(?:1\d|20)?\d0s|['\u2019]\d0s|\d0['\u2019]s)"
+    r"(?:\s*,\s*(?:(?:and|or)\s+)?|\s+(?:and|or|to|through|&)\s+|\s?[-\u2013]\s?)$"
+)
+# Words that make an old ordinal ("the 3d of May", "June 22d") rather than pence.
+_ORDINAL_DETERMINERS = frozenset("the this that his her its their our my your".split())
+# "He came 2d", "She finished 3d."
+_PLACING_VERBS = frozenset("came come comes finished finish finishes placed ranked stood".split())
+# Words "2d" and "3d" are always the ordinal of, as nothing three-dimensional is one: "the 2d
+# corps", "the 3d infantry", "2d edition", "the 3d inst.".
+_ORDINAL_NOUNS = frozenset(
+    (
+        "corps division divisions brigade brigades regiment regiments battalion battalions "
+        "infantry cavalry artillery dragoons army armies company companies squadron battery "
+        "batteries district ward precinct lieutenant lieut sergeant edition ed session congress "
+        "inst ult instant ultimo prox proximo day days time year week month century generation "
+        "son daughter wife husband grade floor story storey reading birthday anniversary"
+    ).split()
+)
+# Words "the 2d" and "the 3d" are the ordinal of, but "a 3d part" is three-dimensional: "the 2d
+# part", "the 3d chapter".
+_ORDINAL_NOUNS_AFTER_THE = _ORDINAL_NOUNS | frozenset(
+    "part book chapter verse volume vol place class degree person".split()
+)
+# Words after "the 2d" that show it stands alone, as a date usually does: "On the 2d the
+# expedition started", "the 2d he renewed his attack", "the 3d and fourth regiments".
+_WORDS_AFTER_A_DATE = frozenset(
+    (
+        "the a an he she it they we i you his her its their our and or but nor of in at on to "
+        "by with from for was were is had has have will would did when where which who that "
+        "this there then about after before until till since as not so"
+    ).split()
+)
+# Ordinals listed together: "the 2d and 3d Corps", "June 2d, 3d and 4th".
+_ORDINAL_LINK = r"(?:\s*,\s*(?:(?:and|or)\s+)?|\s+(?:and|or|to|&)\s+|\s?[-\u2013]\s?)"
+_LISTED_ORDINAL = r"(?<!\d)\d{1,3}(?:st|nd|rd|th|d)"
+_ORDINAL_LISTED_BEFORE = re.compile(rf"{_LISTED_ORDINAL}{_ORDINAL_LINK}$")
+_ORDINAL_LISTED_AFTER = re.compile(rf"{_ORDINAL_LINK}{_LISTED_ORDINAL}\b")
+# What follows "the 3d" when it is "the third": the end of a clause ("on the 3d."), "of", a
+# capitalised word ("the 2d Regiment") or one of the words above.
+_AFTER_OLD_ORDINAL = re.compile(r"(?P<end>\s*(?:[.,;:!?()\]\u201d]|--|$))|\s+(?P<word>[^\W\d_]+)")
+# Words a number labels, besides "Chapter", "Section" and the other keywords for Roman
+# numerals: "No. 3d" and "Section 2d" are labels, not "the third" or threepence.
+_LABEL_WORDS = frozenset(
+    (
+        "no nos number page pages p pp paragraph para art item clause line note exercise "
+        "question problem room box row seat platform gate route"
+    ).split()
+)
+# "a 3d model" is three-dimensional, not "a third model", and so is "the 3d Model".
+_DIMENSION_WORDS = frozenset(
+    (
+        "model models modelling modeling printer printers printing printed print prints "
+        "graphics glasses movie movies film films animation animations game games array arrays "
+        "image images scan scans scanner scanners rendering renderings render effect effects "
+        "space plane shape shapes view views grid grids vector vectors world worlds art artwork"
+    ).split()
+)
+# "Dec. 3d." and "the 3d." are dates; the full stop of a month's abbreviation is allowed.
+_WORD_RIGHT_BEFORE = re.compile(r"\b([^\W\d_]+\.?)\s+$")
+# What a number before them counts, so "21/2 hours" isn't "twenty-one and two" (shillings), and
+# nor is "from 11/2 to 2 hours".
+_MEASURES = _QUANTITY_WORDS | frozenset(
+    (
+        "hour minute day week weeks month months mile foot inch inches yard yards lb lbs oz "
+        "ounce ounces pint pints quart quarts gallon gallons bushel bushels peck pecks cwt "
+        "dozen"
+    ).split()
+)
+# The other end of a range after "11/2", up to what it counts: " to 2 hours", "-2 hours".
+_RANGE_END = re.compile(
+    r"(?:\s?[-\u2013]\s?|\s+(?:to|or|and)\s+)"
+    rf"(?:\d+(?:[.,/]\d+)*(?:\s?[{_VULGAR_CHARS}])?|[{_VULGAR_CHARS}])"
+)
+_PENCE_FRACTIONS = {(1, 2): "a halfpenny", (1, 4): "a farthing", (3, 4): "three farthings"}
+
+
+def _pence_words(written: str) -> str | None:
+    """``"6"`` -> "sixpence", ``"1½"`` -> "one and a half pence", ``"½"`` -> "a halfpenny".
+    "" for no pence; ``None`` if it isn't an amount of pence ("6 9/0")."""
+    parts = _PENCE_PARTS.fullmatch(written)
+    if parts is None:
+        return None
+    whole = int(parts["w"]) if parts["w"] else 0
+    fraction = None
+    if parts["v"]:
+        fraction = _vulgar_value(parts["v"])
+    elif parts["n"]:
+        fraction = (int(parts["n"]), int(parts["d"]))
+        if not 0 < fraction[0] < fraction[1]:
+            return None
+    if fraction is None:
+        if whole == 0:
+            return ""
+        if whole == 1:
+            return "one penny"
+        # "sixpence" and "elevenpence" are one word; eSpeak says "twelvepence" oddly.
+        return f"{cardinal(whole)}pence" if whole < 12 else f"{cardinal(whole)} pence"
+    if whole == 0:
+        return _PENCE_FRACTIONS.get(fraction) or f"{_fraction_words(*fraction)} of a penny"
+    return f"{cardinal(whole)} and {_and_a_fraction(*fraction)} pence"
+
+
+def _old_money_words(pounds: str | None, shillings: str | None, pence: str | None) -> str | None:
+    """``("3", "10", "6")`` -> "three pounds ten shillings and sixpence". ``None`` if the pence
+    aren't an amount."""
+    parts = []
+    if pounds is not None and int(pounds.replace(",", "")):
+        parts.append(f"{spoken_number(pounds)} {'pound' if pounds == '1' else 'pounds'}")
+    if shillings is not None and int(shillings):
+        parts.append(f"{cardinal(int(shillings))} shilling{'' if shillings == '1' else 's'}")
+    said_pence = _pence_words(pence) if pence is not None else ""
+    if said_pence is None:
+        return None
+    if said_pence:
+        return f"{' '.join(parts)} and {said_pence}" if parts else said_pence
+    if parts:
+        return " ".join(parts)
+    return "zero pounds" if pounds is not None else "zero shillings"  # "£0 0s. 0d."
+
+
+def _is_decade(text: str, start: int) -> bool:
+    """True if the "20s" at ``start`` is a decade or an age: "the 20s", "her early 30s",
+    "the 50s and 60s". It looks back through at most six listed before it, so a long run of
+    them costs the same at every one, and a longer list than that is of decades or ages
+    ("in their 10s, 20s, 30s, 40s, 50s, 60s and 70s")."""
+    for _ in range(6):
+        listed = _LISTED_DECADE.search(text, max(0, start - 20), start)
+        if listed is None:
+            return _word_before(text, start).lower() in _DECADE_WORDS
+        item = listed["item"]
+        if not item[0].isdigit() or not item[-2].isdigit() or len(item) == 5:
+            return True  # "the '50s and 60s", "the 1950s and 60s"
+        start = listed.start()
+    return True
+
+
+def _is_label(word: str) -> bool:
+    """True for a word a number labels: "Section 2d", "No. 3d", "Article 2d"."""
+    word = word.lower()
+    if word in _LABEL_WORDS:
+        return True
+    return re.fullmatch(_CARDINAL_KEYWORDS, word, re.IGNORECASE) is not None
+
+
+def _is_old_ordinal_number(number: int) -> bool:
+    """True if ``number`` was written "2d", "3d", "22d" in old American books (not 12 or 13)."""
+    return number % 10 in (2, 3) and number % 100 not in (12, 13)
+
+
+def _old_ordinal_lead(text: str, start: int) -> str | None:
+    """What comes right before "3d" that can make it an old ordinal: ``"month"`` ("Dec.
+    3d"), ``"placing"`` ("He came 2d"), ``"determiner"`` ("on the 3d.") or ``"sentence"``,
+    the start of one, as in a numbered list ("1st. Against the Moors. 2d. Against...").
+    ``None`` for anything else ("Average cost, 1d. each; 2d.", "in 3d.")."""
+    right_before = _WORD_RIGHT_BEFORE.search(text, max(0, start - 40), start)
+    word = right_before.group(1).rstrip(".") if right_before else ""
+    if word in MONTHS or word in _MONTH_ABBREVIATIONS:
+        return "month"  # before the sentence check: "Aug. 3d" isn't a sentence's start
+    if _SENTENCE_START_BEFORE.search(text, max(0, start - 40), start):
+        return "sentence"
+    if word.lower() in _PLACING_VERBS:
+        return "placing"
+    if word.lower() in _ORDINAL_DETERMINERS:
+        return "determiner"
+    return None
+
+
+def _ordinal_list(text: str, start: int, end: int) -> tuple[int, int]:
+    """Where the list of ordinals with the one at ``start``-``end`` in it begins and ends:
+    all of "2d and 3d" in "the 2d and 3d Corps". At most six on each side, so a long run of
+    them costs the same at every one."""
+    for _ in range(6):
+        listed = _ORDINAL_LISTED_BEFORE.search(text, max(0, start - 20), start)
+        if listed is None:
+            break
+        start = listed.start()
+    for _ in range(6):
+        listed = _ORDINAL_LISTED_AFTER.match(text, end)
+        if listed is None:
+            break
+        end = listed.end()
+    return start, end
+
+
+def _says_old_ordinal(text: str, start: int, end: int) -> bool:
+    """True if the "2d" or "3d" at ``start``-``end`` is "second" or "third", not two- or
+    three-dimensional. That needs a sign it is an ordinal:
+
+    - a month or a placing before it ("June 2d", "Aug. 3d", "He came 2d"), or a numbered list
+      ("1st. Against the Moors. 2d. Against...");
+    - a capitalised word after it ("the 2d Regiment", "2d Pennsylvania Reserves", "of 3d
+      July"), or a word nothing three-dimensional is ("the 2d corps", "2d edition");
+    - *the* (or *his*...) before it and, after it, the end of a clause ("on the 3d."), a word
+      like *part* ("the 2d part"), or a word that shows it stands alone, as a date does ("the
+      3d of May", "On the 2d the expedition started").
+
+    A list is read together ("the 2d and 3d Corps"). Anything else stays as written: "a 2d
+    plot", "in 3d.", "the 3d world", "Both 2d and 3d games"."""
+    head, tail = _ordinal_list(text, start, end)
+    lead = _old_ordinal_lead(text, head)
+    if lead in ("month", "placing"):
+        return True
+    if lead == "sentence" and head == start and tail == end and text.startswith(".", end):
+        return True
+    after = _AFTER_OLD_ORDINAL.match(text, tail)
+    if after is None:
+        return False
+    word = after["word"]
+    if word is None:  # the end of a clause
+        return lead == "determiner"
+    if word[0].isupper():
+        # Not "the 3d Model" or "a 3d Blender model".
+        return not {word.lower(), _next_word(text, after.end())} & _DIMENSION_WORDS
+    if word in _ORDINAL_NOUNS:
+        return True
+    if lead == "sentence":
+        return word in _ORDINAL_NOUNS_AFTER_THE  # "Hebraica. 3d part"
+    if lead == "determiner":
+        return word in _ORDINAL_NOUNS_AFTER_THE or word in _WORDS_AFTER_A_DATE
+    return False
+
+
+def _is_price(text: str, match: re.Match[str]) -> bool:
+    """True if a word right next to ``match`` says it is a price: "cost 2s", "20s a week", "at
+    4s. the bushel"."""
+    if _word_before(text, match.start()).lower() in _PRICE_WORDS:
+        return True
+    return _RATE_AFTER.match(text, match.end()) is not None
+
+
+def _price_in_sentence(text: str, start: int) -> bool:
+    """True if a price word comes earlier in the sentence, not far back: "Average cost for
+    this quantity, 2s.", "It cost him 3d.", "The bill was 30s.", or a rate right before it:
+    "at the rate of 12s."."""
+    if _RATE_OF_BEFORE.search(text, max(0, start - 20), start):
+        return True
+    window = max(0, start - 100)
+    sentence_start = window == 0
+    for found in _SENTENCE_BREAK.finditer(text, window, start):
+        window, sentence_start = found.end(), True
+    words = re.findall(r"[^\W\d_]+", text[window:start])
+    if sentence_start and words and words[0] != "Bill":  # "Wages were 20s a week."
+        words[0] = words[0].lower()
+    return any(word in _SENTENCE_PRICE_WORDS for word in words)
+
+
+def _money_signal(text: str, match: re.Match[str], dotted: bool, old_money: bool) -> bool:
+    """True if something says the shillings or pence at ``match`` are money:
+
+    - a price word right before them ("cost 5s", "worth 9d");
+    - with their full stop, any one of: a rate after them ("at 4s. the bushel", "6d. each"),
+      a price word earlier in the sentence ("The bill was 30s."), a pound amount joined to
+      them ("£50 and 30s."), or other old money in the paragraph (``old_money``);
+    - without it, a rate after them and one of the others ("Wages were 20s a week"). A rate
+      alone isn't enough: "He rolled 6s each time", "Highs hit 70s each day"."""
+    start = match.start()
+    if _word_before(text, start).lower() in _PRICE_WORDS:
+        return True
+    rate = _RATE_AFTER.match(text, match.end()) is not None
+    if dotted and rate:
+        return True
+    if not (dotted or rate):
+        return False
+    return old_money or _after_pounds(text, start) or _price_in_sentence(text, start)
+
+
+def _after_pounds(text: str, start: int) -> bool:
+    """True if a pound amount is joined to the money at ``start``: "£1 and 10/6"."""
+    return _POUNDS_BEFORE.search(text, max(0, start - 40), start) is not None
+
+
+def _has_old_money(text: str) -> bool:
+    """True if ``text`` has money only old British books write: pounds with shillings or pence
+    ("£3 10s.", "£ 3:17:10"), shillings with pence ("1s. 3d."), "3l. 10s.", "2/-", pence with
+    a fraction ("1½d.", "½d.") or pence with a money signal of their own ("cost 6d."). A £ on
+    its own isn't, as modern books use it too, and nor is "4d." on its own: "Spacetime is 4d."
+    is four-dimensional."""
+    if _POUNDS_COLONS.search(text):
+        return True
+    for match in _SHILLINGS.finditer(text):
+        if (match["pounds"] or match["l"] or match["pence"]) and _is_shillings(match, False):
+            return True
+    if any(match["d"] == "-" for match in _SLASHED_MONEY.finditer(text)):
+        return True
+    return any(_is_pence(match, False) for match in _PENCE_ALONE.finditer(text))
+
+
+def _is_shillings(match: re.Match[str], old_money: bool) -> bool:
+    """True if a :data:`_SHILLINGS` match is money. With pounds it always is, and with pence
+    ("10s 6d") unless it is a decade and neither has a full stop ("the 90s 3d movies").
+
+    "30s" on its own needs a money signal (:func:`_money_signal`): "cost 5s", "He earned 20s a
+    week", "The bill was 30s.", "1s. 3d. or 30s.". It isn't "0s", three digits ("747s."), a
+    decade ("the 20s"), or after a word that counts it ("two 6s."). Without a sign it is a
+    plural, as before: "1s and 0s.", "Temperatures reached 90s.", "Hold it for 30s."."""
+    text, start = match.string, match.start()
+    number = int(match["shillings"])
+    if match["pounds"] or match["l"]:
+        return True
+    is_decade = number % 10 == 0 and number < 100 and _is_decade(text, start)
+    if match["pence"] is not None:
+        return bool(match["s_dot"] or match["d_dot"]) or not is_decade
+    if not 0 < number < 100 or is_decade:
+        return False
+    if _word_before(text, start).lower() in _COUNT_WORDS:
+        return False
+    return _money_signal(text, match, bool(match["s_dot"]), old_money)
+
+
+def _is_pence(match: re.Match[str], old_money: bool) -> bool:
+    """True if a :data:`_PENCE_ALONE` match is money. With a fraction it always is ("1½d.",
+    "½d."). A whole number needs a money signal (:func:`_money_signal`), as "d" is also a
+    dimension or days ("Spacetime is 4d.", "lasts 30d."), and it isn't a label ("Section 2d").
+    "2d" and "3d" aren't pence before a word they describe ("They paid 3d artists"), and "2d."
+    and "3d." aren't after a word that makes them old ordinals ("on the 3d.", "He came 2d.")
+    unless a price word or a rate is right next to them."""
+    text, written, dotted = match.string, match["pence"], bool(match["d_dot"])
+    if not written.isdigit():
+        return True
+    start = match.start()
+    if _is_label(_word_before(text, start)):
+        return False
+    if not dotted and written in ("2", "3") and not _price_follows(text, match.end()):
+        return False
+    if not _money_signal(text, match, dotted, old_money):
+        return False
+    return not (
+        dotted
+        and _is_old_ordinal_number(int(written))
+        and not _is_price(text, match)
+        and _old_ordinal_lead(text, start) is not None
+    )
+
+
+def _price_follows(text: str, end: int) -> bool:
+    """True if what follows "3d" lets it be threepence: a word that often comes after a price
+    ("cost 3d for it", "3d a pound") or no word at all ("worth 3d,"). Not a word it can
+    describe: "They paid 3d artists"."""
+    after = _NEXT_WORD.match(text, end)
+    if after is None:
+        return True
+    word = after.group(1)
+    return not word[0].islower() or word in _PRICE_FOLLOWERS
+
+
+# A number starting the next sentence: "The fare was 6d. 20 men paid it.". Not a fraction,
+# which goes on with the amount: "3d. 4/5ths".
+_NUMBER_STARTS_NEXT_SENTENCE = re.compile(
+    rf"[{re.escape(_CLOSERS)}]*\s+[{re.escape(_OPENERS)}]*\d+(?![\d/])"
+)
+
+
+def _old_money(text: str) -> str:
+    found_money = _has_old_money(text)
+
+    def ending(match: re.Match[str], dot: str | None) -> str:
+        """Keep the full stop of "6d." if it also ends the sentence, and a space before a
+        letter right after it."""
+        text, end = match.string, match.end()
+        if text[end : end + 1].isalpha():
+            return " "
+        if not dot:
+            return ""
+        if _NUMBER_STARTS_NEXT_SENTENCE.match(text, end):
+            return "."  # "The fare was 6d. 20 men paid it.": the next sentence starts there
+        return _sentence_end_period(text, end)
+
+    def shillings(match: re.Match[str]) -> str:
+        nonlocal found_money
+        pounds = match["pounds"] or match["l"]
+        if not _is_shillings(match, found_money):
+            return match.group(0)  # "1s and 0s.", "the 20s", "reached 90s."
+        spoken = _old_money_words(pounds, match["shillings"], match["pence"])
+        if spoken is None:
+            return match.group(0)
+        found_money = True
+        return spoken + ending(match, match["d_dot"] if match["pence"] else match["s_dot"])
+
+    def colons(match: re.Match[str]) -> str:
+        nonlocal found_money
+        pence, dot = match["pence"], match["d_dot"]
+        if match["spaced_pence"]:
+            pence, dot = match["spaced_pence"], match["spaced_dot"]
+        spoken = _old_money_words(match["pounds"], match["shillings"], pence)
+        if spoken is None:
+            return match.group(0)
+        found_money = True
+        return spoken + ending(match, dot)
+
+    def pence(match: re.Match[str]) -> str:
+        nonlocal found_money
+        if not _is_pence(match, found_money):
+            return match.group(0)  # "Spacetime is 4d.", "the 2d Regiment", "Section 2d"
+        spoken = _pence_words(match["pence"])
+        if not spoken:
+            return match.group(0)
+        found_money = True
+        return spoken + ending(match, match["d_dot"])
+
+    def slashed(match: re.Match[str]) -> str:
+        nonlocal found_money
+        count = int(match["s"])
+        if match["d"] == "-":
+            found_money = True
+            return f"{cardinal(count)} shilling{'' if count == 1 else 's'}"
+        pence = int(match["d"])
+        if not (count and pence < 12):
+            return match.group(0)
+        text = match.string
+        previous = _word_before(text, match.start()).lower()
+        following = _next_word(text, match.end())
+        # What it counts, after the other end of a range: "from 11/2 to 2 hours".
+        range_end = _RANGE_END.match(text, match.end())
+        counted = following if range_end is None else _next_word(text, range_end.end())
+        if counted in _MEASURES:
+            return match.group(0)  # "for 21/2 hours" is a broken "2 1/2"
+        if previous in _DATE_WORDS:
+            return match.group(0)  # "we met on 10/6" is a date
+        # "1/2" and "3/4" are fractions unless a price word says otherwise; "2/6" isn't one.
+        is_fraction = count < pence and gcd(count, pence) == 1
+        if previous in _PRICE_WORDS:
+            is_money = following not in {"of", "as", "more", "less", "than", "times"}
+        elif is_fraction or count > 20:
+            is_money = False  # "24/7": more than a pound is written in pounds
+        else:
+            # "2/6 a yard", or other old money nearby: "He paid 2/- for it and 10/6 for the
+            # hat", "£1 and 10/6". Not "at 7/2" (odds) or "on 10/6" on their own.
+            is_money = (
+                _RATE_AFTER.match(text, match.end()) is not None
+                or found_money
+                or _after_pounds(text, match.start())
+            )
+        if not is_money:
+            return match.group(0)
+        found_money = True
+        if pence == 0:
+            return f"{cardinal(count)} shilling{'' if count == 1 else 's'}"
+        return f"{cardinal(count)} and {cardinal(pence)}"
+
+    text = _SHILLINGS.sub(shillings, text)
+    text = _POUNDS_COLONS.sub(colons, text)
+    text = _PENCE_ALONE.sub(pence, text)
+    return _SLASHED_MONEY.sub(slashed, text)
 
 
 # --- Abbreviations --------------------------------------------------------------------------
@@ -1077,7 +1747,8 @@ def _roman_heading(text: str) -> str:
 
 _DECADE = re.compile(r"(?<![\w.,/$])(?P<century>1\d|20)(?P<decade>\d)0['\u2019]?s\b")
 _SHORT_DECADE = re.compile(r"(?<![\w.,/$])['\u2019]?(?P<decade>[1-9])0['\u2019]?s\b")
-_ORDINAL = re.compile(rf"{_NOT_AFTER}(?P<n>{_NUMBER})(?i:st|nd|rd|th)\b")
+# "2d" and "3d" are old American ordinals: "the 2d Regiment", "the 43d of Elizabeth".
+_ORDINAL = re.compile(rf"{_NOT_AFTER}(?P<n>{_NUMBER})(?:(?i:st|nd|rd|th)|(?P<old>d))\b")
 _YEAR_RANGE = re.compile(
     rf"{_NOT_AFTER}(?P<a>1\d\d\d|20\d\d)\s?[\u2013-]\s?(?P<b>\d{{4}}|\d{{2}})(?![\w]|[.,]\d)"
 )
@@ -1113,13 +1784,14 @@ _PHONE_BEFORE = re.compile(
     r"{0,3}[\s:,#()]*$"
 )
 # The space between a whole number and its fraction can be a hyphen, as Project Gutenberg
-# often writes them: "1-1/2 oz." is "one and a half".
+# often writes them: "1-1/2 oz." is "one and a half". A number right after "^" is an exponent
+# ("p^3/27" is p cubed over 27, as the PDF reader writes p³/27), so it starts no fraction.
 _MIXED_FRACTION = re.compile(
-    r"(?<![\w./])(?P<w>\d+)[\s-](?P<n>\d+)/(?P<d>\d+)(?P<suffix>(?:st|nd|rd|th)s?)?"
+    r"(?<![\w./^])(?P<w>\d+)[\s-](?P<n>\d+)/(?P<d>\d+)(?P<suffix>(?:st|nd|rd|th)s?)?"
     r"(?![\w/]|\.\d)"
 )
 _FRACTION = re.compile(
-    r"(?<![\w./])(?P<n>\d+)/(?P<d>\d+)(?P<suffix>(?:st|nd|rd|th)s?)?(?![\w/]|\.\d)"
+    r"(?<![\w./^])(?P<n>\d+)/(?P<d>\d+)(?P<suffix>(?:st|nd|rd|th)s?)?(?![\w/]|\.\d)"
 )
 # Denominators up to this are fractions wherever they are: "3/4", "5/8". Bigger ones, up to
 # _MAX_DENOMINATOR, also make dates (5/12 is May 12th too), so they need context
@@ -1179,12 +1851,49 @@ _VULGAR_FRACTION = re.compile(
     rf"(?:(?<![\w.,/])(?P<w>{_NUMBER})\s?)?(?P<f>[{_VULGAR_CHARACTERS}])"
     r"(?:(?:st|nd|rd|th)s?(?!\w))?"
 )
+# A fraction written with the fraction slash (U+2044), "3⁄2" or "11⁄16": the PDF reader writes
+# a stacked fraction that way, and so do some ebooks. That slash only ever makes a fraction,
+# so it is one whatever its numbers, never a date: "x = 3⁄2" is "three halves", not "March
+# second". A whole number and a space before it make a mixed number ("3 1⁄2"), unless it is
+# part of a bigger number ("10 000"), an amount of money ("$3", left to the money rule), an
+# exponent ("x^2 1⁄2") or after a letter and a minus ("cos-1 11⁄16", an inverse cosine), or
+# the fraction is stuck to a letter ("27 1⁄2x³", half of x cubed). An ordinal ending after it
+# is dropped, even after a space ("1⁄30 th").
+_FRACTION_SLASH = re.compile(
+    r"(?:(?<![\w.,/\u2044^$£€¥])(?<!\d[ \u00a0])(?<![^\W\d_][-\u2212])"
+    r"(?P<w>\d+)[ \u00a0](?=\d+\u2044\d+(?![^\W\d_]|\u2044)))?"
+    r"(?<![\d.,\u2044])(?P<n>\d+)\u2044(?P<d>\d+)(?:\s?(?:st|nd|rd|th)s?(?!\w))?"
+)
 _SLASHED = re.compile(r"(?<![\w/.$])(?P<a>\d+)/(?P<b>\d+)(?:/(?P<c>\d+))?(?![\w/]|\.\d)")
 _RANGE = re.compile(
     rf"{_NOT_AFTER}(?P<a>{_NUMBER})\s?[\u2013-]\s?(?P<b>{_NUMBER})(?![\w]|[.,]\d|-\d)"
 )
 _MINUS = re.compile(r"(?<![\w)\].,])[-\u2212](?=\d)")
-_PLAIN_NUMBER = re.compile(rf"{_NOT_AFTER}(?P<whole>{_NUMBER})(?:\.(?P<frac>\d+))?")
+_PLAIN_NUMBER = re.compile(
+    rf"{_NOT_AFTER}(?:(?P<whole>{_NUMBER})(?:\.(?P<frac>\d+))?|(?<!\.)\.(?P<lead>\d+))"
+)
+# ".22 rifle", "a .38." and "hit .300" are said "twenty-two", "thirty-eight" and "three
+# hundred", not "point two two".
+_CALIBER_WORDS = frozenset(
+    (
+        "caliber calibre cal rifle rifles pistol pistols revolver revolvers automatic magnum "
+        "special bullet bullets cartridge cartridges round rounds shell shells slug slugs colt"
+    ).split()
+)
+_BATTING_WORDS = frozenset({"hit", "hits", "hitting", "batted", "batting"})
+# Words after a three-digit average: "a .300 hitter", "a .500 season".
+_BATTING_AFTER = frozenset({"hitter", "hitters", "batter", "batters", "season"})
+# Calibers said on their own, after "a" or "the": "He drew a .38.", but "I'd give it a .75."
+# is "point seven five".
+_CALIBERS = frozenset(
+    "22 25 30 32 36 38 40 41 44 45 50 58 69 223 243 270 303 308 357 380 410 454".split()
+)
+# Words before "32d" that make it need the same sign as "2d" to be an old ordinal: a span of
+# time, where "d" is days ("Valid for 32d only", "within 22d"; after it, "ago" does: "Updated
+# 32d ago"), and "a", which an ordinal hardly ever has ("a 32d embedding").
+_NOT_ON_ITS_OWN = frozenset(
+    "for within every after over past last next in about around a an".split()
+)
 
 
 def _decades(text: str) -> str:
@@ -1258,9 +1967,33 @@ def _years(text: str) -> str:
     return "".join(pieces)
 
 
+def _is_old_ordinal(match: re.Match[str], number: int) -> bool:
+    """True if "2d", "3d" or "22d" is an ordinal, as in old American books ("the 2d
+    Regiment"). Not a label ("Section 2d") or three-dimensional ("a 3d model"). "22d" and
+    "43d" are ordinals unless a word next to them gives a span of time ("Valid for 32d only",
+    "32d ago", where "d" is days), "a" comes before them ("a 32d embedding") or a "#" is
+    glued to them ("#22d"); then, like "2d" and "3d" always, they need a sign
+    (:func:`_says_old_ordinal`). Pence ("cost 3d.") were said before this."""
+    text, start, end = match.string, match.start(), match.end()
+    previous = _word_before(text, start)
+    if not _is_old_ordinal_number(number) or _is_label(previous):
+        return False
+    following = _next_word(text, end)
+    if following in _DIMENSION_WORDS or following == "ago":
+        return False
+    # "22d" is an ordinal on its own, except after a word like "for" or "a", or glued to a "#"
+    # ("#22d" is a colour).
+    if number > 3 and previous.lower() not in _NOT_ON_ITS_OWN and text[start - 1 : start] != "#":
+        return True
+    return _says_old_ordinal(text, start, end)
+
+
 def _ordinals(text: str) -> str:
     def replace(match: re.Match[str]) -> str:
-        return ordinal(int(match["n"].replace(",", "")))
+        number = int(match["n"].replace(",", ""))
+        if match["old"] and not _is_old_ordinal(match, number):
+            return match.group(0)
+        return ordinal(number)
 
     return _ORDINAL.sub(replace, text)
 
@@ -1311,6 +2044,34 @@ def _apart(text: str, start: int, end: int, spoken: str) -> str:
     return spoken
 
 
+def _fraction_slashes(text: str) -> str:
+    """Fractions written with the fraction slash, in words: "3⁄2" is "three halves", "11⁄16"
+    "eleven sixteenths", "1⁄30" "one thirtieth" and "3 1⁄2" "three and a half". With a
+    denominator of 0, 1 or more than 100 (but 1000), or a numerator of 10 or more that is
+    bigger than it, "over" reads better: "355⁄113" is "three hundred fifty-five over one
+    hundred thirteen", "200⁄4" "two hundred over four". This runs first, so no other rule
+    reads part of one as something else (a date, a year, a number grouped with spaces)."""
+
+    def replace(match: re.Match[str]) -> str:
+        numerator, denominator = int(match["n"]), int(match["d"])
+        if (
+            denominator < 2
+            or (denominator > 100 and denominator not in _DECIMAL_DENOMINATORS)
+            or numerator >= max(10, denominator + 1)
+        ):
+            spoken = f"{spoken_number(match['n'])} over {spoken_number(match['d'])}"
+        else:
+            spoken = _fraction_words(numerator, denominator)
+        if match["w"] and 0 < numerator < denominator:
+            joined = "a half" if (numerator, denominator) == (1, 2) else spoken
+            spoken = f"{spoken_number(match['w'])} and {joined}"
+        elif match["w"]:
+            spoken = f"{spoken_number(match['w'])} {spoken}"
+        return _apart(match.string, match.start(), match.end(), spoken)
+
+    return _FRACTION_SLASH.sub(replace, text)
+
+
 def _fractions(text: str) -> str:
     def vulgar(match: re.Match[str]) -> str:
         numerator, denominator = _VULGAR[match["f"]]
@@ -1350,12 +2111,20 @@ def _fractions(text: str) -> str:
 
 
 def _slashed_numbers(text: str) -> str:
-    """12/25 and 12/25/2020 are dates (month first); any other ``a/b`` says "a slash b"."""
+    """12/25 and 12/25/2020 are dates (month first); any other ``a/b`` says "a slash b", and
+    so does one after "^" ("p^3/27", p cubed over 27)."""
 
     def replace(match: re.Match[str]) -> str:
         first, second, third = match["a"], match["b"], match["c"]
         month, day = int(first), int(second)
-        is_date = len(first) <= 2 and len(second) <= 2 and 1 <= month <= 12 and _valid_day(day)
+        exponent = match.string[match.start() - 1 : match.start()] == "^"
+        is_date = (
+            not exponent
+            and len(first) <= 2
+            and len(second) <= 2
+            and 1 <= month <= 12
+            and _valid_day(day)
+        )
         if is_date and third is None:
             return f"{MONTHS[month - 1]} {ordinal(day)}"
         if is_date and third is not None and len(third) == 4:
@@ -1395,11 +2164,38 @@ def _ranges(text: str) -> str:
     return _RANGE.sub(replace, text)
 
 
+def _leading_point(match: re.Match[str]) -> str:
+    """``".5"`` -> "point five". A caliber or a batting average is said as a whole number:
+    ".22 rifle" -> "twenty-two rifle", "a .357." -> "a three fifty-seven.", "a .300 hitter" ->
+    "a three hundred hitter"."""
+    digits = match["lead"]
+    following = _next_word(match.string, match.end())
+    previous = _word_before(match.string, match.start()).lower()
+    caliber = (
+        following in _CALIBER_WORDS
+        or previous in _BATTING_WORDS
+        or (len(digits) == 3 and following in _BATTING_AFTER)
+        # "He drew a .38.", but not "I'd give it a .75.".
+        or (
+            previous in _ORDINAL_DETERMINERS | {"a", "an"} and not following and digits in _CALIBERS
+        )
+    )
+    if not caliber or len(digits) not in (2, 3) or digits.startswith("0"):
+        return _point(digits)
+    if len(digits) == 3:
+        hundreds, rest = int(digits[0]), int(digits[1:])
+        return f"{_ONES[hundreds]} " + ("hundred" if rest == 0 else _minutes(rest))
+    return cardinal(int(digits))
+
+
 def _numbers(text: str) -> str:
     text = _MINUS.sub("minus ", text)
 
     def replace(match: re.Match[str]) -> str:
-        spoken = spoken_number(match["whole"], match["frac"])
+        if match["lead"]:
+            spoken = _leading_point(match)
+        else:
+            spoken = spoken_number(match["whole"], match["frac"])
         following = match.string[match.end() : match.end() + 1]
         # "5km" is "five km", not "fivekm".
         return spoken + " " if following.isalpha() else spoken
@@ -1648,9 +2444,11 @@ def _units(text: str) -> str:
 
 
 _STEPS: tuple[Callable[[str], str], ...] = (
+    _fraction_slashes,
     _grouped_numbers,
     _iso_dates,
     _dates,
+    _old_money,
     _times,
     _currency,
     _percentages,
@@ -1686,12 +2484,12 @@ EXPANDED_ABBREVIATIONS = frozenset(
 
 # Lowercase letter-runs that the rules above legitimately turn into other words, so the
 # "no word is lost" check doesn't flag them: the abbreviations, the letters of ones like
-# "e.g.", "p.m." and "A.D.", the endings of "1st", "1990s" and "2/3rds", and units ("ft",
-# "km/h").
+# "e.g.", "p.m." and "A.D.", the endings of "1st", "2d", "1990s" and "2/3rds", the letters of
+# money ("$5bn", "£3 10s. 6d.", "3l."), and units ("ft", "km/h").
 CONSUMED_WORDS = EXPANDED_ABBREVIATIONS | frozenset(
     {
         "nd", "rd", "th", "e", "g", "i", "et", "al", "n", "b", "a", "k", "d", "m", "am", "pm",
-        "ad", "bc", "ce", "bce", "s", "nds", "rds", "ths", "h",
+        "ad", "bc", "ce", "bce", "s", "nds", "rds", "ths", "l", "bn", "mn", "mm", "tn", "h",
     }
     | {unit for unit in _UNITS if unit.isalpha()}
 )  # fmt: skip

@@ -83,7 +83,17 @@ from fake_engine import write_fake_server
 from fake_speech import FakeKokoroServer, FakeRecogniserServer, skipping, write_speech
 from format_factory import book_in_format
 from machine_factory import ON_BATTERY, PLUGGED_IN, pin_machine
-from pdf_factory import SAMPLE_CHAPTERS, build_sample_book, plain
+from pdf_factory import (
+    PAGE_HEIGHT,
+    SAMPLE_AUTHOR,
+    SAMPLE_CHAPTERS,
+    SAMPLE_TITLE,
+    PageBuilder,
+    Typesetter,
+    build_pdf,
+    build_sample_book,
+    plain,
+)
 
 SAMPLE_RATE = 24000
 CHARS_PER_SECOND = 15.0
@@ -414,11 +424,14 @@ def test_a_new_cover_gets_a_new_image_url(
 
     _open(qtbot, backend, book)
     first = backend.coverSource
-    backend.goTo("drop")
+    backend.goTo("drop")  # closes the book
+    assert backend.coverSource == ""
     _open(qtbot, backend, book)
 
-    # The cover is decoded once, and the image goes to the dots provider.
-    assert [cover.size().toTuple() if cover else None for cover in covers] == [(1, 1), (1, 1)]
+    # The cover is decoded once, and the image goes to the dots provider. Closing the book
+    # sends None.
+    sizes = [cover.size().toTuple() if cover else None for cover in covers]
+    assert sizes == [(1, 1), None, (1, 1)]
     assert backend.coverSource != first
     backend.convertAnother()
     assert covers[-1] is None
@@ -469,6 +482,46 @@ def test_a_cover_the_dots_cant_show_counts_as_no_cover(
     else:
         assert backend.coverSource == ""
         assert covers == [None]
+
+
+def test_back_to_the_drop_screen_closes_the_book(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
+) -> None:
+    """The drop screen is where no book is loaded yet, so Back from the chapters closes it
+    (the window's title goes back to "Tomecast"), keeping the voice and speed."""
+    backend = make_backend()
+    backend.setVoice("bf_emma")
+    backend.setSpeed(1.25)
+    _open(qtbot, backend, _names_book(tmp_path))
+    backend.setChapterSelected(0, False)
+    assert backend.bookLoaded and backend.bookTitle == "Names Book" and backend.names
+
+    backend.goTo("drop")  # chaptersBackButton
+
+    assert backend.screen == "drop"
+    assert backend.bookLoaded is False
+    # Main.qml's title is the book's title only while bookLoaded is true and it isn't "".
+    assert backend.bookTitle == "" and backend.bookAuthors == ""
+    assert backend.chapters.rowCount() == 0
+    assert backend.selectionSummary["sections"] == "0 OF 0 SECTIONS"
+    assert backend.names == [] and backend.bookListName == ""
+    assert backend.coverSource == "" and backend.bookHasPages is False
+    assert (backend.voice, backend.speed) == ("bf_emma", 1.25)
+    backend.goTo("chapters")
+    backend.startConversion()
+    assert backend.screen == "drop"  # nothing to go back to, or to make
+
+    # A book still being read when Back is pressed is dropped with the one on screen.
+    _open(qtbot, backend, _names_book(tmp_path))
+    with qtbot.waitSignal(backend._worker.bookRead, timeout=10_000):
+        backend.openBook(_url(_short_book(tmp_path)))
+        assert backend.loading is True
+        backend.goTo("drop")
+        assert backend.loading is False
+    assert (backend.screen, backend.bookLoaded, backend.bookTitle) == ("drop", False, "")
+
+    _open(qtbot, backend, _names_book(tmp_path))  # opened again, it starts afresh
+    assert backend.chapters.selected_rows() == [0, 1]
 
 
 def test_unticking_chapters_updates_the_summary_and_preview(
@@ -791,6 +844,106 @@ def test_reduce_motion_and_the_hardware_label(
 
     assert backend.reduceMotion is True
     assert backend.hardwareLabel == "CPU · 8 THREADS"
+
+
+def test_the_engine_label_names_the_pinned_engine(make_backend: MakeBackend) -> None:
+    # GUI-18: the drop screen's footer read "AUDIO.CPP 0.9.4" by hand after the engine moved.
+    from tomecast.manifest import AUDIOCPP_VERSION
+
+    backend = make_backend()
+    assert backend.engineLabel == (
+        f"KOKORO 82M · AUDIO.CPP {AUDIOCPP_VERSION} · EVERYTHING STAYS ON THIS COMPUTER"
+    )
+    meta = backend.metaObject()
+    prop = meta.property(meta.indexOfProperty("engineLabel"))
+    assert prop.isConstant() and not prop.hasNotifySignal()
+
+
+@pytest.fixture
+def kde_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A config folder for ``system_reduce_motion`` to read ``kdeglobals`` from, with no
+    ``TOMECAST_REDUCE_MOTION`` and no ``gsettings`` on the PATH (the developer's own GNOME
+    setting never counts)."""
+    config = tmp_path / "config"
+    config.mkdir()
+    (tmp_path / "no-programs").mkdir()
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config))
+    monkeypatch.setenv("PATH", str(tmp_path / "no-programs"))
+    monkeypatch.delenv("TOMECAST_REDUCE_MOTION", raising=False)
+    return config
+
+
+@pytest.mark.parametrize(
+    ("kdeglobals", "off"),
+    [
+        ("[KDE]\nAnimationDurationFactor=0\n", True),
+        ("[KDE]\nAnimationDurationFactor=0.0\n", True),
+        ("[KDE]\nAnimationDurationFactor=0.5\n", False),
+        ("[KDE]\nAnimationDurationFactor=2\n", False),
+        ("[KDE]\nAnimationDurationFactor=fast\n", False),
+        ("[KDE]\nSingleClick=false\n", False),
+        ("[General]\nAnimationDurationFactor=0\n", False),  # not in [KDE]
+        ("", False),
+        # As KDE writes them: keys before the first group, groups and keys repeated, % and
+        # ; in values, [$e] markers, a bad byte and a line that isn't a key.
+        (
+            "Top=1\n[General]\nName[de]=Breeze %u;x\nfont=Noto Sans,10,-1,5,50,0,0,0,0,0\n"
+            "[KDE]\nAnimationDurationFactor=1\n[Icons]\nTheme[$e]=$HOME/icons\nstray\n"
+            "\udcff\n[KDE]\nAnimationDurationFactor=0\nSingleClick=false\n",
+            True,
+        ),
+        # One odd line elsewhere doesn't hide the setting: an empty key, a group line that
+        # isn't closed, a key with no value, a stray "[", a line separator inside a value.
+        ("[General]\n=oops\n[KDE]\nAnimationDurationFactor=0\n", True),
+        ("[KDE]\n[General\nAnimationDurationFactor=0\n", True),  # still in [KDE]
+        ("[General]\nflag\n[ oops\nx[=1\nName=a [Icons]\n[KDE]\nAnimationDurationFactor=0\n", True),
+        ("  [KDE]  \r\n  AnimationDurationFactor = 0  \r\n", True),  # spaces and CRLF
+        # KConfig's markers: [$i] locks a group or a key, [$e] expands a value.
+        ("[KDE][$i]\nAnimationDurationFactor=0\n", True),
+        ("[KDE]\nAnimationDurationFactor[$i]=0\n", True),
+        ("[KDE]\nAnimationDurationFactor[$ie]=0\n", True),
+        ("[$i]\n[KDE]\nAnimationDurationFactor=0\n", True),  # the whole file locked
+        ("[KDE]\n[$i]\nAnimationDurationFactor=0\n", False),  # no group: not [KDE]
+        # Another group, another key, another value.
+        ("[KDE][Style]\nAnimationDurationFactor=0\n", False),
+        ("[KDE]\nAnimationDurationFactor[de]=0\n", False),
+        ("[KDE]\nanimationdurationfactor=0\n", False),  # KConfig keys are case-sensitive
+        ("[KDE]\n# AnimationDurationFactor=0\n", False),
+        ("[KDE]\nAnimationDurationFactor=0\nAnimationDurationFactor=1\n", False),  # last counts
+    ],
+)
+def test_reduce_motion_follows_kdes_animation_speed(
+    kde_config: Path, kdeglobals: str, off: bool
+) -> None:
+    # GUI-06: only TOMECAST_REDUCE_MOTION and GNOME's setting were read, not KDE's.
+    (kde_config / "kdeglobals").write_bytes(kdeglobals.encode("utf-8", "surrogateescape"))
+    assert backend_module.system_reduce_motion() is off
+
+
+def test_reduce_motion_without_a_readable_kdeglobals(
+    kde_config: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert backend_module.system_reduce_motion() is False  # no file
+    (kde_config / "kdeglobals").mkdir()  # there, but can't be read as a file
+    assert backend_module.system_reduce_motion() is False
+    # No XDG_CONFIG_HOME (or a relative one): ~/.config/kdeglobals.
+    home = tmp_path / "home"
+    (home / ".config").mkdir(parents=True)
+    (home / ".config" / "kdeglobals").write_text("[KDE]\nAnimationDurationFactor=0\n")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", "relative/config")
+    assert backend_module.system_reduce_motion() is True
+    monkeypatch.delenv("XDG_CONFIG_HOME")
+    assert backend_module.system_reduce_motion() is True
+    # GNOME's setting and TOMECAST_REDUCE_MOTION still count on their own.
+    (home / ".config" / "kdeglobals").unlink()
+    assert backend_module.system_reduce_motion() is False
+    monkeypatch.setattr(backend_module, "_gnome_animations_off", lambda: True)
+    assert backend_module.system_reduce_motion() is True
+    monkeypatch.setattr(backend_module, "_gnome_animations_off", lambda: False)
+    monkeypatch.setenv("TOMECAST_REDUCE_MOTION", "1")
+    assert backend_module.system_reduce_motion() is True
 
 
 def test_the_hardware_label_says_when_the_cpu_runs_on_battery(
@@ -2293,6 +2446,49 @@ def test_page_numbers_can_be_read_and_the_list_follows(
     assert seen == [False, True]
 
 
+def _headed_title_page_book(path: Path) -> Path:
+    """The sample chapters after a title page that has the running header and a page
+    number too: read with its page numbers, the header makes a section of its own."""
+    title_page = PageBuilder(top=PAGE_HEIGHT - 160)
+    title_page.header(SAMPLE_TITLE.upper()).footer("1")
+    title_page.heading(SAMPLE_TITLE, size=24).gap(20).line(SAMPLE_AUTHOR, size=14)
+    setter = Typesetter(SAMPLE_TITLE, first_number=2)
+    for heading, paragraphs in SAMPLE_CHAPTERS:
+        setter.new_page()
+        setter.heading(heading)
+        for paragraph in paragraphs:
+            setter.paragraph(paragraph)
+    setter.finish_page()
+    return build_pdf(path, [title_page.page, *setter.pages], title=SAMPLE_TITLE)
+
+
+def test_ticks_stay_with_their_sections_when_the_switches_add_one(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
+) -> None:
+    """Reading page numbers adds a section at the top and moves every row down one. The
+    rows keep the user's ticks; the new one gets its default."""
+    backend = make_backend()
+    _open(qtbot, backend, _headed_title_page_book(tmp_path / "magi.pdf"))
+    titles = [
+        "The Gift of the Magi. O. Henry", "One Dollar and Eighty-Seven Cents",
+        "Mr. James Dillingham Young", "The Pier-Glass",
+    ]  # fmt: skip
+    assert [row["title"] for row in _rows(backend.chapters)] == titles
+    backend.setChapterSelected(0, True)  # the title page, front matter: hear it anyway
+    backend.setChapterSelected(2, False)  # leave out a chapter
+
+    backend.setSkipPageNumbers(False)
+
+    rows = _rows(backend.chapters)
+    assert [row["title"] for row in rows] == ["Untitled section", *titles]
+    assert [row["selected"] for row in rows] == [False, True, True, False, True]
+    assert backend.selectionSummary["sections"] == "3 OF 5 SECTIONS"
+
+    backend.setFootnotesAtEnd(True)
+    backend.setSkipPageNumbers(True)
+    assert [row["selected"] for row in _rows(backend.chapters)] == [True, True, False, True]
+
+
 def test_footnotes_can_be_read_at_chapter_end(
     qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
 ) -> None:
@@ -2679,7 +2875,7 @@ def test_one_thing_plays_at_a_time_with_the_fixes(
     backend.playText("Zorp met Mira on 4 July.")  # TRY ANY WORD: switches again
     assert (backend.playingName, backend.tryPlaying) == ("", True)
     qtbot.waitUntil(lambda: len(engines.texts) == 3)
-    backend.playText("anything")  # a second press stops it
+    backend.playText("Zorp met Mira on 4 July. ")  # a second press, same text: stops it
     assert backend.tryPlaying is False and backend._playback is None
     # Each was voiced as the book will be: with the fixes and the number rules.
     assert engines.texts == ["Zawrp", "Mira", "Zawrp met Mira on the fourth of July."]
@@ -2691,6 +2887,52 @@ def test_one_thing_plays_at_a_time_with_the_fixes(
     assert len(engines.texts) == 3
     backend.playText("   ")  # nothing to say
     assert backend.tryPlaying is False
+
+
+def test_try_any_word_plays_text_edited_while_it_plays(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
+) -> None:
+    # GUI-14: Enter with edited text while "Della" plays used to stop it, and the new text
+    # was never voiced.
+    engines = Engines()
+    backend = make_backend(engines, player=_sleepy_player(tmp_path))
+    backend.playText("Della")
+    qtbot.waitUntil(lambda: backend._playback is not None)
+    assert backend.tryPlaying is True
+
+    backend.playText("Della Young")  # edited, then Enter: plays the new text
+    assert backend.tryPlaying is True
+    qtbot.waitUntil(lambda: backend._playback is not None)
+    assert engines.texts == ["Della", "Della Young"]
+    assert backend.tryPlaying is True
+
+    backend.playText(" Della Young ")  # the same text again: stops it
+    assert backend.tryPlaying is False and backend._playback is None
+    assert engines.texts == ["Della", "Della Young"]
+
+
+def test_try_any_word_stops_on_an_empty_text(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
+) -> None:
+    # PR #123 review: the button reads "Stop" while TRY ANY WORD plays, and sends "" then,
+    # so a press stops even after the field was edited. An empty text voices nothing.
+    engines = Engines()
+    backend = make_backend(engines, player=_sleepy_player(tmp_path))
+    backend.playText("Della")
+    qtbot.waitUntil(lambda: backend._playback is not None)
+    backend.playText("")
+    assert backend.tryPlaying is False and backend._playback is None
+    # While it's still being voiced, too: the voicing that finishes later isn't played.
+    backend.playText("Della Young")
+    assert backend.tryPlaying is True and backend._playback is None
+    backend.playText("  ")
+    assert backend.tryPlaying is False
+    qtbot.waitUntil(lambda: engines.texts == ["Della", "Della Young"])
+    qtbot.wait(200)
+    assert backend.tryPlaying is False and backend._playback is None
+    # With nothing playing, an empty text does nothing at all.
+    backend.playText("")
+    assert backend.tryPlaying is False and engines.texts == ["Della", "Della Young"]
 
 
 def test_the_voice_preview_uses_the_fixes_too(

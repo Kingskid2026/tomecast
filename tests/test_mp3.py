@@ -214,6 +214,7 @@ def test_cover_is_embedded_as_front_cover_in_every_file(tmp_path: Path, media_ty
         ).stderr.decode()
         assert re.search(r"comment\s*:\s*Cover \(front\)", listing)
         assert "attached pic" in listing
+        assert read_metadata(path).tags["album"] == "The Test Book"  # the tags are input 2
 
 
 def test_no_cover_means_no_picture(book: tuple[PackagedBook, list[ChapterAudio]]) -> None:
@@ -226,6 +227,61 @@ def test_empty_titles_become_chapter_n(tmp_path: Path) -> None:
     packaged = make(tmp_path, chapters)
     assert [p.name for p in files(packaged.output)] == ["01 - Chapter 1.mp3", "02 - Two.mp3"]
     assert read_metadata(files(packaged.output)[0]).tags["title"] == "Chapter 1"
+
+
+def test_tags_no_command_line_can_hold_are_written(tmp_path: Path) -> None:
+    """A NUL in a tag stopped the MP3s with "ValueError: embedded null byte", and a title of
+    over 128 KB (an unclosed <h1>) with "Argument list too long", after the whole book was
+    voiced. The tags go through a file now, cleaned and capped."""
+    huge = "It was the best of times, it was the worst of times, " * 4000  # 212 KB
+    info = AudiobookInfo("The \x00Test Book", ("Ada\x00 Writer",), "Kokoro", "en", None)
+    chapters = [
+        ChapterAudio(title, (write_tone(tmp_path / f"{n}.wav", 0.3),), (0.1,))
+        for n, title in enumerate(["Chapter 1. The \x00Door opens", huge])
+    ]
+
+    packaged = make(tmp_path, chapters, info=info)
+
+    first, second = (read_metadata(path).tags for path in files(packaged.output))
+    assert first["title"] == "Chapter 1. The Door opens"
+    assert first["album"] == second["album"] == "The Test Book"
+    assert first["artist"] == second["artist"] == "Ada Writer"
+    assert len(second["title"]) <= 500
+    assert second["title"].endswith("…")
+    assert huge.startswith(second["title"].removesuffix("…"))
+    assert [c.title for c in packaged.chapters] == [c.title for c in chapters]
+
+
+def test_no_tag_goes_on_the_command_line(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    commands: list[list[str]] = []
+    real = packaging._encode
+
+    def encode(command: list[str], *args: object, **kwargs: object) -> None:
+        commands.append(command)
+        real(command, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(packaging, "_encode", encode)
+    info = AudiobookInfo("Book Title", ("Author Name",), "Narrator Voice", "en", None)
+    make(tmp_path, [chapter(tmp_path, "Chapter Title", [(0.3, 0.1)])], info=info)
+
+    (command,) = commands
+    assert "-metadata" not in command
+    assert not any(
+        text in argument
+        for argument in command
+        for text in ("Book Title", "Author Name", "Narrator Voice", "Chapter Title")
+        if not argument.endswith(".mp3")  # the file's name has the chapter title
+    )
+
+
+def test_language_tag_is_an_iso_639_2_code(tmp_path: Path) -> None:
+    """ID3v2.3 defines the language tag (TLAN) as ISO 639-2: "eng", not the book's "en"."""
+    for language, expected in (("en-GB", "eng"), ("fr", "fre"), ("xx", None)):
+        info = AudiobookInfo("The Test Book", ("Ada",), "Kokoro", language, None)
+        (tmp_path / language).mkdir()
+        packaged = make(tmp_path / language, [chapter(tmp_path, "A", [(0.3, 0.1)])], info=info)
+        (path,) = files(packaged.output)
+        assert read_metadata(path).tags.get("language") == expected
 
 
 def test_special_characters_in_titles_and_tags(tmp_path: Path) -> None:

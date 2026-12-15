@@ -7,10 +7,12 @@ import threading
 import time
 import wave
 from pathlib import Path
+from typing import Literal
 
 import imageio_ffmpeg  # type: ignore[import-untyped]
 import pytest
 from epub_factory import Page, build_epub
+from test_packaging import black_png, read_metadata
 
 from tomecast.audio import write_silence
 from tomecast.book import Book, Chapter, Cover
@@ -482,6 +484,58 @@ def test_a_damaged_cover_is_dropped_with_a_warning(tmp_path: Path) -> None:
 
     assert result.warnings == ("The book's cover image is damaged, so the audiobook has no cover.",)
     assert (tmp_path / "b.m4b").is_file()
+
+
+def test_a_cover_too_large_to_decode_is_dropped_with_a_note(tmp_path: Path) -> None:
+    huge = Cover(black_png(12000, 12000), "image/png")  # 140 KB that decodes to 144 MB
+    book = Book("B", ("A",), "en", (Chapter("One", ("Hello.",)),), cover=huge)
+
+    result = convert_book(book, FakeEngine(), tmp_path / "b.m4b", workdir=tmp_path / "w")
+
+    assert result.warnings == (
+        "The book's cover image is too large (12000 by 12000 pixels), "
+        "so the audiobook has no cover.",
+    )
+    assert (tmp_path / "b.m4b").is_file()
+
+
+@pytest.mark.parametrize("format", ["mp3", "m4b"])
+def test_titles_with_control_characters_or_no_end_are_voiced_whole_and_packaged(
+    tmp_path: Path, format: Literal["mp3", "m4b"]
+) -> None:
+    """A NUL in a title stopped the MP3s after the whole book was voiced (and cut the M4B's
+    chapter title short), and so did a title too long for the command line. Only the tags are
+    cleaned and capped: every word of the titles is still voiced."""
+    long_title = "Chapter Two, in which " + "the heading goes on and on " * 30  # 832 characters
+    book = Book(
+        "The \x00Book",
+        ("Ada\x00 Writer",),
+        "en",
+        (
+            Chapter("Chapter One. The \x00Door opens", ("It rained.",)),
+            Chapter(long_title, ("The end.",)),
+        ),
+    )
+    engine = FakeEngine()
+    output = tmp_path / ("Book" if format == "mp3" else "Book.m4b")
+
+    result = convert_book(book, engine, output, workdir=tmp_path / "w", format=format)
+
+    spoken = "".join("".join(t.split()) for t in engine.texts)
+    source = "".join(
+        "".join(p.split()) for chapter in book.chapters for p in chapter.spoken_paragraphs()
+    )
+    assert spoken == source  # every word, the long title's too
+    if format == "mp3":
+        first, second = (read_metadata(path).tags for path in sorted(output.glob("*.mp3")))
+        titles = [first["title"], second["title"]]
+        assert first["album"] == "The Book"
+    else:
+        titles = _chapter_titles(output)
+    assert titles[0] == "Chapter One. The Door opens"
+    assert len(titles[1]) <= 500
+    assert titles[1].endswith("…")
+    assert [c.title for c in result.chapters] == [c.title for c in book.chapters]
 
 
 def test_what_the_reader_couldnt_read_is_in_the_warnings(tmp_path: Path) -> None:

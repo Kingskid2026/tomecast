@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, ClassVar
@@ -39,7 +40,12 @@ _CHAPTER_PREFIX = re.compile(
     r"(?:\s*[.:]\s*|\s*[\u2014\u2013]\s*|\s+-\s+|\s+)(?=\S)",
     re.IGNORECASE,
 )
-_BARE_PREFIX = re.compile(r"^\s*(?:\d+|[IVXLCDM]+)[.:)]\s+(?=\S)")
+# The "IV. " in "IV. Pig and Pepper" and the "12. " in "12. Home".
+_BARE_PREFIX = re.compile(r"^\s*(?:\d+|[IVXLCDM]{2,})[.:)]\s+(?=\S)")
+# The "I. " in "I. A New Day". A lone letter can be an initial ("C. S. Lewis Remembered",
+# "L. Frank Baum"), so it's a number only in a book that numbers its titles this way, and
+# never before another initial. D and M (500 and 1000) never number a chapter on their own.
+_BARE_LETTER = re.compile(r"^\s*[IVXLC][.:)]\s+(?![A-Z]\.(?:\s|$))(?=\S)")
 
 FRONT_MATTER_LABEL = "FRONT MATTER"
 BACK_MATTER_LABEL = "BACK MATTER"
@@ -49,14 +55,24 @@ UNTITLED = "Untitled section"
 """What a section with no title is called in the window."""
 
 
-def display_title(title: str) -> str:
+def display_title(title: str, *, bare_numbering: bool = False) -> str:
     """The title without a leading "Chapter N.": the window shows chapter titles only.
-    A section with no title is called "Untitled section"."""
-    for prefix in (_CHAPTER_PREFIX, _BARE_PREFIX):
+    A section with no title is called "Untitled section".
+
+    ``bare_numbering``: the book numbers its titles "I. ", "II. "…, so a lone "I. " or
+    "V. " is a number too (see :func:`uses_bare_numbering`).
+    """
+    prefixes = (_CHAPTER_PREFIX, _BARE_PREFIX, _BARE_LETTER)
+    for prefix in prefixes if bare_numbering else prefixes[:2]:
         stripped = prefix.sub("", title, count=1)
         if stripped != title:
             return stripped.strip() or UNTITLED
     return title.strip() or UNTITLED
+
+
+def uses_bare_numbering(titles: Sequence[str]) -> bool:
+    """True when at least two titles start with a bare number ("I. ", "2. ", "IV. ")."""
+    return sum(1 for title in titles if _BARE_PREFIX.match(title) or _BARE_LETTER.match(title)) >= 2
 
 
 def matter_labels(matter: Sequence[Matter | None]) -> list[str]:
@@ -149,6 +165,63 @@ class Section:
         return self.title.upper()
 
 
+# How many words of a section's text find its row again when its title can't.
+_KEY_WORDS = 8
+_WORD = re.compile(r"[^\W\d_]+")  # letters only: a page number kept or not doesn't count
+
+# A row's keys, best first (see _row_keys). None where the row has nothing to go on.
+_RowKeys = tuple[tuple[object, ...] | None, ...]
+
+
+def _first_words(chapter: Chapter) -> str:
+    """The first words of a section's text, lowercased, without numbers or punctuation."""
+    for paragraph in chapter.paragraphs:
+        words = _WORD.findall(paragraph.casefold())
+        if words:
+            return " ".join(words[:_KEY_WORDS])
+    return ""
+
+
+def _row_keys(sections: Sequence[Section]) -> list[_RowKeys]:
+    """What finds each row again after the book is cleaned again, best first: its title and
+    first words together, its title alone, then its first words alone. Each key ends with
+    how many rows above have the same one, so sections with the same title stay apart."""
+    seen: Counter[tuple[object, ...]] = Counter()
+    rows: list[_RowKeys] = []
+    for section in sections:
+        title = " ".join(section.chapter.title.split())
+        words = _first_words(section.chapter)
+        keys: list[tuple[object, ...] | None] = []
+        for key in (("both", title, words), ("title", title), ("words", words)):
+            if any(key[1:]):
+                keys.append((*key, seen[key]))
+                seen[key] += 1
+            else:
+                keys.append(None)  # no title, or no text
+        rows.append(tuple(keys))
+    return rows
+
+
+def _find_rows(
+    chosen: Sequence[tuple[_RowKeys, bool]], rows: Sequence[_RowKeys]
+) -> dict[int, bool]:
+    """Find each of the user's choices (with its old row's keys) among the new ``rows``, by
+    the best key they share. A choice whose section is gone is dropped."""
+    found: dict[int, bool] = {}
+    for best in range(3):
+        free = {keys[best]: row for row, keys in enumerate(rows) if row not in found}
+        free.pop(None, None)
+        waiting: list[tuple[_RowKeys, bool]] = []
+        for keys, selected in chosen:
+            row = free.pop(keys[best], None) if keys[best] is not None else None
+            if row is None:
+                waiting.append((keys, selected))
+            else:
+                found[row] = selected
+        chosen = waiting
+    return found
+
+
 class ChapterModel(QAbstractListModel):
     """One row per section of the book, with an editable ``selected`` role."""
 
@@ -176,6 +249,8 @@ class ChapterModel(QAbstractListModel):
         super().__init__(parent)
         self._sections: list[Section] = []
         self._meter_scale = 1.0
+        # The rows the user ticked or unticked, and how: kept when the book is cleaned again.
+        self._choices: dict[int, bool] = {}
 
     # --- Filling ------------------------------------------------------------------------
 
@@ -191,36 +266,38 @@ class ChapterModel(QAbstractListModel):
 
         ``matter`` says which chapters are front or back matter (as found by
         :func:`tomecast.cleanup.clean`); without it, :func:`tomecast.cleanup.find_matter`
-        decides. With ``keep_selection`` (the same book, cleaned again), rows keep their
-        ticks if they're still the same section.
+        decides. With ``keep_selection`` (the same book, cleaned again), a row the user
+        ticked or unticked keeps that tick wherever its section is now, even when the new
+        cleanup added or removed a section before it. Rows the user didn't touch get the
+        new defaults.
         """
         kinds = tuple(matter) if matter is not None else find_matter(book)
-        previous = {
-            (row, section.title, section.front_matter): section.selected
-            for row, section in enumerate(self._sections)
-        }
+        bare_numbering = uses_bare_numbering([chapter.title for chapter in book.chapters])
         sections: list[Section] = []
-        for row, (chapter, kind, label) in enumerate(
-            zip(book.chapters, kinds, matter_labels(kinds), strict=True)
-        ):
-            title = display_title(chapter.title)
+        for chapter, kind, label in zip(book.chapters, kinds, matter_labels(kinds), strict=True):
+            title = display_title(chapter.title, bare_numbering=bare_numbering)
             is_matter = kind is not None
-            selected = not (is_matter and skip_front_matter)
-            if keep_selection:
-                selected = previous.get((row, title, is_matter), selected)
             sections.append(
                 Section(
                     chapter=chapter,
                     title=title,
                     words=word_count(chapter),
                     front_matter=is_matter,
-                    selected=selected,
+                    selected=not (is_matter and skip_front_matter),
                     matter_label=label,
                 )
             )
+        choices: dict[int, bool] = {}
+        if keep_selection:
+            old_keys = _row_keys(self._sections)
+            chosen = [(old_keys[row], selected) for row, selected in self._choices.items()]
+            choices = _find_rows(chosen, _row_keys(sections))
+            for row, selected in choices.items():
+                sections[row].selected = selected
         longest = max((section.minutes for section in sections), default=0.0)
         self.beginResetModel()
         self._sections = sections
+        self._choices = choices
         # One dot per minute, unless the longest section wouldn't fit in the meter.
         self._meter_scale = min(1.0, METER_DOTS / longest) if longest > 0 else 1.0
         self.endResetModel()
@@ -229,6 +306,7 @@ class ChapterModel(QAbstractListModel):
     def clear(self) -> None:
         self.beginResetModel()
         self._sections = []
+        self._choices = {}
         self.endResetModel()
         self.selectionChanged.emit()
 
@@ -266,6 +344,7 @@ class ChapterModel(QAbstractListModel):
         """Tick or untick one row. Returns False if ``row`` doesn't exist."""
         if not 0 <= row < len(self._sections):
             return False
+        self._choices[row] = selected
         if self._sections[row].selected != selected:
             self._sections[row].selected = selected
             index = self.index(row)
@@ -274,9 +353,12 @@ class ChapterModel(QAbstractListModel):
         return True
 
     def set_front_matter_selected(self, selected: bool) -> None:
-        """Tick or untick every row marked as front matter."""
+        """Tick or untick every row marked as front matter. Those rows follow the switch
+        from now on, whatever the user chose for them before."""
         changed = False
         for row, section in enumerate(self._sections):
+            if section.front_matter:
+                self._choices.pop(row, None)
             if section.front_matter and section.selected != selected:
                 section.selected = selected
                 index = self.index(row)

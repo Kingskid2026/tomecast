@@ -17,15 +17,18 @@ import numpy
 import pypdfium2 as pdfium
 import pytest
 from pdf_factory import (
+    LEADING,
     MARGIN,
     PAGE_HEIGHT,
     PAGE_WIDTH,
     SAMPLE_CHAPTERS,
+    Line,
     PageBuilder,
     PdfPage,
     build_pdf,
     build_sample_book,
     plain,
+    tex_spans,
 )
 
 from tomecast.book import Band, Role
@@ -526,6 +529,93 @@ def test_monospaced_words_are_cut_where_the_lines_put_spaces(tmp_path: Path) -> 
     assert layout.fallbacks == []
     assert book.chapters[0].paragraphs == (" ".join(MONOSPACED_LINES),)
     assert "".join(word.text for word in page_words(chars)) == "".join(char.text for char in chars)
+
+
+def numbers_page() -> PdfPage:
+    """Raised numbers the line builder writes its own way: exponents ("10^6", "x^2"), a raised
+    number after a year that may be a marker ("1905¹ and"), whose plain-numbered note is under
+    it, and stacked fractions ("8⁄9", and "3 1⁄2" after a whole number)."""
+    page = PageBuilder()
+    page.paragraph(
+        [
+            "The flat measured 10^6^ square inches, and if y = x^2^ then the",
+            "rent grew as the square of the floor. Einstein published it in",
+            "1905^1^ and Bohr replied soon after that.",
+        ]
+    )
+    page.fraction("The first is expressed by", "8", "9", ", the second", y=page.y - LEADING)
+    page.fraction("and the rent rose by 3", "1", "2", " dollars.", y=page.y - 2 * LEADING)
+    page.footnotes(["1 Annalen der Physik, vol. 17."]).footer("3")
+    return page.page
+
+
+def numbers_boxes() -> list[Region]:
+    top = PAGE_HEIGHT - MARGIN
+    return [box(Label.TEXT, TEXT_LEFT, 500, TEXT_RIGHT, top + 4), NOTES, FOOTER]
+
+
+def test_raised_numbers_written_their_own_way_pass_the_check(tmp_path: Path) -> None:
+    """The page isn't left to the rules because a line reads "10^6" where the page has the
+    word "106", or "3 1⁄2" where it has "3", "1" and "2". It reads as the rules read it."""
+    path = build_pdf(tmp_path / "numbers.pdf", [numbers_page()])
+    layout = HeronLayout(FakeDetector([numbers_boxes()]))
+
+    result = clean(read_pdf(path, layout=layout))
+
+    assert layout.fallbacks == []
+    text = " ".join(p for chapter in result.book.chapters for p in chapter.paragraphs)
+    assert text == (
+        "The flat measured 10^6 square inches, and if y = x^2 then the rent grew as the square "
+        "of the floor. Einstein published it in 1905 and Bohr replied soon after that. "
+        "The first is expressed by 8\u20449, the second and the rent rose by 3 1\u20442 dollars."
+    )
+    rules = clean(read_pdf(path))
+    assert text == " ".join(p for chapter in rules.book.chapters for p in chapter.paragraphs)
+    assert [(r.rule, r.text) for r in result.removed if r.rule != "page-numbers"] == [
+        ("footnote-markers", "1"),
+        ("footnotes", "Annalen der Physik, vol. 17."),
+    ]
+
+
+def test_tex_degrees_and_seconds_pass_the_check(tmp_path: Path) -> None:
+    """The reader writes TeX's raised circle after a number as "°" and two primes side by
+    side as "″" in the page's characters, so the page's words read as its lines do, and the
+    page isn't left to the rules."""
+    page = PageBuilder()
+    for text in (
+        "Ptolemy gave the obliquity as 23\u25e651\u203220\u2032\u2032, and a",
+        "right angle is 90\u25e6, and f\u2032\u2032(x) is the second derivative.",
+    ):
+        page.page.lines.append(Line(MARGIN, page.y, tex_spans(text)))
+        page.y -= LEADING
+    path = build_pdf(tmp_path / "angle.pdf", [page.page])
+    layout = HeronLayout(FakeDetector([[box(Label.TEXT, 0, 0, PAGE_WIDTH, PAGE_HEIGHT)]]))
+
+    result = clean(read_pdf(path, layout=layout))
+
+    assert layout.fallbacks == []
+    assert [p for chapter in result.book.chapters for p in chapter.paragraphs] == [
+        "Ptolemy gave the obliquity as 23\u00b051\u203220\u2033, and a right angle is 90\u00b0, "
+        "and f\u2033(x) is the second derivative."
+    ]
+
+
+def test_the_check_catches_a_lost_digit_in_a_fraction(tmp_path: Path) -> None:
+    """Words with digits may be cut differently, but they must hold the same characters."""
+    path = build_pdf(tmp_path / "numbers.pdf", [numbers_page()])
+    result = lay_out(path, numbers_boxes())
+    document = pdfium.PdfDocument(path)
+    textpage = document[0].get_textpage()
+    words = page_words(_page_chars(textpage)[0])
+    textpage.close()
+    document.close()
+    check_words(words, result)  # as built, every word is there
+
+    line = next(line for block in result.blocks for line in block.lines if "8\u20449" in line.text)
+    line.text = line.text.replace("8\u20449", "8\u2044")  # the 9 goes missing
+
+    with pytest.raises(LayoutMismatch, match="9"):
+        check_words(words, result)
 
 
 def test_a_page_the_model_fails_on_is_read_by_the_rules(tmp_path: Path) -> None:
