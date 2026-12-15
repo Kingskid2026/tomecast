@@ -689,11 +689,13 @@ class Backend(QObject):
 
     @Slot(str)
     def goTo(self, screen: str) -> None:
-        """Move between the screens a back (or next) button may reach from here."""
+        """Move between the screens a back (or next) button may reach from here. Going to
+        the drop screen closes the book."""
         current = self._screen
         if screen == current or current == "converting":
             return
         if screen == "drop":
+            self._close_book()  # the drop screen is where no book is loaded yet
             self._show("drop")
         elif screen == "chapters" and self._bookLoaded:
             self._show("chapters")
@@ -953,22 +955,7 @@ class Backend(QObject):
         """Back to the drop screen with no book, keeping the voice and speed."""
         if self._screen == "converting":
             return
-        self._stop_preview()
-        self._raw_book = None
-        self._book = None
-        self._book_path = None
-        self._read_job = None
-        self._chapters.clear()
-        self._set_cover(None)
-        self._fix_lists = None
-        for name, value in (
-            ("bookLoaded", False), ("loading", False), ("bookTitle", ""), ("bookAuthors", ""),
-            ("bookHasPages", False), ("names", []), ("nameFixes", {}), ("fixes", []),
-            ("bookListName", ""),
-            ("outputPath", ""), ("audioLength", ""), ("doneSummary", ""), ("warnings", []),
-            ("errorMessage", ""),
-        ):  # fmt: skip
-            self._update(name, value)
+        self._close_book()
         self._show("drop")
 
     # --- Shutting down ---------------------------------------------------------------------
@@ -1176,6 +1163,25 @@ class Backend(QObject):
         self._update("errorMessage", message)
 
     # --- Helpers ---------------------------------------------------------------------------
+
+    def _close_book(self) -> None:
+        """Forget the book, and any book still being read, keeping the voice and speed."""
+        self._stop_preview()
+        self._raw_book = None
+        self._book = None
+        self._book_path = None
+        self._read_job = None
+        self._chapters.clear()
+        self._set_cover(None)
+        self._fix_lists = None
+        for name, value in (
+            ("bookLoaded", False), ("loading", False), ("bookTitle", ""), ("bookAuthors", ""),
+            ("bookHasPages", False), ("names", []), ("nameFixes", {}), ("fixes", []),
+            ("bookListName", ""),
+            ("outputPath", ""), ("audioLength", ""), ("doneSummary", ""), ("warnings", []),
+            ("errorMessage", ""),
+        ):  # fmt: skip
+            self._update(name, value)
 
     def _cleanup_options(self) -> CleanupOptions:
         """The cleanup the switches ask for. Front and back matter is found but not removed:

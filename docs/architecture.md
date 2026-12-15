@@ -110,7 +110,7 @@ Front matter is only looked for in the opening part of the book: before the firs
 Tests build PDFs from scratch (`tests/pdf_factory.py`, public-domain text only) and check known pages against the exact expected spoken text, plus a coverage test: the sample book set on short pages, with words, sentences and paragraphs split by page and column breaks, must keep every sentence of the story, in order.
 
 **Where the switches are:**
-- **Window:** above the chapter list, "Skip page numbers" (only for books with pages), "Skip front matter" (unticks the front and back matter rows, which stay listed so they can be ticked again) and "Read footnotes at chapter end". Changing the first or last cleans the book again and refreshes the list.
+- **Window:** above the chapter list, "Skip page numbers" (only for books with pages), "Skip front matter" (unticks the front and back matter rows, which stay listed so they can be ticked again) and "Read footnotes at chapter end". Changing the first or last cleans the book again and refreshes the list, keeping the ticks the user set (each found again by its section's title and first words, not its position).
 - **Terminal:** `tomecast convert` with `--keep-page-numbers`, `--keep-front-matter` and `--footnotes {drop,end}`.
 - **Chapter list with checkboxes:** the window shows what it found, so the user can untick anything the rules got wrong *before* converting.
 

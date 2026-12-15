@@ -65,7 +65,7 @@ Every property has a `<name>Changed` notify signal. Lists are plain JS arrays of
 |---|---|
 | `setThemeSetting(name)` | switch the theme |
 | `setUseGpu(on)` | use the graphics card (through the driver already installed) or the CPU. Saved. Refreshes `downloadNote` and `hardwareLabel` |
-| `goTo(screen)` | move between screens that are allowed from here (back buttons, and Next): `"voice"` from chapters, done or names; `"names"` only from voice, and only when `names` isn't empty |
+| `goTo(screen)` | move between screens that are allowed from here (back buttons, and Next): `"voice"` from chapters, done or names; `"names"` only from voice, and only when `names` isn't empty. `"drop"` (the chapters screen's Back) closes the book, as `convertAnother()` does: the drop screen is where no book is loaded yet. A book still being read is dropped too |
 | `chooseBookFolder()` → string | the folder the file dialog should open in (last used, else `~`) |
 | `dismissError()` | clear `errorMessage` |
 
@@ -88,6 +88,8 @@ Every property has a `<name>Changed` notify signal. Lists are plain JS arrays of
 
 `ChapterModel` roles: `title` (without a leading "Chapter N."; rows show titles only, no index numbers), `wordsLabel` (`"2,181"`), `minutesLabel` (`"14 min"`, `"<1 min"`), `meterLit` (0–17 dots), `frontMatter` (bool: front or back matter, which "Skip front matter" unticks), `matterLabel` (`"FRONT MATTER"` before the story, `"BACK MATTER"` after it, `""` otherwise; a flagged section between two read ones, such as the contents after a preface, goes with the nearer end; the tag after the title shows it), `selected` (bool, editable).
 
+A title loses a leading "Chapter N." and a bare number ("IV. ", "12. "). A lone numeral letter ("I. ", "V. ") is dropped only when at least two of the book's titles start with a bare number, and never before another initial, so "C. S. Lewis Remembered", "M. Poirot Explains" and "L. Frank Baum" keep their first initial in the rows, their accessible names and the converting screen's chapter label.
+
 | Slot | Does |
 |---|---|
 | `openBook(url)` | read a book (a `file://` URL from the file dialog, or a dropped file), then go to `"chapters"` |
@@ -96,7 +98,7 @@ Every property has a `<name>Changed` notify signal. Lists are plain JS arrays of
 | `setSkipPageNumbers(on)` | cleans the book again with the new switch and refreshes the chapter list (see below) |
 | `setFootnotesAtEnd(on)` | the same, for footnotes |
 
-**Cleanup.** The worker reads the book with `read_book()` and sends it as read (for a PDF, with its layout in `Book.raw`). The backend keeps that and runs `tomecast.cleanup.clean()` on the GUI thread, with `page_numbers=skipPageNumbers`, `footnotes="end"` if `footnotesAtEnd` else `"drop"`, and `skip=frozenset()`: front and back matter is found (`CleanupResult.matter`) but not removed, because "Skip front matter" unticks those rows instead, so they can be ticked again. Cleaning doesn't parse the PDF again, so it's quick: about 35 ms for a 360-page book (reading that book takes about 2.5 s). When `setSkipPageNumbers` or `setFootnotesAtEnd` changes a switch, the book is cleaned again and the rows replaced; a row that is still the same section (same position, title and front-matter flag) keeps its tick. `startConversion` sends the cleaned book. Front and back matter rules are in docs/architecture.md ("Cleanup").
+**Cleanup.** The worker reads the book with `read_book()` and sends it as read (for a PDF, with its layout in `Book.raw`). The backend keeps that and runs `tomecast.cleanup.clean()` on the GUI thread, with `page_numbers=skipPageNumbers`, `footnotes="end"` if `footnotesAtEnd` else `"drop"`, and `skip=frozenset()`: front and back matter is found (`CleanupResult.matter`) but not removed, because "Skip front matter" unticks those rows instead, so they can be ticked again. Cleaning doesn't parse the PDF again, so it's quick: about 35 ms for a 360-page book (reading that book takes about 2.5 s). When `setSkipPageNumbers` or `setFootnotesAtEnd` changes a switch, the book is cleaned again and the rows replaced. The ticks the user set survive a re-clean. Each row the user ticked or unticked is found again by its title and the first words of its text (then by either one alone, counting rows that share it), not by its position. So a section that appears or goes away above it doesn't move the tick to another row. Rows the user didn't touch get the new defaults. Turning "Skip front matter" on or off sets every front and back matter row, and those rows follow the switch again. `startConversion` sends the cleaned book. Front and back matter rules are in docs/architecture.md ("Cleanup").
 
 The switches sit above the chapter list in a `Flow`, as in `Chapters.dc.html`: "Skip page numbers", "Skip front matter", "Read footnotes at chapter end", each a `CheckRow`, wrapping with 24 px between switches and 10 px between rows (the Flow's spacing is 10, and the first two switches sit in slots 14 px wider than themselves). Their object names are `skipPageNumbersSwitch`, `skipFrontMatterSwitch` and `footnotesAtEndSwitch`.
 
@@ -213,7 +215,7 @@ The window passes `overwrite=False` and `format=outputFormat`. For MP3, `startCo
 | Slot | Does |
 |---|---|
 | `openOutputFolder()` | open the folder in the file manager (for an MP3 run, the folder of MP3 files itself; for an M4B, the folder holding the file) |
-| `convertAnother()` | back to `"drop"`, keeping voice and speed |
+| `convertAnother()` | back to `"drop"` with no book (as `goTo("drop")`), keeping voice and speed |
 
 ### The graphics card
 

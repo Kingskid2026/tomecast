@@ -83,7 +83,17 @@ from fake_engine import write_fake_server
 from fake_speech import FakeKokoroServer, FakeRecogniserServer, skipping, write_speech
 from format_factory import book_in_format
 from machine_factory import ON_BATTERY, PLUGGED_IN, pin_machine
-from pdf_factory import SAMPLE_CHAPTERS, build_sample_book, plain
+from pdf_factory import (
+    PAGE_HEIGHT,
+    SAMPLE_AUTHOR,
+    SAMPLE_CHAPTERS,
+    SAMPLE_TITLE,
+    PageBuilder,
+    Typesetter,
+    build_pdf,
+    build_sample_book,
+    plain,
+)
 
 SAMPLE_RATE = 24000
 CHARS_PER_SECOND = 15.0
@@ -414,11 +424,14 @@ def test_a_new_cover_gets_a_new_image_url(
 
     _open(qtbot, backend, book)
     first = backend.coverSource
-    backend.goTo("drop")
+    backend.goTo("drop")  # closes the book
+    assert backend.coverSource == ""
     _open(qtbot, backend, book)
 
-    # The cover is decoded once, and the image goes to the dots provider.
-    assert [cover.size().toTuple() if cover else None for cover in covers] == [(1, 1), (1, 1)]
+    # The cover is decoded once, and the image goes to the dots provider. Closing the book
+    # sends None.
+    sizes = [cover.size().toTuple() if cover else None for cover in covers]
+    assert sizes == [(1, 1), None, (1, 1)]
     assert backend.coverSource != first
     backend.convertAnother()
     assert covers[-1] is None
@@ -469,6 +482,46 @@ def test_a_cover_the_dots_cant_show_counts_as_no_cover(
     else:
         assert backend.coverSource == ""
         assert covers == [None]
+
+
+def test_back_to_the_drop_screen_closes_the_book(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
+) -> None:
+    """The drop screen is where no book is loaded yet, so Back from the chapters closes it
+    (the window's title goes back to "Tomecast"), keeping the voice and speed."""
+    backend = make_backend()
+    backend.setVoice("bf_emma")
+    backend.setSpeed(1.25)
+    _open(qtbot, backend, _names_book(tmp_path))
+    backend.setChapterSelected(0, False)
+    assert backend.bookLoaded and backend.bookTitle == "Names Book" and backend.names
+
+    backend.goTo("drop")  # chaptersBackButton
+
+    assert backend.screen == "drop"
+    assert backend.bookLoaded is False
+    # Main.qml's title is the book's title only while bookLoaded is true and it isn't "".
+    assert backend.bookTitle == "" and backend.bookAuthors == ""
+    assert backend.chapters.rowCount() == 0
+    assert backend.selectionSummary["sections"] == "0 OF 0 SECTIONS"
+    assert backend.names == [] and backend.bookListName == ""
+    assert backend.coverSource == "" and backend.bookHasPages is False
+    assert (backend.voice, backend.speed) == ("bf_emma", 1.25)
+    backend.goTo("chapters")
+    backend.startConversion()
+    assert backend.screen == "drop"  # nothing to go back to, or to make
+
+    # A book still being read when Back is pressed is dropped with the one on screen.
+    _open(qtbot, backend, _names_book(tmp_path))
+    with qtbot.waitSignal(backend._worker.bookRead, timeout=10_000):
+        backend.openBook(_url(_short_book(tmp_path)))
+        assert backend.loading is True
+        backend.goTo("drop")
+        assert backend.loading is False
+    assert (backend.screen, backend.bookLoaded, backend.bookTitle) == ("drop", False, "")
+
+    _open(qtbot, backend, _names_book(tmp_path))  # opened again, it starts afresh
+    assert backend.chapters.selected_rows() == [0, 1]
 
 
 def test_unticking_chapters_updates_the_summary_and_preview(
@@ -2291,6 +2344,49 @@ def test_page_numbers_can_be_read_and_the_list_follows(
     assert _words_of(backend.chapters) == skipped
     backend.setSkipPageNumbers(True)  # no change, no signal
     assert seen == [False, True]
+
+
+def _headed_title_page_book(path: Path) -> Path:
+    """The sample chapters after a title page that has the running header and a page
+    number too: read with its page numbers, the header makes a section of its own."""
+    title_page = PageBuilder(top=PAGE_HEIGHT - 160)
+    title_page.header(SAMPLE_TITLE.upper()).footer("1")
+    title_page.heading(SAMPLE_TITLE, size=24).gap(20).line(SAMPLE_AUTHOR, size=14)
+    setter = Typesetter(SAMPLE_TITLE, first_number=2)
+    for heading, paragraphs in SAMPLE_CHAPTERS:
+        setter.new_page()
+        setter.heading(heading)
+        for paragraph in paragraphs:
+            setter.paragraph(paragraph)
+    setter.finish_page()
+    return build_pdf(path, [title_page.page, *setter.pages], title=SAMPLE_TITLE)
+
+
+def test_ticks_stay_with_their_sections_when_the_switches_add_one(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
+) -> None:
+    """Reading page numbers adds a section at the top and moves every row down one. The
+    rows keep the user's ticks; the new one gets its default."""
+    backend = make_backend()
+    _open(qtbot, backend, _headed_title_page_book(tmp_path / "magi.pdf"))
+    titles = [
+        "The Gift of the Magi. O. Henry", "One Dollar and Eighty-Seven Cents",
+        "Mr. James Dillingham Young", "The Pier-Glass",
+    ]  # fmt: skip
+    assert [row["title"] for row in _rows(backend.chapters)] == titles
+    backend.setChapterSelected(0, True)  # the title page, front matter: hear it anyway
+    backend.setChapterSelected(2, False)  # leave out a chapter
+
+    backend.setSkipPageNumbers(False)
+
+    rows = _rows(backend.chapters)
+    assert [row["title"] for row in rows] == ["Untitled section", *titles]
+    assert [row["selected"] for row in rows] == [False, True, True, False, True]
+    assert backend.selectionSummary["sections"] == "3 OF 5 SECTIONS"
+
+    backend.setFootnotesAtEnd(True)
+    backend.setSkipPageNumbers(True)
+    assert [row["selected"] for row in _rows(backend.chapters)] == [True, True, False, True]
 
 
 def test_footnotes_can_be_read_at_chapter_end(
