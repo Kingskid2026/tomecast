@@ -933,6 +933,11 @@ def _ends_sentence(text: str) -> bool:
     return bool(stripped) and stripped[-1] in ".!?…"
 
 
+# How near another number alone on its line may be for a number to still count as a page
+# number in running prose: a page has far more lines than this.
+_PAGE_NUMBER_GAP = 3
+
+
 def _splits_a_sentence(texts: Sequence[str], index: int) -> bool:
     """Whether the line comes in the middle of running prose: the line before it is prose
     (4 words or more) that doesn't end a sentence, and the line after it carries the
@@ -940,16 +945,20 @@ def _splits_a_sentence(texts: Sequence[str], index: int) -> bool:
     "2", "eyes ran close by her.". A page number left in an ebook made from a scan sits
     there; a section's number never does, and nor does a number in a table or a list, set
     a line to itself between short lines ("a", "1", "b", "2" in *War and Peace*, or a
-    gardening book's "Plantdiepte:", "10", "c.M.;"), or after a label ending in a colon."""
+    gardening book's "Plantdiepte:", "10", "c.M.;"), after a label ending in a colon, or
+    with another number alone a line or two away ("24", "guns of the artillery of the
+    Guards", "30", "guns of Campan's division, and", "8", in *War and Peace*)."""
     before = next((texts[i] for i in range(index - 1, -1, -1) if texts[i]), "")
     after = next((texts[i] for i in range(index + 1, len(texts)) if texts[i]), "")
     first = next((char for char in after if char.isalpha()), "")
+    near = range(max(0, index - _PAGE_NUMBER_GAP), min(len(texts), index + _PAGE_NUMBER_GAP + 1))
     return (
         len(before.split()) >= 4
         and not _ends_sentence(before)
         and not before.rstrip().endswith(":")
         and len(after.split()) >= 3
         and first.islower()
+        and not any(other != index and _PAGE_LINE.match(texts[other]) for other in near)
     )
 
 
