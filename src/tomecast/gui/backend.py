@@ -515,6 +515,7 @@ class Backend(QObject):
         self._jobs = itertools.count(1)
         self._read_job: int | None = None
         self._read_path: Path | None = None
+        self._read_stop: threading.Event | None = None  # stops a PDF's read before its next page
         self._preview_job: int | None = None
         self._convert_job: int | None = None
         self._control: TimedControl | None = None
@@ -891,9 +892,13 @@ class Backend(QObject):
         if self._aiLayoutBusy:
             self._stop_layout()  # the new book replaces the one it reads
         self._update("loading", True)
+        self._cancel_read_job()  # the new book replaces one still being read
         self._read_job = next(self._jobs)
         self._read_path = path
-        self._jobRequested.emit(ReadJob(self._read_job, path, self._cleanup_options()))
+        self._read_stop = threading.Event()
+        self._jobRequested.emit(
+            ReadJob(self._read_job, path, self._cleanup_options(), stop=self._read_stop)
+        )
 
     @Slot(int, bool)
     def setChapterSelected(self, row: int, selected: bool) -> None:
@@ -1395,7 +1400,7 @@ class Backend(QObject):
         self._rules_names, self._layout_names, self._layout_done = [], [], ""
         self._book = None
         self._book_path = None
-        self._read_job = None
+        self._cancel_read_job()
         self._chapters.clear()
         self._set_cover(None)
         self._fix_lists = None
@@ -1445,6 +1450,13 @@ class Backend(QObject):
         self._raw_book = book
         self._update("names", names)
         self._apply_cleanup(keep_selection=True)
+
+    def _cancel_read_job(self) -> None:
+        """Stop the book being read, if any: a PDF's read stops before its next page, so the
+        next book doesn't wait behind it. Whatever the worker still sends about it is ignored."""
+        if self._read_stop is not None:
+            self._read_stop.set()
+        self._read_job, self._read_stop = None, None
 
     def _cancel_layout_job(self) -> None:
         """Stop the AI layout pass in progress, if any: the worker stops before its next page
