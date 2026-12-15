@@ -25,6 +25,7 @@ plugs in by adding an object with ``heading`` and ``body`` methods to :data:`RUL
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Protocol
@@ -32,7 +33,7 @@ from typing import Protocol
 from tomecast.book import Chapter
 from tomecast.marks import speakable
 from tomecast.pronunciations import Pronunciations
-from tomecast.textprep_en import ROMAN_PATTERN, EnglishRules, roman_value
+from tomecast.textprep_en import NUMBERED_I_BEFORE, ROMAN_PATTERN, EnglishRules, roman_value
 
 
 class TextRules(Protocol):
@@ -79,9 +80,14 @@ def rules_for(language: str | None) -> TextRules:
 
 _ROMAN_WORD = re.compile(ROMAN_PATTERN)
 # The pronoun "I": a capital I on its own before a lowercase word ("I wrote", "the Book I
-# wrote"). The numeral I is never there, apart from a list or "of" ("Part I and II", "Book I
-# of the Iliad"), so an I that goes from here is a lost word, not a Roman numeral.
-_PRONOUN_I = re.compile(r"(?<![^\W\d_])I(?=\s+(?!(?:of|and|or|to)\b)[a-z])")
+# wrote"). The numeral I is never there, apart from a list, "of" or a citation ("Part I and
+# II", "Book I of the Iliad", "Book I chapter 3"), so an I that goes from here is a lost word,
+# not a Roman numeral.
+_PRONOUN_I = re.compile(rf"(?<![^\W\d_])I(?=\s+(?!{NUMBERED_I_BEFORE})[a-z])")
+# A letter joined by a hyphen to the word after it: "x-ray", "T-shirt", a respelling
+# "i-vahn". It is part of that word, never a Roman numeral on its own, so one that goes is a
+# lost word even though the letter alone could be a numeral ("i-vahn" read "one-vahn").
+_JOINED_LETTER = re.compile(r"(?<![^\W\d_'\u2019])[^\W\d_](?=[-\u2010\u2011][^\W\d_])")
 # A title that is one letter, as a dictionary's sections are: "C", "Q.".
 _LETTER_TITLE = re.compile(r"\s*([^\W\d_])\.?\s*")
 
@@ -109,7 +115,9 @@ def words_lost(before: str, after: str, consumed: Iterable[str] = ()) -> list[st
     into other words on purpose (``consumed``: "Dr", "p.m." and so on, and Roman numerals).
 
     The pronoun "I" is counted, not just looked for: "The War I fought in" losing its "I"
-    is a lost word even if another "I" is left, and even though "I" is also a numeral.
+    is a lost word even if another "I" is left, and even though "I" is also a numeral. So is
+    a letter joined by a hyphen to a word ("Book i-vahn", "Day x-ray"): it is never a numeral
+    on its own, so it can't go even where a lone "i" or "x" may.
 
     An empty result means no word of the original went missing.
     """
@@ -124,6 +132,9 @@ def words_lost(before: str, after: str, consumed: Iterable[str] = ()) -> list[st
         lost.append(word)
     pronouns_gone = len(_PRONOUN_I.findall(before)) - len(_PRONOUN_I.findall(after))
     lost.extend(["I"] * pronouns_gone)
+    joined_before = Counter(letter.lower() for letter in _JOINED_LETTER.findall(before))
+    joined_after = Counter(letter.lower() for letter in _JOINED_LETTER.findall(after))
+    lost.extend((joined_before - joined_after).elements())
     return lost
 
 

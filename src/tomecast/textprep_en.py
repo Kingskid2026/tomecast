@@ -594,7 +594,31 @@ _DETERMINERS = frozenset(
 )
 # Lowercase words that a numbered "I" is listed with ("Part I and Act III", "Act I to V").
 _LISTING_WORDS = frozenset({"and", "or", "to"})
+# Words that cite a place in a book, so a numbered "I" can come before them when a number
+# follows them: "Book I chapter 3", "Vol. I p. 45" (by then "page 45"). "note", "act" and
+# "figure" aren't here, since "I note", "I act" and "I figure" are the pronoun.
+_CITATION_WORDS = frozenset(
+    (
+        "chapter chapters page pages scene scenes verse verses line lines section sections "
+        "canto cantos stanza stanzas article articles paragraph paragraphs volume volumes"
+    ).split()
+)
+# A number after a citation word, or after a short abbreviation's full stop ("sc. 2", "l.
+# iv"). Not a lone "I", which may be the pronoun again ("In Part I am. I said so").
+_CITED = r"(?:\d|[ivxlcdm]+\b|(?!I\b)[IVXLCDM]+\b)"
+_CITED_NUMBER = re.compile(rf"\.?\s*{_CITED}")
+# The lowercase words a numbered "I" can come before, as a regular expression: "of", a
+# listing word, or a citation and its number ("chapter 3", "sc. 2"). The no-word-lost check
+# (tomecast.textprep) doesn't take an "I" before them for the pronoun.
+NUMBERED_I_BEFORE = (
+    rf"(?:{'|'.join(sorted({'of', *_LISTING_WORDS}))})\b"
+    rf"|(?:{'|'.join(sorted(_CITATION_WORDS))})\.?\s*{_CITED}"
+    rf"|[a-z]{{1,4}}\.\s*{_CITED}"
+)
 _WORD_AFTER = re.compile(r"\s+([^\W\d_]+)")
+# A hyphen into a word. A one-letter numeral joined to a word like this is a letter of that
+# word, not a number: "X-ray", "V-shaped", "T-shirt", a respelling "Book i-vahn".
+_HYPHEN_INTO_WORD = re.compile(r"[-\u2010\u2011][^\W\d_]")
 _ROYALS = frozenset(
     (
         "Henry Louis Edward George Richard Charles Elizabeth Victoria William James John Philip "
@@ -612,6 +636,15 @@ _ROMAN_WORD = re.compile(ROMAN_PATTERN)
 _NOT_NAMES = frozenset(
     "a an and as at but by for from in into is nor not of on or than the to was with".split()
 )
+# A word in capitals is a name before a numeral only if it's a ruler's name ("KING RICHARD
+# III", "LOUIS XIV") or comes after one of these titles ("POPE URBAN II", "TSAR BORIS III").
+# Headings in capitals are full of other words ("MEDITATION II", "ADVENTURE II.", "NATO II").
+_RULER_TITLES = frozenset(
+    (
+        "KING QUEEN POPE EMPEROR EMPRESS PRINCE PRINCESS DUKE DUCHESS TSAR CZAR TSARINA CZARINA "
+        "KAISER SULTAN SHAH PHARAOH"
+    ).split()
+)
 _HEADING_ROMAN = re.compile(
     rf"^(?P<lead>\s*)(?P<num>{ROMAN_PATTERN})(?P<rest>(?:[.:)\u2014\u2013-].*)?)$"
 )
@@ -619,15 +652,23 @@ _STARTS_WITH_NUMERAL = re.compile(rf"(?:{ROMAN_PATTERN})\b" + _NOT_A_CONTRACTION
 
 
 def starts_with_numeral(text: str) -> bool:
-    """True if ``text`` starts with a whole-word Roman numeral, which the rules below can
-    read as a number: "I-vahn" ("Book I-vahn" is "Book one-vahn") and "V vee", but not
-    "Ivan", "Mix-ee" or "D'ar"."""
+    """True if ``text`` starts with a whole-word Roman numeral, which the rules below may
+    read as a number: "V vee" ("George V vee" is "George the fifth vee") and "I-vahn", but
+    not "Ivan", "Mix-ee" or "D'ar". (A one letter numeral joined to a word by a hyphen is
+    left alone now, but a respelling that starts with one keeps its small letter anyway.)"""
     return _STARTS_WITH_NUMERAL.match(text) is not None
 
 
 # What makes a heading's first letter a word or a name, not a chapter number: a hyphen into a
 # word ("X-Rays and Radium", "V-E Day") or more initials ("V. I. Lenin", "I. M. Pei").
 _HEADING_WORD = re.compile(r"-[^\W\d_]|\.\s*[^\W\d_]\.")
+
+
+def _after_determiner(text: str, keyword_start: int) -> bool:
+    """Whether the keyword at ``keyword_start`` has a determiner before it, which makes it a
+    common noun: "the War", "THE LETTER"."""
+    before = text[max(0, keyword_start - 40) : keyword_start]  # a window: linear time
+    return _before_word(before, len(before)).lower() in _DETERMINERS
 
 
 def _numbered_i(text: str, keyword_start: int, end: int) -> bool:
@@ -637,19 +678,26 @@ def _numbered_i(text: str, keyword_start: int, end: int) -> bool:
     Before punctuation, a number or nothing it is a number ("Part I.", "Act I, Scene 2"), and
     so it is before "of" ("Book I of the Iliad"). Before any other lowercase word it is in the
     pronoun's place ("The War I fought in", "Part I understand"), unless it is listed ("Part I
-    and Act III") after a keyword with no determiner. A capitalised word after it starts a
-    title ("PART I THE BEGINNING"), again unless the keyword has a determiner ("The War I
-    Knew").
+    and Act III") or cited ("Book I chapter 3", "Act I sc. 2") after a keyword with no
+    determiner. A capitalised word after it starts a title ("PART I THE BEGINNING"), again
+    unless the keyword has a determiner ("The War I Knew").
     """
     following = _WORD_AFTER.match(text, end)
     if following is None:
         return True
     word = following.group(1)
-    before = text[max(0, keyword_start - 40) : keyword_start]  # a window: linear time
-    determiner = _before_word(before, len(before)).lower() in _DETERMINERS
+    determiner = _after_determiner(text, keyword_start)
     if word[0].isupper():
         return not determiner
-    return word == "of" or (word in _LISTING_WORDS and not determiner)
+    if word == "of":
+        return True
+    if determiner:
+        return False
+    if word in _LISTING_WORDS:
+        return True
+    abbreviation = len(word) <= 4 and text.startswith(".", following.end())
+    cited = word in _CITATION_WORDS or abbreviation
+    return cited and _CITED_NUMBER.match(text, following.end()) is not None
 
 
 def _single_letter_numeral(keyword: str, letter: str) -> bool:
@@ -665,13 +713,25 @@ def _single_letter_numeral(keyword: str, letter: str) -> bool:
 
 
 def _single_letter_kept(match: re.Match[str], keyword: str, numeral: str) -> bool:
-    """Whether a one-letter numeral after ``keyword`` stays as written: in running prose
-    after a lowercase keyword, as a lettered label, or as the pronoun "I"."""
+    """Whether a one-letter numeral after ``keyword`` stays as written: joined to a word by a
+    hyphen, in running prose after a lowercase keyword, as a lettered label, or as the
+    pronoun "I".
+
+    A section word is a common noun too ("One Day I and my Man Friday", "The Letter X is
+    rare", "ONE DAY I MET HER"), so one letter after it is a number only where it labels a
+    section: before punctuation, a number or the end ("Stave I.", "Letter V", "Day X:"), and
+    not after a determiner.
+    """
+    text, end = match.string, match.end("num")
+    if _HYPHEN_INTO_WORD.match(text, end):
+        return True  # "Letter V-shaped", "Day x-ray", a respelling "Book i-vahn"
     if not (keyword[:1].isupper() or keyword.endswith(".")):
         return True  # "act I" and "the letter x" in running prose; "vol. v." is a volume
     if not _single_letter_numeral(keyword, numeral.upper()):
         return True
-    return numeral in "Ii" and not _numbered_i(match.string, match.start(), match.end("num"))
+    if re.fullmatch(_SECTION_KEYWORDS, keyword, re.IGNORECASE):
+        return _WORD_AFTER.match(text, end) is not None or _after_determiner(text, match.start())
+    return numeral in "Ii" and not _numbered_i(text, match.start(), end)
 
 
 def _spoken_keyword(keyword: str) -> str:
@@ -719,6 +779,13 @@ def _roman_numerals(text: str) -> str:
             or _ROMAN_WORD.fullmatch(name)
         ):
             return match.group(0)
+        if name.isupper() and not (
+            name.capitalize() in _ROYALS
+            or _before_word(match.string, match.start()) in _RULER_TITLES
+        ):
+            return match.group(0)  # "MEDITATION II" and "NATO II" are no rulers
+        if len(numeral) == 1 and _HYPHEN_INTO_WORD.match(match.string, match.end("num")):
+            return match.group(0)  # "George V-vee-an" is one word
         value = roman_value(numeral)
         if len(numeral) < 2 and not (numeral == "V" and name.capitalize() in _ROYALS):
             return match.group(0)  # "Malcolm X", "Vitamin C" and the pronoun "I" stay as written
@@ -742,10 +809,8 @@ def _roman_heading(text: str) -> str:
     if match is None:
         return text
     numeral = match["num"]
-    if len(numeral) == 1 and numeral not in "IVX":
-        return text
-    if _HEADING_WORD.match(match["rest"]):
-        return text
+    if len(numeral) == 1 and (numeral not in "IVX" or _HEADING_WORD.match(match["rest"])):
+        return text  # a longer numeral is never a letter: "II-The Return", "IV. A.D. 476"
     value = roman_value(numeral)
     if value > 200:
         return text  # "MIX" and "CD" are words, not chapter numbers

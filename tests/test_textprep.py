@@ -681,6 +681,17 @@ def test_roman_numerals(written: str, spoken: str) -> None:
         "The War I Knew",
         # Henry VIII's epilogue, which used to start "EPILOGUE one would now ask".
         "EPILOGUE I would now ask ye how you like the play,",
+        # A section word is a common noun too, so one letter after it before a word stays,
+        # listed or capitalised (Crusoe's capitalised nouns, a heading in capitals).
+        "One Day I and my Man Friday went out.",
+        "The next Day I and my Man went to the Boat.",
+        "ONE DAY I MET HER",
+        "ALL DAY I WAITED",
+        "Song I Love",
+        # A word after "I" is a citation only with a number after it.
+        "The Book I page through.",
+        "In this Part I note the change.",
+        "In Part I am. I said so.",
     ],
 )
 def test_the_pronoun_i_after_a_keyword_is_left_alone(written: str) -> None:
@@ -700,10 +711,17 @@ def test_the_pronoun_i_after_a_keyword_is_left_alone(written: str) -> None:
         ("World War I.", "World War one."),
         ("(see Table I)", "(see Table one)"),
         ("Part I's ending", "Part one's ending"),
+        # A citation after it: a citation word or an abbreviation, and a number.
+        ("Vol. I p. 45", "Volume one page forty-five"),
+        ("Book I chapter 3", "Book one chapter three"),
+        ("Act I sc. 2", "Act one sc. two"),
+        ("Act I scene ii", "Act one scene two"),
+        ("vol. i c. 5, 6, 7.", "volume one c. five, six, seven."),
     ],
 )
 def test_a_numbered_i_after_a_keyword_is_still_a_number(written: str, spoken: str) -> None:
     assert say(written) == spoken
+    assert TextPrep.for_language("en").body(written) == spoken  # the safety net lets it through
 
 
 def test_the_safety_net_counts_a_lost_pronoun_i() -> None:
@@ -713,6 +731,8 @@ def test_the_safety_net_counts_a_lost_pronoun_i() -> None:
     assert words_lost("Part I understand", "Part one understand", english.consumed_words) == ["I"]
     assert words_lost("Part I.", "Part one.") == []
     assert words_lost("Part I of it, Part I and II", "Part one of it, Part one and II") == []
+    assert words_lost("Book I chapter 3, Act I sc. 2", "Book one chapter 3, Act one sc. 2") == []
+    assert words_lost("The Book I page through", "The Book one page through") == ["I"]
     assert words_lost("I", "one") == []
 
 
@@ -756,6 +776,14 @@ def test_a_rule_that_turns_the_pronoun_i_into_a_number_is_skipped() -> None:
         ("Part V", "Part five"),
         ("Act X", "Act ten"),
         ("Chapter L. Chapter C. Psalm L.", "Chapter fifty. Chapter one hundred. Psalm fifty."),
+        # After a section word, one letter is a number only as a section's label: before
+        # punctuation, a number or the end, and not after a determiner.
+        ("The Letter X is rare.", "The Letter X is rare."),
+        ("THE LETTER X", "THE LETTER X"),
+        ("Letter X is rare.", "Letter X is rare."),
+        ("Letter X. To Mrs Saville.", "Letter ten. To Mrs Saville."),
+        ("Sonnet V", "Sonnet five"),
+        ("Day X: the end", "Day ten: the end"),
     ],
 )
 def test_a_lettered_label_is_a_letter(written: str, spoken: str) -> None:
@@ -795,7 +823,58 @@ def test_lowercase_numerals_after_a_keyword(written: str, spoken: str) -> None:
 
 def test_the_safety_net_lets_a_lowercase_numeral_go_but_not_a_word() -> None:
     assert words_lost("vol. iii. p. 45", "volume three, page forty-five", {"vol", "p"}) == []
+    assert words_lost("vol. v.", "volume five.", english.consumed_words) == []
     assert words_lost("a mix", "a") == ["mix"]
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        "Note v-shaped scar.",
+        "Day x-ray results.",
+        "Letter V-shaped.",
+        "Chapter X-ray",
+        "Part I-A",
+        # Respellings that keep their small letter (#68): "Ivan -> i-vahn".
+        "Book i-vahn was read.",
+        "Volume v-vee-an",
+        "Book I-vahn was read.",
+        "George V-vee-an",
+        "Stave i\u2011vahn",  # a non-breaking hyphen
+    ],
+)
+def test_a_letter_joined_to_a_word_is_no_numeral(written: str) -> None:
+    # #104 review: "Note v-shaped" was "Note five-shaped", and the safety net didn't see it.
+    assert say(written) == written
+    assert TextPrep.for_language("en").body(written) == written
+
+
+def test_the_safety_net_counts_a_letter_joined_to_a_word() -> None:
+    # A letter joined by a hyphen is part of a word, even "i", which "i.e." lets go.
+    consumed = english.consumed_words
+    assert words_lost("Book i-vahn", "Book one-vahn") == ["i"]
+    assert words_lost("Book i-vahn", "Book one-vahn", consumed) == ["i"]
+    assert words_lost("Note v-shaped", "Note five-shaped", consumed) == ["v"]
+    assert words_lost("an x-ray and an X-ray", "an x-ray and an ten-ray", consumed) == ["x"]
+    assert words_lost("an X-ray", "an X-ray") == []
+    assert words_lost("one-half and A-1", "one-half and A-one") == []
+
+
+def test_a_rule_that_turns_a_joined_letter_into_a_number_is_skipped() -> None:
+    class EveryLetter:
+        language = "xx"
+        consumed_words = english.consumed_words
+
+        def heading(self, text: str) -> str:
+            return self.body(text)
+
+        def body(self, text: str) -> str:
+            return re.sub(r"\b[iv]\b", lambda m: "one" if m.group() == "i" else "five", text)
+
+    prep = TextPrep(EveryLetter())
+    assert prep.body("Book i-vahn was read.") == "Book i-vahn was read."
+    assert prep.body("Note v-shaped scar.") == "Note v-shaped scar."
+    assert prep.body("vol. v.") == "vol. five."
 
 
 @pytest.mark.parametrize(
@@ -838,6 +917,13 @@ def test_the_safety_net_lets_a_lowercase_numeral_go_but_not_a_word() -> None:
         ("An IV drip", "An IV drip"),
         ("PARTS I AND II", "PARTS I AND II"),
         ("the MIX CD", "the MIX CD"),
+        # A word in capitals is a name only if it's a ruler's name or follows a title.
+        ("TSAR BORIS III", "TSAR BORIS the third"),
+        ("POPE PIUS IX", "POPE PIUS the ninth"),
+        ("I AM II", "I AM II"),
+        ("NATO II", "NATO II"),
+        ("MEDITATION II", "MEDITATION II"),
+        ("DIALOGUE II", "DIALOGUE II"),
     ],
 )
 def test_section_words_take_a_cardinal_and_names_a_regnal_number(written: str, spoken: str) -> None:
@@ -902,6 +988,10 @@ def test_headings(heading: str, spoken: str) -> None:
         ("C. Columbus", "C. Columbus"),
         ("V. I. Lenin", "V. I. Lenin"),
         ("I. M. Pei", "I. M. Pei"),
+        # A longer numeral is never a letter or an initial.
+        ("IV. A.D. 476-565", "four. ay dee four hundred seventy-six to five hundred sixty-five"),
+        ("II-The Return", "two-The Return"),
+        ("ADVENTURE II. THE RED-HEADED LEAGUE", "ADVENTURE II. THE RED-HEADED LEAGUE"),
         # Section words take a cardinal, I and V included, so a book's titles read alike.
         ("Stave I: Marley’s Ghost", "Stave one: Marley’s Ghost"),
         ("Stave II: The First of the Three Spirits", "Stave two: The First of the Three Spirits"),
@@ -1099,7 +1189,8 @@ def test_the_rules_never_read_a_fixed_name_as_a_roman_numeral() -> None:
     prep = TextPrep.for_language("en", Pronunciations((Pronunciation("Ivan", "i-vahn"),)))
     assert prep.heading("Ivan") == "i-vahn"
     assert prep.body("Book Ivan was read.") == "Book i-vahn was read."
-    assert prep.body("Book I was read.") == "Book one was read."  # a real numeral still is one
+    # a real numeral still is one
+    assert prep.body("Book I of the Iliad was read.") == "Book one of the Iliad was read."
     assert starts_with_numeral("I-vahn")
     assert starts_with_numeral("V vee")
     assert starts_with_numeral("XIV")
