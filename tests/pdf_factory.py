@@ -957,3 +957,31 @@ def build_sample_book(
     setter.finish_page()
     pages = [title_page.page, note_page.page, contents.page, *setter.pages]
     return build_pdf(path, pages, title=title, author=SAMPLE_AUTHOR)
+
+
+def build_repeated_page(path: Path, fan: int, text: str = "Della counted it.") -> Path:
+    """A hostile PDF: a page tree whose ``fan`` branches each list one page ``fan`` times, so a
+    file of a few kilobytes has ``fan`` squared pages (a million, from 13 KB, for 1,000)."""
+    objects = _Objects()
+    catalog = objects.reserve()
+    root = objects.reserve()
+    branch = objects.reserve()
+    font = objects.add(
+        f"<< /Type /Font /Subtype /Type1 /BaseFont /{FONTS['regular']} "
+        "/Encoding /WinAnsiEncoding >>".encode()
+    )
+    content = objects.stream(_content(PageBuilder().line(text).page))
+    page = objects.add(
+        f"<< /Type /Page /Parent {branch} 0 R /MediaBox [0 0 {PAGE_WIDTH:.0f} {PAGE_HEIGHT:.0f}] "
+        f"/Resources << /Font << /{_FONT_KEYS['regular']} {font} 0 R >> >> "
+        f"/Contents {content} 0 R >>".encode()
+    )
+    leaves = " ".join([f"{page} 0 R"] * fan)
+    objects.set(
+        branch, f"<< /Type /Pages /Parent {root} 0 R /Kids [{leaves}] /Count {fan} >>".encode()
+    )
+    branches = " ".join([f"{branch} 0 R"] * fan)
+    objects.set(root, f"<< /Type /Pages /Kids [{branches}] /Count {fan * fan} >>".encode())
+    objects.set(catalog, f"<< /Type /Catalog /Pages {root} 0 R >>".encode())
+    path.write_bytes(objects.write(catalog, None, None))
+    return path

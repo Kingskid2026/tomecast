@@ -114,6 +114,12 @@ RULE_REACH_EMS = 4.0  # with no text over a footnote, its rule is at most this f
 FRONT_PAGE_WORDS = 150  # pages this short before the first chapter are sections of their own
 COVER_IMAGE_SHARE = 0.5  # the first page is the cover if pictures fill this much of it
 COVER_WIDTH = 600  # pixels
+COVER_ASPECT = 4  # a first page thinner than 1:4 (or wider than 4:1) is no cover, as in the window
+COVER_MAX_PIXELS = 2400  # and no side of a cover is drawn bigger than this
+MAX_PAGES = 20_000  # a PDF with more pages than this is refused before any page is read
+MAX_CHARS = 50_000_000  # and so is one with more characters than this, once they're read
+STAMP_LINES = 4  # a stamp on a scanned page ("Generated on ... / Public Domain") is this short
+_FEW_PAGES = 5  # a warning names this many pages (or runs of pages), then says how many more
 SCAN_SHARE = 0.5  # a PDF is a scan if more than this share of its pages are text-less pictures
 SIDEWAYS_SHARE = 0.5  # refuse a PDF if more of its pages with text are mostly sideways
 SIDEWAYS_NOTE_SHARE = 0.1  # name a page's own sideways text if it's this much of its letters
@@ -282,7 +288,8 @@ def read_pdf(path: Path, layout: PageLayout | None = None) -> Book:
 
     Raises:
         InvalidEbookError: if the file isn't a PDF or is damaged, needs a password, is a
-            scan with no text layer, or has no readable text.
+            scan with no text layer, has no readable text, or has more pages or text than
+            Tomecast reads (``MAX_PAGES``, ``MAX_CHARS``).
         OSError: if the file itself can't be opened.
     """
     if not path.is_file():
@@ -308,7 +315,14 @@ def _open_error(path: Path, error: Any) -> str:
 
 def _read_document(document: Any, path: Path, layout: PageLayout | None = None) -> Book:
     pages: list[_Page] = []
-    for index in range(len(document)):
+    # A page tree can list one page over and over: 13 KB can hold a million pages.
+    count = len(document)
+    if count > MAX_PAGES:
+        raise InvalidEbookError(
+            f"{path.name} has {count:,} pages, more than Tomecast can read (up to {MAX_PAGES:,})"
+        )
+    read = 0
+    for index in range(count):
         try:
             page = document[index]
         except pdfium.PdfiumError as error:
@@ -317,14 +331,20 @@ def _read_document(document: Any, path: Path, layout: PageLayout | None = None) 
             pages.append(_read_page(page, index, layout))
         finally:
             page.close()
+        read += pages[-1].chars + pages[-1].sideways
+        if read > MAX_CHARS:
+            raise InvalidEbookError(
+                f"{path.name} has more text than Tomecast can read (up to {MAX_CHARS:,} characters)"
+            )
 
     chars = sum(page.chars for page in pages)
     sideways = sum(page.sideways for page in pages)
     with_text = sum(1 for page in pages if page.chars or page.sideways)
     mostly_sideways = sum(1 for page in pages if page.sideways > page.chars)
-    pictures_only = sum(1 for page in pages if page.chars == 0 and page.picture_share > 0.5)
-    if (chars == 0 and pictures_only) or (
-        pictures_only >= 2 and pictures_only > SCAN_SHARE * len(pages)
+    pictures_only = _picture_pages(pages)
+    text = chars - sum(pages[index].chars for index in pictures_only)  # not just stamps
+    if (text == 0 and pictures_only) or (
+        len(pictures_only) >= 2 and len(pictures_only) > SCAN_SHARE * len(pages)
     ):
         raise InvalidEbookError(
             f"{path.name} is a scan: its pages are pictures, with no text layer to read. "
@@ -346,6 +366,17 @@ def _read_document(document: Any, path: Path, layout: PageLayout | None = None) 
     chapter_starts = {start.block for start in bookmarked}
     _number_sections(blocks, body_size, chapter_starts, contents, len(pages))
     warnings: list[str] = []
+    cover = _cover(document, pages)
+    # Picture pages that aren't a scan are left out, but never silently: they're named,
+    # except the first page when it's the cover.
+    unread = [index for index in pictures_only if index or cover is None]
+    if unread:
+        what = (
+            "is a picture with no text, so it wasn't read. It may need OCR."
+            if len(unread) == 1
+            else "are pictures with no text, so they weren't read. They may need OCR."
+        )
+        warnings.append(f"{_some_pages(unread).capitalize()} {what}")
     private_pages = [page.index for page in pages if page.mostly_private]
     if private_pages:
         warnings.append(
@@ -374,7 +405,7 @@ def _read_document(document: Any, path: Path, layout: PageLayout | None = None) 
         authors=authors,
         language=None,
         chapters=(),
-        cover=_cover(document, pages),
+        cover=cover,
         raw=raw,
         warnings=tuple(warnings),
     )
@@ -434,18 +465,66 @@ def _sideways_pages(pages: Sequence[_Page]) -> list[int]:
 def _page_list(indices: Sequence[int]) -> str:
     """Pages (0-based indices) as people number them: "page 3", "pages 3 and 5", "pages 3,
     5\u20138 and 12"."""
+    return _some_pages(indices, most=None)
+
+
+def _some_pages(indices: Sequence[int], *, most: int | None = _FEW_PAGES) -> str:
+    """Pages as :func:`_page_list` names them, but only the first ``most`` numbers or ranges,
+    and how many pages come after them: "pages 3, 5\u20138 and 4 more"."""
     runs: list[list[int]] = []
     for number in sorted({index + 1 for index in indices}):
         if runs and number == runs[-1][-1] + 1:
             runs[-1].append(number)
         else:
             runs.append([number])
-    parts: list[str] = []
+    parts: list[tuple[str, int]] = []  # each number or range, and how many pages it is
     for run in runs:  # three or more in a row make a range
-        parts.extend([f"{run[0]}\u2013{run[-1]}"] if len(run) > 2 else map(str, run))
-    if len(parts) == 1:
-        return f"page {parts[0]}" if len(runs[0]) == 1 else f"pages {parts[0]}"
-    return f"pages {', '.join(parts[:-1])} and {parts[-1]}"
+        if len(run) > 2:
+            parts.append((f"{run[0]}\u2013{run[-1]}", len(run)))
+        else:
+            parts.extend((str(number), 1) for number in run)
+    names = [name for name, _ in parts[:most]]
+    more = sum(count for _, count in parts[len(names) :])
+    if more:
+        names.append(f"{more} more")
+    if len(names) == 1:
+        return f"page {names[0]}" if len(runs[0]) == 1 else f"pages {names[0]}"
+    return f"pages {', '.join(names[:-1])} and {names[-1]}"
+
+
+def _picture_pages(pages: Sequence[_Page]) -> list[int]:
+    """The pages (0-based indices) that are pictures with no text of their own: pictures
+    cover more than half of each, and it has no text at all, or only a stamp that other such
+    pages have too (see :func:`_stamp`). A scanned page of text looks like this."""
+    stamps = {page.index: stamp for page in pages if (stamp := _stamp(page)) is not None}
+    repeats = Counter(stamps.values())
+    return [
+        page.index
+        for page in pages
+        if page.picture_share > 0.5
+        and (page.chars == 0 or (page.index in stamps and repeats[stamps[page.index]] > 1))
+    ]
+
+
+def _stamp(page: _Page) -> str | None:
+    """The page's text, if it could be a stamp on a scanned page, or None.
+
+    HathiTrust and Google stamp each page picture of the scans they hand out with a little
+    real text ("Generated on 2026-12-14 / Public Domain, Google-digitized"), so a scan isn't
+    a PDF with no text. A stamp is a few short lines (pictures cover more than half the page,
+    so there are fewer than 200 characters: see :func:`_read_page`), all in the top or the
+    bottom fifth of the page. Its numbers are given as "#", so a stamp with a page number or
+    a time in it is the same on every page. Only the same text on two or more picture pages
+    counts as a stamp: a picture book's captions, or a plate's, differ from page to page,
+    and are read.
+    """
+    if not page.chars or page.picture_share <= 0.5:
+        return None
+    lines = [line for block in page.blocks for line in block.lines]
+    edge = BAND_SHARE * page.height
+    if len(lines) > STAMP_LINES or any(edge < line.baseline < page.height - edge for line in lines):
+        return None
+    return re.sub(r"\d+", "#", " ".join(" ".join(line.text.split()) for line in lines))
 
 
 # --- Characters ------------------------------------------------------------------------------
@@ -2397,12 +2476,20 @@ def _metadata(document: Any, path: Path) -> tuple[str, tuple[str, ...]]:
 
 
 def _cover(document: Any, pages: Sequence[_Page]) -> Cover | None:
-    """The first page, rendered small, if pictures fill most of it."""
+    """The first page, rendered small, if pictures fill most of it.
+
+    A page thinner than 1:4, or wider than 4:1, is no cover (the window doesn't show such a
+    sliver either), and no side of the picture is more than COVER_MAX_PIXELS: drawn 600
+    pixels wide, a page 3 points wide and 4,000 tall would take more than a gigabyte.
+    """
     if not pages or pages[0].picture_share < COVER_IMAGE_SHARE:
         return None
     page = document[0]
     try:
-        scale = COVER_WIDTH / pages[0].width if pages[0].width > 0 else 1.0
+        shown = [float(value) for value in page.get_size()]  # turned as it's rendered
+        if min(shown) <= 0 or max(shown) > COVER_ASPECT * min(shown):
+            return None
+        scale = min(COVER_WIDTH / shown[0], COVER_MAX_PIXELS / max(shown))
         bitmap = page.render(
             scale=scale, force_bitmap_format=pdfium_c.FPDFBitmap_BGR, rev_byteorder=True
         )
