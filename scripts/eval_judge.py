@@ -12,10 +12,10 @@ their own (as an untagged book looks). Each line has a gold label (``keep``, ``d
 and says whether Tomecast's cleanup rules already remove it.
 
 For each file it reports precision and recall for "drop" and "chapter_start", both for the
-model's own labels and after the guards, and the real text lost: gold ``keep`` lines that
-were dropped (and how many of them read as sentences). "Junk the rules miss" counts the
-gold ``drop`` lines the cleanup rules don't already remove. Every disagreement is printed so
-it can be checked by eye.
+model's own labels and after the guards, and the real text lost: gold ``keep`` and
+``chapter_start`` lines that were dropped (and how many of them read as sentences). "Junk
+the rules miss" counts the gold ``drop`` lines the cleanup rules don't already remove. Every
+disagreement is printed so it can be checked by eye.
 """
 
 from __future__ import annotations
@@ -101,7 +101,7 @@ def counts(expected: Sequence[str], got: Sequence[str], label: str) -> dict[str,
 
 
 def score(gold: Gold, got: Sequence[str]) -> dict[str, object]:
-    lost = [i for i, e in enumerate(gold.labels) if e == KEEP and got[i] == DROP]
+    lost = [i for i, e in enumerate(gold.labels) if e in (KEEP, START) and got[i] == DROP]
     missed_by_rules = [i for i, e in enumerate(gold.labels) if e == DROP and not gold.by_rules[i]]
     return {
         "drop": counts(gold.labels, got, DROP),
