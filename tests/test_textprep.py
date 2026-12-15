@@ -5,8 +5,9 @@ from pathlib import Path
 
 import pytest
 
-from tomecast.book import Chapter
-from tomecast.chunking import split_sentences
+from tomecast import textprep
+from tomecast.book import Book, Chapter
+from tomecast.chunking import chunk_paragraphs, split_sentences
 from tomecast.cleanup import clean
 from tomecast.convert import plan_chunks
 from tomecast.pronunciations import Pronunciation, Pronunciations
@@ -22,6 +23,7 @@ from tomecast.textprep import (
     words_lost,
 )
 from tomecast.textprep_en import (
+    NOT_SENTENCE_ENDS,
     EnglishRules,
     cardinal,
     digit_words,
@@ -884,6 +886,63 @@ def test_a_short_months_full_stop_still_ends_its_sentence(
     assert split_sentences(prepared) == sentences
 
 
+# A short month with no day or year, after a word that says a month follows, at the end of a
+# sentence: eSpeak read "Dec." as "dek", and the chunker took it for an abbreviation and ran
+# the next sentence on (TP-17).
+@pytest.mark.parametrize(
+    ("written", "sentences"),
+    [
+        ("It snowed in Dec. The snow lay deep.",
+         ["It snowed in December.", "The snow lay deep."]),
+        ("She came in Dec. The snow had fallen.",
+         ["She came in December.", "The snow had fallen."]),
+        ("He waited until Sept. Then he left.", ["He waited until September.", "Then he left."]),
+        ("It was cold by the end of Jan. Nobody went out.",
+         ["It was cold by the end of January.", "Nobody went out."]),
+        ("They met in mid-Oct. It rained.", ["They met in mid-October.", "It rained."]),
+        ('"It was in Feb." She smiled.', ['"It was in February."', "She smiled."]),
+        ("(It was in Nov.) He left.", ["(It was in November.)", "He left."]),
+        ("It snowed in Dec.", ["It snowed in December."]),
+        # An ordinary word with a capital starts the next sentence, even one that is also a name.
+        ("It came in Dec. Smith was there.", ["It came in December.", "Smith was there."]),
+    ],
+)  # fmt: skip
+def test_a_short_month_on_its_own_is_said_in_full_and_ends_its_sentence(
+    written: str, sentences: list[str]
+) -> None:
+    prepared = _prepared_whole(written)
+    assert split_sentences(prepared) == sentences
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        # A day or a year after it makes it a date, as before.
+        ("Dec. 5, 1859", "December fifth, eighteen fifty-nine"),
+        ("In Dec. 1859 it snowed.", "In December eighteen fifty-nine it snowed."),
+        ("On 3 Jan. The next day he left.", "On the third of January. The next day he left."),
+        # Before a lowercase word its full stop ended no sentence, so it is left as written.
+        ("In Jan. we left.", "In Jan. we left."),
+        # Without a word that says a month follows, it may be something else.
+        ("John Smith, Jun. The house was his.", "John Smith, Jun. The house was his."),
+        ("Dec. Brutus came.", "Dec. Brutus came."),
+        ("It was Aug. The heat was great.", "It was Aug. The heat was great."),
+        # A name or a year after it may go on with the sentence (Little Women: "this twentieth
+        # day of Nov. Anni Domino 1861").
+        ("on this twentieth day of Nov. Anni Domino 1861.",
+         "on this twentieth day of Nov. Anni Domino one thousand eight hundred sixty-one."),
+        ("It came in Dec. Eighteen hundred men.", "It came in Dec. Eighteen hundred men."),
+        ("It came in Dec. Brutus was there.", "It came in Dec. Brutus was there."),
+        ("in Dec., The Times said", "in Dec., The Times said"),
+        # A month that opens its sentence may head a list or a diary entry.
+        ("In Dec. Smith left for London.", "In Dec. Smith left for London."),
+        ("He left. In Dec. The snow came.", "He left. In Dec. The snow came."),
+    ],
+)  # fmt: skip
+def test_a_short_month_is_only_said_in_full_where_it_is_one(written: str, spoken: str) -> None:
+    assert _prepared_whole(written) == spoken
+
+
 @pytest.mark.parametrize(
     ("written", "spoken"),
     [
@@ -1145,6 +1204,7 @@ def test_every_word_around_a_date_is_said_once() -> None:
         "Index: " + " and ".join(str(n % 30 + 1) for n in range(10_000)),
         "Scores: " + ", ".join(f"{n % 5}-{n % 3}" for n in range(10_000)),
         ("He left. 5 men came on 21 May. " * 5_000),
+        ("Stop! $5 was lost. He left. -5 degrees. It snowed in Dec. The end. " * 2_000),
         ("The War I fought in and Part I The Beginning; " * 2_000),
         ("See vol. iii. p. 45, Book ii. chap. iv. " * 2_000),
         "Groups: " + " ".join("123" for _ in range(10_000)),
@@ -1174,6 +1234,7 @@ def test_every_word_around_a_date_is_said_once() -> None:
         "ands",
         "scores",
         "sentences",
+        "sentence starts",
         "pronoun I",
         "lowercase",
         "groups",
@@ -2863,6 +2924,354 @@ def test_words_lost_names_the_missing_words() -> None:
     assert words_lost("Dr. Who", "Doctor Who", {"dr"}) == []
     assert words_lost("Henry VIII", "Henry the eighth") == []
     assert words_lost("5½ cats", "five and a half cats") == []
+
+
+# --- sentence starts --------------------------------------------------------------------------
+
+
+def _unmarked(written: str) -> str:
+    """Text prep with no sentence start marked: what 0.2.0 and main before #85 did."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(textprep, "_mark_sentence_starts", lambda text: text)
+        return prep_text(written)
+
+
+# #85: a number or sign that starts a sentence after a clear sentence end keeps the sentence
+# apart. The chunker only ends a sentence before a word that doesn't start in lowercase, and the
+# rules write numbers and signs as lowercase words, so the first letter they write there becomes
+# a capital. Each of these is two sentences as written, and stays two.
+SENTENCE_STARTS = [
+    # The issue's five examples.
+    ("He left. 5 men came.", "He left. Five men came."),
+    ("He left. 21st May was warm.", "He left. The twenty-first of May was warm."),
+    ("It was over. $5 was lost.", "It was over. Five dollars was lost."),
+    ("He left. -5 degrees.", "He left. Minus five degrees."),
+    ("He left. No. 5 was next.", "He left. Number five was next."),
+    # And the first attempt's (#67).
+    ("He left. 21st of May was warm.", "He left. The twenty-first of May was warm."),
+    ("He left. 2 and 3 May were warm.", "He left. The second and third of May were warm."),
+    ("Stop! 1st of all, listen.", "Stop! First of all, listen."),
+    ("Why? 21st-century life.", "Why? Twenty-first-century life."),
+    ("Stop!! 5 men came.", "Stop!! Five men came."),
+    ("Who?! 5 men came.", "Who?! Five men came."),
+    ('He left. "21st May," she said.', 'He left. "The twenty-first of May," she said.'),
+    ('"I left." 5 men came.', '"I left." Five men came.'),
+    ("(He left.) 5 men came.", "(He left.) Five men came."),
+    ("He left.  5 men came.", "He left.  Five men came."),
+    ("The bird began to fly. 5 more followed.", "The bird began to fly. Five more followed."),
+    ("It was done. 50% of it.", "It was done. Fifty percent of it."),
+    ("It was fine. 1/2 of it.", "It was fine. One half of it."),
+    ("Stop! \u00bd of them stayed.", "Stop! One half of them stayed."),
+    ("He left. 1960s music played.", "He left. Nineteen sixties music played."),
+    ("He left. \u201970s music played.", "He left. Seventies music played."),
+    ("It ended. 5-7 men came.", "It ended. Five to seven men came."),
+    ("It was done. 3:45 p.m. came.", "It was done. Three forty-five pee em came."),
+    ("He left. \u22125 degrees.", "He left. Minus five degrees."),
+    ("He left. ~5 men came.", "He left. About five men came."),
+    ("He left. #5 was next.", "He left. Number five was next."),
+    ("He left. A.D. 476 was the year.", "He left. Eh dee four hundred seventy-six was the year."),
+    ("He left. [5] The men came.", "He left. [Five] The men came."),
+]  # fmt: skip
+
+
+@pytest.mark.parametrize(("written", "spoken"), SENTENCE_STARTS)
+def test_a_number_starting_a_sentence_keeps_the_sentence_apart(written: str, spoken: str) -> None:
+    prepared = prep_text(written)
+    assert prepared == spoken
+    assert len(split_sentences(prepared)) == len(split_sentences(written)) == 2
+    assert words_lost(written, prepared, english.consumed_words) == []
+    # Nothing but the case of a letter the rules wrote changes.
+    assert prepared.lower() == _unmarked(written).lower()
+
+
+# Every input from the reviews of #67's first attempt (commit 2ad2cc8c), with its sentence count
+# in 0.2.0. None has a clear sentence end before its number, so nothing changes.
+PINNED_SENTENCES = [
+    ("On Fri. 5 May 1865 he left for London.", 1),
+    ("Tues. 21st May. Rain all day.", 2),
+    ("The U.S. $5 billion plan failed.", 1),
+    ("The U.S. 1st Army and the U.S. 3rd Army met.", 1),
+    ("It weighed 5 lbs. 3 oz. at birth.", 1),
+    ("It weighed 12 lb. 6 oz. and cost 10s. 6d. in all.", 1),
+    ("The trip took 3 hrs. 20 min. by rail.", 1),
+    ("He lived in Washington, D.C. 5 years.", 1),
+    ("Born ca. 1850 in Washington, D.C. 3 miles away.", 1),
+    ("It was B.C. 50% of the time.", 1),
+    ("It was B.C. 3 years ago.", 1),
+    ("William I (r. 1066-87) and Bede (d. 735) and Smith (b. 1850, d. 1900).", 1),
+    ("See sec. 5 and art. 12 of the treaty.", 1),
+    ("He counted... 3... 2... 1... and jumped.", 1),
+    ('"Stop!" 5 men cried.', 1),
+    ("Abel, 12. 15. Baker, 3. 9.", 2),
+    ("Chapter One ........ 1", 1),
+    ("He met Maj. Smith. 5 men came.", 1),
+    ("At 3 a.m. 5 men came.", 1),
+    ("At 3 p.m. $5 was lost.", 1),
+    ("He woke at 6 a.m. 20 minutes later he left.", 1),
+    ("It fell in 44 B.C. 15 years later he died.", 1),
+    ("It fell in 44 B.C. 5 men saw it.", 1),
+    ("It fell in 476 A.D. 5 men saw it.", 1),
+    ("At 3 a.m. 3:45 p.m. was later.", 1),
+    ("He came at 3 p.m. 1960s music played.", 1),
+    ("He left at 3 p.m. 5 men came.", 1),
+    ("at 10 a.m. 300 soldiers marched.", 1),
+    ("It was 3 p.m. 5 minutes later he left.", 1),
+    ("At 5 p.m. 21 May was warm.", 1),
+    ("He came at 3 p.m. 5 men followed.", 1),
+    ("He came at 10 a.m. 5 men followed.", 1),
+    ("He came at 3 p.m. $5 was owed.", 1),
+    ("It ended at 3 p.m. 1865 was over.", 1),
+    ("He left at 11:05 AM. 5 men came.", 1),
+    ("Then at 3 a.m. 5 men came.", 1),
+    ("And in 44 B.C. 15 legions marched.", 1),
+    ("On Monday at 3 a.m. 5 men came.", 1),
+    ("Trains left at 9 a.m. 1 p.m. and 5 p.m. daily.", 1),
+    ("But by 3 p.m. 20 had died.", 1),
+    ("Shortly after 3 a.m. 2 shots rang out.", 1),
+    ("That night at 11 p.m. 3 men arrived.", 1),
+    ("From 9 a.m. to 5 p.m. 300 people visited.", 1),
+    ("Between 9 a.m. and 5 p.m. 300 people visited.", 1),
+    ("From 1200 B.C. to 800 B.C. 5 cities fell.", 1),
+    ("But at 3 a.m. 5 men came.", 1),
+    ("He said at 3 a.m. 5 men came.", 1),
+    ("Between 9 a.m. 12 people arrived.", 1),
+    ("He wrote in 44 B.C. 15 letters.", 1),
+    ("On the 4th of July at 9 p.m. 10,000 fireworks lit the sky.", 1),
+    ("Then at 3 p.m. 5 men came.", 1),
+    ("On Tuesday at 3 p.m. 20 men came.", 1),
+    ("Each day at 8 a.m. 20 buses leave.", 1),
+    ("At exactly 3 p.m. 20 people arrived.", 1),
+    ("Between 2 and 3 p.m. 40 men arrived.", 1),
+    ("In the year 476 A.D. 5 kings ruled.", 1),
+    ("The meeting ran from 9 a.m. until 5 p.m. 12 people spoke.", 1),
+    ("At Marathon in 490 B.C. 10,000 Athenians defeated the Persians.", 1),
+    ("Shortly before 9 p.m. 300 guests had arrived.", 1),
+    ("Around 3 p.m. 5 men came.", 1),
+    ("After 44 B.C. 5 cities fell.", 1),
+    ("At about 3 p.m. 5 men came.", 1),
+    ("At 11 AM. 5 men came.", 1),
+    ("As Paul says in Rom. 8:28 all things work together.", 1),
+    ("Compare Matt. 5 and Isa. 53 for the same thought.", 1),
+    ("See Ps. 23 and Ex. 3 for the divine name.", 1),
+    ("Read Bk. 3 of the Iliad and Sect. 4 of the Ethics.", 1),
+    ("See vv. 3-5 and ll. 10-12 of the poem.", 1),
+    ("The 2nd Bn. 300 strong held the ridge.", 1),
+    ("He served in the Govt. 5 years.", 1),
+    ("In Pt. 2 the plot thickens.", 1),
+    ("Beethoven's Sym. 5 opens with four notes.", 1),
+    ("See Eq. 4 and Prop. 7 below.", 1),
+    ("See Heb. 11:1 for faith.", 1),
+    ("See 1 Cor. 13 on love.", 1),
+    ("Cf. Luke 2. 14 shows it.", 1),
+    ("Turn to Gen. 1 and Rev. 21:4.", 1),
+    ("The ship lay at lat. 51 N, long. 3 W.", 1),
+    ("It cost Rs. 5 in all.", 1),
+    ("He sold 3 qrs. 5 lbs. of wheat.", 1),
+    ("It rose 3 deg. 5 min. in an hour.", 1),
+    ("Bread, cheese, &c. 5 baskets in all.", 1),
+    ("See ch. iii. 5 for this.", 1),
+    ("Part II. 3 Men in a Boat", 1),
+]
+
+# And the issue's: a lowercase abbreviation the lists don't know ends no sentence.
+PINNED_SENTENCES += [
+    ("[4th cent. B.C.] The general spoke.", 2),
+    ("(cf. Alcaeus frag. 18, and others)", 1),
+    ("See lib. 33 and stat. 1 of the act.", 1),
+    ("The town (pop. 5,000) grew.", 1),
+    ("The town had a pop. 5,000 in all.", 1),
+    ("Load it to max. 300 and no more.", 1),
+    ("He lived at apt. 5 for a year.", 1),
+    ("Call ext. 245 at once.", 1),
+    ("The peak (alt. 3,000 ft.) was bare.", 1),
+    ("He was aged 3 yrs. 6 mos. at the time.", 1),
+    ("He was born bef. 1880 in Kent.", 1),
+    ("See chaps. 3 and 4.", 1),
+    ("It rose 5 per cent. 20 years later it fell.", 1),
+    ("The interest was 3 per cent. 4 per cent. was asked.", 1),
+    ("The ship lay at Lat. 51 N, long. 3 W.", 1),
+    ("I. 1815", 1),
+    ("He served in the Govt. 5 years.", 1),
+]
+
+
+@pytest.mark.parametrize(("written", "sentences"), PINNED_SENTENCES)
+def test_no_sentence_is_split_where_0_2_0_keeps_it_whole(written: str, sentences: int) -> None:
+    prepared = prep_text(written)
+    assert prepared == _unmarked(written)
+    assert len(split_sentences(prepared)) == sentences
+    assert words_lost(written, prepared, english.consumed_words) == []
+
+
+@pytest.mark.parametrize(
+    "word",
+    sorted(
+        NOT_SENTENCE_ENDS
+        | {"etc", "approx", "vol", "fig", "dept", "est", "gen", "rev", "prof", "sept", "oct"}
+        | {"in", "go", "vv", "ll", "ff", "lbs", "hrs", "yds", "cwt", "mph", "sqq", "pp"}
+        | {"Rom", "Matt", "Fri", "Smith", "Gone", "U.S", "p.m", "a.m", "iii", "xiv", "mix"}
+        | {"frag", "stat", "zorp", "well-known", "1865", "10s"}
+    ),
+)
+def test_a_full_stop_after_anything_but_an_ordinary_word_is_no_clear_end(word: str) -> None:
+    # An abbreviation, a word too short or with no vowel, a capitalised word, a dotted form, a
+    # lowercase Roman numeral, a word the common-word list doesn't know, or a number.
+    written = f"See {word}. 5 of them."
+    assert prep_text(written) == _unmarked(written)
+    assert prep_text(written).endswith(" five of them.")
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        "He counted... 3... 2... 1... and jumped.",  # an ellipsis
+        "He waited\u2026 5 men came.",
+        "Chapter One ........ 1",  # a dot leader
+        '"Stop!" 5 men cried.',  # "!" or "?" before a closing quote
+        '"Why?" 5 men asked.',
+        "He said hello.5 men came.",  # no space after the full stop
+        "He left.\n5 men came.",  # a line break, not a space
+        "He left. it was 5 men.",  # a sentence written in lowercase stays that way
+        "Antimony, precipitated . 24 grains.",  # a full stop set apart from its word
+        "Cut along the line from. 1 to 2, then round.",  # a full stop that is a slip
+        "He left. \u00a7 5 says so.",  # a space between the sign and its number
+    ],
+)
+def test_a_number_after_an_unclear_end_stays_lowercase(written: str) -> None:
+    assert prep_text(written) == _unmarked(written)
+
+
+def test_only_letters_the_rules_wrote_are_capitalised() -> None:
+    # The book's own letters never change: a titlecase or non-Latin letter, or a capital.
+    prep = TextPrep.for_language("en")
+    assert prep.body("He wrote it down. \u01c5emal came at 5.") == (
+        "He wrote it down. D\u017eemal came at five."
+    )
+    # Polytonic Greek is folded to its base letters, as before.
+    greek = "He left. \u1f0d\u03b4\u03b7\u03c2 was the word at 5 p.m."
+    folded = "He left. \u0391\u03b4\u03b7\u03c2 was the word at five pee em."
+    assert prep.body(greek) == _unmarked(greek) == folded
+    assert prep.body("He left. The 21st of May was warm.") == (
+        "He left. The twenty-first of May was warm."
+    )
+
+
+def test_a_paragraph_already_holding_the_mark_is_left_unmarked() -> None:
+    # Sentence starts are marked with a control character while the rules run. A paragraph
+    # that has one of its own is prepared without marks and keeps it.
+    assert prep_text("He left. 5 men\x1f came.") == "He left. five men\x1f came."
+    assert "\x1f" not in prep_text("He left. 5 men came.")
+
+
+def test_a_fix_that_starts_a_sentence_in_lowercase_gets_its_capital() -> None:
+    # #68 item 2: a respelling that keeps its small letter (it would read as a numeral with a
+    # capital while the rules run) gets one after them, where a sentence clearly starts.
+    prep = TextPrep.for_language("en", Pronunciations((Pronunciation("Ivan", "i-vahn"),)))
+    prepared = prep.body("Jim was late. Ivan was not. Book Ivan was read.")
+    assert prepared == "Jim was late. I-vahn was not. Book i-vahn was read."
+    assert split_sentences(prepared) == [
+        "Jim was late.",
+        "I-vahn was not.",
+        "Book i-vahn was read.",
+    ]
+
+
+def test_a_fix_for_an_abbreviation_makes_no_sentence_end() -> None:
+    # Sentence starts are judged on the text as written, before the fixes: "Govt." is no clear
+    # end, even once a fix has made it "government.".
+    prep = TextPrep.for_language("en", Pronunciations((Pronunciation("Govt", "government"),)))
+    prepared = prep.body("He served in the Govt. 5 years.")
+    assert prepared == "He served in the Government. five years."
+    assert len(split_sentences(prepared)) == 1
+
+
+class _EnglishLosingAWord:
+    """English rules that drop the word "lost", as a broken rule might."""
+
+    language = "en"
+    consumed_words = english.consumed_words
+
+    def heading(self, text: str) -> str:
+        return self.body(text)
+
+    def body(self, text: str) -> str:
+        return english.body(text).replace(" lost", "")
+
+
+def test_a_sentence_left_as_written_keeps_the_marks_around_it() -> None:
+    # The safety net prepares the paragraph again a sentence at a time; the sentence that
+    # would lose a word is left as written, and the sentences after it still get capitals.
+    written = "I had 5 cats. A word lost here! 5 men came. It was over. 5 left."
+    prepared = TextPrep(_EnglishLosingAWord()).body(written)
+    assert prepared == "I had five cats. A word lost here! Five men came. It was over. Five left."
+    assert words_lost(written, prepared, english.consumed_words) == []
+    assert "\x1f" not in prepared
+
+
+# Sentence ends and starts that come up in books, for the corpus test below.
+_ENDS = [
+    "He left.", "It was 1865.", "At 3 p.m.", "He left at 3 p.m.", "in 44 B.C.", "On Fri.",
+    "The U.S.", "Mr.", "J.", "e.g.", "Stop!", '"Stop!"', "Why?", "He counted...", "12 lb.",
+    "See sec.", "Born ca.", "(d.", "Main St.", "etc.", "He met Maj.", "on the 3rd.", "Fig.",
+    "As Paul says in Rom.", "See vv.", "The day was long.", "at lat. 51, long.", "see ch. iii.",
+    "It was done.", "(He left.)", '"I left."', "the 4th cent.", "pop.", "per cent.", "in Dec.",
+    "He came in.", "",
+]  # fmt: skip
+_STARTS = [
+    "5 men came.", "21 May was warm.", "21st of May was warm.", "the 21st of May came.",
+    "The 21 May came.", "$5 was lost.", "50% left.", "-5 degrees.", "1960s music.", "1/2 of it.",
+    "3:45 p.m. came.", "No. 5 was next.", "A.D. 476 came.", "2 and 3 May came.",
+    "3-4 May came.", "that 21 May came.", "every 4 July came.", "at last 4 July came.",
+    '"21st May," she said.', "(5 men) came.", "Smith came.", "it was fine.", "B.C. 50 came.",
+    "1st of all, listen.", "~5 men came.", "\u00bd of it.", "8:28 all things.", "Dec. 5 came.",
+]  # fmt: skip
+# A clear sentence end: "!" or "?", or a full stop after a lowercase word, with the closing
+# quotes and brackets after it.
+_CLEAR_END = re.compile(r"(?:(?:^|\s)[\"'(\[\u201c\u2018]*[a-z]+|[!?])\.?[\"')\]\u201d\u2019]*$")
+
+
+def _sentence_ends(text: str) -> set[int]:
+    """Where each sentence but the last ends in ``text``, as the chunker sees it."""
+    sentences = split_sentences(text)
+    ends, position = set(), 0
+    for sentence in sentences[:-1]:
+        position += len(sentence) + 1
+        ends.add(position - 1)
+    return ends
+
+
+def test_sentence_starts_only_change_case_and_only_split_after_a_clear_end() -> None:
+    """Over a corpus of sentences, marking sentence starts changes nothing but the case of
+    letters the rules wrote, splits a sentence only right after a clear sentence end, never
+    joins two, and loses no word: every character is in a chunk."""
+    written_corpus = [w for w, _ in SENTENCE_STARTS] + [w for w, _ in PINNED_SENTENCES]
+    written_corpus += SAMPLE_PARAGRAPHS
+    written_corpus += [f"{end} {start}".strip() for end in _ENDS for start in _STARTS]
+    for written in written_corpus:
+        prepared, reference = prep_text(written), _unmarked(written)
+        assert prepared.lower() == reference.lower(), written
+        assert "\x1f" not in prepared, written
+        ends, reference_ends = _sentence_ends(prepared), _sentence_ends(reference)
+        assert reference_ends <= ends, written
+        text = " ".join(split_sentences(prepared))
+        for end in ends - reference_ends:
+            assert _CLEAR_END.search(text[:end]), (written, text[:end])
+        assert words_lost(written, prepared, english.consumed_words) == [], written
+        chunk_paragraphs(0, [prepared], 60)  # raises if a chunk loses a character
+
+
+def test_every_sentence_start_reaches_a_chunk() -> None:
+    """A book's chunks hold every word: the capitals change no text a chunk carries."""
+    paragraphs = tuple(written for written, _ in SENTENCE_STARTS)
+    book = Book("Starts", (), "en", (Chapter("1. 5 Men", paragraphs),))
+    chunks = plan_chunks(book, 40)[0]  # checks every character is in a chunk
+    spoken = [spoken for _, spoken in SENTENCE_STARTS]
+    for index, paragraph in enumerate(spoken, start=1):
+        assert " ".join(c.text for c in chunks if c.paragraph == index) == " ".join(
+            paragraph.split()
+        )
+    second = [c for c in chunks if c.paragraph > 0 and c.sentence == 1 and c.part == 0]
+    assert len(second) == len(spoken)
 
 
 # --- TextPrep ---------------------------------------------------------------------------------
