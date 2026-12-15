@@ -7,9 +7,10 @@ defines itself are expanded (see :func:`_expand_internal_subset`).
 
 Books tag their own parts, and the walker uses the tags instead of guessing:
 
-- **Never read:** the head, scripts, styles, page-break markers, Project Gutenberg
-  boilerplate (and old Gutenberg header and footer lines, wherever they sit), text a reader
-  never sees (``hidden``, ``aria-hidden="true"``, inline ``display:none``, SVG titles and
+- **Never read:** the head, scripts, styles, page-number markers (see
+  :func:`_is_page_number`), ruby text over a word, Project Gutenberg boilerplate (and old
+  Gutenberg header and footer lines, wherever they sit), text a reader never sees
+  (``hidden``, ``aria-hidden="true"``, inline ``display:none``, SVG titles and
   descriptions), and sections tagged as a copyright page, colophon, list of illustrations or
   tables, table of contents, index, landmarks or page list. A chapter that opens with such a
   section and has nothing else (the contents entry for a colophon) is dropped, so its title
@@ -22,6 +23,10 @@ Books tag their own parts, and the walker uses the tags instead of guessing:
   Gutenberg's "(return)") is never read.
 - **Headings:** an ``<hgroup>``'s parts, and paragraphs typed title, subtitle or label, count
   as heading text when a chapter's opening headings are checked against its title.
+- **Captions:** a picture's caption (see :func:`_is_caption`) is
+  :attr:`~tomecast.book.Role.CAPTION`, so cleanup's captions switch decides whether it's
+  read. One in a heading with text of its own is read after the heading, and kept out of the
+  chapter's title.
 """
 
 from __future__ import annotations
@@ -31,6 +36,7 @@ import unicodedata
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from html.entities import html5
+from itertools import takewhile
 from pathlib import Path
 from typing import Literal
 
@@ -40,6 +46,7 @@ from lxml import etree
 from tomecast.book import MARKER_END, MARKER_START, Chapter, RawChapter, Role
 from tomecast.book import Block as RawBlock
 from tomecast.chunking import normalize_whitespace
+from tomecast.cleanup import CAPTION_MAX_WORDS
 from tomecast.readers._decoding import decode_markup, needs_readable_text, readable_text
 from tomecast.readers.errors import InvalidEbookError
 
@@ -61,9 +68,17 @@ _BLOCK_TAGS = frozenset(
 )  # fmt: skip
 _HEADING_TAGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
 # <title> is the page's name, not book text, even where the HTML parser puts it in the body.
-_NEVER_READ_TAGS = frozenset({"head", "title", "script", "style"})
+# Ruby text (<rt>, in <rtc> when there are several) is a reading guide set over a word, like
+# the furigana "ねこ" over "猫", and <rp> holds the brackets shown around it where ruby can't
+# be drawn: only the word itself is read.
+_NEVER_READ_TAGS = frozenset({"head", "title", "script", "style", "rt", "rp", "rtc"})
 _GUTENBERG_IDS = frozenset({"pg-header", "pg-footer"})
-_SKIPPED_CLASSES = frozenset({"pagenum", "pg-boilerplate"})
+_SKIPPED_CLASSES = frozenset({"pg-boilerplate"})
+# A page-number marker is skipped only if it holds no more than a page's label ("12", "[Pg
+# 12]", "{iv}"): a malformed book may wrap real paragraphs in one.
+_PAGE_LABEL_MAX_CHARS = 20
+# What a caption goes with (see _is_caption).
+_PICTURE_TAGS = frozenset({"img", "image", "svg", "picture", "object"})
 _SVG_NAMESPACE = "{http://www.w3.org/2000/svg}"
 _SVG_UNSEEN_TAGS = frozenset({"desc", "metadata"})  # an SVG's descriptions, never drawn
 _DISPLAY_NONE = re.compile(r"(?:^|;)\s*display\s*:\s*none\b", re.IGNORECASE)
@@ -139,8 +154,9 @@ class Block:
     """One paragraph of text, and the level (1 to 6) of the heading it came from, if any.
 
     ``titled`` marks a paragraph that is all heading text without being a heading tag (the
-    subtitle in an ``<hgroup>``), and ``note`` one that is a footnote's or endnote's text.
-    Note references in ``text`` are wrapped in :data:`~tomecast.book.MARKER_START` and
+    subtitle in an ``<hgroup>``), ``note`` one that is a footnote's or endnote's text, and
+    ``caption`` one of a picture's caption, which is never heading text. Note references in
+    ``text`` are wrapped in :data:`~tomecast.book.MARKER_START` and
     :data:`~tomecast.book.MARKER_END`.
     """
 
@@ -148,6 +164,7 @@ class Block:
     heading_level: int = 0
     titled: bool = False
     note: bool = False
+    caption: bool = False
 
     @property
     def is_heading(self) -> bool:
@@ -184,8 +201,8 @@ class DocumentWalker:
     paragraph. A container's loose text around nested blocks is kept as paragraphs of its own.
     An image's alt text is read only where it stands for text: a drop cap's letters (see
     :func:`_drop_cap_letters`), a heading drawn as a picture, and words in another script
-    drawn in a sentence (see :func:`_render`). What's skipped, and how notes and headings are
-    tagged, is in the module docstring.
+    drawn in a sentence (see :func:`_render`). What's skipped, and how notes, headings and
+    captions are tagged, is in the module docstring.
     """
 
     def __init__(self, targets: Mapping[str, Sequence[str]]) -> None:
@@ -198,6 +215,9 @@ class DocumentWalker:
         self._detached_drop_cap = ""  # a drop cap that had a block to itself
         self._heading_depth = 0
         self._heading_level = 0  # the level of the outermost heading being read
+        self._heading_has_own_text = False  # whether it has text besides captions
+        self._caption_depth = 0  # how many captions we're in
+        self._after_heading: list[Event] = []  # captions in the heading, read after it
         self._title_depth = 0  # how many <hgroup>s and title, subtitle or label parts we're in
         self._note_depth = 0  # how many notes we're in
         self._ended = False  # Project Gutenberg's end line was read: the rest is its license
@@ -239,17 +259,37 @@ class DocumentWalker:
             self._pieces.append(f"{MARKER_START}{element_text(element)}{MARKER_END}")
             self._has_text = True
             return
+        if (
+            not self._caption_depth
+            and (not self._heading_depth or self._heading_has_own_text)
+            and _is_caption(element, name)
+        ):
+            self._read_caption(element)
+            return
         is_note = is_block and _is_note(element)
         is_title = name == "hgroup" or bool(element.attrib and epub_types(element) & _TITLE_TYPES)
         if is_heading:
             if self._heading_depth == 0:
                 self._heading_level = int(name[1])
+                self._heading_has_own_text = _has_text_besides_captions(element)
                 # A chapter pointed at anywhere in a heading starts with the whole heading, so
                 # the heading isn't split between two chapters.
                 self._start_chapters_within(element)
             self._heading_depth += 1
         self._note_depth += is_note
         self._title_depth += is_title
+        self._read_contents(element)
+        if is_block:
+            self._end_paragraph()
+        if is_heading:
+            self._heading_depth -= 1
+            if self._heading_depth == 0:
+                self._events.extend(self._after_heading)
+                self._after_heading.clear()
+        self._note_depth -= is_note
+        self._title_depth -= is_title
+
+    def _read_contents(self, element: etree._Element) -> None:
         self._add(element.text)
         for child in element:
             tail = child.tail
@@ -258,12 +298,23 @@ class DocumentWalker:
                 if tail and _STARTS_CLOSED.match(tail) and _is_backlink(child, local_name(child)):
                     tail = self._drop_brackets_around_backlink(tail)
             self._add(tail)
-        if is_block:
+
+    def _read_caption(self, element: etree._Element) -> None:
+        """Read a caption as paragraphs of its own, or, in a heading, set them aside to come
+        after the heading."""
+        in_heading = self._heading_depth > 0
+        if in_heading:  # the heading's text goes on after it
+            heading = self._pieces, self._has_text, self._events
+            self._pieces, self._has_text, self._events = [], False, []
+        else:
             self._end_paragraph()
-        if is_heading:
-            self._heading_depth -= 1
-        self._note_depth -= is_note
-        self._title_depth -= is_title
+        self._caption_depth += 1
+        self._read_contents(element)
+        self._end_paragraph()
+        self._caption_depth -= 1
+        if in_heading:
+            self._after_heading.extend(self._events)
+            self._pieces, self._has_text, self._events = heading
 
     def _drop_brackets_around_backlink(self, tail: str) -> str:
         """Return a skipped back-link's tail without the bracket that closed around it.
@@ -308,7 +359,8 @@ class DocumentWalker:
         titled = self._has_title_text and not self._has_plain_text
         self._pieces, self._has_text = [], False
         self._has_title_text = self._has_plain_text = False
-        heading_level = self._heading_level if self._heading_depth > 0 else 0
+        caption = self._caption_depth > 0
+        heading_level = self._heading_level if self._heading_depth > 0 and not caption else 0
         pictures = [piece for piece in pieces if isinstance(piece, _Picture)]
         lone_drop_cap = _drop_cap_letters(pictures[0].alt) if len(pictures) == 1 else ""
         # Without text around it, a picture isn't part of a word, so it isn't read, except in a
@@ -326,7 +378,9 @@ class DocumentWalker:
             if self._detached_drop_cap and not heading_level:
                 text = _with_drop_cap(self._detached_drop_cap, raw, text)
             self._detached_drop_cap = ""
-            self._events.append(Block(text, heading_level, titled, self._note_depth > 0))
+            self._events.append(
+                Block(text, heading_level, titled and not caption, self._note_depth > 0, caption)
+            )
         elif lone_drop_cap:
             self._detached_drop_cap = lone_drop_cap
 
@@ -437,11 +491,76 @@ def _is_skipped(element: etree._Element, name: str) -> bool:
         return True
     if not element.attrib:  # most elements have no attributes, so nothing marks them
         return False
-    if "pagebreak" in epub_types(element) or "doc-pagebreak" in tokens(element.get("role")):
-        return True
-    if tokens(element.get("class")) & _SKIPPED_CLASSES:
+    if _is_page_number(element) or tokens(element.get("class")) & _SKIPPED_CLASSES:
         return True
     return _is_skipped_section(element) or _is_unseen(element) or _is_backlink(element, name)
+
+
+def _is_page_number(element: etree._Element) -> bool:
+    """Return whether an element is a page-number marker: tagged as a page break
+    (``epub:type="pagebreak"``, ``role="doc-pagebreak"``) or as Project Gutenberg's page number
+    (``class="pagenum"``), holding no block of text and no more than a page's label.
+
+    A marker that holds paragraphs, or more text than a label, is a book's markup gone wrong,
+    and its text is read like any other.
+    """
+    if not (
+        "pagebreak" in epub_types(element)
+        or "doc-pagebreak" in tokens(element.get("role"))
+        or "pagenum" in tokens(element.get("class"))
+    ):
+        return False
+    if any(local_name(inner) in _BLOCK_TAGS for inner in element.iterdescendants()):
+        return False
+    return len(element_text(element)) <= _PAGE_LABEL_MAX_CHARS
+
+
+def _is_caption(element: etree._Element, name: str) -> bool:
+    """Return whether an element is a picture's caption, all of whose text is the caption.
+
+    That's a ``<figcaption>``, a figure (``<figure>``, or any element with ``role="figure"``,
+    as Project Gutenberg tags its pictures), or an element of class ``caption`` (Project
+    Gutenberg's caption, even in a heading), as long as a picture goes with it: in the figure,
+    or for a ``caption`` outside one, in its parent. A caption without a picture may be
+    anything (a poem's attribution, a facsimile's text), and so may a long one, so only one of
+    up to :data:`~tomecast.cleanup.CAPTION_MAX_WORDS` words counts: any other is read as text.
+    """
+    if name == "figcaption":
+        holder = element.getparent()
+    elif _is_figure(element, name):
+        holder = element
+    elif "caption" in tokens(element.get("class")):
+        holder = next(
+            (a for a in element.iterancestors() if _is_figure(a, local_name(a))),
+            element.getparent(),
+        )
+    else:
+        return False
+    if holder is None or not any(local_name(inner) in _PICTURE_TAGS for inner in holder.iter()):
+        return False
+    return len(element_text(element).split()) <= CAPTION_MAX_WORDS
+
+
+def _is_figure(element: etree._Element, name: str) -> bool:
+    return name == "figure" or "figure" in tokens(element.get("role"))
+
+
+def _has_text_besides_captions(element: etree._Element) -> bool:
+    """Return whether an element holds text that's read outside the captions in it (its tail
+    aside)."""
+    if _is_text(element.text):
+        return True
+    for child in element:
+        if _is_text(child.tail):
+            return True
+        if not isinstance(child.tag, str):
+            continue
+        name = local_name(child)
+        if _is_skipped(child, name) or _is_caption(child, name):
+            continue
+        if _has_text_besides_captions(child):
+            return True
+    return False
 
 
 def _is_skipped_section(element: etree._Element) -> bool:
@@ -694,18 +813,63 @@ def _make_chapter(title: str, blocks: Sequence[Block], *, skipped: bool) -> RawC
 
     A chapter that is only notes (an "Endnotes" section) keeps its title. Cleanup drops such a
     chapter whole, title and all, when it drops the notes.
+
+    Captions among the leading headings stay where they are, and a title made of a heading's
+    text and its caption is only the heading's (see :func:`_without_caption`).
     """
-    start = 0
-    while start < len(blocks) and blocks[start].is_heading and _repeats(blocks[start].text, title):
-        start += 1
-    kept = blocks[start:]
+    title = _without_caption(title, blocks)
+    kept: list[Block] = []
+    opening = True  # still among the chapter's leading headings and captions
+    for block in blocks:
+        if opening and not block.caption:
+            if block.is_heading and _repeats(block.text, title):
+                continue
+            opening = False
+        kept.append(block)
     if not kept and (skipped or not title):
         return None
     return RawChapter(title, tuple(_raw_block(block) for block in kept))
 
 
 def _raw_block(block: Block) -> RawBlock:
-    return RawBlock((block.text,), Role.FOOTNOTE if block.note else Role.BODY)
+    if block.note:
+        role = Role.FOOTNOTE
+    elif block.caption:
+        role = Role.CAPTION
+    else:
+        role = Role.BODY
+    return RawBlock((block.text,), role)
+
+
+def _without_caption(title: str, blocks: Sequence[Block]) -> str:
+    """Return a chapter's title without the caption a table of contents took into it.
+
+    Project Gutenberg's tables of contents title a chapter by its heading's whole text, which
+    can hold a picture's caption: "I hope Mr. Bingley will like it. CHAPTER II." The walker
+    reads such a caption right after the heading, so when the title is the text of the
+    chapter's first heading and of the captions right after it (or right before it), in either
+    order, case, spacing and punctuation aside, the title is the heading's own text: "CHAPTER
+    II.".
+    """
+    opening = list(takewhile(lambda block: block.is_heading or block.caption, blocks))
+    first = next((i for i, block in enumerate(opening) if not block.caption), None)
+    if first is None:
+        return title
+    heading = opening[first].text
+    before = opening[:first]
+    after = list(takewhile(lambda block: block.caption, opening[first + 1 :]))
+    key = _key(title)
+    for captions in (after, before):
+        caption = _key(" ".join(block.text for block in captions))
+        if caption and key in (caption + _key(heading), _key(heading) + caption):
+            return heading
+    return title
+
+
+def _key(text: str) -> str:
+    """The text's letters and digits, case-folded, to compare texts set differently. Note
+    references are left out."""
+    return "".join(char for char in _MARKED.sub("", text).casefold() if char.isalnum())
 
 
 def _repeats(heading: str, title: str) -> bool:

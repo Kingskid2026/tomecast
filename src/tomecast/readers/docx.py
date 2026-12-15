@@ -26,6 +26,7 @@ from lxml import etree
 
 from tomecast.book import Book, Cover
 from tomecast.chunking import normalize_whitespace
+from tomecast.readers._decoding import readable_text
 from tomecast.readers._markup import (
     Block,
     ChapterStart,
@@ -177,7 +178,9 @@ def _text(paragraph: etree._Element) -> str:
     for element in _walk(paragraph, skip=_SKIPPED_IN_PARAGRAPH):
         name = local_name(element)
         if name == "t":
-            parts.append(element.text or "")
+            # Without the characters that are never read, which include the footnote markers'
+            # brackets (see readable_text).
+            parts.append(readable_text(element.text or ""))
         elif name in {"tab", "br", "cr", "ptab"}:
             parts.append(" ")
         elif name == "nobreakhyphen":
