@@ -1491,24 +1491,6 @@ def test_a_note_carries_on_to_the_next_page_only_when_that_page_shows_it(
         _assert_every_sentence(text, ["Exercises.", *EXERCISES[:2]])
 
 
-def _fraction(page: PageBuilder, y: float, before: str, top: str, bottom: str, after: str) -> None:
-    """``before``, a stacked fraction (small ``top`` raised over small ``bottom`` lowered, as
-    TeX sets "8/9" in a line of text), then ``after``. In the typeset font, whose glyph widths
-    are known, so the fraction sits exactly between the words."""
-    small = round(BODY_SIZE * 0.62, 1)
-    x = MARGIN + typeset_width(f"{before} ", BODY_SIZE)
-    page.page.lines += [
-        Line(MARGIN, y, (Span(before, font="typeset"),)),
-        Line(x, y, (Span(top, size=small, font="typeset", rise=BODY_SIZE * 0.36),)),
-        Line(x, y, (Span(bottom, size=small, font="typeset", rise=-BODY_SIZE * 0.3),)),
-        Line(
-            x + typeset_width(max(top, bottom, key=len), small) + 0.5,
-            y,
-            (Span(after, font="typeset"),),
-        ),
-    ]
-
-
 def test_exponents_and_fractions_are_kept(tmp_path: Path) -> None:
     """Small raised digits after a number, a letter in a formula or a closing bracket are
     exponents, not footnote markers, and the top of a stacked fraction is its numerator: all
@@ -1522,7 +1504,7 @@ def test_exponents_and_fractions_are_kept(tmp_path: Path) -> None:
             "On the hypotenuse AB^2^ = AC^2^ + BC^2^, and (a + b)^2^ is more.",
         ]
     )
-    _fraction(page, page.y - 2 * LEADING, "The first is expressed by", "8", "9", ", the second")
+    page.fraction("The first is expressed by", "8", "9", ", the second", y=page.y - 2 * LEADING)
     result = clean(read_pdf(build_pdf(tmp_path / "powers.pdf", [page.page])))
 
     assert spoken(result) == [

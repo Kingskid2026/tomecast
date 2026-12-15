@@ -296,6 +296,30 @@ class PageBuilder:
         self.page.rules.append(Rule(self.x if x is None else x, y, width))
         return self
 
+    def fraction(
+        self, before: str, top: str, bottom: str, after: str, *, y: float | None = None
+    ) -> PageBuilder:
+        """A line with ``before``, a stacked fraction (small ``top`` raised over small
+        ``bottom`` lowered, as TeX sets "8/9" in a line of text), then ``after``, at the
+        current position (or at ``y``). In the typeset font, whose glyph widths are known, so
+        the fraction sits exactly between the words."""
+        at_y = y if y is not None else self.y
+        small = round(self.size * 0.62, 1)
+        x = self.x + typeset_width(f"{before} ", self.size)
+        self.page.lines += [
+            Line(self.x, at_y, (Span(before, size=self.size, font="typeset"),)),
+            Line(x, at_y, (Span(top, size=small, font="typeset", rise=self.size * 0.36),)),
+            Line(x, at_y, (Span(bottom, size=small, font="typeset", rise=-self.size * 0.3),)),
+            Line(
+                x + typeset_width(max(top, bottom, key=len), small) + 0.5,
+                at_y,
+                (Span(after, size=self.size, font="typeset"),),
+            ),
+        ]
+        if y is None:
+            self.y -= self.leading
+        return self
+
 
 def wrap(text: str, width: int = 62, *, hyphenate: bool = False) -> list[str]:
     """Break a paragraph into lines of about ``width`` characters (for long sample text).
