@@ -229,6 +229,9 @@ class ReadJob:
     job: int
     path: Path
     options: CleanupOptions = field(default_factory=CleanupOptions)
+    # Set by Back to the drop screen and by opening another book: a PDF's read stops before
+    # its next page, and nothing is sent back. Closing the window stops it too.
+    stop: threading.Event = field(default_factory=threading.Event)
 
 
 @dataclass(frozen=True, slots=True)
@@ -601,11 +604,16 @@ class ConversionWorker(QObject):
     # --- Reading a book ------------------------------------------------------------------
 
     def _read(self, job: ReadJob) -> None:
+        def cancelled() -> bool:
+            return job.stop.is_set() or self._stopping.is_set()
+
         try:
-            book = read_book(job.path)
+            book = read_book(job.path, cancelled=cancelled)
         except InvalidEbookError as error:
             self.failed.emit(job.job, _as_sentence(str(error), capitalize=False))
             return
+        except Cancelled:
+            return  # the window no longer waits for this book
         except OSError as error:
             self.failed.emit(job.job, f"Couldn't open {job.path.name}: {error.strerror or error}.")
             return

@@ -97,6 +97,7 @@ from tomecast.cleanup import (
     is_page_number,
     join_lines,
 )
+from tomecast.downloads import Cancelled, IsCancelled
 from tomecast.readers._markup import GUTENBERG_END, GUTENBERG_START, _repeats
 from tomecast.readers.errors import InvalidEbookError
 from tomecast.textprep_en import ROMAN_PATTERN, roman_value
@@ -282,17 +283,23 @@ class PageLayout(Protocol):
     ) -> list[_PageBlock] | None: ...
 
 
-def read_pdf(path: Path, layout: PageLayout | None = None) -> Book:
+def read_pdf(
+    path: Path, layout: PageLayout | None = None, *, cancelled: IsCancelled | None = None
+) -> Book:
     """Read a PDF book into a :class:`~tomecast.book.Book`.
 
     ``layout`` is the optional AI pass for page layout. Without it (the default) every page
     is read by the rules in this module.
+
+    ``cancelled`` is asked before each page is read. Once it says True (the window's Back,
+    another book or closing the window), the read stops there and no book is returned.
 
     Raises:
         InvalidEbookError: if the file isn't a PDF or is damaged, needs a password, is a
             scan with no text layer, has no readable text, or has more pages or text than
             Tomecast reads (``MAX_PAGES``, ``MAX_CHARS``).
         OSError: if the file itself can't be opened.
+        Cancelled: (:class:`~tomecast.downloads.Cancelled`) if ``cancelled`` said so.
     """
     if not path.is_file():
         raise FileNotFoundError(f"No such file: {path}")
@@ -301,7 +308,7 @@ def read_pdf(path: Path, layout: PageLayout | None = None) -> Book:
     except pdfium.PdfiumError as error:
         raise InvalidEbookError(_open_error(path, error)) from error
     try:
-        return _read_document(document, path, layout)
+        return _read_document(document, path, layout, cancelled=cancelled)
     finally:
         document.close()
 
@@ -315,7 +322,13 @@ def _open_error(path: Path, error: Any) -> str:
     return f"{path.name} isn't a PDF, or it's damaged"
 
 
-def _read_document(document: Any, path: Path, layout: PageLayout | None = None) -> Book:
+def _read_document(
+    document: Any,
+    path: Path,
+    layout: PageLayout | None = None,
+    *,
+    cancelled: IsCancelled | None = None,
+) -> Book:
     pages: list[_Page] = []
     # A page tree can list one page over and over: 13 KB can hold a million pages.
     count = len(document)
@@ -325,6 +338,8 @@ def _read_document(document: Any, path: Path, layout: PageLayout | None = None) 
         )
     read = 0
     for index in range(count):
+        if cancelled is not None and cancelled():
+            raise Cancelled  # nothing read so far is kept
         try:
             page = document[index]
         except pdfium.PdfiumError as error:

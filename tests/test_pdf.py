@@ -12,6 +12,7 @@ import unicodedata
 import zlib
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any
 
 import pypdfium2 as pdfium
 import pytest
@@ -42,6 +43,7 @@ from pdf_factory import (
 from tomecast.book import MARKER_END, MARKER_START, Band, Book, Role
 from tomecast.chunking import split_sentences
 from tomecast.cleanup import CleanupOptions, CleanupResult, Matter, clean, join_lines
+from tomecast.downloads import Cancelled
 from tomecast.readers import FORMATS, SUFFIXES, InvalidEbookError, read_book
 from tomecast.readers.pdf import (
     _Char,
@@ -3550,6 +3552,83 @@ def test_a_pdf_with_more_characters_than_the_limit_is_refused(
         match=r"^repeated\.pdf has more text than Tomecast can read \(up to 40 characters\)$",
     ):
         read_pdf(path)
+
+
+def _pages_read(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """The pages the reader reads from now on (0-based), in order."""
+    from tomecast.readers import pdf as pdf_module
+
+    read: list[int] = []
+    read_page = pdf_module._read_page
+
+    def recording(page: object, index: int, *rest: Any) -> object:
+        read.append(index)
+        return read_page(page, index, *rest)
+
+    monkeypatch.setattr(pdf_module, "_read_page", recording)
+    return read
+
+
+@pytest.mark.parametrize("after", [0, 1, 37, 99])
+def test_a_read_stops_before_the_next_page_once_cancelled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, after: int
+) -> None:
+    """The window's Back, another book or closing it stop a PDF's read before its next page
+    (#115 SEC-10): a PDF can have up to MAX_PAGES pages, minutes of reading. No part of the
+    book comes back."""
+    from pdf_factory import build_repeated_page
+
+    path = build_repeated_page(tmp_path / "repeated.pdf", 10)  # 100 pages
+    read = _pages_read(monkeypatch)
+
+    with pytest.raises(Cancelled):
+        read_pdf(path, cancelled=lambda: len(read) >= after)
+    assert read == list(range(after))
+
+    read.clear()
+    with pytest.raises(Cancelled):
+        read_book(path, cancelled=lambda: len(read) >= after)
+    assert read == list(range(after))
+
+
+@pytest.mark.parametrize("which", ["sample", "repeated"])
+def test_a_read_that_isnt_cancelled_loses_nothing(
+    known_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, which: str
+) -> None:
+    """Asking before each page changes nothing in the book: every page is read, and the book
+    is the same as one read without asking."""
+    from pdf_factory import build_repeated_page
+
+    path = known_pdf if which == "sample" else build_repeated_page(tmp_path / "r.pdf", 10)
+    document = pdfium.PdfDocument(path)
+    pages = len(document)
+    document.close()
+    expected = read_pdf(path)
+    read = _pages_read(monkeypatch)
+    asked: list[int] = []
+
+    def cancelled() -> bool:
+        asked.append(len(read))
+        return False
+
+    assert read_pdf(path, cancelled=cancelled) == expected
+    assert pages > 1
+    assert read == list(range(pages))
+    assert asked == list(range(pages))  # once before each page
+    read.clear()
+    assert read_book(path, cancelled=lambda: False) == expected
+    assert read == list(range(pages))
+    if which == "repeated":
+        spoken = " ".join(" ".join(chapter.paragraphs) for chapter in expected.chapters)
+        assert spoken.count("Della counted it.") == 100
+
+
+def test_only_a_pdf_read_is_cancelled(tmp_path: Path) -> None:
+    """The other formats are read quickly, so read_book leaves them be."""
+    path = tmp_path / "short.txt"
+    path.write_text("It was a dark night. The wind howled.\n")
+    book = read_book(path, cancelled=lambda: True)
+    assert book.chapters[0].paragraphs == ("It was a dark night. The wind howled.",)
 
 
 def test_a_missing_file_is_an_os_error(tmp_path: Path) -> None:
