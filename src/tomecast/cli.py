@@ -1503,12 +1503,17 @@ def _check_output(
     """Refuse an output path that can't work, before anything is voiced: the book itself, one
     that exists (without ``force``), is the wrong kind for the format (``force`` doesn't change
     that), is in a folder that doesn't exist, or can't be written there."""
-    taken = output.exists() or output.is_symlink()
+    try:
+        taken = output.exists() or output.is_symlink()
+        folder = output.is_dir()
+        parent_is_folder = output.parent.is_dir()
+    except OSError as error:  # a name longer than the disk allows, or a folder it can't look in
+        raise CliError(_unwritable(error, output.parent, output.name)) from None
     if _same_file(output, book):
         raise CliError(
             f"the audiobook would replace the book itself ({output}); choose another name with -o"
         )
-    if output_format == "m4b" and output.is_dir():
+    if output_format == "m4b" and folder:
         raise CliError(
             f"{output} is a folder. Give the audiobook a file name, like "
             f"-o {output / book.with_suffix('.m4b').name}"
@@ -1523,14 +1528,14 @@ def _check_output(
             f"{output} doesn't end in .m4b, but the audiobook is an M4B file. "
             "Choose a name ending in .m4b with -o"
         )
-    if output_format == "mp3" and taken and not output.is_dir():
+    if output_format == "mp3" and taken and not folder:
         raise CliError(
             f"{output} is a file, but --format mp3 makes a folder of MP3s. "
             "Choose a folder name with -o"
         )
     if taken and not force:
         raise CliError(f"{output} already exists (use --force to overwrite it)")
-    if not output.parent.is_dir():
+    if not parent_is_folder:
         raise CliError(f"the folder {output.parent} doesn't exist")
     # Make, then remove, what packaging writes next to the output under a hidden name (with a
     # byte in it), so a folder Tomecast can't write to, a full disk or a name the disk doesn't
@@ -1541,7 +1546,7 @@ def _check_output(
         _try_writing(output.parent / f".{output.stem}.{tag}.partial.m4b", output)
     else:
         _try_writing(output.parent / f".{output.name}.{tag}.partial", output, folder=True)
-        if output.is_dir():  # --force: the new MP3s are moved into it
+        if folder:  # --force: the new MP3s are moved into it
             _try_writing(output / f".{tag}.partial.mp3", output)
 
 
