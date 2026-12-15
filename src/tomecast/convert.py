@@ -409,7 +409,7 @@ def _voice_chunk(
         except RuntimeError as error:
             problem, failure = str(error), error
             continue
-        problem = audio_problem(partial, chunk.text, speed)
+        problem, failure = audio_problem(partial, chunk.text, speed), None
         if not problem:
             partial.replace(wav)
             return

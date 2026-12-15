@@ -317,20 +317,25 @@ def for_engine(
     on_unfixable: Unfixable = DEFAULT_UNFIXABLE,
     voice_name: str | None = None,
     fallback_name: str | None = None,
+    builds: Mapping[str, Path] | None = None,
 ) -> SpokenTextCheck | None:
     """The listen-back check for a book voiced by ``engine`` (already started), or ``None``
     when the engine doesn't ask for one (``engine.listen_back``; Kokoro doesn't).
 
     The recogniser and the Kokoro fallback run on the CPU of the engine's own build
-    (``engine.executable``, ``engine.builds``); the fallback speaks ``engine.fallback_voice``
-    (the closest Kokoro voice) at ``engine.voice_speed`` with ``engine.threads``. Call
+    (``engine.executable``; ``builds``, the run's builds by slot as prepared, else
+    ``engine.builds``: give the run's own when the engine's leave out eSpeak, which Kokoro
+    needs). The fallback speaks ``engine.fallback_voice`` (the closest Kokoro voice) at
+    ``engine.voice_speed`` with ``engine.threads``. ``voice_name`` and ``fallback_name`` are
+    how :attr:`SpokenTextCheck.note` names the two voices. Call
     :meth:`SpokenTextCheck.uncheckable` on the book's chunks, then :meth:`~SpokenTextCheck.start`
     (or use it as a context manager)."""
     if not getattr(engine, "listen_back", False):
         return None
     voiced = cast(ListeningEngine, engine)
     executable: Path | None = getattr(engine, "executable", None)
-    builds: Mapping[str, Path] = getattr(engine, "builds", {})
+    if builds is None:
+        builds = getattr(engine, "builds", {})
     recogniser = RecogniserServer(root, executable=executable, builds=dict(builds))
     fallback = KokoroFallback(
         root,

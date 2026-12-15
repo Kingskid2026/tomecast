@@ -389,6 +389,31 @@ def test_for_engine_runs_the_recogniser_and_kokoro_on_the_voice_s_own_build(
     assert kokoro.kwargs["builds"] == voice.builds and kokoro.kwargs["threads"] == 4
 
 
+def test_for_engine_can_be_given_the_run_s_builds_and_the_names_for_the_note(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The premium voice's own builds leave out eSpeak (it doesn't use it), but Kokoro does:
+    the run's builds, as prepared, are given instead."""
+    monkeypatch.setattr(listen_back, "RecogniserServer", FakeRecogniserServer)
+    voice = SkippingVoice()
+    voice.builds = {"audiocpp-vulkan": Path("/builds/v")}
+    run = {"audiocpp-vulkan": Path("/builds/v"), "espeak-ng": Path("/builds/e")}
+    check = listen_back.for_engine(
+        tmp_path, voice, prep=PREP, language="en", builds=run,
+        voice_name="the premium voice", fallback_name="Kokoro's George (similar British voice)",
+    )  # fmt: skip
+    assert check is not None
+    with check:
+        convert_book(book(STUBBORN), voice, tmp_path / "b.m4b", workdir=tmp_path / "w",
+                     checked=check)  # fmt: skip
+    (kokoro,) = FakeKokoroServer.made
+    assert kokoro.kwargs["builds"] == run
+    assert check.note == (
+        "Kokoro's George (similar British voice) read 1 piece of text that the premium voice "
+        "kept leaving words out of."
+    )
+
+
 def test_a_recogniser_that_wont_start_stops_nothing_else_running(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -41,6 +41,9 @@ with it) change how it behaves:
                           and the server stays up
 ``FAKE_LOST_VULKAN_START`` on the Vulkan backend, log ggml's line for a lost card and exit
                           (``FAKE_LOST_HANG``: and keep running without ever serving)
+``FAKE_HEARD``            what a transcription request hears (``/v1/audio/transcriptions``,
+                          the speech recogniser), unless a file next to the WAV, its name plus
+                          ``.heard``, says otherwise; ``FAKE_TRANSCRIBE_FAIL``: fail with this
 
 Each voiced request is logged with the backend that voiced it.
 
@@ -226,6 +229,8 @@ FAKE_SERVER = textwrap.dedent(
                     time.sleep(float(os.environ["FAKE_SLOW_EXIT"]))
                 os._exit(1)  # crash mid-request, like an engine running out of memory
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.path == "/v1/audio/transcriptions":
+                return self.transcribe(body)
             text = body["input"]
             if "DIGITS" in text and len(text) > 12:
                 return self.fail("Kokoro phoneme string exceeds 510 symbols")
@@ -259,6 +264,24 @@ FAKE_SERVER = textwrap.dedent(
             data = wav_for(text)
             self.send_response(200)
             self.send_header("Content-Type", "audio/wav")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def transcribe(self, body):
+            # A speech recogniser: it hears what FAKE_HEARD says, or the text in a file next
+            # to the WAV (its name plus ".heard"). The real reply is {"text": ...}.
+            log.write(json.dumps(
+                {"event": "transcribed", "body": body, "backend": config["backend"]}) + "\\n")
+            log.flush()
+            if "FAKE_TRANSCRIBE_FAIL" in os.environ:
+                return self.fail(os.environ["FAKE_TRANSCRIBE_FAIL"])
+            sidecar = body["audio"] + ".heard"
+            heard = open(sidecar).read() if os.path.exists(sidecar) else os.environ.get(
+                "FAKE_HEARD", "")
+            data = json.dumps({"text": heard}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)

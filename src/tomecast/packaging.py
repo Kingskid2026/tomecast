@@ -687,22 +687,25 @@ def stretch_wav(source: Path, output: Path, tempo: float, ffmpeg: str | None = N
         raise PackagingError(f"ffmpeg couldn't speed up the preview: {detail}")
 
 
-def resample_wav(source: Path, output: Path, sample_rate: int, ffmpeg: str | None = None) -> None:
-    """Write ``source`` to ``output`` as a mono 16-bit WAV at ``sample_rate``. Used when
-    another voice reads a chunk (the listen-back check's fallback), so the chunk matches the
-    rest of the book's audio."""
+def resample_wav(source: Path, output: Path, rate: int, ffmpeg: str | None = None) -> None:
+    """Write ``source`` to ``output`` as a mono 16-bit WAV at ``rate`` Hz (ffmpeg's resampler).
+    ``output`` only appears once it's complete."""
+    partial = output.with_name(f".{output.name}.partial")
     command = [
         ffmpeg or _bundled_ffmpeg(), "-hide_banner", "-nostats", "-loglevel", "error", "-y",
-        "-i", _ffmpeg_path(source), "-ac", "1", "-ar", str(sample_rate),
-        "-c:a", "pcm_s16le", "-f", "wav", _ffmpeg_path(output),
+        "-i", _ffmpeg_path(source), "-map_metadata", "-1", "-ac", "1", "-ar", str(rate),
+        "-c:a", "pcm_s16le", "-f", "wav", _ffmpeg_path(partial),
     ]  # fmt: skip
     try:
         result = subprocess.run(command, capture_output=True, check=False, timeout=120)
     except (OSError, subprocess.TimeoutExpired) as error:
+        partial.unlink(missing_ok=True)
         raise PackagingError(f"couldn't run ffmpeg: {error}") from error
     if result.returncode != 0:
+        partial.unlink(missing_ok=True)
         detail = result.stderr.decode(errors="replace").strip()[-500:]
-        raise PackagingError(f"ffmpeg couldn't change the audio's sample rate: {detail}")
+        raise PackagingError(f"ffmpeg couldn't resample {source.name}: {detail}")
+    partial.replace(output)
 
 
 def cover_is_usable(cover: Cover, ffmpeg: str | None = None) -> bool:

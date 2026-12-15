@@ -45,6 +45,9 @@ LANGUAGES = frozenset({"en"})
 # CPU threads: the voice beside it on the graphics card still needs the CPU to drive the card
 # (Ming's loop slows down when the CPU is busy), and two keep up with it (spoken-check.md).
 THREADS = 2
+# A new engine build's recogniser must hear at least this many words of the voice's check
+# sentence (see hears()).
+HEARD_AT_LEAST = 3
 
 
 def required_assets() -> tuple[Asset, ...]:
@@ -188,16 +191,22 @@ def hears(
     cancelled: IsCancelled | None = None,
 ) -> CheckResult:
     """``None`` if the recogniser, run by the engine build in the folder ``engine``, hears
-    every word of ``text`` in ``wav``; else why not. For a voice's self-check of a new engine
-    build: the voice says its check sentence into ``wav``, and this proves the build can still
-    run the recogniser, so a broken one is caught before a book starts, not by a book whose
-    every chunk seems to skip."""
+    ``text`` in ``wav``; else why not. For a voice's self-check of a new engine build: the
+    voice says its check sentence into ``wav``, and this proves the build can still run the
+    recogniser, so a broken one is caught before a book starts, not by a book whose every
+    chunk seems to skip.
+
+    Only a recogniser that doesn't run, or hears next to nothing of the sentence (fewer than
+    :data:`HEARD_AT_LEAST` of its words), fails the build. A few words missing pass: the
+    premium voice itself sometimes leaves words out, and that's the voice's, not the build's
+    (in a book, the check voices such a piece again)."""
     try:
         with RecogniserServer(root, executable=engine / EXECUTABLE, cancelled=cancelled) as server:
             heard = server.transcribe(wav)
     except (EngineError, OSError) as error:
         return f"the speech recogniser didn't work: {error}"
-    passed, comparison = spoken_check.check(text, heard)
-    if passed:
+    comparison = spoken_check.compare(text, heard)
+    unheard = sum(len(gap.expected) for gap in comparison.gaps)
+    if len(comparison.expected) - unheard >= min(HEARD_AT_LEAST, len(comparison.expected)):
         return None
-    return f"the speech recogniser didn't hear the check sentence: {comparison.describe()}"
+    return f"the speech recogniser didn't hear the check sentence (it heard {heard!r})"
