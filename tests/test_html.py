@@ -487,6 +487,24 @@ def test_gutenberg_lines_without_their_ids_drop_the_header_and_license(
     assert "Gutenberg" not in str(book.chapters) and "license" not in str(book.chapters)
 
 
+@pytest.mark.parametrize("end", ["end", "End"])
+def test_a_note_that_wraps_before_end_of_this_ebook_never_ends_the_book(
+    tmp_path: Path, end: str
+) -> None:
+    """A line break in a paragraph's source is a line start, so the sentence below must not be
+    taken for Project Gutenberg's end line: everything after that line would be cut."""
+    note = (
+        "<p>Transcriber's Note: Footnotes have been collected at the\n"
+        f"{end} of this Project Gutenberg eBook, after the last chapter.</p>"
+    )
+
+    book = read_html(_write(tmp_path, _page(note + _chapters_html())))
+
+    assert titles_of(book) == ["", "Down the Rabbit-Hole", "The Pool of Tears"]
+    assert paragraphs_of(book)[1:] == [[ALICE_1, ALICE_2], [ALICE_3, ISHMAEL]]
+    assert f"the {end} of this Project Gutenberg eBook" in paragraphs_of(book)[0][0]
+
+
 def test_standard_ebooks_back_matter_and_notes_in_a_single_page(tmp_path: Path) -> None:
     body = f"""
         <section id="chapter-1" epub:type="chapter"><h2>Down the Rabbit-Hole</h2>
@@ -503,13 +521,14 @@ def test_standard_ebooks_back_matter_and_notes_in_a_single_page(tmp_path: Path) 
 
     book = read_html(_write(tmp_path, _page(body)))
 
-    assert titles_of(book) == ["Down the Rabbit-Hole", ""]
-    assert paragraphs_of(book)[1] == ["Endnotes", "Written for Alice Liddell."]
+    assert titles_of(book) == ["Down the Rabbit-Hole", "Endnotes"]
+    assert paragraphs_of(book)[1] == ["Written for Alice Liddell."]
     cleaned = clean(book)
     assert [chapter.title for chapter in cleaned.book.chapters] == ["Down the Rabbit-Hole"]
     assert cleaned.book.chapters[0].paragraphs == (ALICE_1,)
     at_end = clean(book, CleanupOptions(footnotes="end")).book.chapters
-    assert at_end[1].paragraphs == ("Endnotes", "Written for Alice Liddell.")
+    assert at_end[1].title == "Endnotes"
+    assert at_end[1].paragraphs == ("Written for Alice Liddell.",)
 
 
 # --- Safety --------------------------------------------------------------------------------

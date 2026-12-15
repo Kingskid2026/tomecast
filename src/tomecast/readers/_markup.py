@@ -11,8 +11,9 @@ Books tag their own parts, and the walker uses the tags instead of guessing:
   boilerplate (and old Gutenberg header and footer lines, wherever they sit), text a reader
   never sees (``hidden``, ``aria-hidden="true"``, inline ``display:none``, SVG titles and
   descriptions), and sections tagged as a copyright page, colophon, list of illustrations or
-  tables, table of contents, index, landmarks or page list. A chapter left with nothing but
-  such a section is dropped, so its title isn't read on its own.
+  tables, table of contents, index, landmarks or page list. A chapter that opens with such a
+  section and has nothing else (the contents entry for a colophon) is dropped, so its title
+  isn't read on its own.
 - **Notes:** a note reference (``epub:type="noteref"``, Gutenberg's note links) is wrapped in
   :data:`~tomecast.book.MARKER_START` and :data:`~tomecast.book.MARKER_END`, so cleanup's
   footnote-markers rule removes it, and note text (``epub:type`` footnote or endnote(s),
@@ -97,14 +98,19 @@ _TITLE_TYPES = frozenset({"title", "subtitle", "label"})
 _MARKED = re.compile(f"{MARKER_START}[^{MARKER_END}]*{MARKER_END}")
 
 # Project Gutenberg's lines around the book: the book starts after the START line and ends
-# before the END line or "End of the Project Gutenberg EBook of …".
+# before the END line. Older texts end at "End of the Project Gutenberg EBook of …", "End of
+# Project Gutenberg's …" or "End of The Project Gutenberg Etext of …" instead. Everything after
+# the end is cut, so that line only counts in exactly those shapes, with a capital "End", and
+# only where a paragraph starts (at the start of the text or after a blank line): a sentence
+# that wraps before "end of this Project Gutenberg eBook" must not end the book.
 GUTENBERG_START = re.compile(
     r"^[ \t]*\*{2,}[ \t]*START OF (?:THE|THIS) PROJECT GUTENBERG E-?(?:BOOK|TEXT)\b.*$",
     re.IGNORECASE | re.MULTILINE,
 )
 GUTENBERG_END = re.compile(
-    r"^[ \t]*(?:\*{2,}[ \t]*END OF (?:THE|THIS) PROJECT GUTENBERG E-?(?:BOOK|TEXT)\b"
-    r"|End of (?:the |this )?Project Gutenberg\b).*$",
+    r"^[ \t]*\*{2,}[ \t]*END OF (?:THE|THIS) PROJECT GUTENBERG E-?(?:BOOK|TEXT)\b.*$"
+    r"|(?:\A\s*|\n[ \t\r]*\n[ \t]*)(?-i:End|END) of (?:the |this )?Project Gutenberg"
+    r"(?:['\u2019]s\b| E-?(?:BOOK|TEXT)\b).*$",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -649,7 +655,10 @@ def assemble_raw_chapters(events: Iterable[Event]) -> tuple[RawChapter, ...]:
             finish_chapter()
             title, blocks, skipped = event.title, [], False
         elif isinstance(event, SkippedSection):
-            skipped = True
+            # Only a section where the chapter's text would start counts: the table of
+            # contents pointed at it. One further on (Project Gutenberg's license in the next
+            # file, a colophon after a "Part One" page) has nothing to do with the title.
+            skipped = skipped or not blocks
         else:
             blocks.append(event)
     finish_chapter()
@@ -679,12 +688,12 @@ def _make_chapter(title: str, blocks: Sequence[Block], *, skipped: bool) -> RawC
     """Build a chapter, dropping leading headings that repeat its title.
 
     The title is spoken before the chapter, so a heading saying the same thing would be read
-    twice. Returns None for a chapter with no title and no text, and for one whose only
-    content was a section skipped as not being the book's text (``skipped``), such as a
-    colophon the table of contents lists: its title would be read on its own.
+    twice. Returns None for a chapter with no title and no text, and for one that opened with
+    a section skipped as not being the book's text (``skipped``) and has nothing else, such as
+    a colophon the table of contents lists: its title would be read on its own.
 
-    A chapter that is only notes (an "Endnotes" section) reads its title as part of its notes,
-    so when cleanup drops the notes, the title goes with them.
+    A chapter that is only notes (an "Endnotes" section) keeps its title. Cleanup drops such a
+    chapter whole, title and all, when it drops the notes.
     """
     start = 0
     while start < len(blocks) and blocks[start].is_heading and _repeats(blocks[start].text, title):
@@ -692,9 +701,6 @@ def _make_chapter(title: str, blocks: Sequence[Block], *, skipped: bool) -> RawC
     kept = blocks[start:]
     if not kept and (skipped or not title):
         return None
-    if kept and all(block.note for block in kept):
-        heading = (RawBlock((title,), Role.FOOTNOTE),) if title else ()
-        return RawChapter("", heading + tuple(_raw_block(block) for block in kept))
     return RawChapter(title, tuple(_raw_block(block) for block in kept))
 
 

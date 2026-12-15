@@ -1004,17 +1004,23 @@ def test_note_references_are_not_read_and_endnotes_follow_the_footnotes_switch(
     book = read_epub(build_epub(tmp_path / "book.epub", pages, toc=toc))
 
     # As found, nothing is lost: the reference's text stays where it was printed, and the
-    # endnotes section reads its title as one of its notes. The back-link arrow is never read.
+    # endnotes section keeps its title. The back-link arrow is never read.
     assert book.chapters == (
         Chapter("Mending Wall", (WALL.replace("wall, ", "wall,1 "),)),
-        Chapter("", ("Endnotes", "First published in 1914.")),
+        Chapter("Endnotes", ("First published in 1914.",)),
     )
     # By default the reference goes, and so does the whole endnotes section, title and all.
     assert spoken(book) == ["Mending Wall", WALL]
     assert {(r.rule, r.text) for r in clean(book).removed} >= {
         ("footnote-markers", "1"),
         ("footnotes", "First published in 1914."),
+        ("footnotes", "Endnotes"),
     }
+    # Read at the end, or kept, the section still has its name (for the chapter list and the
+    # audiobook's chapter marks).
+    for footnotes in ("end", "keep"):
+        cleaned = clean(book, CleanupOptions(footnotes=footnotes)).book
+        assert cleaned.chapters[1] == Chapter("Endnotes", ("First published in 1914.",))
     assert spoken(book, "end") == ["Mending Wall", WALL, "Endnotes", "First published in 1914."]
 
 
@@ -1131,6 +1137,44 @@ def test_sections_tagged_as_not_the_book_are_skipped_with_their_toc_entries(
         Chapter("Chapter I", (ALICE_1,)),
         Chapter("Chapter II", (ALICE_2,)),
     )
+
+
+def test_a_title_only_chapter_before_projects_gutenbergs_license_is_kept(tmp_path: Path) -> None:
+    """Like Fielding's Joseph Andrews (PG 9611): "END OF VOL. I" is a bare heading at the end of
+    one file, and the license fills the next, its contents entry pointing inside it."""
+    story = f'<h2 id="c1">CHAPTER I.</h2><p>{ALICE_1}</p><h2 id="end">THE END</h2>'
+    footer = (
+        '<section id="pg-footer"><h2 id="license">THE FULL PROJECT GUTENBERG LICENSE</h2>'
+        "<p>Please read this before you distribute or use this work.</p></section>"
+    )
+    pages = [Page("c1.xhtml", story), Page("footer.xhtml", footer)]
+    toc = [
+        NavPoint("CHAPTER I.", "c1.xhtml#c1"),
+        NavPoint("THE END", "c1.xhtml#end"),
+        NavPoint("THE FULL PROJECT GUTENBERG LICENSE", "footer.xhtml#license"),
+    ]
+
+    book = read_epub(build_epub(tmp_path / "book.epub", pages, toc=toc))
+
+    assert book.chapters == (Chapter("CHAPTER I.", (ALICE_1,)), Chapter("THE END", ()))
+    assert spoken(book) == ["CHAPTER I.", ALICE_1, "THE END"]
+
+
+@pytest.mark.parametrize("same_file", [True, False], ids=["same-file", "next-file"])
+def test_a_part_page_followed_by_an_unlisted_colophon_is_kept(
+    tmp_path: Path, same_file: bool
+) -> None:
+    colophon = '<section epub:type="colophon"><p>Set in Linux Libertine.</p></section>'
+    part = "<h1>Part One</h1>"
+    pages = [Page("part.xhtml", part + colophon)] if same_file else [Page("part.xhtml", part)]
+    if not same_file:
+        pages.append(Page("colophon.xhtml", colophon))  # in the spine, not in the contents
+    pages.append(Page("one.xhtml", f"<h2>Chapter I</h2><p>{ALICE_1}</p>"))
+    toc = [NavPoint("Part One", "part.xhtml"), NavPoint("Chapter I", "one.xhtml")]
+
+    book = read_epub(build_epub(tmp_path / "book.epub", pages, toc=toc))
+
+    assert book.chapters == (Chapter("Part One", ()), Chapter("Chapter I", (ALICE_1,)))
 
 
 def test_hgroup_titles_that_repeat_the_chapter_title_are_not_read_twice(tmp_path: Path) -> None:

@@ -221,6 +221,11 @@ def test_old_project_gutenberg_headers_and_footers_are_dropped(tmp_path: Path) -
         ),
         pytest.param("*** END OF THE PROJECT GUTENBERG EBOOK 11 ***", id="numbered"),
         pytest.param("***END OF THE PROJECT GUTENBERG ETEXT OF ALICE***", id="etext"),
+        pytest.param(
+            "End of The Project Gutenberg Etext of Alice's Adventures in Wonderland",
+            id="end-of-the-etext",
+        ),
+        pytest.param("END OF THE PROJECT GUTENBERG EBOOK ALICE", id="capitals-without-stars"),
     ],
 )
 def test_every_form_of_the_gutenberg_end_line_ends_the_book(tmp_path: Path, end: str) -> None:
@@ -230,6 +235,59 @@ def test_every_form_of_the_gutenberg_end_line_ends_the_book(tmp_path: Path, end:
     book = read_txt(_write(tmp_path, text, "x.txt"))
 
     assert paragraphs_of(book) == [[ALICE_1]]
+
+
+def test_old_end_lines_are_found_with_windows_line_ends(tmp_path: Path) -> None:
+    text = (
+        "*** START OF THIS PROJECT GUTENBERG EBOOK ALICE ***\r\n\r\n"
+        f"{ALICE_1}\r\n\r\n"
+        "End of this Project Gutenberg Etext of Alice's Adventures in Wonderland\r\n\r\n"
+        "License.\r\n"
+    )
+
+    book = read_txt(_write(tmp_path, text.encode(), "x.txt"))
+
+    assert paragraphs_of(book) == [[ALICE_1]]
+
+
+@pytest.mark.parametrize(
+    "note",
+    [
+        pytest.param(
+            "Transcriber's Note: Footnotes have been collected at the\n"
+            "end of this Project Gutenberg eBook, after the last chapter.",
+            id="wrapped-lowercase",
+        ),
+        pytest.param(
+            "Transcriber's Note: Footnotes have been collected at the\n"
+            "End of this Project Gutenberg eBook, after the last chapter.",
+            id="wrapped-capital",
+        ),
+        pytest.param(
+            "end of this Project Gutenberg eBook, after the last chapter, are the notes.",
+            id="paragraph-start-lowercase",
+        ),
+        pytest.param(
+            "End of Project Gutenberg volunteers' work is never in sight, the editor wrote.",
+            id="not-an-end-line",
+        ),
+    ],
+)
+def test_a_sentence_that_mentions_the_end_of_the_ebook_never_ends_it(
+    tmp_path: Path, note: str
+) -> None:
+    """Everything after an end line is cut, so a sentence that only looks like one (wrapped,
+    or in another shape) must not lose the rest of the book."""
+    text = (
+        "Title: Alice\n\n*** START OF THIS PROJECT GUTENBERG EBOOK ALICE ***\n\n"
+        f"{note}\n\nCHAPTER I\n\n{ALICE_1}\n\nCHAPTER II\n\n{ALICE_3}\n"
+    )
+
+    book = read_txt(_write(tmp_path, text, "x.txt"))
+
+    assert titles_of(book)[-2:] == ["CHAPTER I", "CHAPTER II"]
+    assert paragraphs_of(book)[-2:] == [[ALICE_1], [ALICE_3]]
+    assert " ".join(note.split()) in str(book.chapters)
 
 
 def test_a_small_print_license_after_the_book_never_drops_the_book(tmp_path: Path) -> None:
