@@ -343,7 +343,7 @@ def _read_document(document: Any, path: Path, layout: PageLayout | None = None) 
     sideways = sum(page.sideways for page in pages)
     with_text = sum(1 for page in pages if page.chars or page.sideways)
     mostly_sideways = sum(1 for page in pages if page.sideways > page.chars)
-    blank, stamped = _picture_pages(pages)
+    blank, stamped, lone = _picture_pages(pages)
     stamps = sum(pages[index].chars for index in stamped)
     text = chars - stamps  # the book's own text
     # Stamped pages count toward a scan only when the stamps are most of the text, as in a
@@ -375,7 +375,8 @@ def _read_document(document: Any, path: Path, layout: PageLayout | None = None) 
     cover = _cover(document, pages)
     # Picture pages that aren't a scan are left out, but never silently: they're named,
     # except the first page when it's the cover. Stamped pages get a line of their own, as
-    # their few lines are read (unless cleanup takes them for running heads).
+    # their few lines are read (unless cleanup takes them for running heads), and so do pages
+    # whose lines may be a stamp and are all the PDF's text, the cover too (a one-page scan).
     unread = [index for index in blank if index or cover is None]
     if unread:
         what = (
@@ -384,7 +385,7 @@ def _read_document(document: Any, path: Path, layout: PageLayout | None = None) 
             else "are pictures with no text, so they weren't read. They may need OCR."
         )
         warnings.append(f"{_some_pages(unread).capitalize()} {what}")
-    unread = [index for index in stamped if index or cover is None]
+    unread = [index for index in stamped if index or cover is None] + lone
     if unread:
         what = (
             "is a picture with only a few lines of text at the edge. It may need OCR."
@@ -507,7 +508,7 @@ def _some_pages(indices: Sequence[int], *, most: int | None = _FEW_PAGES) -> str
     return f"pages {', '.join(names[:-1])} and {names[-1]}"
 
 
-def _picture_pages(pages: Sequence[_Page]) -> tuple[list[int], list[int]]:
+def _picture_pages(pages: Sequence[_Page]) -> tuple[list[int], list[int], list[int]]:
     """The pages (0-based indices) that are pictures with no text of their own, as a scanned
     page of text is: pictures cover more than half of each. First the pages with no text at
     all, then the pages whose only text is a stamp that other such pages have too (see
@@ -516,7 +517,13 @@ def _picture_pages(pages: Sequence[_Page]) -> tuple[list[int], list[int]]:
     repeats = Counter(stamps.values())
     blank = [page.index for page in pages if page.picture_share > 0.5 and page.chars == 0]
     stamped = [index for index, stamp in stamps.items() if repeats[stamp] > 1]
-    return blank, stamped
+    # Last, the pages whose lines have a stamp's shape but are on no other page, when such
+    # lines are all the text the PDF has: a scan of one page, say, or a picture book captioned
+    # in small print, which can't be told apart. Their lines are read, and they don't make the
+    # PDF a scan, but they're named, so a scan is never read as its stamp alone.
+    only_stamps = all(page.index in stamps for page in pages if page.chars)
+    lone = [index for index, stamp in stamps.items() if only_stamps and repeats[stamp] == 1]
+    return blank, stamped, lone
 
 
 def _stamp(page: _Page) -> str | None:
