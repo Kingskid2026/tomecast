@@ -30,7 +30,9 @@ POWER_SUPPLY = Path("/sys/class/power_supply")
 MAX_THREADS = 8
 # The voice engine's peak memory while voicing a full 200-character chunk: audio.cpp 0.9.4's CPU
 # build with Kokoro Q8_0 measured 1.8 GB at 1, 2, 4 and 8 threads alike (330 MB idle), so fewer
-# threads don't save memory; they leave the rest of a small machine room to work.
+# threads don't save memory; they leave the rest of a small machine room to work. Over a whole
+# short book at 8 threads (2026-12-15), 0.9.8's CPU build peaked at 1.83 GB, and 0.9.4's at
+# 2.4 to 2.6 GB in the same runs.
 VOICE_MEMORY_BYTES = 1_800_000_000
 # Less memory than this in total makes a low-memory machine: in practice one with 4 GB (which
 # reports about 3.7 GiB) or 8 GB lending 2 GB or more to built-in graphics. The voice alone

@@ -1,0 +1,360 @@
+"""The listen-back check during a conversion (docs/architecture.md, "Core guarantee", point 5).
+
+:mod:`tomecast.spoken_check` decides whether a chunk's audio has every word; this module runs
+it on a real book. :func:`for_engine` builds a :class:`SpokenTextCheck` for an engine that asks
+for one (``engine.listen_back``): Kokoro doesn't, because it doesn't skip words; the premium
+voice (Ming, #11) does. The check is handed to :func:`tomecast.convert.convert_book` as
+``checked`` and runs from the conversion loop for every chunk, never from inside the engine
+(where convert's own retry would run its whole plan again). It brings:
+
+* the speech recogniser, an audio.cpp server on the CPU from the voice's own engine build
+  (:class:`~tomecast.engines.recogniser.RecogniserServer`), started and stopped with the
+  conversion;
+* the retry plan: a new seed, then smaller pieces, each checked
+  (:func:`~tomecast.spoken_check.speak_checked`);
+* and what happens to a chunk nothing fixes (``on_unfixable``). By default **Kokoro reads
+  that whole chunk**, on the CPU of the same build (started only if it's needed, so the
+  graphics card stays the voice's), and :attr:`SpokenTextCheck.note` tells the user. This
+  matches what happens when the graphics card fails under the premium voice: Kokoro finishes.
+  ``"stop"`` stops the book with the error instead (the audio made so far is kept).
+
+Nothing here counts against the engine build: words the voice kept leaving out, and text the
+check can't read, are the voice's (:func:`~tomecast.spoken_check.not_the_builds_fault`).
+"""
+
+from __future__ import annotations
+
+import itertools
+import tempfile
+from collections.abc import Callable, Iterable, Mapping
+from pathlib import Path
+from typing import Literal, Protocol, cast
+
+from tomecast import spoken_check
+from tomecast.audio import wav_info
+from tomecast.convert import MissingAudioError
+from tomecast.engines.audiocpp import KokoroServer
+from tomecast.engines.recogniser import RecogniserServer, language_supported
+from tomecast.packaging import resample_wav
+from tomecast.pronunciations import respelling
+from tomecast.textprep import TextPrep
+
+# What happens to a chunk the voice still leaves words out of after every retry.
+Unfixable = Literal["kokoro", "stop"]
+DEFAULT_UNFIXABLE: Unfixable = "kokoro"  # the maintainer's choice (2026-12-14)
+FALLBACK_VOICE = "af_heart"  # Kokoro's voice for an engine that doesn't name a closer one
+# Before the recogniser has heard a single word in a book, this many transcripts in a row
+# with nothing in them mean it isn't working (or the voice makes no sound): stop, rather than
+# run the whole retry plan, and then Kokoro, on every chunk.
+DEAF_AFTER = 3
+
+
+class UncheckablePiece(MissingAudioError):
+    """A chunk the check can't read (another script): it isn't voiced unchecked. Like
+    ``WordsSkippedError``, it's the voice's problem, never the engine build's: always raise it
+    ``from`` an ``UncheckableTextError``, the cause that
+    :func:`~tomecast.spoken_check.not_the_builds_fault` looks for."""
+
+
+class RecogniserDeaf(MissingAudioError):
+    """The recogniser heard nothing at all in the first chunks of a book."""
+
+
+class ListeningEngine(Protocol):
+    """What the check needs of the engine whose chunks it checks (KokoroServer has it all,
+    and so has the premium voice's engine, which is one)."""
+
+    seed: int  # set for each request, and put back: the retries need new seeds
+
+    @property
+    def label(self) -> str: ...
+
+    @property
+    def sample_rate(self) -> int: ...
+
+
+class Fallback(Protocol):
+    """Another voice that reads a whole chunk the checked voice kept leaving words out of."""
+
+    @property
+    def name(self) -> str:
+        """How the note names it: ``"Kokoro (bm_george)"``."""
+        ...
+
+    def __call__(self, text: str) -> Path:
+        """Voice ``text`` into a new WAV at the checked voice's sample rate."""
+        ...
+
+    def close(self) -> None: ...
+
+
+class KokoroFallback:
+    """Kokoro reading the chunks the checked voice kept leaving words out of. It starts the
+    first time it's needed, on the CPU backend of the voice's own engine build, so the
+    graphics card stays the voice's; its audio is resampled to ``sample_rate`` so the chunk
+    matches the book. It isn't listened to: Kokoro doesn't skip words, and its audio gets the
+    same length check as every Kokoro chunk."""
+
+    def __init__(
+        self,
+        root: Path,
+        *,
+        voice: str,
+        sample_rate: int,
+        speed: float = 1.0,
+        executable: Path | None = None,
+        builds: Mapping[str, Path] | None = None,
+        threads: int | None = None,
+        name: str | None = None,
+    ) -> None:
+        self._root = root
+        self.voice = voice
+        self._sample_rate = sample_rate
+        self._speed = speed
+        self._executable = executable
+        self._builds = dict(builds or {})
+        self._threads = threads
+        self._name = name or f"Kokoro ({voice})"
+        self._engine: KokoroServer | None = None
+        self._scratch: tempfile.TemporaryDirectory[str] | None = None
+        self._numbers = itertools.count()
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def __call__(self, text: str) -> Path:
+        if self._engine is None:
+            self._scratch = tempfile.TemporaryDirectory(prefix="tomecast-fallback-")
+            engine = KokoroServer(
+                self._root,
+                voice=self.voice,
+                speed=self._speed,
+                executable=self._executable,
+                backend="cpu",
+                builds=self._builds,
+                threads=self._threads,
+            )
+            engine.start()
+            self._engine = engine
+        assert self._scratch is not None
+        number = next(self._numbers)
+        spoken = Path(self._scratch.name) / f"{number}.wav"
+        self._engine.synthesize(text, spoken)
+        if wav_info(spoken).sample_rate == self._sample_rate:
+            return spoken
+        matched = Path(self._scratch.name) / f"{number}-{self._sample_rate}.wav"
+        resample_wav(spoken, matched, self._sample_rate)
+        return matched
+
+    def close(self) -> None:
+        if self._engine is not None:
+            self._engine.close()
+            self._engine = None
+        if self._scratch is not None:
+            self._scratch.cleanup()
+            self._scratch = None
+
+
+class _Ears:
+    """The recogniser, watched: :class:`RecogniserDeaf` if it hears nothing at all in the
+    first :data:`DEAF_AFTER` transcripts of a book."""
+
+    def __init__(self, transcriber: spoken_check.Transcriber) -> None:
+        self._transcriber = transcriber
+        self._heard_something = False
+        self._nothing_in_a_row = 0
+
+    def transcribe(self, wav: Path) -> str:
+        text = self._transcriber.transcribe(wav)
+        if self._heard_something:
+            return text
+        if spoken_check.spoken_words(text):
+            self._heard_something = True
+            return text
+        self._nothing_in_a_row += 1
+        if self._nothing_in_a_row >= DEAF_AFTER:
+            raise RecogniserDeaf(
+                f"the listen-back check heard nothing in the first {DEAF_AFTER} tries, so "
+                "either its speech recogniser isn't working or the voice makes no sound"
+            )
+        return text
+
+
+class SpokenTextCheck:
+    """The listen-back check for one book: a :data:`tomecast.convert.CheckedVoicing`. Use it
+    as a context manager (it starts the recogniser and stops everything it started), or call
+    :meth:`start` and :meth:`close`.
+
+    For each chunk it runs :func:`~tomecast.spoken_check.speak_checked`: voice and listen; if
+    words are missing, a new seed, then smaller pieces, each checked. The engine's ``seed`` is
+    set for each request and put back. While ``engine.listen_back`` is False (Kokoro took over
+    from the premium voice when the card failed, say), chunks are voiced once, unchecked.
+
+    When nothing fixes a chunk, ``on_unfixable`` decides (:data:`Unfixable`): ``"kokoro"``
+    (the default) has ``fallback`` read the whole chunk, and :attr:`note` says so; ``"stop"``
+    raises ``WordsSkippedError``, a ``MissingAudioError``, so the book stops and keeps what it
+    made. Text the check can't read raises :class:`UncheckablePiece` before anything is
+    voiced; check the whole book first with :meth:`uncheckable`.
+    """
+
+    def __init__(
+        self,
+        engine: ListeningEngine,
+        listener: spoken_check.Listener,
+        *,
+        fallback: Fallback | None,
+        on_unfixable: Unfixable = DEFAULT_UNFIXABLE,
+        plan: spoken_check.RetryPlan = spoken_check.DEFAULT_PLAN,
+        language: str | None = "en",
+        voice_name: str | None = None,
+        recogniser: RecogniserServer | None = None,
+    ) -> None:
+        if on_unfixable == "kokoro" and fallback is None:
+            raise ValueError("on_unfixable='kokoro' needs a fallback voice")
+        self._engine = engine
+        self._listener = listener
+        self._fallback = fallback
+        self._plan = plan
+        self._language = language
+        self._voice_name = voice_name or engine.label
+        self._recogniser = recogniser
+        self.on_unfixable: Unfixable = on_unfixable
+        self.read_by_fallback: list[str] = []  # IDs of the chunks the fallback read
+
+    def __enter__(self) -> SpokenTextCheck:
+        self.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def start(self) -> None:
+        """Start the recogniser (if this check runs one)."""
+        if self._recogniser is not None:
+            try:
+                self._recogniser.start()
+            except BaseException:
+                self.close()
+                raise
+
+    def close(self) -> None:
+        """Stop the recogniser and the fallback voice, if they were started."""
+        if self._recogniser is not None:
+            self._recogniser.close()
+        if self._fallback is not None:
+            self._fallback.close()
+
+    def uncheckable(self, texts: Iterable[str]) -> str:
+        """Why the check can't read the book whose chunks are ``texts``, or "" if it can: so a
+        book is refused before anything is voiced, not at one of its chunks."""
+        if not language_supported(self._language):
+            return "the listen-back check only hears English so far"
+        for text in texts:
+            if reason := spoken_check.uncheckable(text):
+                return reason
+        return ""
+
+    def __call__(self, chunk_id: str, text: str, voice: Callable[[str], Path]) -> list[Path]:
+        """The WAVs that make up the chunk, in reading order (convert joins them).
+        ``voice(text)`` voices any text into a new WAV with the engine as it is now."""
+        if not getattr(self._engine, "listen_back", True):
+            return [voice(text)]
+        engine = self._engine
+
+        def seeded(piece: str, seed: int) -> Path:
+            previous = engine.seed
+            engine.seed = seed
+            try:
+                return voice(piece)
+            finally:
+                engine.seed = previous
+
+        strategy: spoken_check.OnUnfixable = spoken_check.stop
+        if self.on_unfixable == "kokoro" and self._fallback is not None:
+            strategy = spoken_check.UseOtherVoice(self._fallback, voice=self._fallback.name)
+        try:
+            checked = spoken_check.speak_checked(
+                chunk_id, text, seeded, self._listener, seed=engine.seed, plan=self._plan,
+                on_unfixable=strategy,
+            )  # fmt: skip
+        except spoken_check.UncheckableTextError as error:
+            raise UncheckablePiece(
+                f"the listen-back check can't read {chunk_id} ({text[:80]!r}): {error}"
+            ) from error
+        if checked.fallback is not None:
+            self.read_by_fallback.append(chunk_id)
+        return [piece.wav for piece in checked.pieces]
+
+    @property
+    def note(self) -> str | None:
+        """What to tell the user when the fallback read chunks: one sentence, or ``None``."""
+        if not self.read_by_fallback or self._fallback is None:
+            return None
+        count = len(self.read_by_fallback)
+        pieces = "1 piece" if count == 1 else f"{count} pieces"
+        return (
+            f"{self._fallback.name} read {pieces} of text that {self._voice_name} kept leaving "
+            "words out of."
+        )
+
+
+def listener_for(transcriber: spoken_check.Transcriber, prep: TextPrep) -> spoken_check.Listener:
+    """How a book's chunks are judged: the transcript goes through the book's language rules
+    first (so "1865" matches "eighteen sixty-five"), and the spoken sides of its pronunciation
+    lists count as heard when anything was heard in their place."""
+    return spoken_check.Listener(
+        _Ears(transcriber),
+        prepare_heard=TextPrep(prep.rules).body,  # the language's rules, without the fixes
+        respellings=tuple(respelling(entry.spoken) for entry in prep.pronunciations.entries),
+    )
+
+
+def for_engine(
+    root: Path,
+    engine: object,
+    *,
+    prep: TextPrep,
+    language: str | None,
+    on_unfixable: Unfixable = DEFAULT_UNFIXABLE,
+    voice_name: str | None = None,
+    fallback_name: str | None = None,
+    builds: Mapping[str, Path] | None = None,
+) -> SpokenTextCheck | None:
+    """The listen-back check for a book voiced by ``engine`` (already started), or ``None``
+    when the engine doesn't ask for one (``engine.listen_back``; Kokoro doesn't).
+
+    The recogniser and the Kokoro fallback run on the CPU of the engine's own build
+    (``engine.executable``; ``builds``, the run's builds by slot as prepared, else
+    ``engine.builds``: give the run's own when the engine's leave out eSpeak, which Kokoro
+    needs). The fallback speaks ``engine.fallback_voice`` (the closest Kokoro voice) at
+    ``engine.voice_speed`` with ``engine.threads``. ``voice_name`` and ``fallback_name`` are
+    how :attr:`SpokenTextCheck.note` names the two voices. Call
+    :meth:`SpokenTextCheck.uncheckable` on the book's chunks, then :meth:`~SpokenTextCheck.start`
+    (or use it as a context manager)."""
+    if not getattr(engine, "listen_back", False):
+        return None
+    voiced = cast(ListeningEngine, engine)
+    executable: Path | None = getattr(engine, "executable", None)
+    if builds is None:
+        builds = getattr(engine, "builds", {})
+    recogniser = RecogniserServer(root, executable=executable, builds=dict(builds))
+    fallback = KokoroFallback(
+        root,
+        voice=getattr(engine, "fallback_voice", FALLBACK_VOICE),
+        sample_rate=voiced.sample_rate,
+        speed=getattr(engine, "voice_speed", 1.0),
+        executable=executable,
+        builds=builds,
+        threads=getattr(engine, "threads", None),
+        name=fallback_name,
+    )
+    return SpokenTextCheck(
+        voiced,
+        listener_for(recogniser, prep),
+        fallback=fallback,
+        on_unfixable=on_unfixable,
+        language=language,
+        voice_name=voice_name,
+        recogniser=recogniser,
+    )

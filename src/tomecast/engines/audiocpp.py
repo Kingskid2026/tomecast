@@ -3,11 +3,15 @@ the self-check a new engine build must pass before Tomecast switches to it.
 
 audio.cpp (https://github.com/0xShug0/audio.cpp) runs the Kokoro voice model. Tomecast starts
 its HTTP server once per conversion, so the model is loaded a single time, and sends it one
-small chunk of text per request. Facts this module relies on were checked against v0.9.4:
+small chunk of text per request. Facts this module relies on were checked against v0.9.4 and
+again against v0.9.8, the pinned version:
 
-* upstream's prebuilt Linux binaries need glibc 2.43, so Tomecast uses its own build of the
-  same release (.github/workflows/engine-build.yml), which needs glibc 2.28 and a CPU with
-  AVX2, and changes nothing else unless one of its opt-in patches is turned on;
+* upstream's prebuilt Linux binaries need a newer glibc (2.38 for 0.9.8, 2.43 for 0.9.4), so
+  Tomecast uses its own build of the same release (.github/workflows/engine-build.yml), which
+  needs glibc 2.28 and a CPU with AVX2, and changes nothing else unless one of its opt-in
+  patches is turned on;
+* the server's own thread count changed between them (1 up to 0.9.7, 4 from 0.9.8), so the
+  config always sets ``threads``;
 * Kokoro needs eSpeak NG at runtime for every sentence (found via environment variables);
 * eSpeak's data path must be shorter than 160 bytes;
 * more than 510 phonemes in one request is a hard error, not a silent cut;
@@ -180,11 +184,14 @@ _PHONEME_LIMIT_MESSAGE = "exceeds 510"
 # full), so it has to be about what lives in the card's memory: a buffer, memory, tensors,
 # weights or a compute graph. (The binary's other Kokoro replies are all "failed to allocate
 # Kokoro ... tensors" or "... graph".) The log written during the request is the surer sign.
+# 0.9.8 logs ggml's lines the same way, but its Kokoro PL-BERT and generator reply "Kokoro
+# PL-BERT scheduled allocation failed" (or "generator"), which only the log tells apart.
 #
 # The word must be a word of its own (not part of a path such as .../memory/...), and come
 # within eight words of "failed to allocate", so one far along the line can't make it count.
-# Of the binary's 466 "failed to allocate" messages (tests/data/audiocpp-allocation-failures.txt),
-# the furthest is five words on ("failed to allocate Kokoro tail shared LSTM block tensors").
+# Of the 479 "failed to allocate" strings in the 0.9.4 and 0.9.8 binaries
+# (tests/data/audiocpp-allocation-failures.txt), the furthest is five words on ("failed to
+# allocate Kokoro tail shared LSTM block tensors").
 _OUT_OF_MEMORY = re.compile(
     r"ErrorOutOfDeviceMemory|VK_ERROR_OUT_OF_DEVICE_MEMORY"
     r"|device memory allocation of size \d+ failed"
@@ -764,8 +771,11 @@ class KokoroServer:
         audio.cpp 0.9.4's handler for those only sets a flag: once the model has loaded, the
         server stops listening and frees the model while a request may still be running on
         its own (detached) thread, which then crashes with SIGSEGV and leaves a core dump of
-        hundreds of MB. While the model loads it doesn't look at the flag at all. SIGKILL runs
-        none of that and never dumps core, and nothing is lost: the engine keeps nothing worth
+        hundreds of MB. While the model loads it doesn't look at the flag at all. 0.9.8 waits
+        for the requests still running before it frees the model (audio.cpp#1480), so it no
+        longer crashes, but a stop then waits for the sentence, and a user can still be on
+        0.9.4 (a failed update or a rollback). SIGKILL runs none of that and never dumps core,
+        and is instant on both. Nothing is lost: the engine keeps nothing worth
         saving. Its log is only read after a crash, not after a stop like this; the private
         folder with its config, log and eSpeak link is removed by :meth:`close`, once the
         process has gone; and the model files it unpacks under its TMPDIR are compared and
@@ -824,8 +834,8 @@ class KokoroServer:
 
     def loaded_device(self) -> int | None:
         """The device the server says the voice model is loaded on, or ``None`` if it doesn't
-        say. ``/health`` only names the backend. Checked against audio.cpp 0.9.4 on this
-        project's machines: ``GET /v1/models`` returns ``{"object": "list", "data": [{"id":
+        say. ``/health`` only names the backend. Checked against audio.cpp 0.9.4 and 0.9.8 on
+        this project's machines: ``GET /v1/models`` returns ``{"object": "list", "data": [{"id":
         "kokoro", "object": "model", "owned_by": "engine", "family": "kokoro_tts", "task":
         "tts", "mode": "offline", "device": 1, "loaded": true, "configured": true, "path":
         "..."}]}``, where ``device`` is the ``device`` index from the config (1 for the AMD

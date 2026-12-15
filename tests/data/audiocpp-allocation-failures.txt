@@ -1,9 +1,12 @@
-# Every string with "failed to allocate" in audio.cpp 0.9.4's Vulkan build, as
+# Every string with "failed to allocate" in audio.cpp 0.9.4's and 0.9.8's Vulkan builds, as
 # `strings -n 6 audiocpp_server | grep -i 'failed to allocate' | sort -u` finds them
-# (2026-11-11, trailing spaces dropped). `strings` can't see a message the program builds
-# from parts as it runs, so these aren't quite every message.
-# Each is filed the way tomecast.engines.audiocpp.out_of_graphics_memory() filed it before
-# the eight-word rule (#53): a snapshot that catches a change, not a ruling. Two [card]
+# (0.9.4's on 2026-11-11, and the 13 only 0.9.8 has on 2026-12-15; trailing spaces dropped).
+# A user can be on either build (an update that failed its check, or a rollback), so 0.9.4's
+# stay. `strings` can't see a message the program builds from parts as it runs, so these
+# aren't quite every message.
+# Each 0.9.4 line is filed the way tomecast.engines.audiocpp.out_of_graphics_memory() filed
+# it before the eight-word rule (#53), and each 0.9.8 line the way it files it now (checked
+# by hand): a snapshot that catches a change, not a ruling. Two [card]
 # lines name "CPU weights", and count only because the CPU rule needs " buffer" after
 # "CPU". A change that files a line better moves it, and says why.
 # Format strings keep their %s placeholders.
@@ -249,6 +252,7 @@ failed to allocate Moonshine encoder graph
 failed to allocate MOSS codec decoder forward graph
 failed to allocate MOSS codec encoder forward graph
 failed to allocate MOSS codec streaming decoder graph
+failed to allocate MOSS DAC tile graph
 failed to allocate MOSS delay backbone prefill graph
 failed to allocate MOSS delay backbone step graph
 failed to allocate MOSS delay heads graph
@@ -256,9 +260,11 @@ failed to allocate MOSS global decode graph
 failed to allocate MOSS global K/V cache tensors
 failed to allocate MOSS global prefill graph
 failed to allocate MOSS local frame K/V cache tensors
+failed to allocate MOSS text graph
 failed to allocate MOSS-TTS-Local backbone prefill graph
 failed to allocate MOSS-TTS-Local backbone step graph
 failed to allocate MOSS-TTS-Local depth forward graph
+failed to allocate MuLaCover conditioning graph workspace
 failed to allocate MuScriptor condition graph
 failed to allocate MuScriptor decode graph
 failed to allocate MuScriptor decode state tensors
@@ -266,6 +272,7 @@ failed to allocate MuScriptor prefill graph
 failed to allocate MuScriptor prefill input tensors
 failed to allocate MusicGen style graph
 failed to allocate MusicGen style projection graph
+Failed to allocate NeMo Conformer-CTC ggml graph
 Failed to allocate Nemotron ASR encoder graph tensors
 Failed to allocate Nemotron ASR encoder position graph tensors
 Failed to allocate Nemotron ASR streaming encoder graph tensors
@@ -405,6 +412,7 @@ failed to allocate Yue2 AR prefix-state graph
 failed to allocate Yue2 NAR graph
 failed to allocate ZipEnhancer forward graph
 GGML status: error (failed to allocate memory)
+GigaEdge TTS failed to allocate a text model graph
 Inflect v2 failed to allocate backend graph
 Inflect v2 failed to allocate graph input buffer
 MagpieTTS failed to allocate decoder cross-cache graph
@@ -429,6 +437,8 @@ sanoTTS failed to allocate graph input buffer
 %s: failed to allocate %s buffer of size %zu
 Synchformer failed to allocate frame graph
 Synchformer failed to allocate graph
+tiny-voca failed to allocate a backend graph
+tiny-voca failed to allocate graph inputs
 
 [not the card]
 ControlFoley FFmpeg decoder failed to allocate codec context
@@ -453,6 +463,7 @@ failed to allocate MiniMax-H3 video VAE inputs
 failed to allocate MOSS local frame graphs
 failed to allocate MOSS-TTS-Local depth step graphs
 failed to allocate MOSS-TTS-Local projection graphs
+failed to allocate MuLaCover detached conditioning outputs
 Failed to allocate Nemotron ASR speaker caches
 failed to allocate Qwen3 decoder stream state
 failed to allocate Qwen3-VL embedding inputs
@@ -461,6 +472,9 @@ failed to allocate Qwen3-VL final head inputs
 failed to allocate Qwen3-VL layerwise inputs
 failed to allocate VibeVoice decoder KV cache
 failed to allocate Yue2 AR prefix-state cache
+FFmpeg decoder failed to allocate codec context
+FFmpeg decoder failed to allocate packet/frame
+FFmpeg failed to allocate RGB frame
 ggml_vulkan: Failed to allocate pinned memory (%s)
 Ming3 Audio failed to allocate capture cleanup metadata
 Ming3 Audio failed to allocate encoder graph metadata
@@ -477,8 +491,11 @@ WARNING: failed to allocate %.2f MB of pinned memory
 
 [cut short]
 # `strings` cut these off where the program adds the rest at run time, so they aren't
-# checked: a name follows the first, and the second is the start of "failed to allocate
-# backend tensors for <name>", which is the card's memory (test_out_of_memory.py checks
-# the whole message).
+# checked: a name follows the first, the next two are the start of "failed to allocate
+# backend tensors for <name>" (0.9.4's and 0.9.8's cut), and the last of "GigaEdge TTS
+# failed to allocate the <name> graph". Both whole messages are the card's memory
+# (test_out_of_memory.py checks them).
 failed to allocate
 failed to allocate backend tenso
+failed to allocate backend tensors for
+GigaEdge TTS failed to allocate the

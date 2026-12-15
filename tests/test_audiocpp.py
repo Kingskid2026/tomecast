@@ -402,6 +402,22 @@ def test_the_cpu_config_has_no_device(tmp_path: Path, fake_server: Path) -> None
     assert "device" not in config
 
 
+@pytest.mark.parametrize("backend", ["cpu", "vulkan"])
+def test_the_server_is_always_told_how_many_threads_to_use(
+    tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    # audio.cpp's own default changed (1 thread up to 0.9.7, 4 from 0.9.8, which also applies
+    # it to OpenMP), so the count Tomecast picked is always in the config, on the card too.
+    monkeypatch.setattr(audiocpp, "voice_threads", lambda: 6)
+    device = 0 if backend == "vulkan" else None
+    with _server(tmp_path, fake_server, backend=backend, device=device):
+        pass
+    with _server(tmp_path, fake_server, backend=backend, device=device, threads=3):
+        pass
+    threads = [start["config"]["threads"] for start in _starts(tmp_path)]  # type: ignore[index]
+    assert threads == [6, 3]
+
+
 def test_a_vulkan_server_that_reports_the_cpu_is_gpu_unavailable(
     tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

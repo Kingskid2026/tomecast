@@ -1,5 +1,11 @@
+import re
+
+import pytest
+
 from tomecast.book import Book, Chapter
 from tomecast.names import Name, common_words, find_book_names, find_names
+from tomecast.textprep import TextPrep
+from tomecast.textprep_en import EXPANDED_ABBREVIATIONS
 
 # A made-up story: the invented words are the "names" to find.
 STORY = [
@@ -47,6 +53,82 @@ def test_a_word_that_only_starts_sentences_is_not_a_name() -> None:
     assert find_names(text, min_count=1) == []
     assert find_names(["Then Zorp is here. Zorp went. Zorp came."], min_count=1) == [
         Name("Zorp", 3)
+    ]
+
+
+def test_abbreviations_that_text_prep_says_in_full_are_not_names() -> None:
+    # #68: `tomecast names` listed "Mr", though text prep reads "Mr." as "Mister".
+    text = ["Then Mr. Zorp and Mrs. Zorp met Dr. Quell on St. Agnes Ave. in Sept. 1905."] * 3
+    assert find_names(text, common=frozenset({"then", "and", "met", "on", "in"})) == [
+        Name("Zorp", 6),
+        Name("Agnes", 3),
+        Name("Quell", 3),
+    ]
+
+
+@pytest.mark.parametrize(
+    "context",
+    [
+        "We saw {}. Then Zorp went.",  # before a capital: a title
+        "Then Zorp {}. Quell went.",  # after a capitalised word: a street or a suffix
+        "Then Zorp saw {}. 12 times.",  # before a number: a month or a reference
+        "Then Zorp saw {}.",  # at the end of a paragraph: only Mr, Mrs, Ms and Dr
+        "Then Zorp saw {}. and went.",  # before a lowercase word
+    ],
+)
+def test_an_abbreviation_counts_exactly_where_text_prep_leaves_it_as_written(
+    context: str,
+) -> None:
+    # #68 review: text prep says most abbreviations in full only next to certain words, so
+    # the finder asks it rather than skipping every "Col." and "Sept.".
+    prep = TextPrep.for_language("en")
+    ordinary = frozenset({"we", "saw", "then", "went", "times", "and"})
+    counted = set()
+    for abbreviation in sorted(a for a in EXPANDED_ABBREVIATIONS if len(a) > 1):
+        written = abbreviation.capitalize()
+        paragraph = context.format(written)
+        left_as_written = re.search(rf"\b{written}\.", prep.body(paragraph)) is not None
+        found = [name.word for name in find_names([paragraph] * 3, common=ordinary)]
+        assert (written in found) == left_as_written, paragraph
+        if left_as_written:
+            counted.add(abbreviation)
+    # Each context has some of both, so both ways are tested.
+    assert {"mr", "mrs", "ms", "dr"}.isdisjoint(counted)
+    assert counted
+
+
+def test_the_abbreviations_text_prep_always_says_in_full_are_never_names() -> None:
+    assert {"mr", "mrs", "ms", "dr", "st", "jr", "vol"} <= EXPANDED_ABBREVIATIONS
+    text = ["We saw Mr. and Mrs. Zorp, then Ms. and Dr. at the end with Mr."] * 3
+    assert find_names(
+        text, common=frozenset({"we", "saw", "and", "then", "at", "the", "end", "with"})
+    ) == [Name("Zorp", 3)]
+
+
+def test_an_abbreviation_text_prep_leaves_as_written_still_counts() -> None:
+    # #68 review: "Col." is "Colonel" only before a capital. At the end of a paragraph text
+    # prep leaves it as written, so there a character called Col still counts.
+    text = ["Then Col came.", "Then Col left.", "We met Col."]
+    ordinary = frozenset({"then", "came", "left", "we", "met"})
+    assert find_names(text, common=ordinary) == [Name("Col", 3)]
+    # "said Jun." is a name; "Jun. 5" is a date.
+    text = ["Yes, said Jun.", "No, said Jun.", "Then Jun left on Jun. 5."]
+    ordinary = frozenset({"yes", "no", "said", "then", "left", "on"})
+    assert find_names(text, common=ordinary) == [Name("Jun", 3)]
+
+
+def test_only_the_abbreviation_left_as_written_counts_in_a_paragraph_with_both() -> None:
+    # The first "Col." is "Colonel"; the last is left as written, so it counts.
+    text = ["Col. Zorp met Col."] * 3
+    ordinary = frozenset({"met"})
+    assert find_names(text, common=ordinary) == [Name("Col", 3), Name("Zorp", 3)]
+
+
+def test_a_name_spelled_like_an_abbreviation_is_still_found_without_a_full_stop() -> None:
+    # "Gen." is "General" before a name, but Gen is a name too.
+    text = ["Then Gen came. Then Gen left. Then Gen ate. Then Gen. Zorp spoke."]
+    assert find_names(text, common=frozenset({"then", "came", "left", "ate", "spoke"})) == [
+        Name("Gen", 3)
     ]
 
 

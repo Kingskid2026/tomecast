@@ -25,7 +25,7 @@ from PySide6.QtCore import QSettings, QUrl
 from pytestqt.qtbot import QtBot
 
 from tomecast import convert as convert_module
-from tomecast import machine, packaging, pronunciations
+from tomecast import listen_back, machine, packaging, pronunciations
 from tomecast.audio import wav_info
 from tomecast.book import Book, Chapter
 from tomecast.cleanup import is_numbered_chapter
@@ -62,6 +62,7 @@ from tomecast.textprep import TextPrep
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # for epub_factory, pdf_factory
 from epub_factory import NavPoint, Page, build_epub, tiny_png
+from fake_speech import FakeKokoroServer, FakeRecogniserServer, skipping, write_speech
 from format_factory import book_in_format
 from machine_factory import ON_BATTERY, PLUGGED_IN, pin_machine
 from pdf_factory import SAMPLE_CHAPTERS, build_sample_book, plain
@@ -2182,7 +2183,7 @@ def test_a_fix_made_in_the_window_reaches_the_spoken_text(
 
     spoken = " ".join(engines.texts)
     assert "Zorp" not in spoken and "Mira" not in spoken
-    assert "zawrp walked to Glimmerdale with meer-uh." in spoken
+    assert "Zawrp walked to Glimmerdale with Meer-uh." in spoken
     # Every sentence was still spoken: the same pieces as the command line makes with the lists.
     prep = TextPrep.for_language(
         "en", pronunciations.load_for_book(tmp_path / "data", tmp_path / "names.epub")[0]
@@ -2267,7 +2268,7 @@ def test_a_read_only_book_folder_keeps_the_fix_for_the_session(
         assert not _book_list(books).exists()  # …but not saved
         backend.playName("Zorp")  # and the players use it
         qtbot.waitUntil(lambda: bool(engines.texts))
-        assert engines.texts == ["zawrp"]
+        assert engines.texts == ["Zawrp"]
     finally:
         books.chmod(0o755)
         backend.playName("Zorp")
@@ -2296,7 +2297,7 @@ def test_a_fix_that_couldnt_be_saved_still_reaches_the_conversion(
     finally:
         locked.chmod(0o755)
     assert backend.screen == "done", backend.errorMessage
-    assert any(text.startswith("zawrp") for text in engines.texts)
+    assert any(text.startswith("Zawrp") for text in engines.texts)
     assert (locked / "pronunciations.txt").read_text(encoding="utf-8") == "Zorp → zorp-o\n"
 
 
@@ -2341,7 +2342,7 @@ def test_one_thing_plays_at_a_time_with_the_fixes(
     backend.playText("anything")  # a second press stops it
     assert backend.tryPlaying is False and backend._playback is None
     # Each was voiced as the book will be: with the fixes and the number rules.
-    assert engines.texts == ["zawrp", "Mira", "zawrp met Mira on the fourth of July."]
+    assert engines.texts == ["Zawrp", "Mira", "Zawrp met Mira on the fourth of July."]
 
     backend.playName("Zorp")  # voiced already: played from the cache
     assert backend.playingName == "Zorp"
@@ -2365,7 +2366,7 @@ def test_the_voice_preview_uses_the_fixes_too(
     assert backend.previewText == "Zorp walked to Glimmerdale with Mira."  # shown as written
     backend.togglePreview()
     qtbot.waitUntil(lambda: not backend.previewPlaying)
-    assert engines.texts == ["zawrp walked to Glimmerdale with Mira."]  # spoken with the fix
+    assert engines.texts == ["Zawrp walked to Glimmerdale with Mira."]  # spoken with the fix
 
 
 # --- Engine updates, and the speed test -------------------------------------------------------
@@ -3136,3 +3137,164 @@ def test_the_cpus_speed_after_the_switch_is_kept_under_the_engines_threads(
 
     assert "CPU/8" in backend._speeds  # what the engine voiced with
     assert "CPU/4" not in backend._speeds
+
+
+# --- The listen-back check (#65), for a voice that asks for it ---------------------------------
+
+STUBBORN = "Beware the Jabberwock, my son."
+
+
+class ListeningEngine(FakeEngine):
+    """A voice that asks for the listen-back check, as the premium voice does, and skips
+    words like :func:`fake_speech.skipping`: it never gets the Jabberwock sentence right."""
+
+    listen_back = True
+    fallback_voice = "bm_george"
+    executable = Path("/nonexistent/audiocpp_server")
+    builds: Mapping[str, Path] = {}
+    seed = 42
+
+    def synthesize(self, text: str, output: Path) -> None:
+        engines = self._engines
+        engines.texts.append(text)
+        if engines.fail_from is not None and len(engines.texts) >= engines.fail_from:
+            raise RuntimeError("engine crashed")
+        write_speech(output, skipping(text, self.seed), SAMPLE_RATE)
+
+
+class ListeningEngines(Engines):
+    def __call__(self, root: Path, voice: str, speed: float, use_gpu: bool = False) -> FakeEngine:
+        engine = ListeningEngine(self, voice, speed, use_gpu)
+        self.made.append(engine)
+        return engine
+
+
+@pytest.fixture
+def listening(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(listen_back, "RecogniserServer", FakeRecogniserServer)
+    monkeypatch.setattr(listen_back, "KokoroServer", FakeKokoroServer)
+    monkeypatch.setattr(FakeKokoroServer, "rate", SAMPLE_RATE)
+    FakeKokoroServer.made = []
+    FakeRecogniserServer.made = []
+
+
+def _jabberwock_book(folder: Path, text: str = STUBBORN, language: str = "en") -> Path:
+    pages = [Page("c1.xhtml", f"<p>It began. {text}</p><p>It ended.</p>")]
+    return build_epub(folder / "poem.epub", pages, toc=[NavPoint("Chapter 1", "c1.xhtml")],
+                      title="A Poem", language=language)  # fmt: skip
+
+
+@pytest.mark.usefixtures("listening")
+def test_the_done_screen_says_what_kokoro_read_for_a_voice_that_kept_skipping(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
+) -> None:
+    engines = ListeningEngines()
+    backend = make_backend(engines)
+    _open(qtbot, backend, _jabberwock_book(tmp_path))
+
+    _convert(qtbot, backend)
+
+    assert backend.screen == "done"
+    # The voice tried, then tried again with a new seed (too short to split)...
+    assert [t for t in engines.texts if "Jabberwock" in t] == [STUBBORN, STUBBORN]
+    (kokoro,) = FakeKokoroServer.made
+    assert kokoro.texts == [STUBBORN] and kokoro.voice == "bm_george" and kokoro.closed  # ...then
+    assert backend.warnings == [
+        "Kokoro (bm_george) read 1 piece of text that Fake voice kept leaving words out of."
+    ]
+    (recogniser,) = FakeRecogniserServer.made
+    assert recogniser.started and recogniser.closed  # started and stopped with the book
+
+
+@pytest.mark.usefixtures("listening")
+def test_a_book_the_check_cant_read_is_refused_in_the_window(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
+) -> None:
+    engines = ListeningEngines()
+    backend = make_backend(engines)
+    _open(qtbot, backend, _jabberwock_book(tmp_path, "Она сказала, что никогда не вернётся."))
+
+    _convert(qtbot, backend)
+
+    assert backend.screen == "voice"
+    assert "can't be checked for skipped words" in backend.errorMessage
+    assert engines.texts == []  # nothing voiced
+    assert not any(made.started for made in FakeRecogniserServer.made)
+
+
+@pytest.mark.usefixtures("listening")
+@pytest.mark.parametrize(
+    ("text", "language", "reason"),
+    [
+        ("Она сказала, что никогда не вернётся.", "en", "only reads Latin-script text"),
+        ("Il faisait beau ce jour-là.", "fr", "only hears English"),
+    ],
+    ids=["another script", "another language"],
+)
+def test_a_book_the_check_cant_read_doesnt_roll_back_an_update_in_the_window(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, text: str, language: str, reason: str
+) -> None:
+    """Refusing a book the check can't read is the check's verdict, not the new build's: the
+    build on trial stays in use and isn't blamed."""
+    asset, _ = _engine_update(tmp_path)
+    engines = ListeningEngines()
+    backend = make_backend(engines, assets=(asset,), engine_check=lambda r, g, c: lambda n, o: None)
+    _open(qtbot, backend, _jabberwock_book(tmp_path, text, language))
+
+    _convert(qtbot, backend)
+
+    assert backend.screen == "voice"
+    assert "can't be checked for skipped words" in backend.errorMessage
+    assert reason in backend.errorMessage
+    assert UPDATE_FAILED_NOTE not in backend.errorMessage
+    new_build = tmp_path / "data" / asset.path / asset.sha256[:12]
+    assert build_in_use(asset, tmp_path / "data") == new_build  # not rolled back...
+    assert failure(asset, tmp_path / "data") is None  # ...and not blamed
+    assert engines.texts == []  # nothing voiced
+
+
+@pytest.mark.usefixtures("listening")
+def test_words_the_voice_keeps_skipping_dont_roll_back_an_update_in_the_window(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asset, _ = _engine_update(tmp_path)
+    real = listen_back.for_engine
+
+    def stopping(*args: Any, **kwargs: Any) -> listen_back.SpokenTextCheck | None:
+        return real(*args, **{**kwargs, "on_unfixable": "stop"})
+
+    monkeypatch.setattr(listen_back, "for_engine", stopping)
+    backend = make_backend(
+        ListeningEngines(), assets=(asset,), engine_check=lambda r, g, c: lambda n, o: None
+    )
+    _open(qtbot, backend, _jabberwock_book(tmp_path))
+
+    _convert(qtbot, backend)
+
+    assert backend.screen == "voice"
+    assert "Jabberwock" in backend.errorMessage
+    assert UPDATE_FAILED_NOTE not in backend.errorMessage
+    new_build = tmp_path / "data" / asset.path / asset.sha256[:12]
+    assert build_in_use(asset, tmp_path / "data") == new_build  # not rolled back...
+    assert failure(asset, tmp_path / "data") is None  # ...and not blamed
+    assert FakeRecogniserServer.made[-1].closed
+
+
+@pytest.mark.usefixtures("listening")
+def test_an_engine_failure_under_the_check_still_rolls_back_in_the_window(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
+) -> None:
+    asset, legacy = _engine_update(tmp_path)
+    engines = ListeningEngines()
+    engines.fail_from = 1
+    backend = make_backend(engines, assets=(asset,), engine_check=lambda r, g, c: lambda n, o: None)
+    _open(qtbot, backend, _jabberwock_book(tmp_path))
+
+    _convert(qtbot, backend)
+
+    assert backend.screen == "voice"
+    assert backend.errorMessage.endswith(
+        "The voice engine update didn't work on this computer, so Tomecast kept using the "
+        "previous version. Start again to make the book with it."
+    )
+    assert build_in_use(asset, tmp_path / "data") == legacy

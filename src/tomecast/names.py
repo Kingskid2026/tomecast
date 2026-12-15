@@ -13,6 +13,10 @@ book spells it (its commonest spelling).
 "Ordinary English" is a list of about 22,000 words made from public-domain books
 (``src/tomecast/data/common_words.txt``, built by ``scripts/make_wordlist.py``). A word is
 also skipped when the book itself uses it in lowercase ("table"), since then it's not a name.
+An abbreviation isn't counted where text prep says it in full: "Mr." is read as "Mister", so
+it's no name to fix. Text prep itself says where: "Col. Zorp" is "Colonel Zorp", but in "We
+met Col." the "Col." is left as written, so that one counts. The words it can say in full
+are text prep's own list (:data:`tomecast.textprep_en.EXPANDED_ABBREVIATIONS`).
 """
 
 from __future__ import annotations
@@ -21,12 +25,15 @@ import re
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from functools import cache
 from importlib import resources
 
 from tomecast.book import Book
 from tomecast.chunking import ABBREVIATIONS
 from tomecast.marks import speakable
+from tomecast.textprep import TextPrep
+from tomecast.textprep_en import EXPANDED_ABBREVIATIONS
 
 _WORD = re.compile(r"[^\W\d_]+(?:['\u2019][^\W\d_]+)*")
 _SENTENCE_END = ".!?…:"
@@ -35,6 +42,9 @@ _OPENERS = "\"'([\u201c\u2018«"
 _SUFFIX = re.compile(r"['\u2019](?:s|m|ll|ve|d|re|t)$", re.IGNORECASE)
 
 DEFAULT_MIN_COUNT = 3
+
+# The name finder's word lists are English, so it asks the English rules.
+_TEXT_PREP = TextPrep.for_language("en")
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,8 +79,10 @@ def find_names(
 
     A word qualifies when it is capitalised, isn't in the common-word list (``common``,
     by default :func:`common_words`), is never written in lowercase in the text, and
-    appears at least ``min_count`` times. ``skip`` holds words to leave out, such as ones
-    that already have a pronunciation fix. The most frequent come first.
+    appears at least ``min_count`` times. An abbreviation isn't counted where text prep
+    says it in full ("Mr.", "Col. Zorp"), only where it leaves it as written ("We met
+    Col."). ``skip`` holds words to leave out, such as ones that already have a
+    pronunciation fix. The most frequent come first.
     """
     ordinary = common if common is not None else common_words()
     skipped = {speakable(word).lower() for word in skip}
@@ -81,6 +93,7 @@ def find_names(
 
     for paragraph in paragraphs:
         spoken = speakable(paragraph)  # as long as the paragraph, so the offsets carry over
+        said_in_full = _abbreviations_said_in_full(spoken)
         for match in _WORD.finditer(spoken):
             word = _SUFFIX.sub("", match.group())
             if not word:
@@ -90,6 +103,8 @@ def find_names(
                 continue
             if len(word) < 2 or word.isupper():
                 continue  # "I", "A", and ALL-CAPS headings or acronyms
+            if match.start() in said_in_full:
+                continue  # "Mr.", "Gen. Zorp", "Sept. 3": text prep says them in full
             capitalised[word] += 1
             spellings.setdefault(word, Counter())[
                 paragraph[match.start() : match.start() + len(word)]
@@ -107,6 +122,35 @@ def find_names(
         and word.lower() not in skipped
     ]
     return sorted(names, key=lambda name: (-name.count, name.word))
+
+
+def _abbreviations_said_in_full(paragraph: str) -> set[int]:
+    """Where text prep says an abbreviation in ``paragraph`` in full: the offset of each one.
+
+    Only "Mr.", "Mrs.", "Ms." and "Dr." are always said in full. The others depend on the
+    words around them: "Col." is "Colonel" only before a capital, and "Sept." is "September"
+    only next to a number. So text prep is asked, and what it gives back is lined up with
+    the paragraph word by word: an abbreviation that isn't there any more was said in full.
+    """
+    words = list(_WORD.finditer(paragraph))
+    abbreviations = [  # only the ones that could be counted: capitalised, not ALL-CAPS
+        index
+        for index, match in enumerate(words)
+        if paragraph[match.end() : match.end() + 1] == "."
+        and match.group()[0].isupper()
+        and not match.group().isupper()
+        and match.group().lower() in EXPANDED_ABBREVIATIONS
+    ]
+    if not abbreviations:
+        return set()
+    prepared = [match.group() for match in _WORD.finditer(_TEXT_PREP.body(paragraph))]
+    matcher = SequenceMatcher(None, [match.group() for match in words], prepared, autojunk=False)
+    kept = {
+        index
+        for block in matcher.get_matching_blocks()
+        for index in range(block.a, block.a + block.size)
+    }
+    return {words[index].start() for index in abbreviations if index not in kept}
 
 
 def _starts_sentence(paragraph: str, index: int) -> bool:

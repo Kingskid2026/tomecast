@@ -12,14 +12,21 @@ their current build until the new one passes a self-check (:func:`tomecast.downl
 
 Which of these a run needs is decided elsewhere (``required_assets`` in
 :mod:`tomecast.engines.audiocpp`). A voice that is downloaded only when the user chooses it
-(the premium Ming-3.0-tts voice, about 1.74 GB) is pinned here too, with ``opt_in=True``.
+(the premium Ming-3.0-tts voice, about 1.74 GB) is pinned here too, with ``opt_in=True``, and
+so is the speech recogniser the listen-back check needs for that voice (:data:`RECOGNISER`).
+
+The llama.cpp builds for the optional AI add-ons (the LFM3 cleanup pass and OCR) are pinned
+here as well, with ``opt_in=True`` and outside :data:`ASSETS`, so a normal run and
+``tomecast doctor`` never fetch them. They're published by
+.github/workflows/llamacpp-build.yml; move to a new one the same way as audio.cpp, from the
+release's ``SHA256SUMS``.
 """
 
 from __future__ import annotations
 
 from tomecast.downloads import Asset
 
-AUDIOCPP_VERSION = "0.9.4"
+AUDIOCPP_VERSION = "0.9.8"
 # Tomecast's own build of that release, published as a release of the Tomecast repo by
 # .github/workflows/engine-build.yml. A new build of the same source gets a new -tcN tag.
 AUDIOCPP_BUILD = f"audiocpp-v{AUDIOCPP_VERSION}-tc1"
@@ -44,8 +51,8 @@ def _engine_build(variant: str, label: str, *, sha256: str, size: int) -> Asset:
 AUDIOCPP_CPU = _engine_build(
     "cpu",
     "CPU",
-    sha256="fb4465a856fbae3843ef506706b5dc145300b95f55dc2b2ae068196f570200db",
-    size=27_434_594,
+    sha256="fa69068a2d37808bd5d20d18a154e23c9e9b25342b508c727d9b7c44c1f2e06d",
+    size=32_805_942,
 )
 
 # The same audio.cpp, built with Vulkan. It also contains the CPU backend, so a machine that
@@ -55,8 +62,8 @@ AUDIOCPP_CPU = _engine_build(
 AUDIOCPP_VULKAN = _engine_build(
     "vulkan",
     "graphics card",
-    sha256="8466f9c628d1635e52ccf30e9a8f98dfc1cb7b76093252d762c22f87a0664742",
-    size=44_609_493,
+    sha256="15b722d269f88f6cc57654eed17e7b780621f07a72c1333df419efecdc34512a",
+    size=50_002_017,
 )
 
 ESPEAK_NG = Asset(
@@ -86,5 +93,88 @@ KOKORO_Q8 = Asset(
     path="models/kokoro-82m-q8_0.gguf",
 )
 
+# The optional AI pass for PDF page layout (issue #12): Docling Heron, the official ONNX
+# export of docling-project/docling-layout-heron (Apache 2.0), FP32. There is no official
+# INT8 file, and FP32 runs at about 0.7 s a page on 4 threads (docs/architecture.md). It is
+# downloaded only when the user turns the AI pass on, and only needed with the "layout" extra
+# (onnxruntime). Not in ASSETS yet: `tomecast doctor` and the hardware scan don't know about
+# the AI pass.
+HERON_LAYOUT = Asset(
+    id="docling-layout-heron",
+    name="Docling Heron page layout model (43M, FP32 ONNX)",
+    url=(
+        "https://huggingface.co/docling-project/docling-layout-heron-onnx/resolve/"
+        "40bde044036bb181c130ddf6c51792187268748f/model.onnx"
+    ),
+    sha256="59c81a3a2923042d85034ffc487f8f47e4854117e879aef89b2b9f728fb4922a",
+    size=171_220_471,
+    path="models/docling-layout-heron.onnx",
+    opt_in=True,
+)
+
+# The speech recogniser for the listen-back check (tomecast.spoken_check, docs/spoken-check.md):
+# Moonshine Streaming Tiny, run by the same audio.cpp build on its CPU backend. Downloaded only
+# with a voice that needs the check (opt-in), never with Kokoro.
+RECOGNISER = Asset(
+    id="moonshine-streaming-tiny-q8_0",
+    name="Moonshine speech recogniser (tiny, 8-bit), for the listen-back check",
+    url=(
+        "https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/"
+        "d10b30545a7488e023baf7e34833c26a431734d7/Moonshine-Streaming-GGUF/"
+        "moonshine-streaming-tiny-q8_0.gguf"
+    ),
+    sha256="0f795f14924dbfe40d2ee0e220382c9b23cd9e89064c6ffb97e236d81f1d7020",
+    size=60_409_088,
+    path="models/moonshine-streaming-tiny-q8_0.gguf",
+    opt_in=True,
+)
+
 # Everything pinned, in the order `tomecast doctor` lists it.
-ASSETS: tuple[Asset, ...] = (AUDIOCPP_CPU, AUDIOCPP_VULKAN, ESPEAK_NG, KOKORO_Q8)
+ASSETS: tuple[Asset, ...] = (AUDIOCPP_CPU, AUDIOCPP_VULKAN, ESPEAK_NG, KOKORO_Q8, RECOGNISER)
+
+LLAMACPP_VERSION = "1.1.1"
+# Tomecast's own build of that release (upstream build b12977), published as a release of the
+# Tomecast repo by .github/workflows/llamacpp-build.yml. A new build of the same source gets a
+# new -tcN tag.
+LLAMACPP_BUILD = f"llamacpp-v{LLAMACPP_VERSION}-tc1"
+
+
+def _llamacpp_build(variant: str, label: str, *, sha256: str, size: int) -> Asset:
+    """One of the llama.cpp tarballs (``cpu``, ``vulkan``) published with :data:`LLAMACPP_BUILD`."""
+    return Asset(
+        id=f"llamacpp-{variant}",
+        name=f"llama.cpp {LLAMACPP_VERSION} AI engine ({label})",
+        url=f"{_ENGINE_DOWNLOADS}/{LLAMACPP_BUILD}/{LLAMACPP_BUILD}-linux-x86_64-{variant}.tar.gz",
+        sha256=sha256,
+        size=size,
+        path=f"engines/llamacpp-{variant}",
+        archive="tar.gz",
+        opt_in=True,
+    )
+
+
+# llama-server and llama-quantize and the libraries they load, at the top of the tarball. It
+# runs on any x86-64 CPU: it holds a CPU backend for each CPU generation and loads the best one.
+LLAMACPP_CPU = _llamacpp_build(
+    "cpu",
+    "CPU",
+    sha256="0998b484b6ecf6b001b10f9caac2d80505e078f770d9e5c5175fd09228fa8c1b",
+    size=15_830_698,
+)
+
+# The same llama.cpp, plus its Vulkan backend. Unlike the audio.cpp Vulkan build, it also
+# starts without a Vulkan loader or a usable card, and then runs on the CPU: ask
+# ``llama-server --list-devices`` which cards it sees before relying on one.
+LLAMACPP_VULKAN = _llamacpp_build(
+    "vulkan",
+    "graphics card",
+    sha256="74838d3ca016179a92764eb9e0ada4cab792da790514a1e31b21623bb10b1551",
+    size=29_025_075,
+)
+
+# The programs in each llama.cpp build folder.
+LLAMACPP_SERVER = "llama-server"
+LLAMACPP_QUANTIZE = "llama-quantize"
+
+# The llama.cpp builds, for the AI add-ons to pick from. Not part of ASSETS.
+LLAMACPP_ASSETS: tuple[Asset, ...] = (LLAMACPP_CPU, LLAMACPP_VULKAN)

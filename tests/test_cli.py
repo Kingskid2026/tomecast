@@ -12,15 +12,16 @@ import wave
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from types import TracebackType
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import pytest
 from epub_factory import NavPoint, Page, build_epub
+from fake_speech import FakeKokoroServer, FakeRecogniserServer, skipping, write_speech
 from format_factory import book_in_format
 from machine_factory import ON_BATTERY, PLUGGED_IN, pin_machine
 from pdf_factory import PageBuilder, build_pdf
 
-from tomecast import __version__, cli, machine
+from tomecast import __version__, cli, listen_back, machine
 from tomecast.audio import wav_info
 from tomecast.convert import ConversionProgress
 from tomecast.downloads import UPDATE_FAILED_NOTE, Asset, build_in_use, failure, roll_back
@@ -28,6 +29,7 @@ from tomecast.engines import audiocpp
 from tomecast.engines.audiocpp import EngineError
 from tomecast.hardware import GpuDevice
 from tomecast.speed import Speeds
+from tomecast.spoken_check import WordsSkippedError
 from tomecast.workdirs import work_folder
 
 
@@ -572,7 +574,7 @@ def test_doctor_prints_what_a_bug_report_needs(
         "CPU threads: ",
         "Vulkan possible: yes",
         "Vulkan devices: not checked (the graphics-card engine isn't installed yet)",
-        "audio.cpp 0.9.4 voice engine (CPU): no",
+        f"audio.cpp {audiocpp.AUDIOCPP_VERSION} voice engine (CPU): no",
         "Kokoro voice model (82M, 8-bit): no",
     ):
         assert expected in out
@@ -636,7 +638,7 @@ def test_convert_uses_the_global_and_the_books_pronunciation_lists(
     assert cli.main(["convert", str(book)]) == 0
 
     spoken = " ".join(FakeKokoro.texts)
-    assert "Then zawp met kwill-on." in spoken  # the book's list wins; ON was lowercased
+    assert "Then Zawp met Kwill-on." in spoken  # the book's list wins; ON was lowercased
     assert "Zorp" not in spoken
     assert "Using 3 pronunciation fixes." in capsys.readouterr().out
 
@@ -654,7 +656,7 @@ def test_convert_warns_about_bad_lines_in_a_list_and_carries_on(
     err = capsys.readouterr().err
     assert "names.pronunciations.txt, line 1" in err
     assert "names.pronunciations.txt, line 2" in err
-    assert "kwill-on" in " ".join(FakeKokoro.texts)
+    assert "Kwill-on" in " ".join(FakeKokoro.texts)
 
 
 def test_names_lists_the_unusual_words_with_counts(
@@ -735,15 +737,15 @@ def test_preview_applies_the_lists_and_the_number_rules(
     (tmp_path / "data").mkdir()
     (tmp_path / "data" / "pronunciations.txt").write_text("Galadriel → ga-LAD-ree-el\n")
     assert cli.main(["preview", "Galadriel paid $5."]) == 0
-    assert FakeKokoro.texts == ["ga-lad-ree-el paid five dollars."]
-    assert "Saying: ga-lad-ree-el paid five dollars." in capsys.readouterr().out
+    assert FakeKokoro.texts == ["Ga-lad-ree-el paid five dollars."]
+    assert "Saying: Ga-lad-ree-el paid five dollars." in capsys.readouterr().out
 
 
 def test_preview_can_use_a_books_list(tmp_path: Path, played: list[Path]) -> None:
     book = tmp_path / "story.epub"
     (tmp_path / "story.pronunciations.txt").write_text("Zorp → zawp\n")
     assert cli.main(["preview", "Zorp", "--book", str(book)]) == 0
-    assert FakeKokoro.texts == ["zawp"]
+    assert FakeKokoro.texts == ["Zawp"]
     assert cli.main(["preview", "Zorp"]) == 0
     assert FakeKokoro.texts[-1] == "Zorp"
 
@@ -1666,3 +1668,148 @@ def test_the_threads_line_follows_a_switch_to_the_cpu_partway(
     assert out.count(threads) == 1  # not at first: it began on the card
     assert f"Note: {audiocpp.RAN_OUT_OF_MEMORY_NOTE}\n{threads}" in out  # right after the note
     assert FakeKokoro.made[-1].kwargs["threads"] == 4
+
+
+# --- The listen-back check (#65), for a voice that asks for it ---------------------------------
+
+STUBBORN = "Beware the Jabberwock, my son, the jaws that bite and the claws that catch."
+
+
+class ListeningKokoro(FakeKokoro):
+    """A voice that asks for the listen-back check, as the premium voice does, and skips
+    words like :func:`fake_speech.skipping`: it never gets the Jabberwock sentence right."""
+
+    listen_back = True
+    fallback_voice = "bm_george"
+    threads = 4
+    executable = Path("/nonexistent/audiocpp_server")
+    builds: Mapping[str, Path] = {}
+
+    def __init__(self, root: Path, *, voice: str, speed: float, **kwargs: Any) -> None:
+        super().__init__(root, voice=voice, speed=speed, **kwargs)
+        self.seed = 42
+
+    def synthesize(self, text: str, output: Path) -> None:
+        if FakeKokoro.fail_with:
+            raise EngineError(FakeKokoro.fail_with)
+        FakeKokoro.texts.append(text)
+        write_speech(output, skipping(text, self.seed), self.sample_rate)
+
+
+@pytest.fixture
+def listening(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli, "AutoKokoro", ListeningKokoro)
+    monkeypatch.setattr(listen_back, "RecogniserServer", FakeRecogniserServer)
+    monkeypatch.setattr(listen_back, "KokoroServer", FakeKokoroServer)
+    FakeKokoroServer.rate = 24000  # Kokoro's, like the fake voice's here
+    FakeKokoroServer.made = []
+    FakeRecogniserServer.made = []
+    FakeKokoro.texts = []
+
+
+def _jabberwock_epub(tmp_path: Path, text: str = STUBBORN) -> Path:
+    return build_epub(
+        tmp_path / "poem.epub",
+        [Page("one.xhtml", f"<h1>Chapter One</h1><p>It began. {text}</p><p>It ended.</p>")],
+        toc=[NavPoint("Chapter One", "one.xhtml")],
+        title="A Poem",
+    )
+
+
+@pytest.mark.usefixtures("listening")
+def test_a_voice_that_asks_is_listened_to_and_kokoro_reads_what_it_keeps_skipping(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert cli.main(["convert", str(_jabberwock_epub(tmp_path))]) == 0
+
+    out = capsys.readouterr().out
+    assert cli.LISTENING_LINE in out
+    assert STUBBORN in FakeKokoro.texts  # tried with the voice first...
+    assert len([t for t in FakeKokoro.texts if "Jabberwock" in t]) > 2  # ...then again...
+    (kokoro,) = FakeKokoroServer.made
+    assert kokoro.texts == [STUBBORN]  # ...then Kokoro read the whole sentence
+    assert kokoro.voice == "bm_george" and kokoro.backend == "cpu" and kokoro.closed
+    assert (
+        "Note: Kokoro (bm_george) read 1 piece of text that Fake (af_heart) kept leaving "
+        "words out of.\n"
+    ) in out
+    (recogniser,) = FakeRecogniserServer.made
+    assert recogniser.started and recogniser.closed  # started and stopped with the book
+    assert (tmp_path / "poem.m4b").is_file()
+
+
+def test_kokoro_books_are_not_listened_to(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(listen_back, "RecogniserServer", FakeRecogniserServer)
+    FakeRecogniserServer.made = []
+
+    assert cli.main(["convert", str(_epub(tmp_path))]) == 0
+
+    assert cli.LISTENING_LINE not in capsys.readouterr().out
+    assert FakeRecogniserServer.made == []
+
+
+@pytest.mark.usefixtures("listening")
+def test_words_the_voice_keeps_skipping_never_roll_back_an_update(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    asset, _ = _engine_update(tmp_path)
+    monkeypatch.setattr(audiocpp, "required_assets", lambda use_gpu: (asset,))
+    monkeypatch.setattr(audiocpp, "self_check", lambda root, gpu, cancelled: lambda n, o: None)
+    real = listen_back.for_engine
+
+    def stopping(*args: Any, **kwargs: Any) -> listen_back.SpokenTextCheck | None:
+        return real(*args, **{**kwargs, "on_unfixable": "stop"})
+
+    monkeypatch.setattr(listen_back, "for_engine", stopping)
+    root = tmp_path / "data"
+
+    assert cli.main(["convert", str(_jabberwock_epub(tmp_path)), "--yes"]) == 1
+
+    err = capsys.readouterr().err
+    assert "words were missing or unclear" in err and "Jabberwock" in err
+    assert "The audio made so far is saved" in err
+    assert UPDATE_FAILED_NOTE not in err
+    new_build = root / asset.path / asset.sha256[:12]
+    assert build_in_use(asset, root) == new_build  # not rolled back...
+    assert failure(asset, root) is None  # ...and not blamed
+    assert FakeRecogniserServer.made[-1].closed
+
+
+@pytest.mark.usefixtures("listening")
+def test_an_engine_failure_under_the_check_still_rolls_back_an_update(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Only the check's own verdicts are blameless: the engine crashing is still the build's."""
+    asset, legacy = _engine_update(tmp_path)
+    monkeypatch.setattr(audiocpp, "required_assets", lambda use_gpu: (asset,))
+    monkeypatch.setattr(audiocpp, "self_check", lambda root, gpu, cancelled: lambda n, o: None)
+    FakeKokoro.fail_with = "the voice engine keeps crashing. Its log:\nSegmentation fault"
+
+    assert cli.main(["convert", str(_jabberwock_epub(tmp_path)), "--yes"]) == 1
+
+    assert UPDATE_FAILED_NOTE in capsys.readouterr().err
+    assert build_in_use(asset, tmp_path / "data") == legacy
+
+
+@pytest.mark.usefixtures("listening")
+def test_a_book_the_check_cant_read_is_refused_before_anything_is_voiced(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    russian = "Она сказала, что никогда не вернётся домой."
+    assert cli.main(["convert", str(_jabberwock_epub(tmp_path, russian))]) == 1
+
+    err = capsys.readouterr().err
+    assert "this book can't be checked for skipped words" in err
+    assert FakeKokoro.texts == []  # nothing voiced
+    assert not any(made.started for made in FakeRecogniserServer.made)  # nor listened to
+
+
+def test_the_error_for_skipped_words_names_them() -> None:
+    from tomecast.spoken_check import compare
+
+    comparison = compare("It occurred to her that she ought to have wondered.",
+                         "It occurred to have wondered.")  # fmt: skip
+    error = WordsSkippedError("c001", "It occurred…", "It occurred…", comparison, 6)
+    assert "her that she ought" in str(error) and "6 tries" in str(error)
