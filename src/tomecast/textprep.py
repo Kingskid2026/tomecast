@@ -8,7 +8,8 @@ runs in exactly one place: :func:`tomecast.convert.plan_chunks`, between the
 
 It is deterministic (the same text always gives the same result) and it never removes a word.
 Rules only replace a written form with words that say the same thing, and :func:`words_lost`
-double-checks every paragraph: if a paragraph would lose a word, it is left as written.
+double-checks every paragraph: if a paragraph would lose a word, it is prepared again a sentence
+at a time, and only the sentences that would lose one are left as written.
 
 First, apostrophe-like marks that eSpeak would read out by name (the hamza and ayin of
 transliterated Arabic, the Russian soft sign...) become plain apostrophes where they touch a
@@ -182,7 +183,7 @@ class TextPrep:
 
     def body(self, text: str) -> str:
         """Prepare one paragraph."""
-        return self._prepare(text, self.rules.body)
+        return self._prepare(text, self.rules.body, by_sentence=True)
 
     def chapter(self, chapter: Chapter, *, by_letter: bool = False) -> tuple[str, ...]:
         """The paragraphs to voice for ``chapter``, title first: what
@@ -197,7 +198,7 @@ class TextPrep:
             prepared.insert(0, title)
         return tuple(prepared)
 
-    def _prepare(self, text: str, rule: _Rule) -> str:
+    def _prepare(self, text: str, rule: _Rule, *, by_sentence: bool = False) -> str:
         # Taken from the text as written, before any step: a paragraph that says something
         # (even just a hamza sign, in a transliteration table) must not become a scene break.
         has_content = _has_content(text)
@@ -206,10 +207,54 @@ class TextPrep:
         prepared = rule(fixed)
         if prepared == fixed:
             return fixed
-        lost = words_lost(fixed, prepared, self.rules.consumed_words)
-        if lost or (has_content and not _has_content(prepared)):
-            return fixed  # a rule went wrong: speak it as written rather than lose a word
+        if not self._keeps_every_word(fixed, prepared):
+            if not by_sentence:
+                return fixed  # a rule went wrong: speak it as written rather than lose a word
+            # A rule went wrong somewhere in the paragraph. Prepare it again a sentence at a
+            # time and speak only the sentences where it goes wrong as written, so one odd
+            # sentence doesn't leave the whole paragraph unprepared.
+            pieces = []
+            for sentence, gap in _sentences(fixed, self.rules.consumed_words):
+                done = rule(sentence)
+                pieces.append(done if self._keeps_every_word(sentence, done) else sentence)
+                pieces.append(gap)
+            prepared = "".join(pieces)
+        if has_content and not _has_content(prepared):
+            return fixed
         return prepared
+
+    def _keeps_every_word(self, before: str, after: str) -> bool:
+        """True if ``after`` has every word of ``before`` (or a known expansion of it), and
+        still has something to say if ``before`` did."""
+        if words_lost(before, after, self.rules.consumed_words):
+            return False
+        return _has_content(after) or not _has_content(before)
+
+
+# The end of a sentence: a full stop, question or exclamation mark, any closing quotes or
+# brackets after it, then a space.
+_SENTENCE_END = re.compile(r"(?P<mark>[.!?])[\"')\]\u201d\u2019\u00bb]*(?P<gap>\s+)")
+_LAST_WORD = re.compile(r"[^\W\d_]+$")
+
+
+def _sentences(text: str, abbreviations: Iterable[str] = ()) -> list[tuple[str, str]]:
+    """``text`` cut into sentences, each with the space after it, so that they join back into
+    ``text`` exactly. Not after one of the rules' ``abbreviations`` ("Dr. Smith", "3 p.m.
+    Then"), which they read by the words around them, or before a small letter ("etc. and")."""
+    abbreviations = frozenset(abbreviations)
+    pieces = []
+    start = 0
+    for match in _SENTENCE_END.finditer(text):
+        if text[match.end() : match.end() + 1].islower():
+            continue
+        if match["mark"] == ".":
+            word = _LAST_WORD.search(text, max(start, match.start() - 30), match.start())
+            if word and word.group().lower() in abbreviations:
+                continue
+        pieces.append((text[start : match.start("gap")], match["gap"]))
+        start = match.end()
+    pieces.append((text[start:], ""))
+    return pieces
 
 
 def _has_content(text: str) -> bool:
