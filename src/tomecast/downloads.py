@@ -76,7 +76,16 @@ UPDATE_NOT_DOWNLOADED_NOTE = (
 
 
 class DownloadError(RuntimeError):
-    """Raised when a download fails or doesn't match its pinned checksum."""
+    """Raised when a download fails or doesn't match its pinned checksum.
+
+    ``asset_name`` is the name of the file that couldn't be fetched when the download itself
+    failed (no connection, or it broke off), with the reason as ``__cause__``, so the window
+    can say so in a sentence without reading the message. Otherwise it's ``None``.
+    """
+
+    def __init__(self, message: str, *, asset_name: str | None = None) -> None:
+        super().__init__(message)
+        self.asset_name = asset_name
 
 
 class DownloadDeclined(DownloadError):
@@ -1012,7 +1021,9 @@ def _download(asset: Asset, destination: Path, progress: ProgressCallback | None
                 if progress:
                     progress(done, asset.size)
     except (OSError, http.client.HTTPException) as error:  # e.g. IncompleteRead
-        raise DownloadError(f"couldn't download {asset.name} from {asset.url}: {error}") from error
+        raise DownloadError(
+            f"couldn't download {asset.name} from {asset.url}: {error}", asset_name=asset.name
+        ) from error
     if digest.hexdigest() != asset.sha256:
         raise DownloadError(
             f"{asset.name} failed its checksum check (expected {asset.sha256}, "

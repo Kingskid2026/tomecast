@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import array
 import dataclasses
+import errno
 import hashlib
 import io
 import json
@@ -15,6 +16,7 @@ import sys
 import tarfile
 import threading
 import time
+import urllib.error
 import wave
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
@@ -34,6 +36,7 @@ from tomecast.convert import plan_chunks
 from tomecast.downloads import (
     UPDATE_FAILED_NOTE,
     Asset,
+    DownloadError,
     build_in_use,
     failure,
     is_installed,
@@ -55,6 +58,7 @@ from tomecast.engines.audiocpp import (
 )
 from tomecast.gui import backend as backend_module
 from tomecast.gui import fixes as fixes_module
+from tomecast.gui import worker as worker_module
 from tomecast.gui.backend import STOPPED_MESSAGE, Backend, safe_file_name, unique_output
 from tomecast.gui.models import (
     DEFAULT_SPEEDUP,
@@ -124,6 +128,9 @@ class Engines:
         self.on_card: list[str] = []  # what was voiced on the graphics card
         self.before_start: Callable[[], None] | None = None  # runs as an engine starts
         self.after_close: Callable[[], None] | None = None  # runs once an engine has stopped
+        # runs before each piece is voiced, with its number (counting every engine's) and the
+        # file it goes to; it may raise, as a full disk does
+        self.before_piece: Callable[[int, Path], None] | None = None
 
     def __call__(self, root: Path, voice: str, speed: float, use_gpu: bool = False) -> FakeEngine:
         engine = FakeEngine(self, voice, speed, use_gpu)
@@ -199,6 +206,8 @@ class FakeEngine:
         engines = self._engines
         engines.texts.append(text)
         count = len(engines.texts)
+        if engines.before_piece:
+            engines.before_piece(count, output)
         if self.use_gpu and not self.fell_back and engines.oom_at == count:
             self.warning = RAN_OUT_OF_MEMORY_NOTE  # and it carries on on the CPU
             self.fell_back = self.out_of_memory = True
@@ -973,6 +982,183 @@ def test_engine_errors_show_in_the_banner(
         )
     assert engines.made[0].thread_id is not None
     assert not list(tmp_path.glob("*.m4b"))
+
+
+KEPT = " The audio made so far is kept, so starting again continues from there."
+# What ffmpeg printed when the book's folder filled up during packaging (a 3 MB tmpfs).
+FFMPEG_DISK_FULL_LOG = (
+    "[aost#0:0/aac @ 0x55debacd5c00] Error submitting a packet to the muxer: No space left "
+    "on device\n    Last message repeated 1 times\n"
+    "[out#0/ipod @ 0x55debacd9000] Error muxing a packet\n"
+    "[out#0/ipod @ 0x55debacd9000] Error writing trailer: No space left on device\n"
+    "[out#0/ipod @ 0x55debacd9000] Error closing file: No space left on device"
+)
+
+
+def _assert_plain(message: str) -> None:
+    """One paragraph in plain words: no log lines, error numbers or memory addresses."""
+    assert message
+    assert "\n" not in message
+    assert "[Errno" not in message
+    assert "0x" not in message
+
+
+def _failing_packager(monkeypatch: pytest.MonkeyPatch, code: int, log: str) -> None:
+    """Packaging fails as write_m4b does when ffmpeg stops (see test_packaging)."""
+
+    def write(*args: object, **kwargs: object) -> object:
+        raise packaging.PackagingError(
+            f"ffmpeg failed (exit code {code}). Its last lines of output:\n{log}",
+            exit_code=code,
+            log_tail=log,
+        )
+
+    monkeypatch.setattr("tomecast.convert.write_m4b", write)
+
+
+@pytest.mark.parametrize("named", [True, False], ids=["file named", "no file named"])
+def test_a_full_data_folder_is_one_plain_sentence(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, named: bool
+) -> None:
+    """A full disk while voicing names the data folder (where the pieces go) and says what
+    to do, not "[Errno 28] No space left on device: '…/c000-….wav.partial'"."""
+    engines = Engines()
+
+    def disk_full(count: int, output: Path) -> None:
+        if count >= 3:
+            where = (str(output),) if named else ()  # write() names no file; open() does
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), *where)
+
+    engines.before_piece = disk_full
+    backend = make_backend(engines)
+    _open(qtbot, backend, _short_book(tmp_path))
+
+    _convert(qtbot, backend)
+
+    assert backend.screen == "voice"
+    _assert_plain(backend.errorMessage)
+    assert backend.errorMessage == (
+        f"There isn't enough free space for Tomecast's data folder ({tmp_path / 'data'}). "
+        f"Free some space, then press Start again.{KEPT}"
+    )
+
+
+def test_a_full_book_folder_while_packaging_is_one_plain_sentence(
+    qtbot: QtBot,
+    make_backend: MakeBackend,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """ffmpeg's last lines go to the log, not the banner, which names the book's folder."""
+    _failing_packager(monkeypatch, 228, FFMPEG_DISK_FULL_LOG)
+    backend = make_backend()
+    _open(qtbot, backend, _short_book(tmp_path))
+
+    _convert(qtbot, backend)
+
+    assert backend.screen == "voice"
+    _assert_plain(backend.errorMessage)
+    assert backend.errorMessage == (
+        f"There isn't enough free space for the book's folder ({tmp_path}). "
+        f"Free some space, then press Start again.{KEPT}"
+    )
+    assert "Error closing file: No space left on device" in caplog.text
+
+
+def test_ffmpeg_failing_for_another_reason_is_one_plain_sentence(
+    qtbot: QtBot,
+    make_backend: MakeBackend,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    log = "[aac @ 0x5612c0a1f2c0] Unable to set encoding parameters\nConversion failed!"
+    _failing_packager(monkeypatch, 1, log)
+    backend = make_backend()
+    _open(qtbot, backend, _short_book(tmp_path))
+
+    _convert(qtbot, backend)
+
+    _assert_plain(backend.errorMessage)
+    assert backend.errorMessage == (
+        f"Tomecast couldn't put the audiobook together (ffmpeg stopped with exit code 1).{KEPT}"
+    )
+    assert "Unable to set encoding parameters" in caplog.text
+
+
+def test_a_download_that_cant_connect_is_one_plain_sentence(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asset = dataclasses.replace(
+        _test_asset(tmp_path, "model.bin", b"model weights"),
+        name="Kokoro voice model",
+        url="https://downloads.invalid/kokoro.gguf",
+    )
+
+    def refused(*args: object, **kwargs: object) -> object:
+        raise urllib.error.URLError(ConnectionRefusedError(errno.ECONNREFUSED, "refused"))
+
+    monkeypatch.setattr("tomecast.downloads.urllib.request.urlopen", refused)  # no network
+    backend = make_backend(assets=(asset,))
+    _open(qtbot, backend, _short_book(tmp_path))
+
+    _convert(qtbot, backend)
+
+    assert backend.screen == "voice"
+    _assert_plain(backend.errorMessage)
+    assert backend.errorMessage == (
+        "Tomecast couldn't download the Kokoro voice model. Check the internet connection, "
+        "then press Start again."
+    )
+
+
+def test_failure_sentences_find_the_cause_and_the_folder(tmp_path: Path) -> None:
+    book, data = tmp_path / "books", tmp_path / "data"
+    sentence = worker_module.failure_sentence
+
+    def no_space(*filename: str) -> OSError:
+        return OSError(errno.ENOSPC, "No space left on device", *filename)
+
+    # A file named in the book's folder, the data folder, or neither.
+    output = no_space(str(book / ".Book.1234.partial.m4b"))
+    assert "for the book's folder" in sentence(output, book, data)
+    inside_both = no_space(str(data / "cache" / "x.wav"))
+    assert "for Tomecast's data folder" in sentence(inside_both, tmp_path, data)  # the deeper
+    elsewhere = tmp_path / "elsewhere"
+    assert sentence(no_space(str(elsewhere / "x.wav")), book, data) == (
+        f"There isn't enough free space in {elsewhere}. Free some space, then press Start again."
+    )
+    # A full disk under a download (no file named) is the data folder's; under packaging,
+    # the book's.
+    try:
+        raise DownloadError("couldn't download it", asset_name="Kokoro voice model") from (
+            no_space()
+        )
+    except DownloadError as error:
+        assert "for Tomecast's data folder" in sentence(error, book, data)
+    try:
+        raise packaging.PackagingError("couldn't run ffmpeg") from no_space()
+    except packaging.PackagingError as error:
+        assert "for the book's folder" in sentence(error, book, data)
+    # The server answered, with an error: not the connection's fault.
+    try:
+        raise DownloadError("couldn't download it", asset_name="Kokoro voice model") from (
+            urllib.error.HTTPError("https://x.invalid/k", 404, "Not Found", None, None)  # type: ignore[arg-type]
+        )
+    except DownloadError as error:
+        assert sentence(error, book, data) == (
+            "Tomecast couldn't download the Kokoro voice model: the server answered with error "
+            "404. Try again later."
+        )
+    # A checksum failure, and everything else, keep their own message.
+    checksum = DownloadError("Kokoro voice model failed its checksum check. It wasn't used.")
+    assert sentence(checksum, book, data) == (
+        "Kokoro voice model failed its checksum check. It wasn't used."
+    )
+    assert sentence(EngineError("the voice engine stopped"), book, data) == (
+        "The voice engine stopped."
+    )
 
 
 def test_an_unsupported_system_is_reported(
@@ -2342,6 +2528,87 @@ def test_list_lines_that_cant_be_used_are_noted_on_the_done_screen(
             )
             for w in backend.warnings
         ), backend.warnings
+
+
+def _open_and_wait(qtbot: QtBot, backend: Backend, book: Path) -> None:
+    """Open ``book`` (like _open, but the banner may say something)."""
+    backend.openBook(_url(book))
+    qtbot.waitUntil(lambda: backend.screen == "chapters" and not backend.loading)
+
+
+def _unreadable(path: Path, kind: str) -> None:
+    """A list file with a fix in it that can't be read."""
+    if kind == "latin1":  # saved by an editor that doesn't use UTF-8
+        path.write_bytes("Zorp -> zawrp\nMira -> mïra\n".encode("latin-1"))
+    else:
+        path.write_text("Zorp → zawrp\n", encoding="utf-8")
+        path.chmod(0)
+
+
+@pytest.mark.parametrize(
+    ("kind", "reason", "advice"),
+    [
+        ("latin1", "it isn't UTF-8 text", "Save it as UTF-8 text"),
+        pytest.param(
+            "denied", "permission denied", "Check its permissions", marks=pytest.mark.posix_only
+        ),
+    ],
+)
+def test_a_list_that_cant_be_read_is_in_the_banner_when_the_book_opens(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, kind: str, reason: str, advice: str
+) -> None:
+    """Its fixes won't be used, so that's said before a long conversion, not after it."""
+    if kind == "denied" and os.geteuid() == 0:
+        pytest.skip("root can read any file")
+    engines = Engines()
+    backend = make_backend(engines)
+    book = _names_book(tmp_path)
+    _unreadable(_book_list(tmp_path), kind)
+    try:
+        _open_and_wait(qtbot, backend, book)
+
+        assert backend.screen == "chapters"
+        assert backend.errorMessage == (
+            f"Tomecast couldn't read names.pronunciations.txt ({reason}), so its fixes won't "
+            f"be used. {advice}, then open the book again."
+        )
+        assert backend.nameFixes == {}
+
+        _convert(qtbot, backend)  # and the done screen says the same, in plain words
+        assert backend.screen == "done", backend.errorMessage
+        note = (
+            f"Pronunciation list: couldn't read {_book_list(tmp_path)} ({reason}), so its "
+            "fixes aren't used."
+        )
+        assert note in backend.warnings, backend.warnings
+        assert not any("Errno" in w or "codec" in w for w in backend.warnings)
+        assert any(text.startswith("Zorp") for text in engines.texts)  # the book is all there
+    finally:
+        _book_list(tmp_path).chmod(0o644)
+
+
+def test_an_unreadable_list_for_every_book_is_named_by_its_path(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
+) -> None:
+    backend = make_backend()
+    global_list = pronunciations.global_list_path(tmp_path / "data")
+    global_list.parent.mkdir()
+    _unreadable(global_list, "latin1")
+    _open_and_wait(qtbot, backend, _names_book(tmp_path))
+    assert backend.errorMessage == (
+        f"Tomecast couldn't read {global_list} (it isn't UTF-8 text), so its fixes won't be "
+        "used. Save it as UTF-8 text, then open the book again."
+    )
+
+
+def test_readable_lists_put_nothing_in_the_banner(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
+) -> None:
+    backend = make_backend()
+    _book_list(tmp_path).write_text("Zorp → zawrp\n", encoding="utf-8")
+    _open_and_wait(qtbot, backend, _names_book(tmp_path))
+    assert backend.errorMessage == ""
+    assert backend.nameFixes == {"Zorp": "zawrp"}
 
 
 def test_one_thing_plays_at_a_time_with_the_fixes(

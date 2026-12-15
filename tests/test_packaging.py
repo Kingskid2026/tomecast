@@ -661,6 +661,42 @@ def test_missing_ffmpeg_is_reported(tmp_path: Path) -> None:
     assert list((tmp_path / "work").iterdir()) == []
 
 
+def test_an_ffmpeg_failure_carries_its_exit_code_and_last_lines(tmp_path: Path) -> None:
+    """The window says what went wrong from these, without reading the message, which the
+    command line still prints as it was."""
+    with pytest.raises(PackagingError) as error:
+        package(tmp_path, three_chapters(tmp_path / "segments"), bitrate="nonsense")
+
+    failure = error.value
+    assert failure.exit_code is not None and failure.exit_code != 0
+    assert failure.log_tail is not None and "nonsense" in failure.log_tail
+    assert str(failure) == (
+        f"ffmpeg failed (exit code {failure.exit_code}). Its last lines of output:\n"
+        f"{failure.log_tail}"
+    )
+    # Other packaging errors have neither.
+    with pytest.raises(PackagingError) as other:
+        package(tmp_path, [chapter(tmp_path, "Only", [(0.3, 0.1)])], ffmpeg="/no/such/ffmpeg")
+    assert (other.value.exit_code, other.value.log_tail) == (None, None)
+
+
+def test_a_full_disk_shows_in_ffmpegs_last_lines(tmp_path: Path) -> None:
+    """What ffmpeg prints when the book's folder fills up reaches ``log_tail`` (a stand-in for
+    ffmpeg, so no disk has to fill up)."""
+    script = (
+        "import sys; sys.stdin.buffer.read(); "
+        "sys.stderr.write('[out#0/ipod @ 0x55] Error closing file: No space left on device\\n'); "
+        "sys.exit(228)"
+    )
+    with pytest.raises(PackagingError) as error:
+        packaging._encode([sys.executable, "-c", script], [], log_path=tmp_path / "log")
+
+    assert error.value.exit_code == 228
+    assert error.value.log_tail == (
+        "[out#0/ipod @ 0x55] Error closing file: No space left on device"
+    )
+
+
 @pytest.mark.parametrize("name", ["Dune: Messiah.m4b", "Re:Zero.m4b", "-dash first.m4b"])
 def test_tricky_relative_output_names_work(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
