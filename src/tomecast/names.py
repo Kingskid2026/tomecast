@@ -13,6 +13,9 @@ book spells it (its commonest spelling).
 "Ordinary English" is a list of about 22,000 words made from public-domain books
 (``src/tomecast/data/common_words.txt``, built by ``scripts/make_wordlist.py``). A word is
 also skipped when the book itself uses it in lowercase ("table"), since then it's not a name.
+An abbreviation that text prep says in full isn't counted where the book writes it with its
+full stop: "Mr." is read as "Mister", so it's no name to fix. The list of those is text
+prep's own (:data:`tomecast.textprep_en.EXPANDED_ABBREVIATIONS`).
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ from importlib import resources
 from tomecast.book import Book
 from tomecast.chunking import ABBREVIATIONS
 from tomecast.marks import speakable
+from tomecast.textprep_en import EXPANDED_ABBREVIATIONS
 
 _WORD = re.compile(r"[^\W\d_]+(?:['\u2019][^\W\d_]+)*")
 _SENTENCE_END = ".!?…:"
@@ -69,8 +73,10 @@ def find_names(
 
     A word qualifies when it is capitalised, isn't in the common-word list (``common``,
     by default :func:`common_words`), is never written in lowercase in the text, and
-    appears at least ``min_count`` times. ``skip`` holds words to leave out, such as ones
-    that already have a pronunciation fix. The most frequent come first.
+    appears at least ``min_count`` times. An abbreviation that text prep says in full
+    ("Mr.") isn't counted where it's written with its full stop. ``skip`` holds words to
+    leave out, such as ones that already have a pronunciation fix. The most frequent come
+    first.
     """
     ordinary = common if common is not None else common_words()
     skipped = {speakable(word).lower() for word in skip}
@@ -90,6 +96,9 @@ def find_names(
                 continue
             if len(word) < 2 or word.isupper():
                 continue  # "I", "A", and ALL-CAPS headings or acronyms
+            end = match.start() + len(word)
+            if spoken[end : end + 1] == "." and word.lower() in EXPANDED_ABBREVIATIONS:
+                continue  # "Mr.", "St.", "Vol.": text prep says them in full
             capitalised[word] += 1
             spellings.setdefault(word, Counter())[
                 paragraph[match.start() : match.start() + len(word)]

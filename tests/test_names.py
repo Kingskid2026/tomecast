@@ -1,5 +1,6 @@
 from tomecast.book import Book, Chapter
 from tomecast.names import Name, common_words, find_book_names, find_names
+from tomecast.textprep_en import EXPANDED_ABBREVIATIONS
 
 # A made-up story: the invented words are the "names" to find.
 STORY = [
@@ -47,6 +48,32 @@ def test_a_word_that_only_starts_sentences_is_not_a_name() -> None:
     assert find_names(text, min_count=1) == []
     assert find_names(["Then Zorp is here. Zorp went. Zorp came."], min_count=1) == [
         Name("Zorp", 3)
+    ]
+
+
+def test_abbreviations_that_text_prep_says_in_full_are_not_names() -> None:
+    # #68: `tomecast names` listed "Mr", though text prep reads "Mr." as "Mister".
+    text = ["Then Mr. Zorp and Mrs. Zorp met Dr. Quell on St. Agnes Ave. in Sept."] * 3
+    assert find_names(text, common=frozenset({"then", "and", "met", "on", "in"})) == [
+        Name("Zorp", 6),
+        Name("Agnes", 3),
+        Name("Quell", 3),
+    ]
+
+
+def test_every_abbreviation_text_prep_says_in_full_is_left_out() -> None:
+    assert {"mr", "mrs", "ms", "dr", "st", "jr", "vol"} <= EXPANDED_ABBREVIATIONS
+    ordinary = frozenset({"we", "saw", "then", "went"})
+    for abbreviation in sorted(EXPANDED_ABBREVIATIONS):
+        text = [f"We saw {abbreviation.capitalize()}. Then Zorp went."] * 3
+        assert find_names(text, common=ordinary) == [Name("Zorp", 3)], abbreviation
+
+
+def test_a_name_spelled_like_an_abbreviation_is_still_found_without_a_full_stop() -> None:
+    # "Gen." is "General" before a name, but Gen is a name too.
+    text = ["Then Gen came. Then Gen left. Then Gen ate. Then Gen. Zorp spoke."]
+    assert find_names(text, common=frozenset({"then", "came", "left", "ate", "spoke"})) == [
+        Name("Gen", 3)
     ]
 
 

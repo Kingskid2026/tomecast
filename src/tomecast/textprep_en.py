@@ -852,15 +852,25 @@ _STEPS: tuple[Callable[[str], str], ...] = (
     _numbers,
 )
 
-# Lowercase letter-runs that the rules above legitimately turn into other words, so the
-# "no word is lost" check doesn't flag them.
-CONSUMED_WORDS = frozenset(
+# The one-word abbreviations the rules above can say in full when they're written with a full
+# stop, in lowercase: "Mr." is "Mister", "St." is "Saint" or "Street", "Vol. 2" is "volume
+# two". The name finder doesn't list them (tomecast.names).
+EXPANDED_ABBREVIATIONS = frozenset(
     {key.lower() for key in (*_TITLES, *_STREETS, *_SUFFIXES)}
     | {a.lower() for a in _MONTH_ABBREVIATIONS}
     | {
-        "st", "nd", "rd", "th", "e", "g", "i", "etc", "et", "al", "cf", "viz", "n", "b", "a",
-        "k", "approx", "vs", "c", "d", "m", "p", "pp", "no", "nos", "fig", "figs", "vol",
-        "vols", "ch", "chap", "ca", "am", "pm", "ad", "bc", "ce", "bce", "s",
+        "st", "etc", "cf", "viz", "approx", "vs", "c", "p", "pp", "no", "nos", "fig", "figs",
+        "vol", "vols", "ch", "chap", "ca",
+    }
+)  # fmt: skip
+
+# Lowercase letter-runs that the rules above legitimately turn into other words, so the
+# "no word is lost" check doesn't flag them: the abbreviations, the letters of ones like
+# "e.g.", "p.m." and "A.D.", and the endings of "1st" and "1990s".
+CONSUMED_WORDS = EXPANDED_ABBREVIATIONS | frozenset(
+    {
+        "nd", "rd", "th", "e", "g", "i", "et", "al", "n", "b", "a", "k", "d", "m", "am", "pm",
+        "ad", "bc", "ce", "bce", "s",
     }
 )  # fmt: skip
 
