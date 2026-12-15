@@ -100,6 +100,8 @@ def route(
       Chinese) need its larger multilingual voice file, which isn't pinned yet, so the book
       stays with the chosen voice and the note says it's read by an English voice. (Routing
       Italian, Portuguese and Hindi to if_sara, pf_dora and hf_alpha waits for that file.)
+      Japanese needs a dictionary too (UniDic and MeCab), so its voices aren't offered at all
+      (:data:`tomecast.engines.audiocpp.VOICES`), and its note says so.
     * Anything else stays with the chosen voice, read with English rules, and says so.
     """
     code = language_code(language)
@@ -124,11 +126,13 @@ def route(
             f"({ming.DEFAULT_VOICE}).",
         )
     if code in KOKORO_LANGUAGES:
+        # Japanese also needs UniDic and MeCab, which the engine doesn't bundle (audiocpp.VOICES).
+        needs = "a larger voice file and a dictionary" if code == "ja" else "a larger voice file"
         return Route(
             voice,
             "en",
-            f"Kokoro's {name} voices need a larger voice file that Tomecast doesn't download "
-            "yet, so this book is read by an English voice.",
+            f"Kokoro's {name} voices need {needs} that Tomecast doesn't download yet, so this "
+            "book is read by an English voice.",
         )
     if code in ming.LANGUAGES:
         return Route(voice, "en", f"Kokoro doesn't speak {name}, so it's read with English rules.")
