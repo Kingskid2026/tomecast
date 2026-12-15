@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build audio.cpp's voice-engine server on an old base system, so it runs on nearly every
-# Linux distro from 2019 on. Upstream's own Linux binaries are built on the newest Ubuntu
-# and need glibc 2.43 (https://github.com/Kingskid2026/tomecast/issues/18).
+# Linux distro from 2019 on. Upstream's own Linux binaries need a newer glibc and libstdc++
+# (0.9.8's are built on Ubuntu 24.04 and need glibc 2.38; 0.9.4's needed 2.43), so they don't
+# start on Ubuntu 22.04 or Debian 12 (https://github.com/Kingskid2026/tomecast/issues/18).
 #
 # Runs inside the manylinux_2_28 image (AlmaLinux 8: glibc 2.28, gcc-toolset-14), which
 # .github/workflows/engine-build.yml pins by digest:
@@ -20,7 +21,7 @@
 # patch is opt-in: unless its environment variables are set, the server behaves exactly like
 # upstream's. A patch that doesn't apply cleanly, or isn't compiled in, stops the build.
 # The other differences from upstream's Linux release build are about where the result runs:
-#   - it's built against glibc 2.28 instead of 2.43;
+#   - it's built against glibc 2.28 instead of Ubuntu 24.04's 2.39;
 #   - libstdc++, libgcc and libgomp (OpenMP) are linked in statically, so the server only
 #     needs glibc's own libraries, plus the system's libvulkan.so.1 for the Vulkan variant;
 #   - the CPU kernels target AVX2-era CPUs (x86-64-v3) instead of whichever CPU the build

@@ -91,8 +91,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Upstream's own engine builds need glibc 2.43; all but fedora:44 and archlinux
-          # have older ones (Ubuntu 22.04: 2.35, Debian 12: 2.36, Fedora 43: 2.42).
+          # Upstream's own engine builds need a newer glibc than some of these have (0.9.8's:
+          # 2.38, so not Ubuntu 22.04 with 2.35 or Debian 12 with 2.36). Tomecast's own build
+          # needs 2.28, so every one of them runs it.
           - image: ubuntu:22.04
             prep: apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null
           - image: ubuntu:24.04

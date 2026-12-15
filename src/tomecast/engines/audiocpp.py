@@ -3,11 +3,15 @@ the self-check a new engine build must pass before Tomecast switches to it.
 
 audio.cpp (https://github.com/0xShug0/audio.cpp) runs the Kokoro voice model. Tomecast starts
 its HTTP server once per conversion, so the model is loaded a single time, and sends it one
-small chunk of text per request. Facts this module relies on were checked against v0.9.4:
+small chunk of text per request. Facts this module relies on were checked against v0.9.4 and
+again against v0.9.8, the pinned version:
 
-* upstream's prebuilt Linux binaries need glibc 2.43, so Tomecast uses its own build of the
-  same release (.github/workflows/engine-build.yml), which needs glibc 2.28 and a CPU with
-  AVX2, and changes nothing else unless one of its opt-in patches is turned on;
+* upstream's prebuilt Linux binaries need a newer glibc (2.38 for 0.9.8, 2.43 for 0.9.4), so
+  Tomecast uses its own build of the same release (.github/workflows/engine-build.yml), which
+  needs glibc 2.28 and a CPU with AVX2, and changes nothing else unless one of its opt-in
+  patches is turned on;
+* the server's own thread count changed between them (1 up to 0.9.7, 4 from 0.9.8), so the
+  config always sets ``threads``;
 * Kokoro needs eSpeak NG at runtime for every sentence (found via environment variables);
 * eSpeak's data path must be shorter than 160 bytes;
 * more than 510 phonemes in one request is a hard error, not a silent cut;
@@ -764,8 +768,11 @@ class KokoroServer:
         audio.cpp 0.9.4's handler for those only sets a flag: once the model has loaded, the
         server stops listening and frees the model while a request may still be running on
         its own (detached) thread, which then crashes with SIGSEGV and leaves a core dump of
-        hundreds of MB. While the model loads it doesn't look at the flag at all. SIGKILL runs
-        none of that and never dumps core, and nothing is lost: the engine keeps nothing worth
+        hundreds of MB. While the model loads it doesn't look at the flag at all. 0.9.8 waits
+        for the requests still running before it frees the model (audio.cpp#1480), so it no
+        longer crashes, but a stop then waits for the sentence, and a user can still be on
+        0.9.4 (a failed update or a rollback). SIGKILL runs none of that and never dumps core,
+        and is instant on both. Nothing is lost: the engine keeps nothing worth
         saving. Its log is only read after a crash, not after a stop like this; the private
         folder with its config, log and eSpeak link is removed by :meth:`close`, once the
         process has gone; and the model files it unpacks under its TMPDIR are compared and

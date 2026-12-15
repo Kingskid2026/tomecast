@@ -49,7 +49,7 @@ from tomecast.downloads import (
     version_key,
     waiting_check,
 )
-from tomecast.manifest import AUDIOCPP_VULKAN, ESPEAK_NG
+from tomecast.manifest import AUDIOCPP_CPU, AUDIOCPP_VULKAN, ESPEAK_NG
 
 
 def _relative(path: Path, root: Path) -> str:
@@ -643,6 +643,135 @@ def test_after_the_upgrade_the_old_build_goes_once_a_newer_one_passes(tmp_path: 
     assert not legacy.exists()
     assert build_sha256(build_folder(ours, root)) == ours.sha256  # now the fallback
     assert build_in_use(after, root) == build_folder(after, root)
+
+
+# --- The engine update from Tomecast 0.2.0's audio.cpp 0.9.4 -----------------------------------
+
+# Tomecast 0.2.0 pinned audiocpp-v0.9.4-tc1. Its users move to the build pinned now through the
+# same safe path as any update: checked first, the old build kept, rolled back if it fails.
+AUDIOCPP_0_9_4_TC1 = {
+    "cpu": "fb4465a856fbae3843ef506706b5dc145300b95f55dc2b2ae068196f570200db",
+    "vulkan": "8466f9c628d1635e52ccf30e9a8f98dfc1cb7b76093252d762c22f87a0664742",
+}
+_PINNED_ENGINES = {"cpu": AUDIOCPP_CPU, "vulkan": AUDIOCPP_VULKAN}
+
+
+def _tomecast_0_2_0(root: Path, variant: str) -> Path:
+    """The data folder as Tomecast 0.2.0 left it after a finished book: its 0.9.4 build of the
+    engine in use and proven, and eSpeak NG (the same wheel as now) beside it."""
+    builds = {f"audiocpp-{variant}": AUDIOCPP_0_9_4_TC1[variant], "espeak-ng": ESPEAK_NG.sha256}
+    slots = {}
+    for slot, sha256 in builds.items():
+        folder = root / "engines" / slot / sha256[:12]
+        folder.mkdir(parents=True)
+        (folder / ".tomecast-sha256").write_text(sha256 + "\n")
+        (folder / ".tomecast-installed-by").write_text("0.2.0\n")
+        slots[slot] = {
+            "current": _relative(folder, root),
+            "previous": None,
+            "chosen_by": "0.2.0",
+            "proven": True,
+        }
+    (root / "installed.json").write_text(json.dumps({"format": 2, "slots": slots}))
+    engine = root / "engines" / f"audiocpp-{variant}" / AUDIOCPP_0_9_4_TC1[variant][:12]
+    (engine / "audiocpp_server").write_bytes(b"audio.cpp 0.9.4")
+    return engine
+
+
+def _pinned_engine(tmp_path: Path, variant: str) -> Asset:
+    """The engine build pinned now, downloaded from a local tarball instead of GitHub."""
+    archive = tmp_path / f"pinned-{variant}.tar.gz"
+    _make_tar(archive, {"audiocpp_server": b"the pinned build", "BUILD-INFO.txt": b"pinned"})
+    data = archive.read_bytes()
+    return dataclasses.replace(
+        _PINNED_ENGINES[variant],
+        url=archive.as_uri(),
+        sha256=hashlib.sha256(data).hexdigest(),
+        size=len(data),
+    )
+
+
+@pytest.mark.parametrize("variant", ["cpu", "vulkan"])
+def test_the_pinned_engine_is_an_update_of_0_2_0s_not_a_new_install(variant: str) -> None:
+    # The same record in installed.json and the same folder as 0.2.0's 0.9.4 build, so that
+    # build stays in use until the new one passes its check, and is kept to go back to.
+    pinned = _PINNED_ENGINES[variant]
+    assert pinned.slot == f"audiocpp-{variant}"
+    assert pinned.path == f"engines/audiocpp-{variant}"
+    assert pinned.sha256 != AUDIOCPP_0_9_4_TC1[variant]
+    # 0.1.x's folder (upstream's own 0.9.4 build) is still adopted, not downloaded over.
+    assert pinned.replaces == (f"engines/audiocpp-0.9.4-{variant}",)
+
+
+@pytest.mark.parametrize("variant", ["cpu", "vulkan"])
+def test_users_of_0_2_0_move_to_the_pinned_engine_once_it_passes_here(
+    tmp_path: Path, variant: str
+) -> None:
+    root = tmp_path / "data"
+    old = _tomecast_0_2_0(root, variant)
+    new = _pinned_engine(tmp_path, variant)
+    espeak = root / "engines" / "espeak-ng" / ESPEAK_NG.sha256[:12]
+    assert build_in_use(new, root) == old
+    # Only the engine is downloaded: eSpeak NG is the same wheel (its real URL would fail here).
+    assert needs_download(new, root) and not needs_download(ESPEAK_NG, root)
+    check = Check()
+
+    def while_checking() -> None:  # 0.9.4 is still there, and still the build in use
+        assert (old / "audiocpp_server").read_bytes() == b"audio.cpp 0.9.4"
+        assert build_in_use(new, root) == old
+
+    check.during = while_checking
+
+    prepared = prepare([new, ESPEAK_NG], root, check=check)
+
+    slot = f"audiocpp-{variant}"
+    assert check.calls == [
+        ({slot: build_folder(new, root), "espeak-ng": espeak}, {slot: old, "espeak-ng": espeak})
+    ]
+    assert prepared.switched == (new,)
+    assert prepared.notes == ()
+    assert prepared.builds == {slot: build_folder(new, root), "espeak-ng": espeak}
+    assert build_in_use(new, root) == build_folder(new, root)
+    # 0.9.4 is kept to go back to, also once the new build has finished a book.
+    _book_finished(root, prepared)
+    prepare([new, ESPEAK_NG], root, check=Check())
+    assert build_sha256(old) == AUDIOCPP_0_9_4_TC1[variant]
+
+
+@pytest.mark.parametrize("variant", ["cpu", "vulkan"])
+def test_users_of_0_2_0_keep_0_9_4_if_the_pinned_engine_fails_here(
+    tmp_path: Path, variant: str
+) -> None:
+    root = tmp_path / "data"
+    old = _tomecast_0_2_0(root, variant)
+    new = _pinned_engine(tmp_path, variant)
+
+    prepared = prepare([new, ESPEAK_NG], root, check=Check("it crashed on this computer"))
+
+    assert build_in_use(new, root) == old
+    assert installed_sha256(new, root) == AUDIOCPP_0_9_4_TC1[variant]
+    assert prepared.notes == (UPDATE_FAILED_NOTE,)
+    assert prepared.builds[f"audiocpp-{variant}"] == old  # this run uses 0.9.4
+    assert failure(new, root) == "it crashed on this computer"
+    assert build_sha256(build_folder(new, root)) == new.sha256  # kept for a retry
+
+
+@pytest.mark.parametrize("variant", ["cpu", "vulkan"])
+def test_a_pinned_engine_that_fails_its_first_book_goes_back_to_0_9_4(
+    tmp_path: Path, variant: str
+) -> None:
+    root = tmp_path / "data"
+    old = _tomecast_0_2_0(root, variant)
+    new = _pinned_engine(tmp_path, variant)
+    prepared = prepare([new, ESPEAK_NG], root, check=Check())
+    assert prepared.switched == (new,)
+
+    assert roll_back(root, prepared.builds, "the voice engine keeps crashing")
+
+    assert build_in_use(new, root) == old
+    assert failure(new, root) == "the voice engine keeps crashing"
+    again = prepare([new, ESPEAK_NG], root, check=Check())
+    assert again.builds[f"audiocpp-{variant}"] == old  # the next book uses 0.9.4 again
 
 
 # --- After the review: rollback, fairness, two versions, safe deletes ----------------------------
