@@ -1647,6 +1647,77 @@ GRACE
 """
 
 
+# Laid out as Project Gutenberg's The Jungle Book (pg236.txt): two stories titled in
+# quotation marks, in the list and over the story, each with a song indented under it in the
+# list. A later title said in quotation marks in a story isn't its heading.
+JUNGLE_BOOK = f"""THE JUNGLE BOOK
+
+By Rudyard Kipling
+
+
+
+Contents
+
+     Mowgli\u2019s Brothers
+     Road-Song of the Bandar-Log
+     \u201cTiger! Tiger!\u201d
+      Mowgli\u2019s Song
+     The White Seal
+     Lukannon
+     \u201cRikki-Tikki-Tavi\u201d
+      Darzee\u2019s Chant
+
+
+
+
+Mowgli\u2019s Brothers
+
+{_wrap(GOLDEN_BIRD, 70)}
+
+
+
+Road-Song of the Bandar-Log
+
+{_wrap(HANS_IN_LUCK, 70)}
+
+
+
+\u201cTiger! Tiger!\u201d
+
+{_wrap(JORINDA, 70)}
+
+Mowgli\u2019s Song
+
+{_wrap(NUTS, 70)}
+
+
+
+The White Seal
+
+{_wrap(KORBES, 70)}
+
+\u201cLukannon!\u201d
+
+{_wrap(JUNIPER, 70)}
+
+
+
+Lukannon
+
+{_wrap(FIRST_STORY, 70)}
+
+
+
+\u201cRikki-Tikki-Tavi\u201d
+
+{_wrap(ALICE_1, 70)}
+
+Darzee\u2019s Chant
+
+{_wrap(ALICE_2, 70)}
+"""
+
+
 @pytest.mark.parametrize(
     ("text", "titles"),
     [
@@ -1656,9 +1727,26 @@ GRACE
             id="jekyll",
         ),
         # Each title is looked for after the heading of the one before it, and a line in
-        # quotation marks isn't a heading, so the stories start at their own headings.
+        # quotation marks isn't the heading of a title without them, so the stories start at
+        # their own headings.
         pytest.param(
             DUBLINERS, ["", "Contents", "CLAY", "A PAINFUL CASE", "GRACE"], id="dubliners"
+        ),
+        # A title in quotation marks is found in them, and the song indented under it in the
+        # list is part of its story. The last one's song is part of the list, not a section.
+        pytest.param(
+            JUNGLE_BOOK,
+            [
+                "",
+                "Contents",
+                "Mowgli\u2019s Brothers",
+                "Road-Song of the Bandar-Log",
+                "\u201cTiger! Tiger!\u201d",
+                "The White Seal",
+                "Lukannon",
+                "\u201cRikki-Tikki-Tavi\u201d",
+            ],
+            id="jungle-book",
         ),
     ],
 )
@@ -1825,6 +1913,7 @@ def test_an_illustration_around_a_chapter_heading_keeps_the_heading(tmp_path: Pa
         ("_a phrase that runs\nover two lines._", "a phrase that runs over two lines."),
         ("the _Times_’s editor", "the Times’s editor"),
         ("on the 21_st_ of May, at 7_s._ 6_d._", "on the 21st of May, at 7s. 6d."),
+        ("Parnell, 6_th October_ 1891. 1_st Gent_. Ay", "Parnell, 6th October 1891. 1st Gent. Ay"),
         (
             "M^{r.} & M^{rs.} Bennet, M^{rs}. Long and y^{e} 1^{st}",
             "Mr. & Mrs. Bennet, Mrs. Long and ye 1st",
@@ -1835,6 +1924,9 @@ def test_an_illustration_around_a_chapter_heading_keeps_the_heading(tmp_path: Pa
             "snake_case, __init__ and Mr. ____ said _ so",
         ),
         ("varieties a_1 and m_1", "varieties a_1 and m_1"),
+        # A number and letters with no italics' end after them are a name, not "1_st_".
+        ("h2_chapters, pg1661_old and utf8_bom", "h2_chapters, pg1661_old and utf8_bom"),
+        ("fb2_utf16.fb2 h3_chapters_after.html", "fb2_utf16.fb2 h3_chapters_after.html"),
         ("10^{6} and x^{2}", "10^{6} and x^{2}"),
     ],
 )
@@ -1845,6 +1937,97 @@ def test_gutenberg_italics_and_raised_letters_are_not_read(
 
     assert titles_of(book) == ["CHAPTER I. The Pool of Tears"]
     assert paragraphs_of(book) == [[read]]
+
+
+SCARLET_LETTER_PREFACE = (
+    "Much to the author\u2019s surprise, and (if he may say so without additional offence) "
+    "considerably to his amusement, he finds that his sketch of official life, introductory to "
+    "THE SCARLET LETTER, has created an unprecedented excitement in the respectable community "
+    "immediately around him. It could hardly have been more violent, indeed, had he burned "
+    "down the Custom-House, and quenched its last smoking ember in the blood of a certain "
+    "venerable personage, against whom he is supposed to cherish a peculiar malevolence. As "
+    "the public disapprobation would weigh very heavily on him, were he conscious of deserving "
+    "it, the author begs leave to say, that he has carefully read over the introductory pages, "
+    "with a purpose to alter or expunge whatever might be found amiss, and to make the best "
+    "reparation in his power for the atrocities of which he has been adjudged guilty."
+)
+
+# Laid out as Project Gutenberg's The Scarlet Letter (pg25344.txt): the title page, the
+# copyright lines (one of them in italics) and the author's preface come before the contents
+# list, with no chapter line between them, so they are one section.
+SCARLET_LETTER = f"""                          THE SCARLET LETTER.
+
+                                  BY
+
+                         NATHANIEL HAWTHORNE.
+
+                       COPYRIGHT, 1850 AND 1877.
+           BY NATHANIEL HAWTHORNE AND JAMES R. OSGOOD & CO.
+
+                        _All rights reserved._
+                           October 22, 1874.
+
+                            [Illustration]
+
+
+
+                    PREFACE TO THE SECOND EDITION.
+
+
+{_wrap(SCARLET_LETTER_PREFACE, 70)}
+
+The author is constrained, therefore, to republish his introductory
+sketch without the change of a word.
+
+    SALEM, March 30, 1850.
+
+
+
+                               CONTENTS.
+
+I. THE PRISON-DOOR                                51
+
+II. THE MARKET-PLACE                              54
+
+III. THE RECOGNITION                              68
+
+
+
+                                  I.
+
+                           THE PRISON-DOOR.
+
+{_wrap(ALICE_1, 70)}
+
+                                  II.
+
+                          THE MARKET-PLACE.
+
+{_wrap(ALICE_2, 70)}
+
+                                 III.
+
+                           THE RECOGNITION.
+
+{_wrap(ALICE_3, 70)}
+"""
+
+
+def test_a_preface_after_copyright_lines_in_italics_is_still_read(tmp_path: Path) -> None:
+    """Without its italics, "All rights reserved." is a copyright notice to cleanup, but the
+    author's preface in the same section keeps the section from being a copyright page."""
+    book = read_txt(_write(tmp_path, SCARLET_LETTER))
+    result = clean(book)
+
+    assert titles_of(book) == ["", "CONTENTS.", "I.", "II.", "III."]
+    assert "All rights reserved. October 22, 1874." in book.chapters[0].paragraphs
+    assert result.matter[:2] == (None, Matter.CONTENTS)
+    spoken = " ".join(
+        chunk.text for chapter in plan_chunks(result.book, 400, result.kept) for chunk in chapter
+    )
+    assert "PREFACE TO THE SECOND EDITION." in spoken
+    assert "atrocities of which he has been adjudged guilty" in spoken
+    _assert_no_words_lost(SCARLET_LETTER, book)
 
 
 # --- Encodings -----------------------------------------------------------------------------
