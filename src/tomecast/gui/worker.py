@@ -854,8 +854,8 @@ class ConversionWorker(QObject):
                 make_layout=self._make_layout,
                 scanned=job.scanned,
             )
-            if job.scanned is not None:  # the pages OCR couldn't read in full are named again
-                result = replace(result, book=ocr.with_unread_warning(result.book, job.scanned))
+            if job.scanned is not None:  # the pages OCR read only in part are named again
+                result = replace(result, book=ocr.with_scan_warnings(result.book, job.scanned))
         except Cancelled:
             return  # the window has already put the switch back
         except (LayoutUnavailable, DownloadError) as error:

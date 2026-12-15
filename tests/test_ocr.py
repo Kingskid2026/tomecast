@@ -18,7 +18,7 @@ from typing import Any
 
 import pytest
 from fake_llama import fake_server
-from fake_ocr import LOOP, FakeDetector, FakeReader, opens
+from fake_ocr import BODY, LOOP, FakeDetector, FakeReader, opens
 from pdf_factory import MARGIN, PAGE_HEIGHT, PAGE_WIDTH, PageBuilder, PdfPage, build_pdf
 
 from tomecast import downloads, manifest, ocr
@@ -27,6 +27,7 @@ from tomecast.engines import llamacpp
 from tomecast.engines.audiocpp import AUDIOCPP_VULKAN
 from tomecast.engines.llamacpp import LlamaServerError, Placement
 from tomecast.readers import ScannedPdfError, read_book
+from tomecast.readers.pdf_layout import Detector, Label, Region
 from tomecast.readers.scanned import (
     Crop,
     OcrCache,
@@ -360,6 +361,75 @@ def test_a_page_read_only_in_part_keeps_its_text_and_is_named(tmp_path: Path) ->
         read_book(path, scanned=ScannedText(cached))
 
 
+def _printed_page() -> PdfPage:
+    """A page of printed type as a scan's picture has it: ink, with no text behind it."""
+    return PageBuilder().ink_lines(12, y=PAGE_HEIGHT - 2 * MARGIN).page
+
+
+def test_a_page_of_text_the_layout_model_took_for_a_picture_is_named(tmp_path: Path) -> None:
+    """Heron can take a faint or decorated page of text for a picture, and then nothing on
+    it is read. Its printed lines are still found, so the page is named as read only in part
+    (on the command line, the banner and Done), never dropped without a word. A blank page
+    it calls a picture has no ink, and isn't named."""
+    path = build_pdf(tmp_path / "scan.pdf", [_scan(), _printed_page(), _scan()])
+    picture = Region(Label.PICTURE, 0.6, 0, 0, PAGE_WIDTH, PAGE_HEIGHT)
+    seen: list[ocr.Progress] = []
+    result = ocr.read_scan(
+        path,
+        [0, 1, 2],
+        root=tmp_path / "data",
+        progress=seen.append,
+        detector=_by_page([[BODY], [picture], [BODY]]),
+        reader=opens(FakeReader([PAGES[0], PAGES[2]])),
+    )
+    assert result.unread == (1,) and seen[-1].unread == (1,)
+    assert result.book is not None
+    assert result.book.warnings == ("Scanned page 2 couldn't be read in full.",)
+    assert _words(_spoken(result.book)) == _words(f"{PAGES[0]} {PAGES[2]}")
+
+    (tmp_path / "blank").mkdir()
+    blank = ocr.read_scan(
+        _all_scans(tmp_path / "blank"),
+        [0, 1, 2],
+        root=tmp_path / "data",
+        detector=_by_page([[BODY], [picture], [BODY]]),
+        reader=opens(FakeReader([PAGES[0], PAGES[2]])),
+    )
+    assert blank.book is not None and (blank.unread, blank.book.warnings) == ((), ())
+
+
+def test_a_page_the_layout_model_failed_on_is_read_whole_and_named(tmp_path: Path) -> None:
+    result = ocr.read_scan(
+        _all_scans(tmp_path),
+        [0, 1, 2],
+        root=tmp_path / "data",
+        detector=_by_page([[BODY], RuntimeError("bad input"), [BODY]]),
+        reader=opens(FakeReader(PAGES)),
+    )
+    assert result.book is not None and result.unread == ()
+    assert result.book.warnings == (
+        "Scanned page 2 was read as one block, as the layout model failed on it, so its text "
+        "may be read out of order.",
+    )
+    assert _words(_spoken(result.book)) == _words(" ".join(PAGES))
+
+
+def _by_page(pages: list[list[Region] | Exception]) -> Detector:
+    """The layout model's stand-in, handing out each page's boxes in turn (or failing)."""
+
+    class InTurn:
+        def __init__(self) -> None:
+            self.left = list(pages)
+
+        def detect(self, page: Any, width: float, height: float) -> list[Region]:
+            boxes = self.left.pop(0)
+            if isinstance(boxes, Exception):
+                raise boxes
+            return boxes
+
+    return InTurn()
+
+
 def test_without_the_layout_model_ocr_is_refused_clearly(tmp_path: Path) -> None:
     with pytest.raises(OcrUnavailable, match="OCR add-on"):
         ocr.read_scan(_all_scans(tmp_path), [0, 1, 2], root=tmp_path / "data")
@@ -375,6 +445,10 @@ def test_pages_read_in_part_are_named_for_people() -> None:
         "of it may be missing. Every other page is here."
     )
     assert "on 1 of the 10 pages (page 4)" in ocr.unread_banner([3], 10)
+    assert ocr.layout_failed_warning([11, 95, 96]) == (
+        "3 scanned pages were read as one block each, as the layout model failed on them, so "
+        "their text may be read out of order: 12, 96 and 97."
+    )
     assert ocr.page_list([1, 3, 4, 5]) == "pages 2 and 4–6"
 
 
@@ -445,6 +519,23 @@ def test_cancel_stops_the_server_part_way_through_a_page(
         timer.start()
         reader.read(Crop(0, 1, 1, b"png"), max_tokens=999, temperature=0.0, guard=_never)
     assert time.monotonic() - began < 10  # not the 20 s the whole reply takes
+    assert not llamacpp._RUNNING
+
+
+def test_a_cancel_before_the_server_starts_never_loads_the_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancel pressed just after Read the pages (or the window closing) as the server is about
+    to start: it isn't started at all, on the card or on the CPU, so the job ends at once."""
+    record, started = _on_card(tmp_path, monkeypatch)
+    control = ocr.ScanControl()
+    control.cancel()
+    with (
+        pytest.raises(LlamaServerError, match="was stopped"),
+        ocr.llama_reader(tmp_path, use_gpu=True, threads=2, control=control, started=started),
+    ):
+        pass
+    assert not record.exists()  # no server was started
     assert not llamacpp._RUNNING
 
 

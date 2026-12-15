@@ -3619,6 +3619,70 @@ def test_a_picture_page_in_a_text_pdf_is_named_and_read_with_ocr(
     assert " ".join(FakeKokoro.texts).split() == expected.split()
 
 
+def test_when_ocr_fails_on_a_text_pdf_s_picture_pages_the_rest_is_read_and_they_are_named(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A mostly-text PDF doesn't need OCR for its pages with text: when OCR fails (llama-server,
+    a download), the book is read without the picture pages, which stay named, as
+    --ai-layout falls back to the usual reader. A whole scan has nothing to fall back on."""
+    words = ["It began.", "It went on.", "It ended.", "That was all."]
+    pages = [PageBuilder().paragraph([text]).page for text in words]
+    pages.insert(2, PageBuilder().picture(0, 0, PAGE_WIDTH, PAGE_HEIGHT).page)
+    path = build_pdf(tmp_path / "plate.pdf", pages, title="A Plate")
+
+    def fail(call: int) -> None:
+        raise LlamaServerError("page 3: llama-server isn't running")
+
+    no_real_ocr(monkeypatch, FakeReader(["Della counted it."], before=fail))
+
+    assert cli.main(["convert", str(path), "--ocr"]) == 0
+
+    captured = capsys.readouterr()
+    assert (
+        "Note: OCR couldn't be used, so page 3 is left out and the rest of plate.pdf is read "
+        "as usual (run again to try OCR again):\n  OCR failed: page 3: llama-server isn't "
+        "running\n  The pages read so far are saved.\n"
+    ) in captured.err
+    note = "Note: Page 3 is a picture with no text, so it wasn't read. It may need OCR.\n"
+    assert captured.out.count(note) == 2  # before the voice starts, and in the notes at the end
+    assert "run again with --ocr" not in captured.out
+    expected = "It began. It went on. It ended. That was all."
+    assert " ".join(FakeKokoro.texts).split() == expected.split()
+
+
+def test_a_no_to_the_ocr_download_still_stops_a_text_pdf_with_picture_pages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(ocr, "layout_extra_missing", lambda: None)  # none on CI's Python 3.15
+    pages = [PageBuilder().paragraph([text]).page for text in ("It began.", "It ended.")]
+    pages.insert(1, PageBuilder().picture(0, 0, PAGE_WIDTH, PAGE_HEIGHT).page)
+    path = build_pdf(tmp_path / "plate.pdf", pages, title="A Plate")
+    _at_a_terminal(monkeypatch)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "n")
+
+    assert cli.main(["convert", str(path), "--ocr"]) == 1
+
+    assert "nothing was downloaded, so the scanned pages can't be read" in capsys.readouterr().err
+    assert not FakeKokoro.texts
+
+
+def test_keep_page_numbers_says_what_it_cannot_bring_back_on_scanned_pages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    no_real_ocr(monkeypatch, FakeReader(SCANNED))
+
+    arguments = ["convert", str(_scan_pdf(tmp_path)), "--ocr", "--keep-page-numbers"]
+    assert cli.main(arguments) == 0
+
+    note = (
+        "Note: on the scanned pages, the running heads and page numbers the layout model is "
+        "sure of aren't read, so --keep-page-numbers keeps only the others there.\n"
+    )
+    assert capsys.readouterr().err.count(note) == 1
+    assert cli.main([*arguments[:3], "--force"]) == 0
+    assert note not in capsys.readouterr().err
+
+
 def test_ocr_without_the_layout_extra_is_refused_before_anything_downloads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

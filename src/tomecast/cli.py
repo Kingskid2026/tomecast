@@ -223,7 +223,8 @@ def build_parser() -> argparse.ArgumentParser:
     cleanup.add_argument(
         "--keep-page-numbers",
         action="store_true",
-        help="read page numbers and running headers and footers (PDF)",
+        help="read page numbers and running headers and footers (PDF; on pages read with "
+        "--ocr, only the ones the layout model isn't sure of)",
     )
     cleanup.add_argument(
         "--keep-front-matter",
@@ -570,6 +571,7 @@ def _convert(args: argparse.Namespace) -> int:
         raise CliError(_os_problem(error, book_path, "open")) from error
     if scan is not None:  # with --ocr: the whole scan, read with OCR
         book, _ = _read_scan(args, book_path, scan.pages, scan.page_count)
+        _furniture_note(args)
         if args.ai_layout:
             print(
                 f"Note: {layout_pass.ADDON.switch} changes nothing on a scan: OCR reads each "
@@ -577,7 +579,16 @@ def _convert(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
     elif args.ocr and book.picture_pages:  # a few pages that are pictures: read them with OCR
-        book, scanned = _read_scan(args, book_path, book.picture_pages, len(book.picture_pages))
+        scanned: ScannedText | None = None
+        try:
+            book, scanned = _read_scan(args, book_path, book.picture_pages, len(book.picture_pages))
+        except _OcrFailed as error:
+            # The pages with text don't need OCR: the book is read without the picture pages,
+            # which stay named, as they would be without --ocr (and as --ai-layout falls back
+            # to the usual reader).
+            _without_ocr_note(book_path, book.picture_pages, error)
+        else:
+            _furniture_note(args)
         if args.ai_layout:  # the pages with text, with the AI layout pass
             try:
                 book = _read_with_layout(book_path, root, assume_yes=args.yes, scanned=scanned)
@@ -585,7 +596,8 @@ def _convert(args: argparse.Namespace) -> int:
                 raise CliError(str(error)) from error
             except OSError as error:
                 raise CliError(_os_problem(error, book_path, "open")) from error
-            book = ocr.with_unread_warning(book, scanned)
+            if scanned is not None:
+                book = ocr.with_scan_warnings(book, scanned)
     if args.language is not None:  # for the rules, routing, the voice check and the tags
         book = dataclasses.replace(book, language=args.language)
     cleaned = clean(book, _cleanup_options(args))
@@ -599,7 +611,7 @@ def _convert(args: argparse.Namespace) -> int:
     # after hours of speech; the notes at the end repeat it.
     for warning in book.warnings:
         print(f"Note: {warning}")
-    if book.picture_pages:  # named in the warnings: say how to read them
+    if book.picture_pages and not args.ocr:  # named in the warnings: say how to read them
         print(f"Note: run again with --ocr to read {ocr.page_list(book.picture_pages)} with OCR.")
 
     use_gpu = _wants_gpu(args.gpu)
@@ -1490,12 +1502,47 @@ def _ocr_hint(book_path: Path, error: ScannedPdfError) -> str:
     return f"Run again with --ocr to read its {pages} with OCR ({where})."
 
 
+def _without_ocr_note(book_path: Path, pages: Sequence[int], error: Exception) -> None:
+    """Say that OCR failed on a PDF's few picture pages, so the book is read without them."""
+    are = "is" if len(pages) == 1 else "are"
+    print(
+        f"Note: OCR couldn't be used, so {ocr.page_list(pages)} {are} left out and the rest of "
+        f"{book_path.name} is read as usual (run again to try OCR again):",
+        file=sys.stderr,
+    )
+    for line in str(error).splitlines():
+        print(f"  {line}", file=sys.stderr)
+
+
+def _furniture_note(args: argparse.Namespace) -> None:
+    """With ``--keep-page-numbers``, say what it can't bring back on pages OCR read: the
+    running heads and page numbers the layout model is sure of are never sent to the OCR
+    model (docs/architecture.md, "Layout first")."""
+    if args.keep_page_numbers:
+        print(
+            "Note: on the scanned pages, the running heads and page numbers the layout model is "
+            "sure of aren't read, so --keep-page-numbers keeps only the others there.",
+            file=sys.stderr,
+        )
+
+
+class _OcrFailed(CliError):
+    """The OCR add-on couldn't read the pages: a download or llama-server failed, say (not the
+    user's "no", which is a plain :class:`CliError`). A PDF that isn't a scan is read without
+    them instead."""
+
+
 def _read_scan(
     args: argparse.Namespace, book_path: Path, pages: Sequence[int], page_count: int
 ) -> tuple[Book, ScannedText]:
     """Read ``pages`` of the PDF with the OCR add-on (``--ocr``), downloading it first after
     asking, and return the book and the pages as read. The pages are saved as they're read,
-    so a run stopped with Ctrl-C carries on where it was."""
+    so a run stopped with Ctrl-C carries on where it was.
+
+    Raises:
+        CliError: if the ``layout`` extra isn't installed, or the user said no to the
+            download; :class:`_OcrFailed` if reading failed.
+    """
     if (why := ocr.layout_extra_missing()) is not None:
         raise CliError(why)
     root = data_dir()
@@ -1528,9 +1575,12 @@ def _read_scan(
             on_download=downloads,
             on_wait=_waiting_for_install,
         )
+    except DownloadDeclined as error:  # a "no" stops, as it says (it's not a failure)
+        downloads.end_line()
+        raise CliError(str(error)) from error
     except (DownloadError, OcrUnavailable) as error:
         downloads.end_line()  # a download stopped partway: the error goes on a line of its own
-        raise CliError(str(error)) from error
+        raise _OcrFailed(str(error)) from error
     downloads.end_line()
     printer = _OcrPagePrinter(sys.stderr)
 
@@ -1557,12 +1607,12 @@ def _read_scan(
         message = str(error)
         if isinstance(error, LlamaServerError):
             message = f"OCR failed: {message}\nThe pages read so far are saved."
-        raise CliError(message) from error
+        raise _OcrFailed(message) from error
     printer.finish()
     if result.warning:
         print(f"Note: {result.warning}")
     if result.book is None or result.scanned is None:  # not stopped from here, but to be safe
-        raise CliError("reading the scanned pages stopped before the end")
+        raise _OcrFailed("reading the scanned pages stopped before the end")
     # Pages read only in part are in the book's warnings, said before the voice starts.
     print(f"Read {_plural(len(pages), 'scanned page')} in {_duration(result.seconds)}.")
     return result.book, result.scanned
