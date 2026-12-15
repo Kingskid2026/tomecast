@@ -24,6 +24,7 @@ from typing import Any
 
 import pytest
 from PySide6.QtCore import QSettings, QUrl
+from PySide6.QtGui import QImage
 from pytestqt.qtbot import QtBot
 
 from tomecast import convert as convert_module
@@ -406,7 +407,7 @@ def test_opening_a_book_lists_its_chapters(
 def test_a_new_cover_gets_a_new_image_url(
     qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
 ) -> None:
-    covers: list[bytes | None] = []
+    covers: list[QImage | None] = []
     backend = make_backend()
     backend._cover_sink = covers.append
     book = _book_with_front_matter(tmp_path)
@@ -416,11 +417,58 @@ def test_a_new_cover_gets_a_new_image_url(
     backend.goTo("drop")
     _open(qtbot, backend, book)
 
-    assert covers == [tiny_png(), tiny_png()]
+    # The cover is decoded once, and the image goes to the dots provider.
+    assert [cover.size().toTuple() if cover else None for cover in covers] == [(1, 1), (1, 1)]
     assert backend.coverSource != first
     backend.convertAnother()
     assert covers[-1] is None
     assert backend.coverSource == ""
+
+
+def _png(folder: Path, width: int, height: int) -> bytes:
+    """A real PNG of this size, made with Qt."""
+    image = QImage(width, height, QImage.Format.Format_RGB32)
+    image.fill(0xFF808080)
+    path = folder / f"{width}x{height}.png"
+    assert image.save(str(path))
+    return path.read_bytes()
+
+
+@pytest.mark.parametrize(
+    ("cover", "shown"),
+    [
+        ("damaged", False),  # a PNG's first bytes, then nothing an image reader can use
+        ("10x60", False),  # thinner than 1:4
+        ("60x10", False),  # wider than 4:1
+        ("15x60", True),  # exactly 1:4
+        ("60x90", True),
+    ],
+)
+def test_a_cover_the_dots_cant_show_counts_as_no_cover(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, cover: str, shown: bool
+) -> None:
+    """gui.md: coverSource is "" without a cover, and a damaged or sliver cover counts as none
+    (so the window leaves no empty box, announced as the cover)."""
+    if cover == "damaged":
+        data = b"\x89PNG\r\n\x1a\n" + b"garbage" * 50
+    else:
+        width, height = (int(side) for side in cover.split("x"))
+        data = _png(tmp_path, width, height)
+    pages = [Page("c1.xhtml", "<p>Some text here. And more text.</p>")]
+    book = build_epub(tmp_path / "c.epub", pages, toc=[NavPoint("One", "c1.xhtml")], cover=data)
+    covers: list[QImage | None] = []
+    backend = make_backend()
+    backend._cover_sink = covers.append
+
+    _open(qtbot, backend, book)
+
+    assert len(covers) == 1
+    if shown:
+        assert re.fullmatch(r"image://dots/cover/dark\?\d+", backend.coverSource)
+        assert covers[0] is not None and covers[0].width() == width
+    else:
+        assert backend.coverSource == ""
+        assert covers == [None]
 
 
 def test_unticking_chapters_updates_the_summary_and_preview(

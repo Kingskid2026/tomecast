@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 from pathlib import Path
 
 from PySide6.QtCore import QSize, Qt
@@ -16,6 +17,9 @@ DEFAULT_WIDTH = 240
 _NAMES = ("cover", "cantoria")
 _THEMES = ("dark", "light")
 MAX_COVER_ASPECT = 4  # covers taller than 1:4 or wider than 4:1 count as no cover
+
+# Where the window sends the book's cover: DotImageProvider.set_cover.
+CoverSink = Callable[[QImage | None], None]
 
 
 def _screen_scale() -> float:
@@ -38,6 +42,20 @@ def _reasonable_shape(image: QImage) -> bool:
     return width * MAX_COVER_ASPECT >= height and height * MAX_COVER_ASPECT >= width
 
 
+def usable_cover(data: bytes | None) -> QImage | None:
+    """The cover decoded, or ``None`` if there's none, it won't decode, or it's a sliver.
+
+    The window decodes a book's cover once, with this, and gives the image to ``set_cover``:
+    a cover the dots can't show counts as no cover, so no empty box is left for it.
+    """
+    if not data:
+        return None
+    image = QImage.fromData(data)
+    if image.isNull() or not _reasonable_shape(image):
+        return None
+    return image
+
+
 class DotImageProvider(QQuickImageProvider):
     """Image provider for ``cover/<theme>`` and ``cantoria/<theme>`` (ignores a ``?n`` suffix)."""
 
@@ -48,13 +66,17 @@ class DotImageProvider(QQuickImageProvider):
         self._art: QImage | None = None
         self._cache: dict[tuple[str, str, int, float], QImage] = {}
 
-    def set_cover(self, data: bytes | None) -> None:
-        """Remember the book cover (image file bytes), or forget it with ``None``."""
-        image = QImage.fromData(data) if data else QImage()
-        if image.isNull() or not _reasonable_shape(image):
-            image = QImage()
+    def set_cover(self, cover: QImage | bytes | None) -> None:
+        """Remember the book cover, or forget it with ``None``.
+
+        ``cover`` is the image ``usable_cover()`` gave, or image file bytes, checked by it.
+        """
+        if isinstance(cover, QImage):
+            image = cover if not cover.isNull() and _reasonable_shape(cover) else None
+        else:
+            image = usable_cover(cover)
         with self._lock:
-            self._cover = None if image.isNull() else image
+            self._cover = image
             self._cache = {k: v for k, v in self._cache.items() if k[0] != "cover"}
 
     def requestImage(self, id: str, size: QSize, requestedSize: QSize) -> QImage:

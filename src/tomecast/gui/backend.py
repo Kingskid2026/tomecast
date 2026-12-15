@@ -45,6 +45,7 @@ from tomecast.engines.audiocpp import (
     stop_all_engines,
 )
 from tomecast.gui.fixes import BadFix, FixLists, FixNotSaved, Scope
+from tomecast.gui.images import CoverSink, usable_cover
 from tomecast.gui.models import DEFAULT_SPEEDUP, ChapterModel
 from tomecast.gui.worker import (
     BookRead,
@@ -386,7 +387,7 @@ class Backend(QObject):
         player: str | Literal["auto"] | None = "auto",
         settings: QSettings | None = None,
         system_check: Callable[[], None] = check_system,
-        cover_sink: Callable[[bytes | None], None] | None = None,
+        cover_sink: CoverSink | None = None,
         gpu_check: Callable[[], bool] = vulkan_possible,
         device_scanner: DeviceScanner = scan_devices,
         speed_probe: SpeedProbe = probe_speeds,
@@ -1291,10 +1292,12 @@ class Backend(QObject):
         return ""
 
     def _set_cover(self, data: bytes | None) -> None:
+        # Decoded once, here: a cover that won't decode, or a sliver, counts as no cover.
+        image = usable_cover(data)
         self._cover_count += 1
-        self._has_cover = data is not None
+        self._has_cover = image is not None
         if self._cover_sink is not None:
-            self._cover_sink(data)
+            self._cover_sink(image)
         self.coverSourceChanged.emit()
 
     def _voice_ids(self) -> set[str]:

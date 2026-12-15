@@ -8,7 +8,7 @@ import os
 import signal
 import socket
 import sys
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 
 from PySide6.QtCore import QSocketNotifier, QTimer, QUrl
@@ -20,6 +20,7 @@ from PySide6.QtQml import (
 )
 
 from tomecast.gui.backend import Backend
+from tomecast.gui.images import CoverSink
 from tomecast.gui.settings import use_settings_file
 
 _HERE = Path(__file__).resolve().parent
@@ -44,9 +45,6 @@ def _register_dot_grid() -> None:
     except ImportError:
         return
     register_types()
-
-
-CoverSink = Callable[[bytes | None], None]
 
 
 def _image_provider() -> tuple[QQmlImageProviderBase | None, CoverSink | None]:

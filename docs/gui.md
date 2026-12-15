@@ -36,7 +36,7 @@ src/tomecast/gui/
 ## Rules
 
 - **Threads:** `convert_book()`, downloads, book reading (with the name finder and reading the two pronunciation lists) and voicing previews run on a `QThread` that lives for the whole job, never on the GUI thread. Saving a change to a pronunciation list (a few hundred bytes) happens on the GUI thread, so a problem shows in the banner at once. The engine's "stop when Tomecast dies" signal fires when the *thread* that started it exits, so the engine must be started from that long-lived thread. Workers talk to the GUI only through Qt signals (queued connections). QML never sees worker objects.
-- **Light on resources:** nothing animates continuously while converting. `DotGrid` repaints only when `done` changes; screen changes animate for 150–400 ms. A system "reduce motion" setting (or `Backend.reduceMotion`) turns animations off.
+- **Light on resources:** nothing animates continuously while converting. `DotGrid` repaints only when `done` changes, and then only the rows whose dots changed; screen changes animate for 150–400 ms. A system "reduce motion" setting (or `Backend.reduceMotion`) turns animations off.
 - **No new heavy dependencies:** PySide6-Essentials only (no QtMultimedia, no Pillow). The voice preview plays through the system's player (`pw-play`, then `paplay`, then `aplay`).
 - **Accessibility:** every control has `Accessible.name`; keyboard focus is visible (2 px accent outline); text meets 4.5:1.
 - **Native window decorations.**
@@ -76,7 +76,7 @@ Every property has a `<name>Changed` notify signal. Lists are plain JS arrays of
 | `bookLoaded` | bool | |
 | `loading` | bool | true while a book is being read |
 | `bookTitle`, `bookAuthors` | string | authors joined with ", " |
-| `coverSource` | string | `"image://dots/cover/<theme>?<n>"` (`<n>` changes per book), or `""` without a cover (a cover whose shape is thinner than 1:4 or wider than 4:1 counts as none) |
+| `coverSource` | string | `"image://dots/cover/<theme>?<n>"` (`<n>` changes per book), or `""` without a cover (a cover that won't decode, or whose shape is thinner than 1:4 or wider than 4:1, counts as none: `images.usable_cover()` decides, once per book, and the image goes to the dots provider) |
 | `artSource` | string | `"image://dots/cantoria/<theme>"` |
 | `formatsLabel` | string | the formats Tomecast can read today, from `tomecast.readers.FORMATS` joined with `" · "` ("EPUB · PDF · DOCX · FB2 · HTML · TXT" today). The file dialog's filter in `DropScreen.qml` must list the same suffixes as `tomecast.readers.SUFFIXES` (a test checks this). Books are read with `tomecast.readers.read_book`, which also picks the reader by content, so a mis-named book still opens once it's chosen |
 | `chapters` | ChapterModel | one row per section of the book. A section with no title is called `"Untitled section"` (its accessible name is "Include untitled section") |
@@ -256,7 +256,7 @@ DotGrid {
 }
 ```
 
-One `QQuickPaintedItem`. It repaints only when a property changes and draws in device pixels, so it stays crisp at fractional scaling. Accessible role: progress bar, named "<done> of <total> pieces voiced".
+One `QQuickPaintedItem`. It repaints only when a property changes, and draws in device pixels, so it stays crisp at fractional scaling. A paint costs time in proportion to the dots it draws: each dot is a small antialiased picture, made once per colour, screen scale and sixteenth-of-a-pixel position, and copied into place. A new `done` repaints only the rows whose dots changed (`update(QRect)`), and the paint draws only the dots that reach its clip, so a progress tick costs the same for a 35,000-piece book as for a short one. Any other change repaints it all, and so does a `done` that comes before that repaint has happened. Accessible role: progress bar, named "<done> of <total> pieces voiced".
 
 ## Gotchas found while building it
 
@@ -264,6 +264,7 @@ One `QQuickPaintedItem`. It repaints only when a property changes and draws in d
 - **One QML engine per process.** A second engine doesn't see the shared singleton's change signals, so the tests share one window and reset the demo backend between tests.
 - **No QML property may start with `on` plus a capital.** QML reads it as a signal handler, so the accent's text colour is `Theme.textOnAccent`, not `onAccent`.
 - **Qt asks image providers for screen pixels** (`sourceSize` times the screen scale), and the dots provider draws for that scale.
+- **`QQuickPaintedItem` merges `update()` and a later `update(rect)` into just the rect,** and a resize gives the item a new, empty texture without calling `update()`. So `DotGrid` remembers that it owes a whole repaint (any change but `done`, a resize, a new window or screen scale) and asks for everything until it has painted it.
 
 ## Testing
 
