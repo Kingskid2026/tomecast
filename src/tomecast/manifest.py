@@ -87,9 +87,11 @@ KOKORO_Q8 = Asset(
 )
 
 # The optional AI pass for PDF page layout (issue #12): Docling Heron, the official ONNX
-# export of docling-project/docling-layout-heron (Apache 2.0), FP32. Downloaded only when the
-# user turns the AI pass on, and only needed with the "layout" extra (onnxruntime). Not in
-# ASSETS yet: `tomecast doctor` and the hardware scan don't know about the AI pass.
+# export of docling-project/docling-layout-heron (Apache 2.0), FP32. There is no official
+# INT8 file, and FP32 runs at about 0.7 s a page on 4 threads (docs/architecture.md). It is
+# downloaded only when the user turns the AI pass on, and only needed with the "layout" extra
+# (onnxruntime). Not in ASSETS yet: `tomecast doctor` and the hardware scan don't know about
+# the AI pass.
 HERON_LAYOUT = Asset(
     id="docling-layout-heron",
     name="Docling Heron page layout model (43M, FP32 ONNX)",
