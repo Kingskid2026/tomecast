@@ -206,6 +206,14 @@ A book that finishes reading while a conversion runs (a drop that started before
 
 The AI layout pass's download uses the same sentences, ending "then turn on Read complex layouts with AI again" instead of "then press Start again" (`failure_sentence(..., again=LAYOUT_AGAIN)`).
 
+**The voice check** (architecture §4) runs in the window as on the command line, before anything is downloaded or voiced. The worker passes `plan_chunks` the voice that reads the book, after routing (`voice=job.voice`), and a list for its warnings (`warn=`). Only the ticked chapters are checked.
+
+- A book mostly in a script the voice can't read is refused. `UnreadableTextError` is a `MissingAudioError`, so the existing error banner shows the check's own sentence, which names the voices that read it: *"This book (Chinese, zh) is mostly Chinese characters (Han), but the voice af_heart reads American English, so it can't read the words: they'd come out as letter names or noise. The Mandarin Chinese voices read it (see `tomecast voices`)."* Nothing is downloaded or voiced, no work folder is made, and no engine build is blamed. A premium voice is checked as the Kokoro voice routing gives the book to (Kokoro's George for a Chinese book with UK_George), so the refusal comes before its 1.8 GB download.
+- A piece the voice has no sound for at all is refused by its ID, as before, and now the letters only the voice's own language has no sound for count too. So in a French book read by af_heart, a paragraph of Devanagari digits (English eSpeak says nothing for them) is refused before voicing, instead of stopping the book when its turn comes.
+- A book the voice can read is made with every word. Each chapter with stretches of a script the voice can't read (a Greek quotation in an English book) is named in the done screen's `warnings`, after routing's notes and before an engine update's: *"Chapter 1, “The Sea”, has Greek text that the voice af_heart can't read, so it will come out as letter names or noise: “επι οινοπα πόντον”."*
+
+The window adds no message to the Voice screen before Start: the refusal and the notes use the banner and the done screen's list that are already there.
+
 ### Ticked sections and resuming
 
 `convert_book(book, engine, output, *, workdir, chapters=None, overwrite=True, ...)` takes the **whole** book and `chapters`, the indices into `book.chapters` to voice (`None`: all). Chunk IDs (`cNNN-…`) always use the chapter's index in the whole book, so the same chapter has the same chunk files whichever sections are ticked, and a run from the command line and a run from the window reuse each other's work. The M4B gets only the chosen chapters, in book order. Progress reports `chapter_index` as the position among the chosen chapters (so it indexes the converting screen's labels), and `chunks_total` counts only their chunks. The worker hands `convert_book` its speed meter (`_Meter`) wrapped around the engine, and the meter passes the engine's `voice_speed` and `tempo` on, so a book from the window above 1.5× gets the same time-stretch as one from the command line (and the same length check).
@@ -221,7 +229,7 @@ The window passes `overwrite=False` and `format=outputFormat`. For MP3, `startCo
 | `outputPath` | string | the file that was written (for MP3, the folder), taken from `ConversionResult.output` (it may be `<title> (2).m4b` if the name was taken while converting) |
 | `audioLength` | string | `"2:47:00"` |
 | `doneSummary` | string | `"OF AUDIO · 12 CHAPTERS · 79 MB · MADE IN 36 MIN"`; for MP3, `"OF AUDIO · 12 MP3 FILES · …"` |
-| `warnings` | list of string | e.g. a damaged cover was left out |
+| `warnings` | list of string | e.g. a damaged cover was left out, or a chapter has text the voice can't read (see "The voice check") |
 
 | Slot | Does |
 |---|---|
