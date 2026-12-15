@@ -121,14 +121,17 @@ SHORT_LINE = 4.0
 MAX_TOKENS = 4096
 # Text the layout model put in no box isn't read, so a page with printed lines outside every
 # box (read, picture or furniture) is named as read only in part (:func:`unboxed_text`): at
-# least UNBOXED_MARKS marks in them, so a stray page number ("[16]", "- 16 -"), an ornament or
-# a row of stars isn't enough, but a heading ("CHAPTER IV") or a line of text is. Ink within
+# least UNBOXED_MARKS marks in them, so an ornament, a row of stars or most page numbers ("16",
+# "- 16 -") aren't enough, but a heading ("CHAPTER IV") or a line of text is. Ink within
 # UNBOXED_EDGE of the page's edge (a share of its size) is the scan's border; runs of ink
 # taller than UNBOXED_TALLEST points are pictures or shadows, and runs more than
 # UNBOXED_SOLID ink are bars and blots, not type. A page whose ink threshold is under
 # UNBOXED_INK has dark paper (a cloth cover, a photograph), where ink can't be told from the
 # paper's grain, so it isn't checked. On a 284-page Internet Archive scan (1906), Heron left
-# no printed line out: the most found on a page was one mark, and both covers are dark.
+# no printed line out: the most found on a page was one mark, and both covers are dark. With
+# each of Heron's boxes on 10 of its pages left out in turn, every paragraph, heading and
+# running head was found, and one page number of the ten: "[16]", its brackets printed in
+# pieces, is 7 marks.
 UNBOXED_MARKS = 6
 UNBOXED_EDGE = 0.02
 UNBOXED_TALLEST = 72.0
