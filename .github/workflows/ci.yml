@@ -171,3 +171,67 @@ jobs:
             TOMECAST_PACKAGE=/tmp/tomecast sh /tmp/tomecast/install.sh
             "$HOME/.local/bin/tomecast" --version
           '
+
+  macos:
+    # Groundwork for the macOS version (#87): shows what already works on Apple Silicon. While
+    # the port is unfinished the checks are expected to fail, so they never fail the job: each
+    # one runs whatever happened before it, and the last step lists the results in the run's
+    # summary and as warnings, so the PR shows a passing job, not a red mark everyone learns
+    # to ignore.
+    name: macOS Apple Silicon (experimental)
+    # macos-15 is a standard GitHub-hosted runner (arm64, M1), free for public repositories.
+    # Never switch to a larger runner (a label ending in -large or -xlarge): those are billed
+    # even on public repositories.
+    runs-on: macos-15
+    continue-on-error: true  # only setting up (checkout, uv sync) can fail the job
+    timeout-minutes: 30  # a test that hangs on macOS mustn't hold a runner for 6 hours
+    env:
+      QT_QPA_PLATFORM: offscreen  # the runner has no display session
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.14"  # the newest in the Linux matrix
+      - run: uv sync --locked
+      - id: ruff
+        name: ruff check
+        continue-on-error: true
+        run: uv run ruff check
+      - id: format
+        name: ruff format --check
+        continue-on-error: true
+        run: uv run ruff format --check
+      - id: mypy
+        name: mypy (checks the code as macOS sees it)
+        continue-on-error: true
+        run: uv run mypy
+      - id: pytest
+        name: pytest
+        continue-on-error: true
+        timeout-minutes: 20  # leaves time for the results step if a test hangs
+        # A module that can't be imported on macOS yet would otherwise stop the whole run
+        # before any test starts; this way every other test still runs and shows its result.
+        run: uv run pytest --continue-on-collection-errors
+      - name: Results (they don't fail CI while the port is in progress)
+        if: ${{ !cancelled() }}
+        env:
+          RUFF: ${{ steps.ruff.outcome }}
+          FORMAT: ${{ steps.format.outcome }}
+          MYPY: ${{ steps.mypy.outcome }}
+          PYTEST: ${{ steps.pytest.outcome }}
+        run: |
+          {
+            echo '### macOS Apple Silicon (experimental, #87)'
+            echo
+            echo '| Check | Result |'
+            echo '|---|---|'
+          } >> "$GITHUB_STEP_SUMMARY"
+          for pair in "ruff check=$RUFF" "ruff format --check=$FORMAT" "mypy=$MYPY" "pytest=$PYTEST"; do
+            check="${pair%%=*}" result="${pair#*=}"
+            echo "| $check | $result |" >> "$GITHUB_STEP_SUMMARY"
+            if [ "$result" != success ]; then
+              echo "::warning title=macOS (experimental)::$check: $result (see that step's log; expected while #87 is in progress)"
+            fi
+          done
