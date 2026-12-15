@@ -807,6 +807,46 @@ def test_a_page_of_short_paragraphs_after_the_contents_is_not_skipped_with_them(
     )
 
 
+# A journal's opening: its dates end in a year, as entries of a contents end in a page number.
+JOURNAL = (
+    ["Monday, May 4, 1850"], ["Fair and warm."], ["Tuesday, May 5, 1850"],
+    ["Rain all day."], ["Wednesday, May 6, 1850"],
+    wrap(
+        "We set out at dawn, and by noon we had come to the ford, where the river ran high "
+        "and brown with the night's rain. The wagons crossed one at a time, and the last of "
+        "them was over before the light failed."
+    ),
+    ["Thursday, May 7, 1850"], ["Friday, May 8, 1850"], ["Saturday, May 9, 1850"],
+)  # fmt: skip
+
+
+def test_a_page_with_a_paragraph_after_the_contents_is_not_skipped_with_them(
+    tmp_path: Path,
+) -> None:
+    """A page after the contents that holds a paragraph of prose isn't theirs, though most of
+    its lines end in a number as entries do (a journal's dates). The contents end where it
+    starts, so nothing above the paragraph is skipped with them."""
+    preface_text = SAMPLE_CHAPTERS[0][1]
+    last_text = SAMPLE_CHAPTERS[2][1]
+    preface = _story_page("PREFACE.", [wrap(plain(p)) for p in preface_text])
+    contents = _contents_page(FOUR_MILLION, first=1, heading="CONTENTS.")
+    journal = PageBuilder().heading("CHAPTER I.", size=14)
+    for lines in JOURNAL:
+        journal.paragraph(lines)
+    last = _story_page("CHAPTER II.", [wrap(plain(p)) for p in last_text])
+    pages = [preface, contents, journal.page, last]
+    outline = [Bookmark("Preface", 0), Bookmark("Chapter II", 3)]
+    path = build_pdf(tmp_path / "contents.pdf", pages, outline=outline)
+
+    result = clean(read_pdf(path))
+
+    assert [c.title for c in result.book.chapters] == [
+        "Preface", "CONTENTS.", "CHAPTER I.", "Chapter II",
+    ]  # fmt: skip
+    assert result.matter == (None, Matter.CONTENTS, None, None)
+    _assert_all_spoken(result, [*preface_text, *(join_lines(p) for p in JOURNAL), *last_text])
+
+
 # William Blake, "The Tyger" (1794), in couplets: lines too short to be prose, and no line
 # ending in a page number.
 TYGER = (
@@ -852,17 +892,16 @@ def test_a_page_that_opens_with_a_heading_as_large_as_the_contents_heading_ends_
     tmp_path: Path,
 ) -> None:
     """A page that opens with a heading as large as the contents heading starts a section of
-    its own, though it holds no prose and has a line that ends in a number (an epigraph's
-    date), as an entry does."""
+    its own, though it holds no prose and half its lines end in a number as entries do (an
+    epigraph and its date)."""
     preface_text = SAMPLE_CHAPTERS[0][1]
     introduction_text = SAMPLE_CHAPTERS[1][1]
     chapter_text = SAMPLE_CHAPTERS[2][1]
     preface = _story_page("PREFACE.", [wrap(plain(p)) for p in preface_text])
     contents = _contents_page(FOUR_MILLION, first=1, heading="CONTENTS.")
     epigraph = PageBuilder().heading("INTRODUCTION", size=16).gap(40)
-    epigraph.line("Early to bed and early to rise,", x=150)
-    epigraph.line("makes a man healthy, wealthy, and wise.", x=150).gap(12)
-    epigraph.line("Poor Richard's Almanack, 1735", x=200)
+    epigraph.line("Lost time is never found again.", x=150).gap(12)
+    epigraph.line("Poor Richard's Almanack, 1748", x=200)
     introduction = _story_page(None, [wrap(p) for p in introduction_text])
     chapter = _story_page("CHAPTER I.", [wrap(p) for p in chapter_text])
     pages = [preface, contents, epigraph.page, introduction, chapter]
@@ -875,7 +914,7 @@ def test_a_page_that_opens_with_a_heading_as_large_as_the_contents_heading_ends_
         "Preface", "CONTENTS.", "INTRODUCTION", "Chapter I",
     ]  # fmt: skip
     assert result.matter == (None, Matter.CONTENTS, None, None)
-    assert "Early to bed" in result.book.chapters[2].paragraphs[0]
+    assert "Lost time" in result.book.chapters[2].paragraphs[0]
     _assert_all_spoken(result, [*preface_text, *introduction_text, *chapter_text])
 
 
