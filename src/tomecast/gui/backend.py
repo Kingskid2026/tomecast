@@ -190,8 +190,8 @@ def ai_rows(
     groups: Sequence[LeftOut], restored: frozenset[tuple[int, int]]
 ) -> list[dict[str, Any]]:
     """The rows of the "Left out by the AI pass" list: each group's text, how many times it
-    was left out ("25" and a multiplication sign), where ("IN 11 CHAPTERS", or the one
-    chapter's title), and whether it was put back."""
+    was left out ("25" and a multiplication sign, and as a number: ``lines``), where ("IN 11
+    CHAPTERS", or the one chapter's title), and whether it was put back."""
     rows = []
     for group in groups:
         chapters = len(group.chapters)
@@ -200,6 +200,7 @@ def ai_rows(
             {
                 "text": group.text,
                 "count": f"{len(group.places)}\u00d7",
+                "lines": len(group.places),
                 "where": where,
                 "back": set(group.places) <= restored,
             }

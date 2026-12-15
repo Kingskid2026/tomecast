@@ -919,6 +919,7 @@ def build_sample_book(
     title: str = SAMPLE_TITLE,
     short_pages: bool = False,
     running_head: bool = False,
+    editors_notes: Sequence[str] = (),
 ) -> Path:
     """The sample book: a title page, a short note page, contents, then three chapters with
     page furniture, a footnote, a figure and a two-column page.
@@ -926,7 +927,9 @@ def build_sample_book(
     ``short_pages`` sets the chapters on pages of about seven lines with hyphenated line
     ends, so paragraphs, sentences and words are split by many more page breaks.
     ``running_head`` puts the page numbers in the header, at the outer margin across from
-    the title, instead of in the footer.
+    the title, instead of in the footer. ``editors_notes`` are set one to a chapter, in
+    turn, each as a line of its own after the chapter's first paragraph ("[Blank Page]"):
+    lines the AI cleanup pass may leave out, and cleanup's rules don't.
     """
     title_page = PageBuilder(top=PAGE_HEIGHT - 160)
     title_page.heading(title, size=24).gap(20).line(SAMPLE_AUTHOR, size=14)
@@ -952,6 +955,8 @@ def build_sample_book(
                 setter.two_columns(paragraph)
                 continue
             setter.paragraph(paragraph)
+            if index == 0 and number < len(editors_notes):
+                setter.paragraph(editors_notes[number])
             if number == 0 and index == 1:
                 setter.figure(SAMPLE_CAPTION)
     setter.finish_page()

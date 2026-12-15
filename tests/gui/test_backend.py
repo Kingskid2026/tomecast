@@ -4529,7 +4529,7 @@ def test_tidy_up_with_ai_asks_first_then_leaves_out_stray_lines_on_the_worker(
     assert backend.aiNote == AI_NOTE  # downloaded now, so the note doesn't offer it again
     assert backend.aiChaptersDone == backend.aiChaptersTotal == 3
     assert backend.aiLeftOut == [
-        {"text": AI_JUNK, "count": "3×", "where": "IN 3 CHAPTERS", "back": False}
+        {"text": AI_JUNK, "count": "3×", "lines": 3, "where": "IN 3 CHAPTERS", "back": False}
     ]
     assert backend.aiLeftOutLabel == "LEFT OUT BY THE AI PASS · 3 LINES"
     # Only the stray lines are gone: every other line is still spoken, unchanged.

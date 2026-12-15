@@ -607,7 +607,13 @@ class DemoBackend(QObject):
             self._set("aiProgressLabel", f"AI PASS · CHAPTER 4 OF {story} · ABOUT 2 MIN LEFT")
         if step == "done":
             rows = [
-                {"text": text, "count": f"{count}\u00d7", "where": where, "back": text == "THE END"}
+                {
+                    "text": text,
+                    "count": f"{count}\u00d7",
+                    "lines": count,
+                    "where": where,
+                    "back": text == "THE END",
+                }
                 for text, count, where in AI_DEMO_LEFT_OUT
             ]
             self._set("aiLeftOut", rows)

@@ -24,6 +24,14 @@ ScreenPage {
     property bool aiShowAll: false
     readonly property int aiShownCount: aiShowAll ? Backend.aiLeftOut.length
                                                   : Math.min(aiFirstRows, Backend.aiLeftOut.length)
+    // "Show all" counts the lines left out, as the heading above it does, not the rows: a row
+    // is one line left out in many places.
+    readonly property int aiLeftOutLines: {
+        let total = 0
+        for (let i = 0; i < Backend.aiLeftOut.length; ++i)
+            total += Backend.aiLeftOut[i].lines || 0
+        return total
+    }
 
     objectName: "chaptersScreen"
     designHeight: 980
@@ -532,7 +540,7 @@ ScreenPage {
                         visible: Backend.aiLeftOut.length > page.aiFirstRows
                         Layout.topMargin: 14
                         text: page.aiShowAll ? "Show fewer"
-                                             : "Show all " + Backend.aiLeftOut.length + " lines"
+                                             : "Show all " + page.aiLeftOutLines + " lines"
                         onClicked: page.aiShowAll = !page.aiShowAll
                     }
                 }

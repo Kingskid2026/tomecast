@@ -1723,13 +1723,14 @@ def test_a_long_left_out_list_shows_its_first_lines(app_window: Window, messages
     app_window.show("chapters")
     backend = app_window.backend
     backend.set_ai_step("done")
-    rows = [{"text": f"Line {n}", "count": "1×", "where": "DOWN THE RABBIT-HOLE",
-             "back": False} for n in range(12)]  # fmt: skip
+    rows = [{"text": f"Line {n}", "count": f"{n % 3 + 1}×", "lines": n % 3 + 1,
+             "where": "DOWN THE RABBIT-HOLE", "back": False} for n in range(12)]  # fmt: skip
     backend._set("aiLeftOut", rows)
     app_window.settle()
     assert app_window.find("aiLeftOutRow7") is not None
     assert app_window.find("aiLeftOutRow8") is None
-    assert app_window.text("aiShowAll") == "Show all 12 lines"
+    # It counts the lines, as the heading does (12 rows, 24 lines), not the rows.
+    assert app_window.text("aiShowAll") == "Show all 24 lines"
     app_window.click("aiShowAll")
     assert app_window.find("aiLeftOutRow11") is not None
     assert app_window.text("aiShowAll") == "Show fewer"
