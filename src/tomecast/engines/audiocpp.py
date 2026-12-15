@@ -96,6 +96,9 @@ def required_assets(use_gpu: bool) -> tuple[Asset, ...]:
 
 
 # Kokoro's built-in voices. The first letter is the language, the second the voice's gender.
+# Not the Japanese ones (jf_alpha, jf_gongitsune, jf_nezumi, jf_tebukuro, jm_kumo): the pinned
+# kokoro-82m-q8_0.gguf has no UniDic dictionary, and libmecab isn't bundled, so audio.cpp
+# fails every Japanese request ("Kokoro UniDic resources are not bundled in this GGUF").
 VOICES = (
     "af_alloy",
     "af_aoede",
@@ -135,11 +138,6 @@ VOICES = (
     "hm_psi",
     "if_sara",
     "im_nicola",
-    "jf_alpha",
-    "jf_gongitsune",
-    "jf_nezumi",
-    "jf_tebukuro",
-    "jm_kumo",
     "pf_dora",
     "pm_alex",
     "pm_santa",
@@ -168,6 +166,12 @@ _PORT_TAKEN = re.compile(
     r"could not bind|failed to bind ip|failed to listen|address already in use", re.IGNORECASE
 )
 _PHONEME_LIMIT_MESSAGE = "exceeds 510"
+# audio.cpp reads a run of digits in Chinese as one number, and refuses one of more than 12
+# digits ("Kokoro CJK number exceeds 12 digits; spell it out"). Checked with 0.9.8: a space
+# between the digits makes each one a number of its own, read in turn with every zero
+# ("9 7 8 0" is jiǔ qī bā líng). Written as Chinese numerals, every zero was dropped.
+CHINESE_NUMBER_DIGITS = 12
+_LONG_NUMBER = re.compile(rf"\d{{{CHINESE_NUMBER_DIGITS + 1},}}")
 
 # How audio.cpp 0.9.4 says the graphics card is out of memory, seen on the maintainer's laptop
 # with 7.1 of the NVIDIA card's 7.6 GiB in use by other programs (#49). Kokoro starts, then every
@@ -246,6 +250,14 @@ def _whole_lines(text: str) -> str:
     """``text`` up to its last line break: the engine may be writing the last line still, and
     half a line could match what the whole one wouldn't (its "metadata" still to come)."""
     return text[: text.rfind("\n") + 1]
+
+
+def digit_by_digit(text: str) -> str:
+    """``text`` with each run of more than :data:`CHINESE_NUMBER_DIGITS` digits spaced out, one
+    digit at a time, the way Chinese reads a long number (an ISBN, a phone number): the
+    Chinese voices refuse a longer run. Only spaces are added, so every digit is still there.
+    """
+    return _LONG_NUMBER.sub(lambda match: " ".join(match.group()), text)
 
 
 class EngineError(RuntimeError):
@@ -555,6 +567,8 @@ class KokoroServer:
         """Voice ``text`` into ``output`` (24 kHz mono 16-bit WAV)."""
         if self._process is None:
             raise EngineError("the voice engine isn't running")
+        if self.voice.startswith("z"):
+            text = digit_by_digit(text)  # or a Chinese voice refuses the whole piece
         try:
             data = self._request_with_recovery(text)
         except _PhonemeLimit:

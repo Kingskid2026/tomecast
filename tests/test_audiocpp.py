@@ -104,6 +104,47 @@ def test_text_with_too_many_sounds_is_split_and_joined(tmp_path: Path, fake_serv
     assert wav_info(output).seconds > 0
 
 
+@pytest.mark.parametrize(
+    ("text", "sent"),
+    [
+        ("书号是9787020002207。", "书号是9 7 8 7 0 2 0 0 0 2 2 0 7。"),  # an ISBN
+        ("号码是１３８００１３８０００１２。", "号码是１ ３ ８ ０ ０ １ ３ ８ ０ ０ ０ １ ２。"),
+        ("是3.14159265358979。", "是3.1 4 1 5 9 2 6 5 3 5 8 9 7 9。"),  # each run on its own
+        ("电话号码是138001380001。", "电话号码是138001380001。"),  # 12 digits: read as a number
+        ("1,234,567,890,123 and 12 345", "1,234,567,890,123 and 12 345"),
+        ("没有数字。", "没有数字。"),
+    ],
+)
+def test_a_long_number_is_spaced_out_digit_by_digit(text: str, sent: str) -> None:
+    assert audiocpp.digit_by_digit(text) == sent
+    assert audiocpp.digit_by_digit(sent) == sent
+    assert sent.replace(" ", "") == text.replace(" ", "")  # every digit is still there, in order
+
+
+def test_a_chinese_voice_is_never_sent_a_number_it_refuses(
+    tmp_path: Path, fake_server: Path
+) -> None:
+    text = "这本书的书号是9787020002207，电话是13800138000123。"
+    with _server(tmp_path, fake_server, voice="zf_xiaobei") as engine:
+        engine.synthesize(text, tmp_path / "zh.wav")
+    with _server(tmp_path, fake_server, voice="af_heart") as engine:
+        engine.synthesize("ISBN 9787020002207.", tmp_path / "en.wav")
+
+    voiced = [e["body"]["input"] for e in _events(tmp_path) if e["event"] == "voiced"]  # type: ignore[index]
+    assert voiced == [
+        "这本书的书号是9 7 8 7 0 2 0 0 0 2 2 0 7，电话是1 3 8 0 0 1 3 8 0 0 0 1 2 3。",
+        "ISBN 9787020002207.",  # other voices read long numbers themselves (or text prep does)
+    ]
+    assert wav_info(tmp_path / "zh.wav").seconds > 0
+
+
+def test_japanese_voices_are_not_offered(tmp_path: Path) -> None:
+    """The pinned Kokoro file has no UniDic dictionary, so every Japanese request failed."""
+    assert not [voice for voice in audiocpp.VOICES if voice.startswith("j")]
+    with pytest.raises(EngineError, match="unknown voice"):
+        KokoroServer(tmp_path, voice="jf_alpha")
+
+
 def test_other_engine_errors_are_reported(tmp_path: Path, fake_server: Path) -> None:
     with (
         _server(tmp_path, fake_server) as engine,

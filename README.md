@@ -37,7 +37,7 @@ tomecast convert book.docx                    # EPUB, PDF, DOCX, FB2, HTML and T
 tomecast convert book.epub --voice bm_george --speed 1.1   # speed: 0.5 to 3.0 (default 1.0)
 tomecast convert book.epub --format mp3       # a folder "book/" with one MP3 per chapter
 tomecast convert book.pdf --footnotes end     # read footnotes at the end of each chapter
-tomecast voices                               # list the 54 built-in voices
+tomecast voices                               # list the 49 built-in voices
 tomecast names book.epub                      # list names the voice might get wrong
 tomecast preview "Galadriel"                  # hear a word (or -o word.wav to save it)
 tomecast doctor                               # what Tomecast sees on this computer, for bug reports
@@ -64,7 +64,7 @@ The window never overwrites a file: it picks a free name ("book (2)").
 | `tomecast convert BOOK` | Makes the audiobook. `-o PATH` sets where it goes, `--format mp3` makes one MP3 per chapter, `--voice NAME` and `--speed N` (0.5 to 3.0) change the voice, `--gpu` or `--no-gpu` turns the graphics card on or off, `-y` downloads without asking, and `-f` overwrites an existing file |
 | `tomecast convert` cleanup options | `--keep-page-numbers` reads page numbers and running headers and footers (PDF), `--keep-front-matter` reads the title page, copyright, contents, index, "Also by" lists and previews of other books, and `--footnotes end` reads footnotes at the end of their chapter (the default, `drop`, leaves them out) |
 | `tomecast gui [BOOK]` | Opens the window, optionally with a book |
-| `tomecast voices` | Lists the 54 Kokoro voices, by language |
+| `tomecast voices` | Lists the 49 Kokoro voices, by language (Japanese isn't offered: the voice model Tomecast downloads can't speak it) |
 | `tomecast names BOOK` | Lists the names and unusual words in a book, with how many times each is used (`--min-count N`, `--limit N`) |
 | `tomecast preview TEXT` | Says a word or sentence with your pronunciation fixes (`--voice`, `--speed`, `--book BOOK` for that book's list, `--raw` for none, `-o FILE.wav` to save it) |
 | `tomecast doctor` | Prints the distro, glibc, memory, power, graphics cards and installed engines, for bug reports |

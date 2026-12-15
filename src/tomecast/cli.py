@@ -420,10 +420,10 @@ def _terminal_output() -> Iterator[None]:
 
 
 def _voices() -> int:
+    # No Japanese: the voice model Tomecast downloads can't speak it (engines.audiocpp.VOICES).
     languages = {
         "a": "American English", "b": "British English", "e": "Spanish", "f": "French",
-        "h": "Hindi", "i": "Italian", "j": "Japanese", "p": "Brazilian Portuguese",
-        "z": "Mandarin Chinese",
+        "h": "Hindi", "i": "Italian", "p": "Brazilian Portuguese", "z": "Mandarin Chinese",
     }  # fmt: skip
     for code, language in languages.items():
         names = [v for v in VOICES if v.startswith(code)]
