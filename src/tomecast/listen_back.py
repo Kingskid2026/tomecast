@@ -60,6 +60,22 @@ class RecogniserDeaf(MissingAudioError):
     """The recogniser heard nothing at all in the first chunks of a book."""
 
 
+class _VoiceChanged(Exception):
+    """The engine stopped asking for the check while it voiced a piece of a chunk (Kokoro
+    took over from the premium voice). ``wav`` is that piece's audio when the piece was the
+    whole chunk, else ``None``. Raised and caught inside :class:`SpokenTextCheck` only."""
+
+    def __init__(self, wav: Path | None) -> None:
+        super().__init__("the voice changed partway through a chunk")
+        self.wav = wav
+
+
+def _listening(engine: object) -> bool:
+    """Whether ``engine`` wants its chunks listened back to now (an engine that doesn't say
+    always does)."""
+    return bool(getattr(engine, "listen_back", True))
+
+
 class ListeningEngine(Protocol):
     """What the check needs of the engine whose chunks it checks (KokoroServer has it all,
     and so has the premium voice's engine, which is one)."""
@@ -189,7 +205,8 @@ class SpokenTextCheck:
     For each chunk it runs :func:`~tomecast.spoken_check.speak_checked`: voice and listen; if
     words are missing, a new seed, then smaller pieces, each checked. The engine's ``seed`` is
     set for each request and put back. While ``engine.listen_back`` is False (Kokoro took over
-    from the premium voice when the card failed, say), chunks are voiced once, unchecked.
+    from the premium voice when the card failed, say), chunks are voiced once, unchecked; when
+    it turns False partway through a chunk, the new voice reads all of that chunk.
 
     When nothing fixes a chunk, ``on_unfixable`` decides (:data:`Unfixable`): ``"kokoro"``
     (the default) has ``fallback`` read the whole chunk, and :attr:`note` says so; ``"stop"``
@@ -257,8 +274,13 @@ class SpokenTextCheck:
 
     def __call__(self, chunk_id: str, text: str, voice: Callable[[str], Path]) -> list[Path]:
         """The WAVs that make up the chunk, in reading order (convert joins them).
-        ``voice(text)`` voices any text into a new WAV with the engine as it is now."""
-        if not getattr(self._engine, "listen_back", True):
+        ``voice(text)`` voices any text into a new WAV with the engine as it is now.
+
+        If the engine stops asking for the check partway through the chunk (the graphics card
+        failed under the premium voice, and Kokoro took over), the new voice reads the whole
+        chunk, once and unchecked, as it reads every chunk from then on: the parts the old
+        voice made are dropped, so no chunk is in two voices or at two sample rates."""
+        if not _listening(self._engine):
             return [voice(text)]
         engine = self._engine
 
@@ -266,9 +288,12 @@ class SpokenTextCheck:
             previous = engine.seed
             engine.seed = seed
             try:
-                return voice(piece)
+                wav = voice(piece)
             finally:
                 engine.seed = previous
+            if not _listening(engine):
+                raise _VoiceChanged(wav if piece == text else None)
+            return wav
 
         strategy: spoken_check.OnUnfixable = spoken_check.stop
         if self.on_unfixable == "kokoro" and self._fallback is not None:
@@ -282,6 +307,9 @@ class SpokenTextCheck:
             raise UncheckablePiece(
                 f"the listen-back check can't read {chunk_id} ({text[:80]!r}): {error}"
             ) from error
+        except _VoiceChanged as changed:
+            # The whole chunk, if that's what the new voice was reading; else all of it again.
+            return [changed.wav if changed.wav is not None else voice(text)]
         if checked.fallback is not None:
             self.read_by_fallback.append(chunk_id)
         return [piece.wav for piece in checked.pieces]
