@@ -572,7 +572,7 @@ def test_doctor_prints_what_a_bug_report_needs(
         "CPU threads: ",
         "Vulkan possible: yes",
         "Vulkan devices: not checked (the graphics-card engine isn't installed yet)",
-        "audio.cpp 0.9.4 voice engine (CPU): no",
+        f"audio.cpp {audiocpp.AUDIOCPP_VERSION} voice engine (CPU): no",
         "Kokoro voice model (82M, 8-bit): no",
     ):
         assert expected in out

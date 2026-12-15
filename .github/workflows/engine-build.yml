@@ -2,7 +2,8 @@ name: Engine build
 
 # Builds the audio.cpp voice engine from its pinned upstream release on an old base system
 # (manylinux_2_28: AlmaLinux 8, glibc 2.28), so one build runs on nearly every Linux distro
-# from 2019 on. Upstream's own Linux binaries need glibc 2.43 (#18). The build applies
+# from 2019 on. Upstream's own Linux binaries need a newer glibc (2.38 for 0.9.8, built on
+# Ubuntu 24.04; 2.43 for 0.9.4) and libstdc++ (#18). The build applies
 # Tomecast's own opt-in patches from .github/patches/audiocpp/ (see build-audiocpp.sh).
 #
 # - Pull requests that change the build: build and check it, publish nothing.
@@ -236,7 +237,7 @@ jobs:
         run: |
           cat dist/*.sha256 > dist/SHA256SUMS
           cat > notes.md <<EOF
-          Builds of [audio.cpp](https://github.com/0xShug0/audio.cpp) $AUDIOCPP_VERSION (commit \`$AUDIOCPP_COMMIT\`) for Tomecast's voice engine. They run on Linux with **glibc 2.28 or newer** (x86-64 CPUs with AVX2), where upstream's own builds need glibc 2.43 (#18).
+          Builds of [audio.cpp](https://github.com/0xShug0/audio.cpp) $AUDIOCPP_VERSION (commit \`$AUDIOCPP_COMMIT\`) for Tomecast's voice engine. They run on Linux with **glibc 2.28 or newer** (x86-64 CPUs with AVX2), where upstream's own builds of this release need a newer glibc and libstdc++ (#18).
 
           Built by [this workflow run]($RUN_URL) from \`.github/workflows/engine-build.yml\` at this tag (Tomecast commit \`$GITHUB_SHA\`), in the \`manylinux_2_28\` image (AlmaLinux 8) with GCC 14, using upstream's release options. The source carries Tomecast's own patches from \`.github/patches/audiocpp/\` at this tag, and nothing else. Each one is opt-in: unless its environment variables are set, the server behaves exactly like upstream's. The C++ and OpenMP runtimes are linked in statically. The Vulkan build loads the system's own \`libvulkan.so.1\` and graphics driver; no driver is included. Each tarball has \`BUILD-INFO.txt\` with the exact options and patches, \`patches/\` with the patches themselves, and \`licenses/\` for the code compiled in.
 

@@ -136,7 +136,7 @@ ScreenPage {
 
         MonoLabel {
             Layout.maximumWidth: page.innerWidth
-            text: "KOKORO 82M · AUDIO.CPP 0.9.4 · EVERYTHING STAYS ON THIS COMPUTER"
+            text: "KOKORO 82M · AUDIO.CPP 0.9.8 · EVERYTHING STAYS ON THIS COMPUTER"
             wrapMode: Text.Wrap
         }
     }
