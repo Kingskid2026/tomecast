@@ -4,22 +4,27 @@ This takes the same path as an EPUB chapter document: the markup is turned into 
 the shared walker in :mod:`tomecast.readers._markup`, with the same skipped markup (scripts,
 styles, page-break markers, Project Gutenberg boilerplate, hidden text, tagged back matter)
 and the same tagged notes. Top-level headings (``<h1>`` and ``<h2>``) start chapters and give
-them their titles; deeper headings stay as paragraphs.
+them their titles. A deeper level starts chapters too when the outline shows it holds the
+chapters, as in a book with ``<h2>`` parts and ``<h3>`` chapters, rather than the sections of
+chapters (see :func:`~tomecast.readers._markup.chapter_level`). Other headings stay paragraphs.
 """
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from lxml import etree
 
 from tomecast.book import Book
+from tomecast.chunking import normalize_whitespace
 from tomecast.readers._markup import (
     Block,
     ChapterStart,
     DocumentWalker,
     Event,
     assemble_raw_chapters,
+    chapter_level,
     chapters_as_found,
     descendants,
     element_text,
@@ -30,16 +35,36 @@ from tomecast.readers._markup import (
 )
 from tomecast.readers.errors import InvalidEbookError
 
-_CHAPTER_HEADING_LEVELS = (1, 2)
+_TOP_CHAPTER_LEVEL = 2  # <h1> and <h2> always start chapters
+# Where the book's own title is, best first. <title> comes after these, because it often
+# carries the site's name ("Alice | Project Gutenberg").
+_TITLE_META_NAMES = ("dc.title", "dcterms.title", "og:title")
 _AUTHOR_META_NAMES = frozenset({"author", "dc.creator", "dcterms.creator"})
+# Dublin Core creators are often in a library's form: "Carroll, Lewis, 1832-1898".
+_LIBRARY_FORM_META_NAMES = frozenset({"dc.creator", "dcterms.creator"})
+
+# "The Project Gutenberg eBook of …", "Project Gutenberg's …", "The Project Gutenberg Etext of …".
+_GUTENBERG_PREFIX = re.compile(
+    r"^(?:the\s+)?project\s+gutenberg(?:['\u2019]s|\s+e-?(?:book|text)\s+of)\s+", re.IGNORECASE
+)
+_GUTENBERG_BY = re.compile(r",\s+by\s+(\S.*)$", re.IGNORECASE)  # "…, by Lewis Carroll"
+_SITE_SUFFIX = re.compile(r"\s+[|\u2013\u2014-]\s+project\s+gutenberg$", re.IGNORECASE)
+_PARENTHESES = re.compile(r"\s*\([^()]*\)")
+_NAME_SUFFIXES = frozenset({"jr", "sr", "ii", "iii", "iv"})
 
 
 def read_html(path: Path) -> Book:
     """Read one HTML file into a :class:`~tomecast.book.Book`.
 
-    ``<h1>`` and ``<h2>`` headings start chapters. Text before the first heading becomes a
-    chapter without a title, and a file with no such headings is a single chapter titled by the
-    page's ``<title>`` (or the file name).
+    ``<h1>`` and ``<h2>`` headings start chapters, and so does a deeper level that holds the
+    chapters.
+    Text before the first heading becomes a chapter without a title, and a file with no such
+    headings is a single chapter titled by the book's title (or the file name).
+
+    The title is the page's Dublin Core or Open Graph title if it has one, else its
+    ``<title>``, without Project Gutenberg's additions ("The Project Gutenberg eBook of …",
+    "… | Project Gutenberg"). Authors come from ``<meta>`` tags, with library-style names
+    ("Carroll, Lewis, 1832-1898") turned around ("Lewis Carroll").
 
     Raises:
         InvalidEbookError: if the file is too large to read safely, can't be parsed completely,
@@ -47,7 +72,8 @@ def read_html(path: Path) -> Book:
         OSError: if the file itself can't be opened.
     """
     root = parse_document(read_limited(path), path.name)
-    book_title = _page_title(root) or path.stem
+    title, title_author = _book_title(root)
+    book_title = title or path.stem
     events = _split_at_headings(DocumentWalker({}).walk(root))
     has_text = any(isinstance(event, Block) for event in events)
     if has_text and not any(isinstance(event, ChapterStart) for event in events):
@@ -58,7 +84,7 @@ def read_html(path: Path) -> Book:
         raise InvalidEbookError(f"{path.name} has no readable text")
     return Book(
         title=book_title,
-        authors=_authors(root),
+        authors=_authors(root) or ((title_author,) if title_author else ()),
         language=_language(root),
         chapters=chapters,
         raw=raw,
@@ -66,29 +92,87 @@ def read_html(path: Path) -> Book:
 
 
 def _split_at_headings(events: list[Event]) -> list[Event]:
-    """Turn each ``<h1>``/``<h2>`` block into the start of a chapter with that title."""
+    """Turn each heading at a chapter level into the start of a chapter with that title."""
+    outline = [
+        (event.heading_level or None, event.text) for event in events if isinstance(event, Block)
+    ]
+    deepest = chapter_level(outline, _TOP_CHAPTER_LEVEL)
     result: list[Event] = []
     for event in events:
-        if isinstance(event, Block) and event.heading_level in _CHAPTER_HEADING_LEVELS:
+        if isinstance(event, Block) and 0 < event.heading_level <= deepest:
             result.append(ChapterStart(event.text))
         else:
             result.append(event)
     return result
 
 
-def _page_title(root: etree._Element) -> str:
-    title = first(root, "title")
-    return element_text(title) if title is not None else ""
+# --- Metadata ------------------------------------------------------------------------------
+
+
+def _book_title(root: etree._Element) -> tuple[str, str]:
+    """The book's title, and the author an old Project Gutenberg title names ("" if none)."""
+    found: dict[str, str] = {}
+    for meta in descendants(root, "meta"):
+        name = (meta.get("name") or meta.get("property") or "").strip().lower()
+        content = normalize_whitespace(meta.get("content") or "")
+        if name in _TITLE_META_NAMES and content:
+            found.setdefault(name, content)
+    title = next((found[name] for name in _TITLE_META_NAMES if name in found), "")
+    if not title:
+        element = first(root, "title")
+        title = element_text(element) if element is not None else ""
+    return _without_gutenberg(title)
+
+
+def _without_gutenberg(title: str) -> tuple[str, str]:
+    """Strip Project Gutenberg's additions from a page title, returning the title and the
+    author named in it: "The Project Gutenberg eBook of Emma, by Jane Austen" gives "Emma"
+    and "Jane Austen"."""
+    author = ""
+    without_prefix = _GUTENBERG_PREFIX.sub("", title, count=1)
+    if without_prefix != title:
+        by = _GUTENBERG_BY.search(without_prefix)
+        if by is not None:
+            without_prefix, author = without_prefix[: by.start()], by.group(1).strip()
+    title = _SITE_SUFFIX.sub("", without_prefix).strip()
+    return title, author
 
 
 def _authors(root: etree._Element) -> tuple[str, ...]:
     authors: list[str] = []
     for meta in descendants(root, "meta"):
         name = (meta.get("name") or "").strip().lower()
-        content = " ".join((meta.get("content") or "").split())
-        if name in _AUTHOR_META_NAMES and content and content not in authors:
+        content = normalize_whitespace(meta.get("content") or "")
+        if name not in _AUTHOR_META_NAMES or not content:
+            continue
+        if name in _LIBRARY_FORM_META_NAMES:
+            content = _display_name(content)
+        if content and content not in authors:
             authors.append(content)
     return tuple(authors)
+
+
+def _display_name(name: str) -> str:
+    """Turn a name in a library's form into the way it's read: "Carroll, Lewis, 1832-1898" is
+    "Lewis Carroll", and "Fitzgerald, F. Scott (Francis Scott), 1896-1940" is "F. Scott
+    Fitzgerald". A name that isn't in that form ("Lewis Carroll") comes back as it was.
+
+    The parts after the first comma are the given names, then dates (anything with a digit,
+    left out) and suffixes like "Jr." (kept). It's only turned around when it has dates or
+    the surname is one word, so a list like "Lewis Carroll, John Tenniel" is left alone.
+    """
+    parts = [part.strip() for part in _PARENTHESES.sub("", name).split(",")]
+    dated = any(any(character.isdigit() for character in part) for part in parts)
+    words = [part for part in parts if part and not any(c.isdigit() for c in part)]
+    if not words:
+        return name
+    if len(words) == 1:
+        return words[0] if dated else name
+    surname, given, rest = words[0], words[1], words[2:]
+    if not dated and " " in surname:
+        return name
+    suffixes = [part for part in rest if part.rstrip(".").lower() in _NAME_SUFFIXES]
+    return " ".join([given, surname, *suffixes])
 
 
 def _language(root: etree._Element) -> str | None:

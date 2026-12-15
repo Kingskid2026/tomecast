@@ -1,39 +1,62 @@
 """Read Word (``.docx``) documents into a :class:`~tomecast.book.Book`.
 
-A DOCX is a zip file, opened here with ``python-docx``. Paragraphs in the Title and Heading 1
-styles start chapters (or Heading 2, when the document has no Heading 1). Text in tables is
-kept as paragraphs, in reading order, and headers and footers are skipped, because they sit
-outside the document body.
+A DOCX is a zip file, opened here with ``python-docx``. Paragraphs in the Title style and in
+the document's top heading style (Heading 1, or the shallowest Heading style it uses) start
+chapters. A deeper heading style starts chapters too when the outline shows it holds the
+chapters, as when Heading 1 is used for the book's title, parts and front matter and Heading 2
+for its chapters, rather than the sections of chapters, as in a report (see
+:func:`~tomecast.readers._markup.chapter_level`). Text in tables is kept as paragraphs, in reading
+order, and headers and footers are skipped, because they sit outside the document body.
 
 The text is read from the document's XML directly rather than through ``python-docx``'s
 paragraph objects, because those leave out text that is real book text: tracked insertions,
-and the contents of text boxes. Deleted text is not read.
+text boxes, paragraphs wrapped in alternate content, and text imported from another file
+(``w:altChunk``, which converters write). Imported HTML and plain text are read; any other
+kind (RTF, for one) is refused, never silently dropped. Deleted text, hidden text, ruby text
+over a word, and a content control's placeholder ("Click or tap here to enter text.") are not
+read, as Word doesn't show them. Symbols inserted from a symbol font are read as the character
+they show.
+
+Footnotes and endnotes are read from their own parts. Each reference is wrapped as a footnote
+marker, and the note's text follows the paragraph that refers to it, tagged as a footnote, so
+cleanup's footnote switch decides whether it's read, and where. So, like the PDF reader, this
+one records the book in :attr:`~tomecast.book.Book.raw` and fills ``chapters`` with
+everything as found.
 
 DOCX files are untrusted input: the zip is checked for sizes that suggest a zip bomb before
-anything is decompressed, and XML entities are never expanded.
+anything is decompressed, XML entities are never expanded, and a part whose XML isn't laid out
+as a DOCX's should be raises :class:`InvalidEbookError` instead of crashing.
 """
 
 from __future__ import annotations
 
+import re
 import zipfile
-from collections.abc import Iterator
-from pathlib import Path
+from collections import Counter
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
 
 from docx import Document
 from docx.document import Document as DocumentObject
+from docx.opc.constants import RELATIONSHIP_TYPE as RT
 from docx.opc.exceptions import PackageNotFoundError
+from docx.opc.part import Part
 from lxml import etree
 
-from tomecast.book import Book, Cover
+from tomecast.book import MARKER_END, MARKER_START, Block, Book, Cover, RawChapter, Role
 from tomecast.chunking import normalize_whitespace
-from tomecast.readers._decoding import readable_text
+from tomecast.cleanup import CleanupOptions, clean
+from tomecast.readers import _markup
+from tomecast.readers._decoding import decode_text, readable_text
 from tomecast.readers._markup import (
-    Block,
-    ChapterStart,
-    Event,
-    assemble_chapters,
+    DocumentWalker,
+    chapter_level,
     image_type,
     local_name,
+    parse_document,
+    parse_xml,
 )
 from tomecast.readers.errors import InvalidEbookError
 
@@ -47,7 +70,7 @@ _WP = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
 _A = "http://schemas.openxmlformats.org/drawingml/2006/main"
 
 # Containers whose paragraphs are read, in order. Anything else (section properties, bookmarks,
-# deleted text) holds no body text.
+# deleted text) holds no body text. Alternate content and imported files are handled on their own.
 _CONTAINERS = frozenset(
     {
         "tbl",
@@ -62,12 +85,43 @@ _CONTAINERS = frozenset(
         "txbxcontent",
     }
 )
-# Parts of a paragraph that aren't read: deleted text, and the legacy fallback copy of a text box.
-_SKIPPED_IN_PARAGRAPH = frozenset({"del", "movefrom", "fallback", "txbxcontent"})
+# Parts of a paragraph that aren't read: deleted text, ruby text (the small reading guide over
+# a word), and text boxes, which are read as paragraphs of their own.
+_SKIPPED_IN_PARAGRAPH = frozenset({"del", "movefrom", "rt", "txbxcontent"})
+_SPACES = frozenset({"tab", "br", "cr", "ptab"})
+_NOTE_REFERENCES = {"footnotereference": "footnote", "endnotereference": "endnote"}
+_NOTE_LABELS = frozenset({"footnoteref", "endnoteref"})  # a note's own number, in the note
+_NOTE_PARTS = {"footnote": RT.FOOTNOTES, "endnote": RT.ENDNOTES}
+# The lines Word draws between the text and the notes: these "notes" are never text.
+_NOTE_SEPARATORS = frozenset({"separator", "continuationseparator", "continuationnotice"})
+_TRUE = frozenset({"1", "true", "on"})
+_HEADING_STYLE = re.compile(r"heading ([1-9])")
 _EMU_PER_INCH = 914_400
 _MIN_COVER_EMU = _EMU_PER_INCH  # a cover is at least an inch on each side
 _MIN_COVER_ASPECT = 0.8  # and no wider than it is tall (by more than a fifth)
 _PROSE_CHARS = 80  # a paragraph this long is text of the book, so a picture after it isn't a cover
+
+# The kinds of imported file (w:altChunk) that are read, by media type and by file extension.
+_HTML_TYPES = frozenset({"text/html", "application/xhtml+xml"})
+_HTML_SUFFIXES = frozenset({".htm", ".html", ".xhtml"})
+_TEXT_TYPES = frozenset({"text/plain"})
+_TEXT_SUFFIXES = frozenset({".txt"})
+_BLANK_LINE = re.compile(r"\n[ \t]*\n")
+
+# Word's Symbol font, by the codes its characters have in that font (Adobe's Symbol encoding).
+# A w:sym from it is read as the matching character. Codes not listed (pieces of tall brackets
+# and the like), and symbols from picture fonts such as Wingdings, are read as a space.
+_SYMBOL_FONT: dict[int, str] = {
+    **dict(zip(range(0x20, 0x40), " !∀#∃%&∋()∗+,−./0123456789:;<=>?", strict=True)),  # noqa: RUF001
+    **dict(zip(range(0x40, 0x60), "≅ΑΒΧΔΕΦΓΗΙϑΚΛΜΝΟΠΘΡΣΤΥςΩΞΨΖ[∴]⊥_", strict=True)),
+    **dict(zip(range(0x61, 0x7F), "αβχδεφγηιϕκλμνοπθρστυϖωξψζ{|}∼", strict=True)),  # noqa: RUF001
+    **dict(zip(range(0xA0, 0xC0), "€ϒ′≤⁄∞ƒ♣♦♥♠↔←↑→↓°±″≥×∝∂•÷≠≡≈…⏐—↵", strict=True)),  # noqa: RUF001
+    **dict(zip(range(0xC0, 0xE0), "ℵℑℜ℘⊗⊕∅∩∪⊃⊇⊄⊂⊆∈∉∠∇®©™∏√⋅¬∧∨⇔⇐⇑⇒⇓", strict=True)),  # noqa: RUF001
+    **dict(zip(range(0xE0, 0xE6), "◊〈®©™∑", strict=True)),
+    0xF1: "〉",
+    0xF2: "∫",
+}
+_SYMBOL_FONT_AREA = 0xF000  # Word stores a symbol font's code c as U+F000 + c
 
 
 def read_docx(path: Path) -> Book:
@@ -75,11 +129,12 @@ def read_docx(path: Path) -> Book:
 
     The cover is the first inline picture, if it is a PNG or JPEG of cover-like size and shape
     that comes before the book's text starts. Title and authors come from the document's core
-    properties (File > Properties in Word).
+    properties (File > Properties in Word); a document without them is titled by its file name.
 
     Raises:
-        InvalidEbookError: if the file isn't a DOCX, holds a file too large to read safely, or
-            has no readable text.
+        InvalidEbookError: if the file isn't a DOCX, holds a file too large to read safely, has
+            XML that isn't laid out as a DOCX's should be, imports text in a format Tomecast
+            can't read, or has no readable text.
         OSError: if the file itself can't be opened.
     """
     _check_zip(path)
@@ -89,34 +144,19 @@ def read_docx(path: Path) -> Book:
         raise InvalidEbookError(f"{path.name} isn't a DOCX file: {error}") from error
     except zipfile.BadZipFile as error:
         raise InvalidEbookError(f"{path.name} isn't a DOCX file: it's not a zip file") from error
-
-    body = document.element.body
-    style_names = {style.style_id: style.name or "" for style in document.styles}
-    paragraphs = [(_style_name(p, style_names), _text(p), p) for p in _paragraphs(body)]
-    chapter_styles = _chapter_styles(name for name, _, _ in paragraphs)
-
-    events: list[Event] = []
-    for style, text, _ in paragraphs:
-        if not text:
-            continue
-        events.append(ChapterStart(text) if style in chapter_styles else Block(text))
-    chapters = assemble_chapters(events)
-    if not chapters:
+    except (AttributeError, TypeError, etree.LxmlError) as error:
+        raise _not_laid_out(path.name, error) from error
+    reader = _Reader(document, path.name)
+    paragraphs = list(reader.paragraphs(reader.body))
+    title, authors, language = _metadata(document, path)
+    cover = _find_cover(reader.parts, paragraphs)
+    raw = _raw_chapters(paragraphs)
+    # The chapters as found: every paragraph and note, where it is in the document.
+    found = Book(title, authors, language, chapters=(), cover=cover, raw=raw)
+    as_found = clean(found, CleanupOptions.keep_everything()).book.chapters
+    if not as_found:
         raise InvalidEbookError(f"{path.name} has no readable text")
-
-    properties = document.core_properties
-    authors = tuple(
-        name
-        for name in (normalize_whitespace(a) for a in (properties.author or "").split(";"))
-        if name
-    )
-    return Book(
-        title=normalize_whitespace(properties.title or "") or path.stem,
-        authors=authors,
-        language=normalize_whitespace(properties.language or "") or None,
-        chapters=tuple(chapters),
-        cover=_find_cover(document, paragraphs),
-    )
+    return Book(title, authors, language, as_found, cover, raw)
 
 
 def _check_zip(path: Path) -> None:
@@ -135,100 +175,404 @@ def _check_zip(path: Path) -> None:
         raise InvalidEbookError(f"{path.name} is too large to read safely (possible zip bomb)")
 
 
+@contextmanager
+def _python_docx(name: str) -> Iterator[None]:
+    """Turn what python-docx raises on a part whose XML isn't laid out as a DOCX's should be
+    into :class:`InvalidEbookError`.
+
+    python-docx assumes each part holds the XML its name promises, and a crafted or broken
+    file breaks that in more ways than can be checked one by one. Only calls into python-docx
+    go in here, so a mistake in this reader's own code still fails with a traceback.
+    """
+    try:
+        yield
+    except InvalidEbookError:
+        raise
+    except (AttributeError, TypeError, KeyError, ValueError, etree.LxmlError) as error:
+        raise _not_laid_out(name, error) from error
+
+
+def _not_laid_out(name: str, error: Exception) -> InvalidEbookError:
+    return InvalidEbookError(
+        f"{name} isn't a DOCX file Tomecast can read: its XML isn't laid out as a DOCX's "
+        f"should be ({type(error).__name__}: {error})"
+    )
+
+
+def _metadata(document: DocumentObject, path: Path) -> tuple[str, tuple[str, ...], str | None]:
+    """The title, authors and language from the core properties, or the file name as the title
+    when the document has none (python-docx would make up "Word Document")."""
+    with _python_docx(path.name):
+        package_rels = document.part.package.rels.values()
+        if not any(rel.reltype == RT.CORE_PROPERTIES for rel in package_rels):
+            return path.stem, (), None
+        properties = document.core_properties
+        title, author, language = properties.title, properties.author, properties.language
+    authors = tuple(
+        name for name in (normalize_whitespace(a) for a in (author or "").split(";")) if name
+    )
+    return (
+        normalize_whitespace(title or "") or path.stem,
+        authors,
+        normalize_whitespace(language or "") or None,
+    )
+
+
 # --- Paragraphs ----------------------------------------------------------------------------
 
 
-def _paragraphs(container: etree._Element) -> Iterator[etree._Element]:
-    """Yield the ``w:p`` elements under a container in reading order, descending into tables,
-    content controls and text boxes."""
-    for child in container:
+@dataclass(frozen=True, slots=True)
+class _Paragraph:
+    """One paragraph of the document, in reading order."""
+
+    style: str  # its style's name, lowercased: "title", "heading 1", or "" for body text
+    text: str  # whitespace-normalized, with footnote markers wrapped
+    element: etree._Element | None = None  # the w:p, or None for text from an imported file
+    notes: tuple[str, ...] = ()  # the paragraphs of the notes it refers to, in order
+
+
+class _Reader:
+    """Reads the paragraphs of one document, with the notes they refer to."""
+
+    def __init__(self, document: DocumentObject, name: str) -> None:
+        self._name = name
+        with _python_docx(name):
+            body = document.element.body
+            # The document's other parts (imported files, pictures), by relationship ID.
+            self.parts: dict[str, Part] = dict(document.part.related_parts)
+        if body is None:
+            raise InvalidEbookError(f"{name} isn't a DOCX file: its document has no body")
+        self.body: etree._Element = body
+        self._style_names = _style_names(document, name)
+        self._notes = {kind: _notes(document, kind, name) for kind in _NOTE_PARTS}
+        self._labels: dict[tuple[str, str], str] = {}  # (kind, note ID) -> its number
+        self._numbered: Counter[str] = Counter()
+
+    def paragraphs(self, container: etree._Element, label: str = "") -> Iterator[_Paragraph]:
+        """Yield the paragraphs under a container in reading order, descending into tables,
+        content controls, text boxes, alternate content and imported files. ``label`` is the
+        number of the note being read, if it's a note."""
+        for child in container:
+            name = local_name(child)
+            if name == "p":
+                yield self._paragraph(child, label)
+                for box in _text_boxes(child):
+                    yield from self.paragraphs(box, label)
+            elif name == "altchunk":
+                yield from self._imported(child)
+            elif name == "alternatecontent":
+                branch = _alternate_branch(child)
+                if branch is not None:
+                    yield from self.paragraphs(branch, label)
+            elif name == "sdt" and _is_placeholder(child):
+                continue
+            elif name in _CONTAINERS:
+                yield from self.paragraphs(child, label)
+
+    def _paragraph(self, element: etree._Element, label: str) -> _Paragraph:
+        text, references = self._text(element, label)
+        notes: list[str] = []
+        for kind, note_id in references:
+            # Each note is read once, at its first reference (which also stops a note that
+            # refers to itself from being read forever).
+            note = self._notes[kind].pop(note_id, None)
+            if note is None:
+                continue
+            for paragraph in self.paragraphs(note, self._labels.get((kind, note_id), "")):
+                if paragraph.text:
+                    notes.append(paragraph.text)
+                notes.extend(paragraph.notes)
+        return _Paragraph(self._style(element), text, element, tuple(notes))
+
+    def _text(self, paragraph: etree._Element, label: str) -> tuple[str, list[tuple[str, str]]]:
+        """The paragraph's text, whitespace-normalized, and the notes it refers to as (kind, ID).
+
+        Tabs and line breaks become spaces. Note references become wrapped markers.
+        """
+        parts: list[str] = []
+        references: list[tuple[str, str]] = []
+        custom_mark = False  # the next text is a note's own mark ("*") instead of a number
+        for element in _text_elements(paragraph):
+            name = local_name(element)
+            if name == "t":
+                # Without the characters that are never read, which include the note markers'
+                # brackets (see readable_text), before this reader adds its own.
+                text = readable_text(element.text or "")
+                if custom_mark and text:
+                    text, custom_mark = f"{MARKER_START}{text}{MARKER_END}", False
+                parts.append(text)
+            elif name in _SPACES:
+                parts.append(" ")
+            elif name == "nobreakhyphen":
+                parts.append("-")
+            elif name == "sym":
+                parts.append(_symbol(element))
+            elif name in _NOTE_REFERENCES:
+                kind = _NOTE_REFERENCES[name]
+                note_id = element.get(f"{{{_W}}}id") or ""
+                references.append((kind, note_id))
+                if _flag(element, "customMarkFollows"):
+                    custom_mark = True
+                else:
+                    parts.append(f"{MARKER_START}{self._label(kind, note_id)}{MARKER_END}")
+            elif name in _NOTE_LABELS and label:
+                parts.append(f"{MARKER_START}{label}{MARKER_END}")
+        return normalize_whitespace("".join(parts)), references
+
+    def _label(self, kind: str, note_id: str) -> str:
+        """A note's number, as Word shows it: footnotes 1, 2, 3 and endnotes i, ii, iii."""
+        key = (kind, note_id)
+        if key not in self._labels:
+            self._numbered[kind] += 1
+            number = self._numbered[kind]
+            self._labels[key] = str(number) if kind == "footnote" else _roman(number)
+        return self._labels[key]
+
+    def _style(self, paragraph: etree._Element) -> str:
+        properties = _child(paragraph, "ppr")
+        style = _child(properties, "pstyle") if properties is not None else None
+        if style is None:
+            return ""
+        return self._style_names.get(style.get(f"{{{_W}}}val") or "", "")
+
+    def _imported(self, chunk: etree._Element) -> Iterator[_Paragraph]:
+        """The paragraphs of a file imported whole into the document (``w:altChunk``)."""
+        part = self.parts.get(chunk.get(f"{{{_R}}}id") or "")
+        if part is None:
+            raise InvalidEbookError(
+                f"{self._name} isn't a DOCX file Tomecast can read: it imports a file that "
+                "isn't in it"
+            )
+        kind = _imported_kind(part)
+        source = f"{self._name} ({part.partname})"
+        if kind == "html":
+            root = parse_document(part.blob, source)
+            for block in DocumentWalker({}).walk(root):
+                if isinstance(block, _markup.Block):
+                    level = block.heading_level
+                    yield _Paragraph(f"heading {level}" if level else "", block.text)
+        elif kind == "text":
+            for text in _plain_text_paragraphs(readable_text(decode_text(part.blob))):
+                yield _Paragraph("", text)
+        else:
+            raise InvalidEbookError(
+                f"{self._name} has text imported from another file ({part.content_type}) "
+                "that Tomecast can't read. Open it in Word and save it as a new DOCX, which "
+                "makes the imported text part of the document."
+            )
+
+
+def _text_elements(element: etree._Element) -> Iterator[etree._Element]:
+    """Yield the elements of a paragraph in document order, leaving out what Word doesn't
+    show: deleted text, hidden runs, ruby text, content-control placeholders, and the copy of
+    alternate content that isn't used."""
+    for child in element:
         name = local_name(child)
-        if name == "p":
-            yield child
-            for box in _text_boxes(child):
-                yield from _paragraphs(box)
-        elif name in _CONTAINERS:
-            yield from _paragraphs(child)
+        if not name or name in _SKIPPED_IN_PARAGRAPH:
+            continue
+        if name == "alternatecontent":
+            branch = _alternate_branch(child)
+            if branch is not None:
+                yield from _text_elements(branch)
+            continue
+        if (name == "r" and _is_hidden(child)) or (name == "sdt" and _is_placeholder(child)):
+            continue
+        yield child
+        yield from _text_elements(child)
 
 
 def _text_boxes(element: etree._Element) -> Iterator[etree._Element]:
-    """Yield the outermost text boxes under an element, skipping the old-style copy of each one
-    that Word stores next to the modern version."""
+    """Yield the outermost text boxes in a paragraph that Word shows: not deleted or hidden, and
+    only one copy of each (Word stores an old-style copy next to the modern version)."""
     for child in element:
         name = local_name(child)
         if name == "txbxcontent":
             yield child
-        elif name and name != "fallback":
+        elif name == "alternatecontent":
+            branch = _alternate_branch(child)
+            if branch is not None:
+                yield from _text_boxes(branch)
+        elif name and name not in {"del", "movefrom"} and not (name == "r" and _is_hidden(child)):
             yield from _text_boxes(child)
 
 
-def _walk(element: etree._Element, *, skip: frozenset[str] | set[str]) -> Iterator[etree._Element]:
-    """Yield every descendant element in document order, not entering the ``skip`` ones."""
-    for child in element:
-        name = local_name(child)
-        if not name or name in skip:
+def _alternate_branch(element: etree._Element) -> etree._Element | None:
+    """The branch of ``mc:AlternateContent`` to read: the first Choice, else the Fallback."""
+    choice = _child(element, "choice")
+    return choice if choice is not None else _child(element, "fallback")
+
+
+def _is_hidden(run: etree._Element) -> bool:
+    """Whether a run is hidden text (Font > Hidden in Word)."""
+    properties = _child(run, "rpr")
+    return properties is not None and _toggle(_child(properties, "vanish"))
+
+
+def _is_placeholder(sdt: etree._Element) -> bool:
+    """Whether a content control shows its placeholder ("Click or tap here to enter text.")."""
+    properties = _child(sdt, "sdtpr")
+    return properties is not None and _toggle(_child(properties, "showingplchdr"))
+
+
+def _toggle(element: etree._Element | None) -> bool:
+    """Whether an on/off property like ``w:vanish`` is on: present, and not ``w:val="0"``."""
+    return element is not None and (element.get(f"{{{_W}}}val") or "true").lower() in _TRUE
+
+
+def _flag(element: etree._Element, attribute: str) -> bool:
+    """Whether an on/off attribute is set to on (it's off when it's missing)."""
+    return (element.get(f"{{{_W}}}{attribute}") or "").lower() in _TRUE
+
+
+def _child(element: etree._Element, name: str) -> etree._Element | None:
+    return next((child for child in element if local_name(child) == name), None)
+
+
+def _symbol(sym: etree._Element) -> str:
+    """The character a ``w:sym`` shows, or a space if it isn't one that can be read."""
+    try:
+        code = int(sym.get(f"{{{_W}}}char") or "", 16)
+    except ValueError:
+        return " "
+    font = (sym.get(f"{{{_W}}}font") or "").strip().lower()
+    if _SYMBOL_FONT_AREA <= code <= _SYMBOL_FONT_AREA + 0xFF or (font == "symbol" and code < 0x100):
+        return _SYMBOL_FONT.get(code & 0xFF, " ") if font == "symbol" else " "
+    character = chr(code) if code <= 0x10FFFF else ""
+    return character if character.isprintable() else " "  # not controls or private use
+
+
+def _roman(number: int) -> str:
+    """A number in lowercase roman numerals: 4 is "iv"."""
+    result = ""
+    for value, letters in (
+        (1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"),
+        (50, "l"), (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i"),
+    ):  # fmt: skip
+        count, number = divmod(number, value)
+        result += letters * count
+    return result
+
+
+def _style_names(document: DocumentObject, name: str) -> dict[str, str]:
+    """Each style's ID and its name, lowercased: "Heading1" is "heading 1"."""
+    with _python_docx(name):
+        styles = document.styles.element
+    if local_name(styles) != "styles":
+        raise InvalidEbookError(f"{name} isn't a DOCX file: its styles part isn't a style list")
+    names: dict[str, str] = {}
+    for style in styles:
+        style_id = style.get(f"{{{_W}}}styleId") if local_name(style) == "style" else None
+        style_name = _child(style, "name") if style_id else None
+        if style_id and style_name is not None:
+            names[style_id] = normalize_whitespace(style_name.get(f"{{{_W}}}val") or "").lower()
+    return names
+
+
+def _notes(document: DocumentObject, kind: str, name: str) -> dict[str, etree._Element]:
+    """The document's footnotes or endnotes (``kind``), by ID, without Word's separator lines."""
+    with _python_docx(name):
+        try:
+            part = document.part.part_related_by(_NOTE_PARTS[kind])
+        except KeyError:
+            return {}
+        blob, part_name = part.blob, part.partname
+    root = parse_xml(blob, f"{name} ({part_name})")
+    notes: dict[str, etree._Element] = {}
+    for note in root:
+        if local_name(note) != kind:
             continue
-        yield child
-        yield from _walk(child, skip=skip)
+        if (note.get(f"{{{_W}}}type") or "").lower() in _NOTE_SEPARATORS:
+            continue
+        notes.setdefault(note.get(f"{{{_W}}}id") or "", note)
+    return notes
 
 
-def _text(paragraph: etree._Element) -> str:
-    """The paragraph's text, whitespace-normalized. Tabs and line breaks become spaces."""
-    parts: list[str] = []
-    for element in _walk(paragraph, skip=_SKIPPED_IN_PARAGRAPH):
-        name = local_name(element)
-        if name == "t":
-            # Without the characters that are never read, which include the footnote markers'
-            # brackets (see readable_text).
-            parts.append(readable_text(element.text or ""))
-        elif name in {"tab", "br", "cr", "ptab"}:
-            parts.append(" ")
-        elif name == "nobreakhyphen":
-            parts.append("-")
-    return normalize_whitespace("".join(parts))
-
-
-def _style_name(paragraph: etree._Element, style_names: dict[str, str]) -> str:
-    style = next((c for c in paragraph.iterchildren() if local_name(c) == "ppr"), None)
-    if style is None:
-        return ""
-    for element in style:
-        if local_name(element) == "pstyle":
-            return style_names.get(element.get(f"{{{_W}}}val") or "", "").strip().lower()
+def _imported_kind(part: Part) -> str:
+    """What an imported file is: "html", "text", or "" for a kind that isn't read."""
+    media_type = part.content_type.split(";")[0].strip().lower()
+    suffix = PurePosixPath(str(part.partname)).suffix.lower()
+    if media_type in _HTML_TYPES or suffix in _HTML_SUFFIXES:
+        return "html"
+    if media_type in _TEXT_TYPES or suffix in _TEXT_SUFFIXES:
+        return "text"
     return ""
 
 
-def _chapter_styles(style_names: Iterator[str]) -> frozenset[str]:
-    """The paragraph styles that start chapters: Title and Heading 1, or Heading 2 if the
-    document has no Heading 1."""
-    names = set(style_names)
-    return frozenset({"title", "heading 1"} if "heading 1" in names else {"title", "heading 2"})
+def _plain_text_paragraphs(text: str) -> list[str]:
+    """Imported plain text's paragraphs: blank lines separate them (and lines wrapped inside
+    one are joined), or, in text without blank lines, each line is a paragraph, as Word reads
+    it."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    pieces = _BLANK_LINE.split(text) if _BLANK_LINE.search(text) else text.split("\n")
+    return [paragraph for paragraph in map(normalize_whitespace, pieces) if paragraph]
+
+
+# --- Chapters ------------------------------------------------------------------------------
+
+
+def _level(style: str) -> int | None:
+    """The heading level of a paragraph style: 0 for Title, 1 for Heading 1, None for others."""
+    if style == "title":
+        return 0
+    match = _HEADING_STYLE.fullmatch(style)
+    return int(match.group(1)) if match else None
+
+
+def _deepest_chapter_level(paragraphs: Sequence[_Paragraph]) -> int:
+    """The deepest heading level that starts chapters (0: only Title paragraphs do)."""
+    outline = [
+        (_level(paragraph.style), paragraph.text) for paragraph in paragraphs if paragraph.text
+    ]
+    headings = [level for level, _ in outline if level]
+    return chapter_level(outline, min(headings)) if headings else 0
+
+
+def _raw_chapters(paragraphs: Sequence[_Paragraph]) -> tuple[RawChapter, ...]:
+    """Cut the paragraphs into chapters at the chapter headings. Each paragraph's notes follow
+    it, tagged as footnotes."""
+    deepest = _deepest_chapter_level(paragraphs)
+    chapters: list[RawChapter] = []
+    title = ""
+    blocks: list[Block] = []
+    for paragraph in paragraphs:
+        level = _level(paragraph.style)
+        if paragraph.text and level is not None and level <= deepest:
+            if title or blocks:
+                chapters.append(RawChapter(title, tuple(blocks)))
+            title, blocks = paragraph.text, []
+        elif paragraph.text:
+            blocks.append(Block((paragraph.text,)))
+        blocks.extend(Block((note,), Role.FOOTNOTE) for note in paragraph.notes)
+    if title or blocks:
+        chapters.append(RawChapter(title, tuple(blocks)))
+    return tuple(chapters)
 
 
 # --- The cover -----------------------------------------------------------------------------
 
 
-def _find_cover(
-    document: DocumentObject, paragraphs: list[tuple[str, str, etree._Element]]
-) -> Cover | None:
+def _find_cover(parts: dict[str, Part], paragraphs: Sequence[_Paragraph]) -> Cover | None:
     """The first inline picture, if it looks like a cover and comes before the book's text."""
-    for style, text, paragraph in paragraphs:
-        picture = _first_inline_picture(paragraph)
-        if picture is not None:
-            return _cover_from(document, picture)
-        if len(text) >= _PROSE_CHARS and not style.startswith(("heading", "title")):
+    for paragraph in paragraphs:
+        if paragraph.element is not None:
+            picture = _first_inline_picture(paragraph.element)
+            if picture is not None:
+                return _cover_from(parts, picture)
+        if len(paragraph.text) >= _PROSE_CHARS and not paragraph.style.startswith(
+            ("heading", "title")
+        ):
             return None
     return None
 
 
 def _first_inline_picture(paragraph: etree._Element) -> etree._Element | None:
-    for element in _walk(paragraph, skip={"fallback"}):
+    for element in _text_elements(paragraph):
         if local_name(element) == "inline":
             return element
     return None
 
 
-def _cover_from(document: DocumentObject, inline: etree._Element) -> Cover | None:
+def _cover_from(parts: dict[str, Part], inline: etree._Element) -> Cover | None:
     extent = inline.find(f"{{{_WP}}}extent")
     blip = inline.find(f".//{{{_A}}}blip")
     if extent is None or blip is None:
@@ -239,7 +583,7 @@ def _cover_from(document: DocumentObject, inline: etree._Element) -> Cover | Non
         return None
     if min(width, height) < _MIN_COVER_EMU or height < width * _MIN_COVER_ASPECT:
         return None
-    related = document.part.related_parts.get(blip.get(f"{{{_R}}}embed") or "")
+    related = parts.get(blip.get(f"{{{_R}}}embed") or "")
     if related is None:
         return None
     media_type = image_type(related.blob)

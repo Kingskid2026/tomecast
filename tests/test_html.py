@@ -18,7 +18,7 @@ from format_factory import (
     titles_of,
 )
 
-from tomecast.book import Chapter
+from tomecast.book import Book, Chapter
 from tomecast.cleanup import CleanupOptions, clean
 from tomecast.readers import InvalidEbookError, read_html
 from tomecast.readers._markup import Block, DocumentWalker, parse_document
@@ -678,3 +678,422 @@ def test_a_page_nested_too_deeply_to_read_completely_is_refused(tmp_path: Path) 
 
     with pytest.raises(InvalidEbookError, match="can't be read completely"):
         read_html(_write(tmp_path, page))
+
+
+# --- Chapters from heading levels ----------------------------------------------------------
+
+_STORIES = (
+    ("I. Down the Rabbit-Hole", ALICE_1),
+    ("II. The Pool of Tears", ALICE_2),
+    ("III. A Caucus-Race", ALICE_3),
+    ("IV. Loomings", ISHMAEL),
+)
+
+
+def test_h3_chapters_under_h2_parts_start_chapters(tmp_path: Path) -> None:
+    # As in a Standard Ebooks single-page book: <h1> title, <h2> parts, <h3> chapters numbered
+    # from I again in each part.
+    numbers = ("I", "II", "III", "IV")
+    texts = [text for _, text in _STORIES]
+
+    def part(title: str, subtitle: str) -> str:
+        return f"<h2>{title}</h2><p>{subtitle}</p>" + "".join(
+            f"<h3>{number}</h3><p>{escape(text)}</p>"
+            for number, text in zip(numbers, texts, strict=True)
+        )
+
+    body = (
+        "<h1>A Tale of Two Cities</h1><h2>Contents</h2><p>Book the First</p>"
+        + part("Book the First", "Recalled to Life")
+        + part("Book the Second", "The Golden Thread")
+    )
+
+    book = read_html(_write(tmp_path, _page(body)))
+
+    assert titles_of(book) == [
+        "A Tale of Two Cities",
+        "Contents",
+        "Book the First",
+        *numbers,
+        "Book the Second",
+        *numbers,
+    ]
+    assert paragraphs_of(book) == [
+        [],
+        ["Book the First"],
+        ["Recalled to Life"],
+        *([text] for text in texts),
+        ["The Golden Thread"],
+        *([text] for text in texts),
+    ]
+    assert not set(sentences_of(texts)) - spoken_sentences(book)
+
+
+def test_stories_in_h3_under_one_contents_h2_start_chapters(tmp_path: Path) -> None:
+    # As in old Project Gutenberg HTML: the stories' <h3>s sit in the <h2> "CONTENTS" section.
+    body = (
+        "<h1>Stories</h1><h2>Preface</h2><p>These stories first appeared in a magazine.</p>"
+        "<h2>Contents</h2>"
+        + "".join(f"<p>{title}</p>" for title, _ in _STORIES[:2])
+        + "".join(f"<h3>{title}</h3><p>{escape(text)}</p>" for title, text in _STORIES[:2])
+    )
+
+    book = read_html(_write(tmp_path, _page(body)))
+
+    assert titles_of(book)[-2:] == [title for title, _ in _STORIES[:2]]
+    assert paragraphs_of(book)[-2:] == [[text] for _, text in _STORIES[:2]]
+
+
+def test_a_subtitle_under_each_chapter_heading_does_not_split_chapters(tmp_path: Path) -> None:
+    body = "".join(
+        f"<h2>Chapter {number}</h2><h3>{title}</h3><p>{escape(text)}</p>"
+        for number, (title, text) in enumerate(_STORIES, start=1)
+    )
+
+    book = read_html(_write(tmp_path, _page(body)))
+
+    assert titles_of(book) == [f"Chapter {number}" for number in range(1, 5)]
+    assert paragraphs_of(book) == [[title, text] for title, text in _STORIES]
+
+
+def test_sections_inside_one_long_chapter_stay_paragraphs(tmp_path: Path) -> None:
+    # As in Project Gutenberg's Sherlock Holmes: one story has parts I, II and III in <h3>.
+    body = (
+        "<h2>A Scandal in Bohemia</h2><h3>I.</h3><p>Short.</p><h3>II.</h3><p>Short.</p>"
+        "<h3>III.</h3><p>Short.</p>"
+        + "".join(f"<h2>{title}</h2><p>{escape(text)}</p>" for title, text in _STORIES)
+    )
+
+    book = read_html(_write(tmp_path, _page(body)))
+
+    assert titles_of(book) == ["A Scandal in Bohemia", *(title for title, _ in _STORIES)]
+
+
+_REPORT = ("Introduction", "Methods", "Results", "Discussion", "Conclusion")
+_LIFE = ("The Early Years", "Into the City", "A Long Winter", "The War", "Afterwards")
+_LEAD_IN = "Alice was beginning to get very tired of sitting by her sister."  # 12 words
+_VERSE = "Twinkle, twinkle, little bat! How I wonder what you're at!"
+# Section names, all different: (Rain, Snow, Wind, Frost) for the first chapter, and so on.
+_NAMES = (
+    "Rain", "Snow", "Wind", "Frost", "Fog", "Hail", "Storm", "Thunder", "Sun", "Cloud",
+    "Dew", "Mist", "Ice", "Sleet", "Gale", "Haze", "Drizzle", "Breeze", "Squall", "Blizzard",
+)  # fmt: skip
+_SECTION_TEXTS = (ALICE_2, ALICE_3, ISHMAEL)
+
+
+def _names(chapter: int, count: int = 4) -> tuple[str, ...]:
+    return _NAMES[chapter * count : (chapter + 1) * count]
+
+
+def _sectioned(
+    chapters: list[tuple[str, tuple[str, ...]]], summary: str
+) -> tuple[str, list[list[str]]]:
+    """A page of <h2> chapters, each with a summary paragraph (if any) and then <h3> sections,
+    and the paragraphs each chapter should have."""
+    body, expected = "", []
+    for title, sections in chapters:
+        body += f"<h2>{escape(title)}</h2>" + (f"<p>{escape(summary)}</p>" if summary else "")
+        paragraphs = [summary] if summary else []
+        for number, section in enumerate(sections):
+            text = _SECTION_TEXTS[number % len(_SECTION_TEXTS)]
+            body += f"<h3>{escape(section)}</h3><p>{escape(text)}</p>"
+            paragraphs += [section, text]
+        expected.append(paragraphs)
+    return body, expected
+
+
+@pytest.mark.parametrize(
+    ("chapters", "summary"),
+    [
+        # Each chapter sums up its sections before them, as in a report or a thesis.
+        ([(title, _names(i)) for i, title in enumerate(_REPORT)], ALICE_1),
+        ([(title, ("Background", "Details")) for title in _REPORT], ALICE_1),
+        (
+            [
+                (f"Chapter {n}. Variation", tuple(f"Section {s}: Subtopic" for s in (1, 2, 3)))
+                for n in range(1, 11)
+            ],
+            ALICE_1,
+        ),
+        # The same section names in every chapter.
+        ([(title, ("Overview", "Evidence")) for title in _REPORT], ""),
+        ([(title, ("Overview", "Evidence", "Summary", "Notes")) for title in _REPORT], ""),
+        # Chapters titled as chapters, with named scenes.
+        ([(f"Chapter {i + 1}", _names(i)) for i in range(5)], ""),
+        # Section numbers under each chapter's number.
+        (
+            [
+                (
+                    f"{i + 1} {title}",
+                    tuple(f"{i + 1}.{n} {name}" for n, name in enumerate(_names(i), start=1)),
+                )
+                for i, title in enumerate(_REPORT)
+            ],
+            "",
+        ),
+        # Only a few sections in each chapter.
+        ([(title, _names(i, count=3)) for i, title in enumerate(_REPORT)], ""),
+        # Named chapters with named sections, all different, and no summary or a short one.
+        ([(title, _names(i)) for i, title in enumerate(_LIFE)], ""),
+        ([(title, _names(i, count=5)) for i, title in enumerate(_LIFE[:4])], _LEAD_IN),
+        # One chapter, numbered, with named sections.
+        ([("IV", _names(0, count=5))], ""),
+    ],
+    ids=[
+        "summaries",
+        "summaries-and-the-same-names",
+        "summaries-and-numbered-sections",
+        "the-same-two-names",
+        "the-same-four-names",
+        "chapter-titles",
+        "section-numbers",
+        "three-sections-each",
+        "four-named-sections-each",
+        "a-short-lead-in-and-five-named-sections",
+        "one-numbered-chapter",
+    ],
+)
+def test_sections_in_every_chapter_stay_paragraphs(
+    tmp_path: Path, chapters: list[tuple[str, tuple[str, ...]]], summary: str
+) -> None:
+    body, expected = _sectioned(chapters, summary)
+
+    book = read_html(_write(tmp_path, _page(body)))
+
+    assert titles_of(book) == [title for title, _ in chapters]
+    assert paragraphs_of(book) == expected
+    source = [title for title, _ in chapters] + [text for chapter in expected for text in chapter]
+    assert not set(sentences_of(source)) - spoken_sentences(book)
+
+
+def test_a_book_of_named_chapters_with_named_sections_reads_every_chapter(
+    tmp_path: Path,
+) -> None:
+    # A biography: an <h1> title, then <h2> chapters, each with four <h3> sections.
+    body, expected = _sectioned([(title, _names(i)) for i, title in enumerate(_LIFE)], "")
+    body = "<h1>A Life</h1>" + body
+
+    book = read_html(_write(tmp_path, _page(body, head="<title>A Life</title>")))
+    result = clean(book)
+
+    assert titles_of(book) == ["A Life", *_LIFE]
+    assert paragraphs_of(book)[1:] == expected
+    # Only the title page is left out: every chapter, and its heading, is read.
+    assert [book.chapters[index].title for index in result.kept] == list(_LIFE)
+
+
+@pytest.mark.parametrize(
+    ("parts", "chapters"),
+    [
+        # Named parts holding numbered chapters.
+        (("The Old World", "The New World"), [f"Chapter {n}" for n in range(1, 9)]),
+        # Parts titled as parts, holding named chapters.
+        (("Part One", "Part Two"), list(_NAMES[:8])),
+        (("Book the First", "Book the Second"), list(_NAMES[:8])),
+        (("The First Part", "The Second Part"), list(_NAMES[:8])),
+        (("Act I", "Act II"), [f"Scene {n}" for n in (1, 2, 3, 4, 1, 2, 3, 4)]),
+    ],
+    ids=["named-parts", "part-one", "book-the-first", "the-first-part", "acts-and-scenes"],
+)
+def test_chapters_in_parts_start_chapters(
+    tmp_path: Path, parts: tuple[str, str], chapters: list[str]
+) -> None:
+    # Each chapter is a few paragraphs long (over 100 words), as chapters are.
+    texts = [
+        [ALICE_1, ALICE_2, _SECTION_TEXTS[n % len(_SECTION_TEXTS)]] for n in range(len(chapters))
+    ]
+    body = "".join(
+        f"<h2>{escape(part)}</h2>"
+        + "".join(
+            f"<h3>{escape(title)}</h3>" + "".join(f"<p>{escape(p)}</p>" for p in paragraphs)
+            for title, paragraphs in list(zip(chapters, texts, strict=True))[4 * i : 4 * i + 4]
+        )
+        for i, part in enumerate(parts)
+    )
+
+    book = read_html(_write(tmp_path, _page(body)))
+
+    assert titles_of(book) == [parts[0], *chapters[:4], parts[1], *chapters[4:]]
+    assert paragraphs_of(book) == [[], *texts[:4], [], *texts[4:]]
+
+
+def test_an_interlude_between_parts_does_not_stop_their_chapters(tmp_path: Path) -> None:
+    body = (
+        "<h2>Part One</h2>"
+        + "".join(f"<h3>{name}</h3><p>{escape(ALICE_2)}</p>" for name in _names(0))
+        + f"<h2>Interlude</h2><p>{escape(ALICE_1)}</p>"
+        + "<h2>Part Two</h2>"
+        + "".join(f"<h3>{name}</h3><p>{escape(ALICE_3)}</p>" for name in _names(1))
+    )
+
+    book = read_html(_write(tmp_path, _page(body)))
+
+    assert titles_of(book) == ["Part One", *_names(0), "Interlude", "Part Two", *_names(1)]
+
+
+def test_numbered_parts_of_a_few_poems_stay_in_their_poems(tmp_path: Path) -> None:
+    # A collection of short poems, two of them long ones in numbered parts.
+    poems = [f"Song of the {name}" for name in _NAMES[:8]]
+    numbers = ("I", "II", "III", "IV", "V")
+    body = ""
+    for index, poem in enumerate(poems):
+        body += f"<h2>{poem}</h2><p>{_VERSE}</p>"
+        if index in (1, 5):
+            body += "".join(f"<h3>{n}</h3><p>{escape(ISHMAEL)}</p>" for n in numbers)
+
+    book = read_html(_write(tmp_path, _page(body)))
+
+    assert titles_of(book) == poems
+    assert paragraphs_of(book)[1] == [_VERSE, *(text for n in numbers for text in (n, ISHMAEL))]
+
+
+def _voiced(book: Book) -> set[str]:
+    """Every sentence voiced with the default cleanup (chapter titles included)."""
+    result = clean(book)
+    chapters = [result.book.chapters[index] for index in result.kept]
+    return set(sentences_of([text for chapter in chapters for text in chapter.spoken_paragraphs()]))
+
+
+def _section(title: str) -> str:
+    """A heading and a chapter's worth of text (over 100 words)."""
+    return f"<h3>{escape(title)}</h3><p>{escape(ALICE_1)}</p><p>{escape(ALICE_2)}</p>"
+
+
+@pytest.mark.parametrize(
+    "chapters",
+    [
+        # One chapter among others holds named sections, with most of the book's text.
+        {"The Early Years": _names(0), "Afterwards": ()},
+        # One story, in numbered parts.
+        {"The Gold-Bug": ("I", "II", "III")},
+        # Sections numbered from 1 again in each chapter.
+        {
+            title: tuple(f"{n}. {name}" for n, name in enumerate(_names(i), start=1))
+            for i, title in enumerate(_REPORT[:3])
+        },
+    ],
+    ids=["one-chapter-with-sections", "a-story-in-parts", "numbered-sections-in-each-chapter"],
+)
+def test_a_chapter_with_sections_is_read_with_its_title(
+    tmp_path: Path, chapters: dict[str, tuple[str, ...]]
+) -> None:
+    body = "<h1>The Book</h1>" + "".join(
+        f"<h2>{escape(title)}</h2>"
+        + ("".join(_section(name) for name in names) or f"<p>{escape(ISHMAEL)}</p>")
+        for title, names in chapters.items()
+    )
+
+    book = read_html(_write(tmp_path, _page(body)))
+
+    assert titles_of(book) == ["The Book", *chapters]
+    # Every chapter is read, with its title, not only its sections.
+    assert [book.chapters[index].title for index in clean(book).kept] == list(chapters)
+    names = [name for names in chapters.values() for name in names]
+    source = [*chapters, *names, ALICE_1, ALICE_2, ISHMAEL if "Afterwards" in chapters else ""]
+    assert not set(sentences_of(source)) - _voiced(book)
+
+
+@pytest.mark.parametrize(
+    ("opening", "titles"),
+    [("<h1>Verses</h1>", ["Verses"]), ("", ["Alice"])],
+    ids=["under-the-title", "with-no-chapter-headings"],
+)
+def test_short_poems_at_the_start_are_read(tmp_path: Path, opening: str, titles: list[str]) -> None:
+    # Made chapters, the first poems would be short sections before the book's text starts,
+    # which cleanup takes for front matter. So the poems stay paragraphs.
+    texts = (_VERSE, _VERSE, ALICE_3, f"{ALICE_1} {ALICE_2}", ISHMAEL, ALICE_1)
+    body = opening + "".join(
+        f"<h3>{name}</h3><p>{escape(text)}</p>"
+        for name, text in zip(_names(0, count=6), texts, strict=True)
+    )
+
+    book = read_html(_write(tmp_path, _page(body)))
+
+    assert titles_of(book) == titles
+    assert not set(sentences_of([*_names(0, count=6), *texts])) - _voiced(book)
+
+
+def test_a_short_opening_before_the_sections_of_a_page_is_read(tmp_path: Path) -> None:
+    # A page with no <h1> or <h2>: an epigraph, then <h3> chapters.
+    body = f"<p>{escape(_VERSE)}</p>" + "".join(_section(name) for name in _names(0))
+
+    book = read_html(_write(tmp_path, _page(body)))
+
+    assert titles_of(book) == ["Alice"]
+    assert not set(sentences_of([_VERSE, *_names(0), ALICE_1, ALICE_2])) - _voiced(book)
+
+
+# --- Metadata ------------------------------------------------------------------------------
+
+
+def test_the_dublin_core_title_wins_over_the_page_title(tmp_path: Path) -> None:
+    head = (
+        "<title>Alice’s Adventures in Wonderland | Project Gutenberg</title>"
+        '<meta name="dc.title" content="Alice\'s Adventures in Wonderland">'
+        '<meta property="og:title" content="Not this one">'
+        '<meta name="dc.creator" content="Carroll, Lewis, 1832-1898">'
+    )
+
+    book = read_html(_write(tmp_path, _page("<h1>One</h1><p>Text.</p>", head=head)))
+
+    assert book.title == "Alice's Adventures in Wonderland"
+    assert book.authors == ("Lewis Carroll",)
+
+
+@pytest.mark.parametrize(
+    ("head", "title", "authors"),
+    [
+        ('<meta property="og:title" content="The Great Gatsby">', "The Great Gatsby", ()),
+        (
+            "<title>Alice’s Adventures in Wonderland | Project Gutenberg</title>",
+            "Alice’s Adventures in Wonderland",
+            (),
+        ),
+        (
+            "<title>The Project Gutenberg eBook of The Great Gatsby</title>",
+            "The Great Gatsby",
+            (),
+        ),
+        (
+            "<title>The Project Gutenberg EBook of The Adventures of Sherlock Holmes, by Sir "
+            "Arthur Conan Doyle</title>",
+            "The Adventures of Sherlock Holmes",
+            ("Sir Arthur Conan Doyle",),
+        ),
+        (
+            "<title>A Tale of Two Cities, by the fire</title>",
+            "A Tale of Two Cities, by the fire",
+            (),
+        ),
+    ],
+)
+def test_project_gutenberg_additions_are_taken_off_the_title(
+    tmp_path: Path, head: str, title: str, authors: tuple[str, ...]
+) -> None:
+    book = read_html(_write(tmp_path, _page("<h1>One</h1><p>Text.</p>", head=head)))
+
+    assert (book.title, book.authors) == (title, authors)
+
+
+@pytest.mark.parametrize(
+    ("creator", "author"),
+    [
+        ("Carroll, Lewis, 1832-1898", "Lewis Carroll"),
+        ("Fitzgerald, F. Scott (Francis Scott), 1896-1940", "F. Scott Fitzgerald"),
+        ("Doyle, Arthur Conan, 1859-1930", "Arthur Conan Doyle"),
+        ("Le Fanu, Joseph Sheridan, 1814-1873", "Joseph Sheridan Le Fanu"),
+        ("King, Martin Luther, Jr., 1929-1968", "Martin Luther King Jr."),
+        ("Homer, 750? BCE-650? BCE", "Homer"),
+        ("Austen, Jane", "Jane Austen"),
+        ("Lewis Carroll", "Lewis Carroll"),
+        ("Lewis Carroll, John Tenniel", "Lewis Carroll, John Tenniel"),
+    ],
+)
+def test_library_style_creators_are_turned_around(
+    tmp_path: Path, creator: str, author: str
+) -> None:
+    head = f'<title>T</title><meta name="dc.creator" content="{creator}">'
+
+    book = read_html(_write(tmp_path, _page("<h1>One</h1><p>Text.</p>", head=head)))
+
+    assert book.authors == (author,)
