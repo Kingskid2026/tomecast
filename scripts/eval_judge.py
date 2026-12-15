@@ -185,13 +185,21 @@ def main() -> None:
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--context", type=int, default=16_384)
     parser.add_argument("--window", type=int, default=JudgeOptions().window_lines)
+    parser.add_argument(
+        "--context-lines", type=int, default=JudgeOptions().context_lines, help="lines of context"
+    )
     parser.add_argument("--no-example", action="store_true", help="no worked example (few-shot)")
     parser.add_argument("--sampling", choices=("liquid", "greedy"), default="liquid")
     parser.add_argument("--thinking", type=int, default=0, help="a thinking budget in tokens")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--quiet", action="store_true", help="don't print each disagreement")
     args = parser.parse_args()
-    options = replace(JudgeOptions(), window_lines=args.window, example=not args.no_example)
+    options = replace(
+        JudgeOptions(),
+        window_lines=args.window,
+        context_lines=args.context_lines,
+        example=not args.no_example,
+    )
     if args.rescore:
         print(json.dumps(rescore(args.rescore, options)["total"], indent=1))
         return
@@ -202,6 +210,7 @@ def main() -> None:
         "model": args.model.name,
         "threads": args.threads,
         "window": args.window,
+        "context_lines": args.context_lines,
         "example": options.example,
         "sampling": args.sampling,
         "thinking": args.thinking,
@@ -239,7 +248,8 @@ def main() -> None:
                 "seconds": round(seconds, 1),
                 "seconds_per_line": round(seconds / len(gold.lines), 3),
                 "requests": stats.requests,
-                "failed_windows": stats.failed_windows,
+                "lines_asked": stats.lines_asked,
+                "failed_requests": stats.failed_requests,
                 "timeouts": stats.timeouts,
                 "errors": stats.errors,
                 "prompt_tokens": stats.prompt_tokens,

@@ -49,7 +49,7 @@ def test_server_command_caps_thinking_only_when_asked() -> None:
 
 
 def test_request_uses_liquids_sampling_the_schema_and_no_thinking() -> None:
-    body = request_body(CHAT, schema(3), 50)
+    body = request_body(CHAT, schema([1, 2, 3]), 50)
     assert body["temperature"] == 0.1
     assert body["top_k"] == 50
     assert body["repeat_penalty"] == 1.1
@@ -57,14 +57,14 @@ def test_request_uses_liquids_sampling_the_schema_and_no_thinking() -> None:
     assert body["max_tokens"] == 50
     assert body["response_format"] == {
         "type": "json_schema",
-        "json_schema": {"name": "verdicts", "strict": True, "schema": schema(3)},
+        "json_schema": {"name": "verdicts", "strict": True, "schema": schema([1, 2, 3])},
     }
     assert body["chat_template_kwargs"] == {"enable_thinking": False}
     assert body["messages"] == CHAT
 
 
 def test_request_can_be_greedy_and_think() -> None:
-    body = request_body(CHAT, schema(3), 50, thinking=True, sampling=GREEDY)
+    body = request_body(CHAT, schema([1, 2, 3]), 50, thinking=True, sampling=GREEDY)
     assert body["temperature"] == 0.0 and "top_k" not in body
     assert body["chat_template_kwargs"] == {"enable_thinking": True}
 
@@ -94,7 +94,7 @@ def test_parse_response_refuses_other_shapes(payload: object) -> None:
 def test_asking_a_server_that_isnt_running_is_an_error() -> None:
     server = LlamaServer(Path("/nonexistent/llama-server"), Path("/m.gguf"), threads=1)
     with pytest.raises(LlamaError, match="isn't running"):
-        server.generate_json(CHAT, schema(1), 10, timeout=5)
+        server.generate_json(CHAT, schema([1]), 10, timeout=5)
 
 
 def test_llama_errors_are_model_errors_for_the_judge() -> None:
@@ -143,15 +143,15 @@ def test_a_request_that_takes_too_long_times_out(tmp_path: Path) -> None:
     fake = _fake_server(tmp_path, "time.sleep(30)")
     server = LlamaServer(fake, tmp_path / "m.gguf", threads=1, log=tmp_path / "log.txt")
     with server, pytest.raises(LlamaTimeout, match="didn't answer within"):
-        server.generate_json(CHAT, schema(1), 10, timeout=0.5)
+        server.generate_json(CHAT, schema([1]), 10, timeout=0.5)
 
 
 def test_a_request_answered_in_time_is_read(tmp_path: Path) -> None:
     fake = _fake_server(tmp_path, "pass")
     with LlamaServer(fake, tmp_path / "m.gguf", threads=1, log=tmp_path / "log.txt") as server:
-        assert server.generate_json(CHAT, schema(1), 10, timeout=10) == Reply("{}")
+        assert server.generate_json(CHAT, schema([1]), 10, timeout=10) == Reply("{}")
     with pytest.raises(LlamaError, match="isn't running"):
-        server.generate_json(CHAT, schema(1), 10, timeout=10)
+        server.generate_json(CHAT, schema([1]), 10, timeout=10)
 
 
 def test_a_server_that_exits_at_once_is_reported(tmp_path: Path) -> None:

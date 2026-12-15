@@ -1,17 +1,23 @@
 """Judgment calls by a small local model: which lines to drop and where chapters start.
 
-The model never writes book text. It sees numbered lines and answers with **one label per
-line**, as JSON that llama.cpp forces into a fixed schema::
+The model never writes book text, and it's only asked about lines it could change. Only short
+lines that don't read as sentences can be dropped or start a chapter (the guards below), so
+those are the only lines it labels; every other line is kept without asking. Each request
+shows a run of numbered lines, with a few lines of context around the ones asked about, and
+the model answers with **one label per line asked about, keyed by its number**, as JSON
+that llama.cpp forces into a fixed schema::
 
-    {"labels": ["drop", "chapter_start", "keep", "keep", "drop"]}
+    {"1": "drop", "3": "chapter_start", "4": "keep"}
 
-The grammar allows exactly as many labels as there are lines, each one of ``keep``, ``drop``
-and ``chapter_start``, so the model has to decide on every line. (An earlier version asked
-for the numbers of the lines to drop; LFM3-1.7B then named every line.) The app then makes
-the edits itself (:func:`apply_verdicts`) and checks the result (:func:`check_edit`): every
-kept line must be byte-for-byte the line it was, in the same order, and the only lines
-missing must be the ones dropped. So a model mistake can at worst drop a whole line, and the
-guards below limit which lines it may drop:
+The grammar allows exactly those keys, in order, each with one of ``keep``, ``drop`` and
+``chapter_start``, so the model decides on every line it's asked about, and the key in
+front of each label keeps it on the right line. (Earlier versions asked for the numbers of
+the lines to drop, then for a plain list of labels for every line; LFM3-1.7B named every
+line in the first, and lost its place in the second.) The app then makes the edits itself
+(:func:`apply_verdicts`) and checks the result (:func:`check_edit`): every kept line must be
+byte-for-byte the line it was, in the same order, and the only lines missing must be the
+ones dropped. So a model mistake can at worst drop a whole line, and the guards below limit
+which lines it may drop:
 
 - **Only short lines can be dropped.** A drop on a line longer than
   :attr:`JudgeOptions.max_drop_words` words is refused (the line is kept) and reported. Page
@@ -24,16 +30,17 @@ guards below limit which lines it may drop:
   entries end in a number, running headers have no punctuation, and notes like
   "[Illustration]" end in a bracket.
 - **Chapter headings are never dropped**: a line the cleanup rules read as a chapter heading
-  ("CHAPTER II.", "I. A SCANDAL IN BOHEMIA") is kept, since its words are spoken as the
-  chapter's title (:func:`looks_like_heading`).
+  ("CHAPTER II.", "I. A SCANDAL IN BOHEMIA"), a capital roman numeral alone, or a play's act
+  or scene is kept, since its words are spoken (:func:`looks_like_heading`). So is the name
+  on the line after a bare "CHAPTER I.".
 - **Only short headings can start a chapter.** A chapter start is refused on a blank line, a
   long line, a line that reads as a sentence, and a contents entry (a title followed by a page
   number, such as "Heading to Chapter IV. 18").
 - **Anything unexpected keeps the text.** A reply that isn't valid JSON or has the wrong
-  number of labels is asked again, then that window of lines is left as it was. A request
-  that takes too long is given up and its window kept (:func:`request_timeout`); if that
-  keeps happening, or the model stops, the AI pass stops (:class:`JudgeStopped`) and the
-  book is converted without it.
+  keys is asked again, then those lines are kept as they were. A request that takes too long
+  is given up and its lines kept (:func:`request_timeout`); if that keeps happening, or the
+  model stops, the AI pass stops (:class:`JudgeStopped`) and the book is converted without
+  it.
 
 Long lines are shortened in the prompt (:attr:`JudgeOptions.preview_chars`), which keeps the
 prompt small, but the edits are always made on the full, original lines.
@@ -130,8 +137,8 @@ class JudgeOptions:
     keep_sentences: bool = True  # a drop on a line that looks like a sentence is refused
     max_heading_words: int = 12  # a chapter start on a longer line is refused
     preview_chars: int = 160  # longer lines are shortened in the prompt (never in the book)
-    window_lines: int = 40  # lines per request
-    window_chars: int = 7_000  # and at most this many prompt characters of lines per request
+    window_lines: int = 40  # the lines asked about in one request span at most this many lines
+    context_lines: int = 3  # lines shown before and after them, for context
     retries: int = 1  # a bad reply is asked again this many times, then the window is kept
     example: bool = True  # show the model a worked example first (few-shot)
     # Time limits. Before any reply, a request may take as long as these speeds allow (a slow
@@ -176,13 +183,14 @@ class Stats:
     """Totals over every request, for the speed tests and the time limits."""
 
     requests: int = 0
-    failed_windows: int = 0  # windows kept as they were: bad replies or a timeout
+    failed_requests: int = 0  # requests whose lines were kept: bad replies or a timeout
     timeouts: int = 0
     prompt_tokens: int = 0
     generated_tokens: int = 0
     prompt_ms: float = 0.0
     generated_ms: float = 0.0
     errors: list[str] = field(default_factory=list)
+    lines_asked: int = 0  # lines the model was asked to label (once each, retries aside)
 
     def add(self, reply: Reply) -> None:
         self.requests += 1
@@ -205,12 +213,12 @@ class Stats:
 
 
 SYSTEM_PROMPT = """\
-You prepare books for audiobook narration. You get numbered lines from a book. Label every \
-line with one word, in order.
+You prepare books for audiobook narration. You get numbered lines from a book, and label \
+the lines you are asked about with one word each.
 
 keep: the book's own text, read aloud: the story, dialogue (even one word), letters and \
-their signatures, poems, quotations, a preface or introduction, and headings inside a \
-chapter.
+their signatures, poems and their titles, quotations, stage directions, a preface or \
+introduction, and headings inside a chapter.
 
 drop: lines a narrator skips: page numbers; running headers and footers (the book's or \
 chapter's title repeated at the top or bottom of a page, maybe with a page number); entries \
@@ -265,22 +273,18 @@ EXAMPLE: tuple[tuple[str, Verdict], ...] = (
 )
 
 
-def schema(count: int) -> dict[str, object]:
-    """The JSON schema for a reply about ``count`` lines: exactly one label per line.
+def schema(numbers: Sequence[int]) -> dict[str, object]:
+    """The JSON schema for a reply about the lines with these numbers: one label for each,
+    keyed by its number, in order.
 
-    llama.cpp turns it into a grammar, so the model can only answer with ``count`` labels.
+    llama.cpp turns it into a grammar, so the model can only answer with those keys.
     """
+    label = {"type": "string", "enum": [verdict.value for verdict in Verdict]}
+    keys = [str(number) for number in numbers]
     return {
         "type": "object",
-        "properties": {
-            "labels": {
-                "type": "array",
-                "items": {"type": "string", "enum": [verdict.value for verdict in Verdict]},
-                "minItems": count,
-                "maxItems": count,
-            }
-        },
-        "required": ["labels"],
+        "properties": dict.fromkeys(keys, label),
+        "required": keys,
         "additionalProperties": False,
     }
 
@@ -301,33 +305,93 @@ def preview(line: str, limit: int) -> str:
     return f"{cut} …"
 
 
-def prompt(lines: Sequence[str], options: JudgeOptions) -> str:
-    """The user message: the lines, numbered from 1."""
-    numbered = "\n".join(
+def prompt(lines: Sequence[str], numbers: Sequence[int], options: JudgeOptions) -> str:
+    """The user message: the lines, numbered from 1, then which of them to label."""
+    shown = "\n".join(
         f"[{number}] {preview(line, options.preview_chars)}"
         for number, line in enumerate(lines, start=1)
     )
-    return f"Label each of these {len(lines)} lines.\n{numbered}"
+    if len(numbers) == 1:
+        return f"{shown}\n\nLabel line {numbers[0]}."
+    return f"{shown}\n\nLabel lines {', '.join(str(number) for number in numbers)}."
 
 
-def answer(verdicts: Sequence[Verdict]) -> str:
+def answer(labels: Mapping[int, Verdict]) -> str:
     """A reply in the schema's shape, as the worked example's answer."""
-    return json.dumps({"labels": [verdict.value for verdict in verdicts]})
+    return json.dumps({str(number): label.value for number, label in labels.items()})
 
 
-def messages(lines: Sequence[str], options: JudgeOptions) -> list[dict[str, str]]:
-    """The chat for one request: the instructions, the worked example, then the lines."""
+def can_change(line: str, options: JudgeOptions) -> bool:
+    """Whether the guards could let the model change this line, so it's worth asking about:
+    a short line that doesn't read as a sentence (it could be dropped), or a short heading
+    (it could start a chapter). Every other line is kept without asking."""
+    if not line.strip() or words(line) > max(options.max_drop_words, options.max_heading_words):
+        return False
+    return not looks_like_sentence(line) or looks_like_heading(line)
+
+
+@dataclass(frozen=True, slots=True)
+class Request:
+    """One request: the run of lines shown, and the lines in it the model labels."""
+
+    shown: range  # 0-based indices into the lines
+    asked: tuple[int, ...]  # 0-based indices into the lines, all in ``shown``, ascending
+
+
+def requests(lines: Sequence[str], options: JudgeOptions) -> list[Request]:
+    """Group the lines worth asking about (:func:`can_change`) into requests.
+
+    Lines asked about together span at most ``window_lines`` lines, and are close enough that
+    their context runs together; each request shows ``context_lines`` lines before and after
+    them. Every line worth asking about is asked about exactly once, in order.
+    """
+    asked = [index for index, line in enumerate(lines) if can_change(line, options)]
+    gap = 2 * options.context_lines + 1  # further apart than this, the context wouldn't touch
+    groups: list[list[int]] = []
+    for index in asked:
+        group = groups[-1] if groups else None
+        if group and index - group[-1] <= gap and index - group[0] < options.window_lines:
+            group.append(index)
+        else:
+            groups.append([index])
+    return [
+        Request(
+            range(
+                max(0, group[0] - options.context_lines),
+                min(len(lines), group[-1] + options.context_lines + 1),
+            ),
+            tuple(group),
+        )
+        for group in groups
+    ]
+
+
+def _example(options: JudgeOptions) -> list[dict[str, str]]:
+    """The worked example as a user message and the assistant's answer."""
+    lines = [line for line, _ in EXAMPLE]
+    asked = [index for index, line in enumerate(lines) if can_change(line, options)]
+    labels = {index + 1: EXAMPLE[index][1] for index in asked}
+    return [
+        {"role": "user", "content": prompt(lines, list(labels), options)},
+        {"role": "assistant", "content": answer(labels)},
+    ]
+
+
+def messages(
+    lines: Sequence[str], numbers: Sequence[int], options: JudgeOptions
+) -> list[dict[str, str]]:
+    """The chat for one request: the instructions, the worked example, then the lines, of
+    which the ones numbered ``numbers`` (from 1) are to be labelled."""
     chat = [{"role": "system", "content": SYSTEM_PROMPT}]
     if options.example:
-        chat.append({"role": "user", "content": prompt([line for line, _ in EXAMPLE], options)})
-        chat.append({"role": "assistant", "content": answer([label for _, label in EXAMPLE])})
-    chat.append({"role": "user", "content": prompt(lines, options)})
+        chat.extend(_example(options))
+    chat.append({"role": "user", "content": prompt(lines, numbers, options)})
     return chat
 
 
 def max_tokens(count: int) -> int:
-    """A cap on the reply's length: enough for ``count`` of the longest label, plus the key."""
-    return 16 + 9 * count
+    """A cap on the reply's length: enough for ``count`` keys with the longest label."""
+    return 16 + 12 * count
 
 
 def request_timeout(
@@ -351,32 +415,32 @@ def request_timeout(
     return max(options.min_timeout, slowest)
 
 
-def parse_reply(text: str, count: int) -> dict[int, Verdict]:
-    """Read a reply about ``count`` lines into verdicts, by 0-based line index.
+def parse_reply(text: str, numbers: Sequence[int]) -> dict[int, Verdict]:
+    """Read a reply about the lines with these numbers (from 1) into verdicts, by number.
 
     Only lines labelled "drop" or "chapter_start" are in the result; the rest are kept.
 
     Raises:
         JudgeOutputError: if the reply isn't the expected JSON, or doesn't have exactly one
-            known label per line.
+            known label for each number.
     """
     try:
         payload = json.loads(text)
     except json.JSONDecodeError as error:
         raise JudgeOutputError(f"the reply isn't JSON: {error}") from None
-    if not isinstance(payload, dict) or set(payload) != {"labels"}:
-        raise JudgeOutputError("the reply must have exactly the key labels")
-    labels = payload["labels"]
-    if not isinstance(labels, list):
-        raise JudgeOutputError("labels must be a list")
-    if len(labels) != count:
-        raise JudgeOutputError(f"there are {len(labels)} labels for {count} lines")
+    if not isinstance(payload, dict):
+        raise JudgeOutputError("the reply must be a JSON object")
+    if set(payload) != {str(number) for number in numbers}:
+        raise JudgeOutputError(
+            f"the reply labels lines {', '.join(payload)}, not {', '.join(map(str, numbers))}"
+        )
     verdicts: dict[int, Verdict] = {}
-    for index, label in enumerate(labels):
+    for number in numbers:
+        label = payload[str(number)]
         if not isinstance(label, str) or label not in _LABELS:
-            raise JudgeOutputError(f"label {index + 1} is {label!r}, which isn't a label")
+            raise JudgeOutputError(f"line {number}'s label is {label!r}, which isn't a label")
         if label != Verdict.KEEP:
-            verdicts[index] = Verdict(label)
+            verdicts[number] = Verdict(label)
     return verdicts
 
 
@@ -400,21 +464,36 @@ def looks_like_sentence(line: str) -> bool:
     It needs a lowercase letter, and either ends with sentence punctuation (".", "!", "?",
     "…", or "," ":" ";" "—" where it carries on), perhaps followed by closing quotes, or
     opens with a quotation mark (dialogue) without ending in a page number, or starts with
-    a lowercase word and has more words after it (the rest of a sentence). "“Yes.”",
-    "So Della did it.", "“Very truly yours,", "“But your client—”" and "farther
-    recommending to us" are sentences;
+    a lowercase word and has more words after it (the rest of a sentence). A line wholly in
+    brackets is a sentence if what's inside is, like a play's "[Exit Ghost.]", unless it's an
+    editor's note ("[Illustration: …]", "[Transcriber's note: …]"). "“Yes.”",
+    "So Della did it.", "“Very truly yours,", "“But your client—”", "farther
+    recommending to us" and "[_The cock crows._]" are sentences;
     "12", "THE GIFT OF THE MAGI", "Mr. and Mrs. Bennet 5", "“The arrival” 9" (a list of
     illustrations), "[Illustration:" and "[Illustration.]" aren't.
     """
     text = line.strip()
-    if not any(char.islower() for char in text) or text.startswith("["):
-        return False  # no lowercase: a heading or a number; "[...": an editor's note
+    if not any(char.islower() for char in text):
+        return False  # no lowercase: a heading or a number
+    if text.startswith("["):
+        inside = _EMPHASIS.sub("", text[1:].rstrip("]")).strip()
+        if not text.endswith("]") or "[" in inside or "]" in inside or _EDITORS_NOTE.match(inside):
+            return False  # "[Illustration:", "[1] A footnote.", "[Illustration.]"
+        return looks_like_sentence(inside)  # "[_Exit Ghost._]"
     if text[0] in _OPENING_QUOTES and not _PAGE_NUMBER_END.search(text):
         return True
     if text[0].islower() and words(text) > 1:
         return True  # carries on a sentence from the line before ("farther recommending to us")
     text = text.rstrip(_CLOSERS).rstrip()
     return bool(text) and text[-1] in _SENTENCE_END
+
+
+# The first word of an editor's note in brackets, rather than the book's own text.
+_EDITORS_NOTE = re.compile(
+    r"(?:illustration|frontispiece|copyright|transcriber|footnote|sidenote|note|pg|page|blank|"
+    r"editor|greek|hebrew|arabic|music|image|picture|plate|figure|fig)\b",
+    re.IGNORECASE,
+)
 
 
 # A title, then dots or a space, then a page number: "Mr. and Mrs. Bennet 5", "Preface .... xi".
@@ -425,35 +504,40 @@ _CONTENTS_ENTRY = re.compile(r"[^\W\d_].*?(?:\.{2,}|\s)\s*(?:\d{1,4}|[ivxlc]{1,6
 def looks_like_contents_entry(line: str) -> bool:
     """Whether a line reads as an entry in a contents page or a list of illustrations: words
     followed by a page number ("I. Down the Rabbit-Hole 1", "Heading to Chapter IV. 18"), but
-    not a chapter heading such as "Chapter 12"."""
+    not a chapter heading such as "Chapter 12" or "Letter 4"."""
     text = line.strip()
-    return bool(_CONTENTS_ENTRY.search(text)) and not is_chapter_heading(text)
+    return (
+        bool(_CONTENTS_ENTRY.search(text))
+        and not is_chapter_heading(text)
+        and not _BARE_HEADING.match(text)
+    )
 
 
 def looks_like_heading(line: str) -> bool:
     """Whether the line reads as a chapter heading: one Tomecast's own rules see
-    ("CHAPTER II.", "I. A SCANDAL IN BOHEMIA", "Part Two"), a capital roman numeral alone
-    ("II", a chapter or poem number), or an act or scene of a play ("ACT I", "SCENE II. A
-    room in the Castle."). Not a page number ("12", "xiv") or a contents entry ("I. Down the
-    Rabbit-Hole 1")."""
+    ("CHAPTER II.", "I. A SCANDAL IN BOHEMIA", "Part Two"), a capital roman numeral alone or
+    before a title ("II", "IV Young Night-Thought": a chapter or a poem), or an act or scene
+    of a play ("ACT I", "SCENE II. A room in the Castle."). Not a page number ("12", "xiv")
+    or a contents entry ("I. Down the Rabbit-Hole 1")."""
     text = line.strip()
+    if looks_like_contents_entry(text):
+        return False
     if _CHAPTER_NUMERAL.match(text) or _PLAY_HEADING.match(text):
         return True
     if is_page_number(text):
         return False
-    return is_chapter_heading(text) or (
-        is_numbered_chapter(text) and not looks_like_contents_entry(text)
-    )
+    return is_chapter_heading(text) or is_numbered_chapter(text)
 
 
-# A capital roman numeral alone on a line: a chapter number ("II"), not a page number, which
-# would be in figures or small roman numerals.
-_CHAPTER_NUMERAL = re.compile(r"^\s*[IVXLC]+\.?\s*$")
+# A capital roman numeral alone on a line, or before a title: a chapter or poem number ("II",
+# "IV Young Night-Thought"), not a page number, which would be in figures or small roman
+# numerals.
+_CHAPTER_NUMERAL = re.compile(r"^\s*[IVXLC]+\.?(?:\s*$|\s+[A-Z])")
 # An act or a scene of a play: "ACT I", "Scene 2", "SCENE III. A room in the Castle."
 _PLAY_HEADING = re.compile(rf"^\s*(?:act|scene)\s+{NUMBER_PATTERN}\b", re.IGNORECASE)
-# A heading with no name of its own: "CHAPTER I.", "Chapter 3", "II", "Part Two".
+# A heading with no name of its own: "CHAPTER I.", "Chapter 3", "II", "Part Two", "Letter 4".
 _BARE_HEADING = re.compile(
-    rf"^\s*(?:(?:chapter|chap\.|part|book|stave|section)\s+)?{NUMBER_PATTERN}\s*[.:]?\]?\s*$",
+    rf"^\s*(?:(?:chapter|chap\.|part|book|stave|section|letter)\s+)?{NUMBER_PATTERN}\s*[.:]?\]?\s*$",
     re.IGNORECASE,
 )
 
@@ -614,36 +698,18 @@ def check_edit(edit: Edit, options: JudgeOptions | None = None) -> None:
         raise EditCheckError("words were lost outside the dropped lines")
 
 
-def windows(lines: Sequence[str], options: JudgeOptions) -> list[range]:
-    """Split the lines into requests of at most ``window_lines`` lines and about
-    ``window_chars`` characters (always at least one line each)."""
-    spans: list[range] = []
-    start = 0
-    size = 0
-    for index, line in enumerate(lines):
-        shown = len(preview(line, options.preview_chars)) + 8
-        if index > start and (
-            index - start >= options.window_lines or size + shown > options.window_chars
-        ):
-            spans.append(range(start, index))
-            start, size = index, 0
-        size += shown
-    if start < len(lines):
-        spans.append(range(start, len(lines)))
-    return spans
-
-
 def judge_lines(
     lines: Sequence[str],
     model: JsonModel,
     options: JudgeOptions | None = None,
     stats: Stats | None = None,
 ) -> dict[int, Verdict]:
-    """Ask the model about every line, a window at a time. Returns its verdicts by 0-based
-    index (unguarded: :func:`apply_verdicts` applies the guards).
+    """Ask the model about the lines worth asking about, a request at a time (see
+    :func:`requests`). Returns its verdicts by 0-based index (unguarded:
+    :func:`apply_verdicts` applies the guards). Lines it isn't asked about are kept.
 
-    A window whose replies keep failing, or whose request times out, gets no verdicts, so all
-    its lines are kept, and the next window is asked.
+    A request whose replies keep failing, or that times out, gets no verdicts, so its lines
+    are kept, and the next request is asked.
 
     Raises:
         JudgeStopped: after :attr:`JudgeOptions.max_timeouts` timeouts in a row, or if the
@@ -653,18 +719,20 @@ def judge_lines(
     stats = stats if stats is not None else Stats()
     verdicts: dict[int, Verdict] = {}
     timeouts_in_a_row = 0
-    for span in windows(lines, options):
-        chunk = [lines[index] for index in span]
-        chat = messages(chunk, options)
-        reply_tokens = max_tokens(len(chunk))
-        where = f"lines {span.start + 1}-{span.stop}"
+    for request in requests(lines, options):
+        shown = [lines[index] for index in request.shown]
+        numbers = [index - request.shown.start + 1 for index in request.asked]
+        chat = messages(shown, numbers, options)
+        reply_tokens = max_tokens(len(numbers))
+        where = f"lines {request.asked[0] + 1}-{request.asked[-1] + 1}"
+        stats.lines_asked += len(numbers)
         for attempt in range(options.retries + 1):
             timeout = request_timeout(chat, reply_tokens, stats, options)
             try:
-                reply = model.generate_json(chat, schema(len(chunk)), reply_tokens, timeout)
+                reply = model.generate_json(chat, schema(numbers), reply_tokens, timeout)
             except ModelTimeout:
                 stats.timeouts += 1
-                stats.failed_windows += 1
+                stats.failed_requests += 1
                 stats.errors.append(f"{where}: no answer within {timeout:.0f} seconds")
                 timeouts_in_a_row += 1
                 if timeouts_in_a_row >= options.max_timeouts:
@@ -674,7 +742,7 @@ def judge_lines(
                         "The rest of the book is converted without it.",
                         verdicts,
                     ) from None
-                break  # keep this window as it is, and carry on
+                break  # keep these lines as they are, and carry on
             except ModelError as error:
                 raise JudgeStopped(
                     f"The AI pass stopped: the model stopped working ({error}). "
@@ -684,13 +752,15 @@ def judge_lines(
             timeouts_in_a_row = 0
             stats.add(reply)
             try:
-                found = parse_reply(reply.text, len(chunk))
+                found = parse_reply(reply.text, numbers)
             except JudgeOutputError as error:
                 stats.errors.append(f"{where}: {error}")
                 if attempt == options.retries:
-                    stats.failed_windows += 1
+                    stats.failed_requests += 1
                 continue
-            verdicts.update({span.start + index: verdict for index, verdict in found.items()})
+            verdicts.update(
+                {request.shown.start + number - 1: verdict for number, verdict in found.items()}
+            )
             break
     return verdicts
 
