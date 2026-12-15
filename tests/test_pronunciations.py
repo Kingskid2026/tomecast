@@ -299,6 +299,31 @@ def test_a_word_that_starts_with_a_capital_keeps_it_in_the_respelling() -> None:
     assert fixes(("Della", "3-la")).apply("Della") == "3-la"  # no letter to capitalise
 
 
+@pytest.mark.parametrize(
+    ("written", "spoken", "expected"),
+    [
+        # A capital would start a Roman numeral that text prep reads as a number.
+        ("Ivan", "i-vahn", "i-vahn"),
+        ("Isaiah", "i-ZAY-uh", "i-zay-uh"),
+        ("Vivian", "v-vee-an", "v-vee-an"),
+        ("Ivan", "i vahn", "i vahn"),
+        ("Lara", "l-ah-ra", "l-ah-ra"),
+        ("Xena", "x", "x"),  # the whole respelling is one letter
+        # No numeral: these get the capital.
+        ("Alicia", "a-LEE-sha", "A-lee-sha"),  # A is not a numeral's letter
+        ("Dimitri", "di-MEE-tree", "Di-mee-tree"),  # more than one letter
+        ("Mixie", "mix-ee", "Mix-ee"),
+        ("D'Artagnan", "d'ar-TAN-yan", "D'ar-tan-yan"),  # like "I'm": text prep leaves it
+    ],
+)
+def test_a_respelling_that_would_start_with_a_roman_numeral_keeps_its_small_letter(
+    written: str, spoken: str, expected: str
+) -> None:
+    # #68 review: "I-vahn" after "Book", or as a chapter title, was read as "one-vahn".
+    assert fixes((written, spoken)).apply(f"{written} came.") == f"{expected} came."
+    assert fixes((written.lower(), spoken)).apply(f"{written} came.") == f"{expected} came."
+
+
 def test_capitalised_entries_match_that_spelling_and_all_caps() -> None:
     fix = fixes(("Hermione", "her-my-oh-nee"))
     assert (

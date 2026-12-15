@@ -812,6 +812,39 @@ def test_a_respelling_that_starts_a_sentence_keeps_it_a_sentence() -> None:
         assert " ".join(c.text for c in chunks) == paragraph.replace("Della", "Dell-uh")
 
 
+@pytest.mark.parametrize(
+    ("written", "spoken", "said"),
+    [
+        ("Ivan", "i-vahn", "i-vahn"),
+        ("Isaiah", "i-ZAY-uh", "i-zay-uh"),
+        ("Vivian", "v-vee-an", "v-vee-an"),
+        ("Lara", "l-ah-ra", "l-ah-ra"),
+    ],
+)
+def test_a_fixed_name_is_never_read_as_a_roman_numeral(
+    written: str, spoken: str, said: str
+) -> None:
+    # #68 review: with the book's capital, "i-vahn" became "I-vahn", and text prep read that
+    # I as a number: a chapter titled "Ivan" was "one-vahn", "Book Ivan" was "Book one-vahn"
+    # and "George Vivian" was "George the fifth-vee-an".
+    from tomecast.pronunciations import Pronunciation, Pronunciations
+    from tomecast.textprep import TextPrep
+
+    paragraphs = (
+        f"{written} came home.",
+        f"Book {written} was read.",
+        f"Volume {written} was read.",
+        f"George {written} came.",
+        f"Jim was late. {written} was not.",
+    )
+    book = Book("Names", (), "en", (Chapter(written, paragraphs),))
+    prep = TextPrep.for_language("en", Pronunciations((Pronunciation(written, spoken),)))
+    chunks = plan_chunks(book, 200, prep=prep)[0]  # checks every character is in a chunk
+    # No text is lost, and none turns into a number: only the name is respelled.
+    expected = [said, *(paragraph.replace(written, said) for paragraph in paragraphs)]
+    assert " ".join(c.text for c in chunks) == " ".join(expected)
+
+
 def test_a_book_in_another_language_is_voiced_as_written() -> None:
     texts = [c.text for c in plan_chunks(_prep_book("fr"), 200)[0]]
     assert texts[0] == "Chapter XII"

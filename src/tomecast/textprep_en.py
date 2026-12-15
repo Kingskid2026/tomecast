@@ -581,6 +581,14 @@ _AFTER_NAME = re.compile(
 _HEADING_ROMAN = re.compile(
     rf"^(?P<lead>\s*)(?P<num>{ROMAN_PATTERN})(?P<rest>(?:[.:)\u2014\u2013-].*)?)$"
 )
+_STARTS_WITH_NUMERAL = re.compile(rf"(?:{ROMAN_PATTERN})\b" + _NOT_A_CONTRACTION)
+
+
+def starts_with_numeral(text: str) -> bool:
+    """True if ``text`` starts with a whole-word Roman numeral, which the rules below can
+    read as a number: "I-vahn" ("Book I-vahn" is "Book one-vahn") and "V vee", but not
+    "Ivan", "Mix-ee" or "D'ar"."""
+    return _STARTS_WITH_NUMERAL.match(text) is not None
 
 
 def _roman_numerals(text: str) -> str:

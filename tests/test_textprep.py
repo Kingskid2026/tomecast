@@ -14,6 +14,7 @@ from tomecast.textprep_en import (
     ordinal,
     roman_value,
     spoken_number,
+    starts_with_numeral,
     year,
 )
 
@@ -808,6 +809,21 @@ def test_the_rules_still_see_the_capital_of_a_fixed_name() -> None:
     assert prep.body("He left at 3 p.m. Della stayed.") == (
         "He left at three pee em. Dell-uh stayed."
     )
+
+
+def test_the_rules_never_read_a_fixed_name_as_a_roman_numeral() -> None:
+    # #68 review: a capital on "i-vahn" made a heading "Ivan" read "one-vahn".
+    prep = TextPrep.for_language("en", Pronunciations((Pronunciation("Ivan", "i-vahn"),)))
+    assert prep.heading("Ivan") == "i-vahn"
+    assert prep.body("Book Ivan was read.") == "Book i-vahn was read."
+    assert prep.body("Book I was read.") == "Book one was read."  # a real numeral still is one
+    assert starts_with_numeral("I-vahn")
+    assert starts_with_numeral("V vee")
+    assert starts_with_numeral("XIV")
+    assert not starts_with_numeral("Ivan")
+    assert not starts_with_numeral("Mix-ee")
+    assert not starts_with_numeral("D'ar")  # like "I'm"
+    assert not starts_with_numeral("A-lee")
 
 
 def test_a_pronunciation_fix_can_cover_an_abbreviation() -> None:

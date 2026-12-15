@@ -25,6 +25,9 @@ because the pronouncer (eSpeak NG) would spell out a word in capitals letter by 
 Where the book's word starts with a capital letter, so does the respelling (``Della`` is
 said as ``Dell-uh``), so a sentence that starts with a fixed word still reads as a new
 sentence: the chunker takes a lowercase word after a full stop for the same sentence going on.
+A respelling that starts with a lone ``i``, ``v``, ``x``, ``l``, ``c``, ``d`` or ``m``
+(``i-vahn``) stays as it is, since text prep would read that capital letter as a Roman
+numeral.
 
 Phonetic spellings are not supported: audio.cpp's server can't take phonemes (checked in
 v0.9.4; see docs/architecture.md, section 10), and eSpeak reads IPA symbols out by name
@@ -53,6 +56,7 @@ from pathlib import Path
 from typing import Literal
 
 from tomecast.marks import speakable
+from tomecast.textprep_en import starts_with_numeral
 
 GLOBAL_FILE_NAME = "pronunciations.txt"
 BOOK_FILE_SUFFIX = ".pronunciations.txt"
@@ -246,6 +250,11 @@ def _with_capital(written: str, spoken: str) -> str:
     book's capital, every sentence break stays where the book has it. eSpeak says a
     respelling the same either way (checked: ``Dell-uh``, ``Shi-vawn``, ``A-lee-sha``),
     apart from the few words it says differently with a capital (``Polish``, ``polish``).
+
+    A respelling that would then start with a Roman numeral keeps its small letter
+    (``Ivan → i-vahn`` stays ``i-vahn``): text prep reads a capital ``I``, ``V``, ``X``,
+    ``L``, ``C``, ``D`` or ``M`` standing on its own as a number, so a chapter titled
+    "I-vahn" would be read as "one-vahn", and "Book I-vahn" as "Book one-vahn".
     """
     first = next((c for c in written if c.isalnum()), "")
     if not first.isupper():
@@ -254,7 +263,8 @@ def _with_capital(written: str, spoken: str) -> str:
         if character.isalnum():
             if not character.islower():
                 return spoken
-            return spoken[:index] + character.upper() + spoken[index + 1 :]
+            capitalised = spoken[:index] + character.upper() + spoken[index + 1 :]
+            return spoken if starts_with_numeral(capitalised[index:]) else capitalised
     return spoken
 
 
