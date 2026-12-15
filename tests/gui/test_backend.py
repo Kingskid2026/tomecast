@@ -4705,6 +4705,38 @@ def test_closing_the_window_stops_the_ai_passs_server_at_once(
     assert time.monotonic() - started < 5
 
 
+def test_closing_the_window_stops_an_ai_server_that_started_meanwhile(
+    qtbot: QtBot,
+    make_backend: MakeBackend,
+    ai_files: AiFiles,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A server that started just after the window stopped them all (between the pass
+    looking at its Stop and the server being known as running) is stopped when the worker
+    hasn't ended in time, as a voice engine that started meanwhile is."""
+    monkeypatch.setattr(backend_module, "SHUTDOWN_WAIT_MS", 200)
+    model = AiModel(block=True)
+    stopped: list[bool] = []
+
+    def stop_all_servers() -> None:  # the first stop came before the server was known
+        stopped.append(True)
+        if len(stopped) > 1:
+            model.release.set()
+
+    monkeypatch.setattr(llama, "stop_all_servers", stop_all_servers)
+    backend = make_backend(ai_server=model)
+    _open(qtbot, backend, _book_with_stray_lines(tmp_path))
+    backend.setAiCleanup(True)
+    backend.acceptAiDownload()
+    qtbot.waitUntil(model.asking.is_set)
+
+    backend.shutdown()
+    assert stopped == [True, True]
+    assert backend.worker_thread.wait(10_000)
+    assert model.stopped == 1
+
+
 class BrokenAiModel(AiModel):
     """A model whose connection breaks partway through its first reply, raising an error the
     runner doesn't turn into its own (the review's probe)."""

@@ -8,8 +8,10 @@ Safety, as for the audio.cpp engine: the server listens on 127.0.0.1 only, on a 
 and answers only requests that carry a random key made for this run (given to it in its
 environment, ``LLAMA_API_KEY``, not on its command line, where other users could read it).
 It's started tied to Tomecast (:func:`tomecast.oslayer.start_tied`), so it can't outlive
-Tomecast, and :func:`stop_all_servers` stops every one still running (the window calls it
-when it closes).
+Tomecast, in its own process group, so a Ctrl-C in the terminal reaches Tomecast, which stops
+it, and never the server. :func:`stop_all_servers` stops every one still running (the window
+calls it when it closes), and a server that isn't ready, or whose start is interrupted, is
+stopped before the error goes on.
 
 This is the cleanup pass's own runner for now; the OCR add-on's shared runner
 (``tomecast.engines.llamacpp``) will take its place when both have landed.
@@ -283,6 +285,11 @@ class LlamaServer:
                     stdout=log,
                     stderr=subprocess.STDOUT,
                     env=environment,
+                    # Its own process group, as for the voice engine: a Ctrl-C in the
+                    # terminal reaches Tomecast, which stops it, and never the server itself
+                    # (whose own shutdown would end a request as an error, not a stop).
+                    # Windows has no process groups, and Popen ignores this there.
+                    process_group=0,
                 )
         except OSError as error:
             self.stop()
@@ -292,21 +299,26 @@ class LlamaServer:
             aborted = self._aborted
         if aborted:
             process.kill()
+        try:
+            self._wait_until_ready(process)
+        except BaseException:
+            # Not ready, stopped, or interrupted while it waited (Ctrl-C): a server that
+            # isn't handed to the caller is never left running.
+            self.stop()
+            raise
+
+    def _wait_until_ready(self, process: subprocess.Popen[bytes]) -> None:
         deadline = time.monotonic() + self._startup_timeout
         while time.monotonic() < deadline:
             with self._lock:
                 aborted = self._aborted
             if aborted:
-                self.stop()
                 raise LlamaError("llama-server was stopped while it was starting")
             if process.poll() is not None:
-                tail = self._tail()
-                self.stop()
-                raise LlamaError(f"llama-server stopped while starting:\n{tail}")
+                raise LlamaError(f"llama-server stopped while starting:\n{self._tail()}")
             if self._ready():
                 return
             time.sleep(0.25)
-        self.stop()
         raise LlamaError(f"llama-server didn't start within {self._startup_timeout:.0f}s")
 
     def _ready(self) -> bool:
@@ -332,8 +344,11 @@ class LlamaServer:
             try:
                 process.wait(timeout=10)
             except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+                pass
+            finally:
+                if process.poll() is None:  # didn't stop in time, or the wait was interrupted
+                    process.kill()
+                    process.wait()
         if self._own_log and self._log_file is not None:
             self._log_file.unlink(missing_ok=True)
             self._log_file, self._own_log = None, False

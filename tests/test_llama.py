@@ -300,6 +300,132 @@ def test_a_server_without_a_log_leaves_no_file_behind(
     assert _temporary_logs(temp) == set()
 
 
+def _gone(pid: int) -> bool:
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except (OSError, IndexError):
+        return True
+    return state in ("Z", "X")  # exited, and only waiting to be reaped
+
+
+def test_a_start_that_is_interrupted_leaves_no_server_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Ctrl-C (or any other error) while the model loads stops the server it started: the
+    caller never got it, so nothing else would."""
+    fake = _fake_server(tmp_path, "pass")
+    server = LlamaServer(fake, tmp_path / "m.gguf", threads=1, log=tmp_path / "log.txt")
+    started: list[int] = []
+
+    def interrupted(self: LlamaServer) -> bool:
+        assert self.pid is not None
+        started.append(self.pid)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(LlamaServer, "_ready", interrupted)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            server.start()
+        assert server.pid is None
+        assert _gone(started[0])
+    finally:
+        if started and not _gone(started[0]):
+            os.kill(started[0], 9)
+
+
+# Stands in for llama-server, and notes a SIGINT (a Ctrl-C) if one ever reaches it.
+_NOTES_CTRL_C = textwrap.dedent(
+    f"""\
+    #!{sys.executable}
+    import http.server, os, signal, sys
+
+    def noted(signum, frame):
+        with open(os.environ["FAKE_SIGNALS"], "a") as notes:
+            notes.write("SIGINT\\n")
+        os._exit(0)
+
+    signal.signal(signal.SIGINT, noted)
+    port = int(sys.argv[sys.argv.index("--port") + 1])
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+
+    http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
+    """
+)
+
+# Tomecast, in short: starts the server and works until it's stopped.
+_RUNS_THE_SERVER = textwrap.dedent(
+    """\
+    import sys, time
+    from pathlib import Path
+    from tomecast.ai.llama import LlamaServer
+
+    fake, log = Path(sys.argv[1]), Path(sys.argv[2])
+    with LlamaServer(fake, fake.parent / "m.gguf", threads=1, log=log) as server:
+        print(server.pid, flush=True)
+        time.sleep(60)
+    """
+)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="process groups and PR_SET_PDEATHSIG")
+@pytest.mark.parametrize("stop", ["ctrl-c", "tomecast killed"])
+def test_the_server_never_gets_ctrl_c_and_never_outlives_tomecast(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop: str
+) -> None:
+    """Tied to Tomecast's lifetime, as the voice engine is: a Ctrl-C in the terminal reaches
+    Tomecast, which stops the server, and never the server itself; and if Tomecast is killed
+    (``kill -9``, the out-of-memory killer), the server dies with it."""
+    import signal
+    import subprocess
+    import time
+
+    fake = tmp_path / "llama-server"
+    fake.write_text(_NOTES_CTRL_C)
+    fake.chmod(0o755)
+    notes = tmp_path / "signals.txt"
+    monkeypatch.setenv("FAKE_SIGNALS", str(notes))
+    script = tmp_path / "run_the_server.py"
+    script.write_text(_RUNS_THE_SERVER)
+    pid = 0
+    # A session of its own, like a terminal's foreground job, so the Ctrl-C below can go to its
+    # whole process group (as a terminal sends it) without reaching pytest.
+    child = subprocess.Popen(
+        [sys.executable, str(script), str(fake), str(tmp_path / "log.txt")],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        assert child.stdout is not None
+        pid = int(child.stdout.readline())  # the server is ready
+        if stop == "ctrl-c":
+            os.killpg(child.pid, signal.SIGINT)  # what a terminal does on Ctrl-C
+        else:
+            child.kill()
+        child.wait(timeout=20)
+        deadline = time.monotonic() + 10
+        while not _gone(pid):
+            assert time.monotonic() < deadline, "llama-server outlived Tomecast"
+            time.sleep(0.05)
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+        if pid and not _gone(pid):
+            os.kill(pid, signal.SIGKILL)
+        if child.stdout is not None:
+            child.stdout.close()
+    assert not notes.exists()  # the Ctrl-C reached Tomecast alone
+
+
 def test_judge_downloads_are_pinned_opt_in_and_not_in_the_default_set() -> None:
     for asset in manifest.AI_CLEANUP_ASSETS:
         assert asset.opt_in
