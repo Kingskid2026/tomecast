@@ -14,13 +14,19 @@
 curl -fsSL https://raw.githubusercontent.com/Kingskid2026/tomecast/main/install.sh | sh
 ```
 
-Then open **Tomecast** from your app launcher, or run `tomecast --help`. Run the same line again any time to update. No `sudo`: the script is [short and readable](install.sh). It installs [uv](https://docs.astral.sh/uv/) if it's missing, installs Tomecast from [PyPI](https://pypi.org/project/tomecast/) into your home folder, and adds Tomecast to your app launcher and to the "Open with" menu for EPUB files. On first launch, Tomecast downloads only the engines and models your machine needs, and asks before downloading.
+No curl? Use wget:
+
+```sh
+wget -qO- https://raw.githubusercontent.com/Kingskid2026/tomecast/main/install.sh | sh
+```
+
+Then open **Tomecast** from your app launcher, or run `tomecast --help`. Run the same line again any time to update. Running it again after a distro upgrade is safe, and fixes a Tomecast that stopped starting after one. No `sudo`: the script is [short and readable](install.sh). It installs [uv](https://docs.astral.sh/uv/) if it's missing, installs Tomecast from [PyPI](https://pypi.org/project/tomecast/) into your home folder on uv's own copy of Python (so a distro upgrade can't take it away), and adds Tomecast to your app launcher and to the "Open with" menu for EPUB files. On first launch, Tomecast downloads only the engines and models your machine needs, and asks before downloading.
 
 | Your system | Support |
 |---|---|
-| Ubuntu 22.04 and newer, Debian 12 and newer, Fedora 35 and newer (including Bazzite), RHEL/Alma/Rocky 9+, Arch-based ones, openSUSE Tumbleweed: anything with glibc 2.34 or newer (check with `ldd --version`) | Everything. Every engine change is tested with real conversions on Ubuntu 22.04/24.04, Debian 12/13, Fedora 43/44 and Arch |
+| Ubuntu 22.04 and newer, Debian 12 and newer, Fedora 35 and newer (including Bazzite), RHEL/Alma/Rocky 9+, Arch-based ones, openSUSE Tumbleweed: anything with glibc 2.34 or newer (check with `ldd --version`) | Everything. Every engine change is tested with real conversions on Ubuntu 22.04/24.04, Debian 12/13, Fedora 43/44/45 and Arch |
 | A graphics card from NVIDIA, AMD or Intel | Optional. Tomecast uses it through the Vulkan driver you already have, and never installs or changes drivers. Without one, it uses the CPU |
-| Older distros (Ubuntu 20.04, Debian 11, RHEL 8 and earlier) | Not supported: the window library Tomecast uses (Qt, through PySide6) needs glibc 2.34, so Tomecast won't install there |
+| Older distros (Ubuntu 20.04, Debian 11, RHEL 8 and earlier) | Not supported: the window library Tomecast uses (Qt, through PySide6) needs glibc 2.34, so Tomecast won't install there (the installer says so and stops) |
 | Processors without AVX2 (Intel before 2013, AMD before 2015, many Pentium and Celeron chips) | Not supported yet |
 | Alpine, NixOS, ARM computers | Not supported yet |
 | Windows and Mac | Windows is planned for 1.0. A Mac version isn't planned yet |

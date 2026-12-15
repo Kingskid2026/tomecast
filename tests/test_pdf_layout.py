@@ -582,8 +582,9 @@ class FakeSession:
 
 @pytest.fixture
 def fake_model(monkeypatch: pytest.MonkeyPatch) -> heron.HeronModel:
-    """A HeronModel whose ONNX Runtime session is a FakeSession (no model file needed)."""
-    import onnxruntime
+    """A HeronModel whose ONNX Runtime session is a FakeSession (no model file needed).
+    Skipped where ONNX Runtime has no build for the Python (none for 3.15 yet)."""
+    onnxruntime = pytest.importorskip("onnxruntime")
 
     monkeypatch.setattr(onnxruntime, "InferenceSession", FakeSession)
     return heron.HeronModel(Path("no-such-model.onnx"), threads=1)
