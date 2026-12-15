@@ -1,0 +1,69 @@
+# North of Boston by Robert Frost (1914), as Standard Ebooks' EPUB (se_frost), read with Tomecast's EPUB reader, which gives a stanza or a speech per paragraph: the imprint (the producer's note, in sentences too long to drop), the dedication ("To E. M. F. This book of people"), the opening poem, then the start and end of "The Death of the Hired Man", the start of "The Fear" (short speeches split over paragraphs, such as "“I didn’t see it." and "Are you sure—”") and "Good Hours". Chapter titles are lines of their own. Every line but the imprint's is the book's own text. The cleanup rules leave out the short sections before the first poem as front matter (rules).
+# Columns: gold label (keep, drop, chapter_start, either), whether Tomecast's cleanup
+# rules already remove the line (rules) or not (-), the line. Labelled by hand.
+drop	rules	Imprint
+drop	rules	This ebook is the product of many hours of hard work by volunteers for Standard Ebooks, and builds on the hard work of other literature lovers made possible by the public domain.
+drop	rules	This particular ebook is based on a transcription from Project Gutenberg and on digital scans from the Internet Archive.
+drop	rules	The source text and artwork in this ebook are believed to be in the United States public domain; that is, they are believed to be free of copyright restrictions in the United States. They may still be copyrighted in other countries, so users located outside of the United States must check their local laws before using this ebook. The creators of, and contributors to, this ebook dedicate their contributions to the worldwide public domain via the terms in the CC0 1.0 Universal Public Domain Dedication. For full license information, see the Uncopyright at the end of this ebook.
+drop	rules	Standard Ebooks is a volunteer-driven project that produces ebook editions of public domain literature using modern typography, technology, and editorial standards, and distributes them free of cost. You can download this and other ebooks carefully produced for true book lovers at standardebooks.org.
+either	rules	Dedication
+keep	rules	To E. M. F. This book of people
+chapter_start	rules	The Pasture
+keep	rules	I’m going out to clean the pasture spring; I’ll only stop to rake the leaves away (And wait to watch the water clear, I may): I sha’n’t be gone long.﻿—You come too.
+keep	rules	I’m going out to fetch the little calf That’s standing by the mother. It’s so young, It totters when she licks it with her tongue. I sha’n’t be gone long.﻿—You come too.
+chapter_start	rules	North of Boston
+chapter_start	-	Mending Wall
+keep	-	Something there is that doesn’t love a wall, That sends the frozen-ground-swell under it, And spills the upper boulders in the sun; And makes gaps even two can pass abreast. The work of hunters is another thing: I have come after them and made repair Where they have left not one stone on a stone, But they would have the rabbit out of hiding, To please the yelping dogs. The gaps I mean, No one has seen them made or heard them made, But at spring mending-time we find them there. I let my neighbour know beyond the hill; And on a day we meet to walk the line And set the wall between us once again. We keep the wall between us as we go. To each the boulders that have fallen to each. And some are loaves and some so nearly balls We have to use a spell to make them balance: “Stay where you are until our backs are turned!” We wear our fingers rough with handling them. Oh, just another kind of out-door game, One on a side. It comes to little more: There where it is we do not need the wall: He is all pine and I am apple orchard. My apple trees will never get across And eat the cones under his pines, I tell him. He only says, “Good fences make good neighbours.” Spring is the mischief in me, and I wonder If I could put a notion in his head: “Why do they make good neighbours? Isn’t it Where there are cows? But here there are no cows. Before I built a wall I’d ask to know What I was walling in or walling out, And to whom I was like to give offence. Something there is that doesn’t love a wall, That wants it down.” I could say “Elves” to him, But it’s not elves exactly, and I’d rather He said it for himself. I see him there Bringing a stone grasped firmly by the top In each hand, like an old-stone savage armed. He moves in darkness as it seems to me, Not of woods only and the shade of trees. He will not go behind his father’s saying, And he likes having thought of it so well He says again, “Good fences make good neighbours.”
+chapter_start	-	The Death of the Hired Man
+keep	-	Mary sat musing on the lamp-flame at the table Waiting for Warren. When she heard his step, She ran on tip-toe down the darkened passage To meet him in the doorway with the news And put him on his guard. “Silas is back.” She pushed him outward with her through the door And shut it after her. “Be kind,” she said. She took the market things from Warren’s arms And set them on the porch, then drew him down To sit beside her on the wooden steps.
+keep	-	“When was I ever anything but kind to him? But I’ll not have the fellow back,” he said. “I told him so last haying, didn’t I? ‘If he left then,’ I said, ‘that ended it.’ What good is he? Who else will harbour him At his age for the little he can do? What help he is there’s no depending on. Off he goes always when I need him most. ‘He thinks he ought to earn a little pay, Enough at least to buy tobacco with, So he won’t have to beg and be beholden.’ ‘All right,’ I say, ‘I can’t afford to pay Any fixed wages, though I wish I could.’ ‘Someone else can.’ ‘Then someone else will have to.’ I shouldn’t mind his bettering himself If that was what it was. You can be certain, When he begins like that, there’s someone at him Trying to coax him off with pocket-money﻿— In haying time, when any help is scarce. In winter he comes back to us. I’m done.”
+keep	-	“Sh! not so loud: he’ll hear you,” Mary said.
+keep	-	“I want him to: he’ll have to soon or late.”
+keep	-	“He’s worn out. He’s asleep beside the stove. When I came up from Rowe’s I found him here, Huddled against the barn-door fast asleep, A miserable sight, and frightening, too﻿— You needn’t smile﻿—I didn’t recognise him﻿— I wasn’t looking for him﻿—and he’s changed. Wait till you see.”
+keep	-	“Where did you say he’d been?”
+keep	-	“He didn’t say. I dragged him to the house, And gave him tea and tried to make him smoke. I tried to make him talk about his travels. Nothing would do: he just kept nodding off.”
+keep	-	“What did he say? Did he say anything?”
+keep	-	“But little.”
+keep	-	“Anything? Mary, confess He said he’d come to ditch the meadow for me.”
+keep	-	“Warren!”
+keep	-	“But did he? I just want to know.” “Of course he did. What would you have him say? Surely you wouldn’t grudge the poor old man Some humble way to save his self-respect. He added, if you really care to know, He meant to clear the upper pasture, too. That sounds like something you have heard before? Warren, I wish you could have heard the way He jumbled everything. I stopped to look Two or three times﻿—he made me feel so queer﻿— To see if he was talking in his sleep. He ran on Harold Wilson﻿—you remember﻿— The boy you had in haying four years since. He’s finished school, and teaching in his college. Silas declares you’ll have to get him back. He says they two will make a team for work: Between them they will lay this farm as smooth! The way he mixed that in with other things. He thinks young Wilson a likely lad, though daft On education﻿—you know how they fought All through July under the blazing sun, Silas up on the cart to build the load, Harold along beside to pitch it on.”
+keep	-	“Yes, I took care to keep well out of earshot.”
+keep	-	“Well, those days trouble Silas like a dream. You wouldn’t think they would. How some things linger! Harold’s young college boy’s assurance piqued him. After so many years he still keeps finding Good arguments he sees he might have used. I sympathise. I know just how it feels To think of the right thing to say too late. Harold’s associated in his mind with Latin. He asked me what I thought of Harold’s saying He studied Latin like the violin Because he liked it﻿—that an argument! He said he couldn’t make the boy believe He could find water with a hazel prong﻿— Which showed how much good school had ever done him. He wanted to go over that. But most of all He thinks if he could have another chance To teach him how to build a load of hay﻿—”
+keep	-	“I know, that’s Silas’ one accomplishment. He bundles every forkful in its place, And tags and numbers it for future reference, So he can find and easily dislodge it In the unloading. Silas does that well. He takes it out in bunches like big birds’ nests. You never see him standing on the hay He’s trying to lift, straining to lift himself.”
+keep	-	“He thinks if he could teach him that, he’d be Some good perhaps to someone in the world. He hates to see a boy the fool of books. Poor Silas, so concerned for other folk, And nothing to look backward to with pride, And nothing to look forward to with hope, So now and never any different.”
+keep	-	Part of a moon was falling down the west, Dragging the whole sky with it to the hills. Its light poured softly in her lap. She saw And spread her apron to it. She put out her hand Among the harp-like morning-glory strings, Taut with the dew from garden bed to eaves, As if she played unheard the tenderness That wrought on him beside her in the night. “Warren,” she said, “he has come home to die: You needn’t be afraid he’ll leave you this time.”
+keep	-	“Home,” he mocked gently.
+keep	-	“Yes, what else but home? It all depends on what you mean by home. Of course he’s nothing to us, any more Than was the hound that came a stranger to us Out of the woods, worn out upon the trail.”
+keep	-	“Home is the place where, when you have to go there, They have to take you in.”
+keep	-	“Warren,” she questioned.
+keep	-	“Dead,” was all he answered.
+chapter_start	-	The Fear
+keep	-	A lantern light from deeper in the barn Shone on a man and woman in the door And threw their lurching shadows on a house Near by, all dark in every glossy window. A horse’s hoof pawed once the hollow floor, And the back of the gig they stood beside Moved in a little. The man grasped a wheel, The woman spoke out sharply, “Whoa, stand still!” “I saw it just as plain as a white plate,” She said, “as the light on the dashboard ran Along the bushes at the roadside﻿—a man’s face. You must have seen it too.”
+keep	-	“I didn’t see it.
+keep	-	Are you sure﻿—”
+keep	-	“Yes, I’m sure!”
+keep	-	“﻿—it was a face?”
+keep	-	“Joel, I’ll have to look. I can’t go in, I can’t, and leave a thing like that unsettled. Doors locked and curtains drawn will make no difference. I always have felt strange when we came home To the dark house after so long an absence, And the key rattled loudly into place Seemed to warn someone to be getting out At one door as we entered at another. What if I’m right, and someone all the time﻿— Don’t hold my arm!”
+keep	-	“I say it’s someone passing.”
+keep	-	“You speak as if this were a travelled road. You forget where we are. What is beyond That he’d be going to or coming from At such an hour of night, and on foot too. What was he standing still for in the bushes?”
+keep	-	“It’s not so very late﻿—it’s only dark. There’s more in it than you’re inclined to say. Did he look like﻿—?”
+keep	-	“He looked like anyone. I’ll never rest to-night unless I know. Give me the lantern.”
+keep	-	“You don’t want the lantern.”
+keep	-	She pushed past him and got it for herself.
+keep	-	“You’re not to come,” she said. “This is my business. If the time’s come to face it, I’m the one To put it the right way. He’d never dare﻿— Listen! He kicked a stone. Hear that, hear that! He’s coming towards us. Joel, go in﻿—please. Hark!﻿—I don’t hear him now. But please go in.”
+keep	-	“In the first place you can’t make me believe it’s﻿—”
+keep	-	“It is﻿—or someone else he’s sent to watch. And now’s the time to have it out with him While we know definitely where he is. Let him get off and he’ll be everywhere Around us, looking out of trees and bushes Till I sha’n’t dare to set a foot outdoors. And I can’t stand it. Joel, let me go!”
+keep	-	“But it’s nonsense to think he’d care enough.”
+keep	-	“You mean you couldn’t understand his caring. Oh, but you see he hadn’t had enough﻿— Joel, I won’t﻿—I won’t﻿—I promise you. We mustn’t say hard things. You mustn’t either.”
+keep	-	“I’ll be the one, if anybody goes! But you give him the advantage with this light. What couldn’t he do to us standing here! And if to see was what he wanted, why He has seen all there was to see and gone.”
+keep	-	He appeared to forget to keep his hold, But advanced with her as she crossed the grass.
+keep	-	“What do you want?” she cried to all the dark. She stretched up tall to overlook the light That hung in both hands hot against her skirt.
+keep	-	“There’s no one; so you’re wrong,” he said.
+keep	-	“There is.﻿— What do you want?” she cried, and then herself Was startled when an answer really came.
+keep	-	“Nothing.” It came from well along the road.
+keep	-	She reached a hand to Joel for support: The smell of scorching woollen made her faint.
+chapter_start	-	Good Hours
+keep	-	I had for my winter evening walk﻿— No one at all with whom to talk, But I had the cottages in a row Up to their shining eyes in snow.
+keep	-	And I thought I had the folk within: I had the sound of a violin; I had a glimpse through curtain laces Of youthful forms and youthful faces.
+keep	-	I had such company outward bound. I went till there were no cottages found. I turned and repented, but coming back I saw no window but that was black.
+keep	-	Over the snow my creaking feet Disturbed the slumbering village street Like profanation, by your leave, At ten o’clock of a winter eve.
