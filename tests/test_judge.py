@@ -993,6 +993,27 @@ def test_a_chapter_start_that_would_make_cleanup_leave_out_text_is_taken_back() 
     assert judged.edits[0].starts == (5,)
 
 
+def test_a_signature_made_a_heading_that_cleanup_would_leave_out_is_taken_back() -> None:
+    """Gulliver's Travels (Standard Ebooks): a start on the signature "Richard Sympson" or the
+    date "April 2, 1727" at the end of a preface would make it a heading with nothing under
+    it, which cleanup leaves out as front matter. The rules alone speak both, so the starts
+    are taken back. (A heading the book already had may go unspoken: it heads nothing.)"""
+    letter = tuple(f"Sentence {n} of the letter, {' '.join(['word'] * 9)}." for n in range(8))
+    book = Book("Gulliver\u2019s Travels", (), "en", (
+        Chapter("Introduction", ("The Publisher to the Reader",
+                                 "[As given in the original edition.]", *letter,
+                                 "Richard Sympson")),
+        Chapter("Preface", ("A Letter from Captain Gulliver to His Cousin Sympson",
+                            "Written in the Year 1727", *letter, "April 2, 1727")),
+        Chapter("Part I: A Voyage to Lilliput", ()),
+        Chapter("I", tuple(f"Story {n}, {' '.join(['word'] * 9)}." for n in range(30))),
+    ))  # fmt: skip
+    judged = judge_book(book, FakeModel([START_EVERYTHING] * 4))
+    assert [r.line for r in judged.edits[0].refused if r.reason == START_LOSES_TEXT] == [10]
+    assert [r.line for r in judged.edits[1].refused if r.reason == START_LOSES_TEXT] == [1, 10]
+    assert spoken_after_cleanup(book) - spoken_after_cleanup(judged.book) == Counter()
+
+
 def test_left_out_lines_are_grouped_and_any_can_be_put_back() -> None:
     chapters = (
         Chapter("The Pool", ("* * *", "Text one.", "[Pg 12]")),
