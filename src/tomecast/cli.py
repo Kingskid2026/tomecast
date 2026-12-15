@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
+import errno
 import io
 import math
 import os
@@ -27,6 +29,7 @@ from tomecast.cleanup import RULES, CleanupOptions, Matter, Removal, clean
 from tomecast.convert import (
     ConversionProgress,
     MissingAudioError,
+    UnreadableTextError,
     VoiceEngine,
     audio_problem,
     convert_book,
@@ -68,6 +71,13 @@ from tomecast.engines.audiocpp import (
 )
 from tomecast.engines.ming import AutoMing
 from tomecast.hardware import GpuDevice, list_devices, pick_device, vulkan_possible
+from tomecast.language import (
+    language_name,
+    normalize_language,
+    voice_language,
+    voice_reads,
+    voices_for,
+)
 from tomecast.machine import (
     LOW_MEMORY,
     ON_BATTERY,
@@ -118,6 +128,22 @@ def _speed(value: str) -> float:
     return speed
 
 
+def _language(value: str) -> str:
+    """``--language``: a language code or name (``fr``, ``en-GB``, ``eng``, ``French``), as a
+    two-letter code where there is one."""
+    code = normalize_language(value)
+    if code is None or not (code.isascii() and code.isalpha() and 2 <= len(code) <= 3):
+        raise argparse.ArgumentTypeError(f"{value!r} isn't a language code, like en, fr or zh")
+    return code
+
+
+_LANGUAGE_HELP = (
+    "the book's language, as a code like fr or en-GB, when the book doesn't say or says it "
+    "wrong (most TXT books don't say): it picks the number and date rules, and is checked "
+    "against the voice"
+)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the top-level ``tomecast`` argument parser."""
     parser = argparse.ArgumentParser(
@@ -135,8 +161,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     convert.add_argument("book", type=Path, help=f"the ebook to convert ({', '.join(FORMATS)})")
     convert.add_argument(
-        "-o", "--output", type=Path,
-        help="where to write the audiobook (default: BOOK.m4b, or a BOOK folder with --format mp3)",
+        "-o", "--output",
+        help="where to write the audiobook: a file, or a folder to put BOOK.m4b in (default: "
+        "BOOK.m4b, or a BOOK folder with --format mp3)",
     )  # fmt: skip
     convert.add_argument(
         "--format", choices=("m4b", "mp3"), default="m4b",
@@ -153,6 +180,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=1.0,
         help=f"speaking speed, {MIN_SPEED} to {MAX_SPEED} (default: 1.0)",
     )
+    convert.add_argument("--language", type=_language, metavar="LANG", help=_LANGUAGE_HELP)
     convert.add_argument(
         "-y", "--yes", action="store_true",
         help="download what's needed (the voice engine, an add-on's model) without asking",
@@ -264,8 +292,13 @@ def build_parser() -> argparse.ArgumentParser:
     preview.add_argument(
         "--book",
         type=Path,
-        help="also use this book's pronunciation list (BOOK.pronunciations.txt)",
+        help="also use this book's pronunciation list (BOOK.pronunciations.txt), and its "
+        "language's rules",
     )
+    preview.add_argument(
+        "--language", type=_language, metavar="LANG",
+        help="the language whose number and date rules to use (default: the book's, or English)",
+    )  # fmt: skip
     preview.add_argument(
         "--raw", action="store_true",
         help="say the text exactly as typed: no pronunciation lists, no number rules",
@@ -489,12 +522,9 @@ def _desktop_entry(args: argparse.Namespace) -> int:
 
 def _convert(args: argparse.Namespace) -> int:
     book_path: Path = args.book
-    if not book_path.is_file():
-        raise CliError(f"{book_path} doesn't exist")
+    _check_book(book_path)
     output_format: Literal["m4b", "mp3"] = args.format
-    output: Path = args.output or (
-        book_path.with_suffix("") if output_format == "mp3" else book_path.with_suffix(".m4b")
-    )
+    output = _output_path(args.output, output_format, book_path)
     _check_output(output, output_format, book_path, force=args.force)
 
     root = data_dir()
@@ -503,8 +533,12 @@ def _convert(args: argparse.Namespace) -> int:
         # can't run on shouldn't be found out after it.
         check_system()
         book = _read_book(book_path, root, ai_layout=args.ai_layout, assume_yes=args.yes)
-    except (InvalidEbookError, EngineError, OSError) as error:
+    except (InvalidEbookError, EngineError) as error:
         raise CliError(str(error)) from error
+    except OSError as error:
+        raise CliError(_os_problem(error, book_path, "open")) from error
+    if args.language is not None:  # for the rules, routing, the voice check and the tags
+        book = dataclasses.replace(book, language=args.language)
     cleaned = clean(book, _cleanup_options(args))
     book = cleaned.book
     chapters = cleaned.kept
@@ -514,18 +548,31 @@ def _convert(args: argparse.Namespace) -> int:
         print(line)
 
     use_gpu = _wants_gpu(args.gpu)
-    route, speed = _route(args.voice, book.language, args.speed, use_gpu, root)
+    route, speed, route_notes = _route(args.voice, book.language, args.speed, use_gpu, root)
     voice = route.voice
     prep, warnings = _text_prep(book, book_path, root)
     for warning in warnings:
+        print(f"Note: {warning}", file=sys.stderr)
+    # Checked against the voice that reads the book (the routed one) before anything is
+    # downloaded or voiced: text it can't say stops the run now, not hours in. A book that's
+    # refused gets the reason once, without the notes on its language before it.
+    script_notes: list[str] = []
+    try:
+        chunked = plan_chunks(
+            book, MAX_CHARS, chapters, prep=prep, voice=voice, warn=script_notes.append
+        )
+    except UnreadableTextError as error:
+        raise CliError(str(error)) from error
+    for line in route_notes:
+        print(f"Note: {line}")
+    for warning in script_notes:
         print(f"Note: {warning}", file=sys.stderr)
     try:
         builds = _prepare(use_gpu, root, assume_yes=args.yes, voice=voice).builds
         workdir = work_folder(root, book_path, voice, speed, use_gpu=use_gpu, builds=builds)
     except OSError as error:
-        raise CliError(str(error)) from error
+        raise CliError(_os_problem(error, root, "write to", "Tomecast's data folder")) from error
 
-    chunked = plan_chunks(book, MAX_CHARS, chapters, prep=prep)
     plan = [chunk for chapter in chunked for chunk in chapter]
     print(
         f"Converting “{book.title}”: {_plural(len(chapters), 'chapter')}, "
@@ -701,6 +748,74 @@ def _convert(args: argparse.Namespace) -> int:
     return 0
 
 
+_SLASHES = tuple(sep for sep in (os.sep, os.altsep) if sep)
+
+
+def _check_book(path: Path) -> None:
+    """Refuse a book path that isn't a file, saying what it is."""
+    if path.is_dir():
+        raise CliError(f"{path} is a folder, not a book file")
+    if not path.exists():
+        raise CliError(f"{path} doesn't exist")
+    if not path.is_file():
+        raise CliError(f"{path} isn't a file")
+
+
+def _output_path(given: str | None, output_format: Literal["m4b", "mp3"], book: Path) -> Path:
+    """Where to write the audiobook: ``-o`` as typed, or next to the book. For an M4B, a
+    folder (one that exists, or a name ending in a slash) means the book's own name inside
+    it: ``-o Audiobooks/`` writes ``Audiobooks/BOOK.m4b``. An MP3 folder is named as typed."""
+    if given is None:
+        return book.with_suffix("") if output_format == "mp3" else book.with_suffix(".m4b")
+    output = Path(given)
+    if output_format == "m4b":
+        folder = given.endswith(_SLASHES)
+        if folder and not output.is_dir():
+            raise CliError(f"the folder {given} doesn't exist")
+        if folder or output.is_dir():
+            return output / book.with_suffix(".m4b").name
+    return output
+
+
+def _os_problem(
+    error: OSError, path: Path, action: Literal["open", "write to"], what: str = ""
+) -> str:
+    """A plain sentence for a file error, as the window gives one: "couldn't open
+    locked.txt: permission denied", "couldn't write to /…/tomecast (Tomecast's data folder):
+    permission denied", "the disk holding /… is full". ``path`` is what was being opened or
+    written to, and ``what`` what it is, if its name doesn't say."""
+    if error.errno in {errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)}:
+        return f"the disk holding {path} is full"
+    why = (error.strerror or str(error)).rstrip(".")
+    why = why[:1].lower() + why[1:]
+    name = path.name if action == "open" else str(path)
+    return f"couldn't {action} {name}{f' ({what})' if what else ''}: {why}"
+
+
+def _language_note(route: voices.Route, book_language: str | None) -> str | None:
+    """Routing's note on the book's language (:func:`tomecast.voices.route`), with what can be
+    done about it from here: the voices in the book's language, and ``--language`` if the book
+    says its language wrong. A book that doesn't say its language, read by a voice that isn't
+    English, gets a note suggesting ``--language``."""
+    reads = voice_language(route.voice)
+    said = normalize_language(book_language)
+    if reads is None or said == reads:
+        return route.note
+    if said is None:
+        if route.note or reads == "en":
+            return route.note
+        return (
+            f"This book doesn't say what language it's in, so its numbers and dates are read "
+            f"as English, but the voice {route.voice} reads {voice_reads(route.voice)}. If the "
+            f"book is in {language_name(reads)}, add --language {reads}."
+        )
+    if route.note is None:
+        return None
+    others = voices_for(said)
+    hint = f"See `tomecast voices` for {others}; use" if others else "Use"
+    return f"{route.note} {hint} --language if the book's language is wrong."
+
+
 class _EngineNotes:
     """Prints the engine's note (why it uses the CPU although the card was wanted) once,
     and again if it changes: when the card runs out of memory partway through."""
@@ -740,21 +855,29 @@ def _wants_gpu(requested: bool | None) -> bool:
 
 
 def _route(
-    voice: str, language: str | None, speed: float, use_gpu: bool, root: Path
-) -> tuple[voices.Route, float]:
-    """The voice for a book in ``language`` (see :func:`tomecast.voices.route`) and the speed
-    it's made at, printing why if either isn't what was asked for. A premium voice is refused
-    without a graphics card; above 2x it's made at 2x. A Kokoro voice is never refused."""
+    voice: str,
+    language: str | None,
+    speed: float,
+    use_gpu: bool,
+    root: Path,
+    *,
+    book: bool = True,
+) -> tuple[voices.Route, float, list[str]]:
+    """The voice for a book in ``language`` (see :func:`tomecast.voices.route`), the speed
+    it's made at, and the notes saying why if either isn't what was asked for, for the caller
+    to print. A premium voice is refused without a graphics card; above 2x it's made at 2x. A
+    Kokoro voice is never refused. ``book``: there's a book, whose language the note is about
+    (:func:`_language_note`); a preview has none."""
     route = voices.route(voice, language, premium_ok=lambda: voices.premium_can_take(root, use_gpu))
-    if route.note:
-        print(f"Note: {route.note}")
+    note = _language_note(route, language) if book else route.note
+    notes = [note] if note else []
     if not ming.is_ming_voice(route.voice):
-        return route, speed
+        return route, speed, notes
     if not use_gpu:
         raise CliError(voices.NEEDS_GPU)
     if speed > ming.MAX_SPEED:
-        print(f"Note: {ming.CAPPED_NOTE}")
-    return route, ming.capped_speed(speed)
+        notes.append(ming.CAPPED_NOTE)
+    return route, ming.capped_speed(speed), notes
 
 
 def _engine(
@@ -1183,13 +1306,14 @@ def _text_prep(book: Book, book_path: Path | None, root: Path) -> tuple[TextPrep
 
 def _names(args: argparse.Namespace) -> int:
     book_path: Path = args.book
-    if not book_path.is_file():
-        raise CliError(f"{book_path} doesn't exist")
+    _check_book(book_path)
     root = data_dir()
     try:
         book = _read_book(book_path, root, ai_layout=args.ai_layout, assume_yes=args.yes)
-    except (InvalidEbookError, OSError) as error:
+    except InvalidEbookError as error:
         raise CliError(str(error)) from error
+    except OSError as error:
+        raise CliError(_os_problem(error, book_path, "open")) from error
     if not book.chapters:
         raise CliError(f"no readable text found in {book_path.name}")
 
@@ -1218,6 +1342,13 @@ def _preview(args: argparse.Namespace) -> int:
     text = " ".join(args.text).strip()
     output: Path | None = args.output
     if output is not None:
+        if output.is_dir():
+            raise CliError(f"{output} is a folder: give the preview a file name ending in .wav")
+        if output.suffix.lower() != ".wav":  # it's WAV audio, whatever the name says
+            raise CliError(
+                f"{output} doesn't end in .wav: the preview is a WAV file, so give it a name "
+                f"like {output.with_suffix('.wav').name}"
+            )
         if output.exists() and not args.force:
             raise CliError(f"{output} already exists (use --force to overwrite it)")
         if not output.parent.is_dir():
@@ -1227,6 +1358,9 @@ def _preview(args: argparse.Namespace) -> int:
             f"no audio player found ({', '.join(PLAYERS)}). Use -o FILE.wav to save the sound "
             "instead."
         )
+    book_path: Path | None = args.book
+    if book_path is not None:
+        _check_book(book_path)
     try:
         check_system()
     except EngineError as error:
@@ -1235,18 +1369,22 @@ def _preview(args: argparse.Namespace) -> int:
     root = data_dir()
     spoken = text
     if not args.raw:
-        book_path: Path | None = args.book
         fixes, warnings = pronunciations.load_for_book(root, book_path)
         for warning in warnings:
             print(f"Note: {warning}", file=sys.stderr)
-        spoken = TextPrep.for_language(None, fixes).body(text)
+        language = args.language
+        if language is None and book_path is not None:
+            language = _book_language(book_path)
+        spoken = TextPrep.for_language(language, fixes).body(text)
     if not any(character.isalnum() for character in spoken):
         raise CliError("there's nothing to say: give it a word or a sentence")
     if spoken != text:
         print(f"Saying: {spoken}")
 
     use_gpu = _wants_gpu(args.gpu)
-    _unused, speed = _route(args.voice, None, args.speed, use_gpu, root)
+    _unused, speed, route_notes = _route(args.voice, None, args.speed, use_gpu, root, book=False)
+    for line in route_notes:
+        print(f"Note: {line}")
     builds = _prepare(use_gpu, root, assume_yes=args.yes, voice=args.voice).builds
     with tempfile.TemporaryDirectory(prefix="tomecast-preview-") as folder:
         wav = Path(folder) / "preview.wav"
@@ -1269,13 +1407,35 @@ def _preview(args: argparse.Namespace) -> int:
                 stretch_wav(wav, stretched, engine.tempo)
                 wav = stretched
             if output is not None:
-                shutil.copyfile(wav, output)
+                _save_preview(wav, output)
                 print(f"Saved {output}")
             else:
                 play(wav)
         except (EngineError, OSError, wave.Error, RuntimeError, ming.CardStopped) as error:
             raise CliError(str(error)) from error
     return 0
+
+
+def _book_language(book: Path) -> str | None:
+    """The language a book says it's in, for ``preview --book``. A book Tomecast can't read
+    gets a note, and English."""
+    try:
+        return read_book(book).language
+    except InvalidEbookError as error:
+        print(
+            f"Note: couldn't read {book.name} ({error}), so the English rules are used.",
+            file=sys.stderr,
+        )
+        return None
+    except OSError as error:
+        raise CliError(_os_problem(error, book, "open")) from error
+
+
+def _save_preview(wav: Path, output: Path) -> None:
+    try:
+        shutil.copyfile(wav, output)
+    except OSError as error:
+        raise CliError(_os_problem(error, output, "write to")) from error
 
 
 def _voice_text(engine: VoiceEngine, text: str, output: Path) -> None:

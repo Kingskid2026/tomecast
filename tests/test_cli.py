@@ -16,7 +16,7 @@ import wave
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from types import TracebackType
-from typing import Any, ClassVar
+from typing import Any, ClassVar, NoReturn
 
 import pytest
 from epub_factory import NavPoint, Page, build_epub, without_file
@@ -250,7 +250,7 @@ def test_convert_refuses_to_overwrite_without_force(
 @pytest.mark.parametrize(
     ("options", "taken", "message"),
     [
-        (["-o", "{tmp}/Audiobooks"], "folder", "Audiobooks is a folder. Give the audiobook"),
+        (["-o", "{tmp}/Audiobooks/"], None, "the folder {tmp}/Audiobooks/ doesn't exist"),
         (["--format", "mp3", "-o", "{tmp}/mine"], "file", "mine is a file, but --format mp3"),
         (["-o", "{tmp}/story.mp3"], None, "story.mp3 ends in .mp3, but the audiobook is an M4B"),
     ],
@@ -266,20 +266,16 @@ def test_convert_refuses_an_output_that_cant_work_before_voicing_anything(
     book = _epub(tmp_path)
     options = [option.format(tmp=tmp_path) for option in options]
     output = Path(options[-1])
-    if taken == "folder":
-        output.mkdir()
-    elif taken == "file":
+    if taken == "file":
         output.write_bytes(b"keep me")
 
     assert cli.main(["convert", str(book), *options, *force]) == 1
 
     err = capsys.readouterr().err
-    assert message in err
+    assert message.format(tmp=tmp_path) in err
     assert "Run the same command again" not in err
     assert FakeKokoro.voiced == 0  # refused in the first second, not after the whole book
-    if taken == "folder":
-        assert list(output.iterdir()) == []
-    elif taken == "file":
+    if taken == "file":
         assert output.read_bytes() == b"keep me"
     else:
         assert not output.exists()
@@ -766,7 +762,7 @@ def test_preview_applies_the_lists_and_the_number_rules(
 
 
 def test_preview_can_use_a_books_list(tmp_path: Path, played: list[Path]) -> None:
-    book = tmp_path / "story.epub"
+    book = _epub(tmp_path)
     (tmp_path / "story.pronunciations.txt").write_text("Zorp → zawp\n")
     assert cli.main(["preview", "Zorp", "--book", str(book)]) == 0
     assert FakeKokoro.texts == ["Zawp"]
@@ -2146,7 +2142,12 @@ def test_an_engine_failure_under_the_check_still_rolls_back_an_update(
 def test_a_book_the_check_cant_read_is_refused_before_anything_is_voiced(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    russian = "Она сказала, что никогда не вернётся домой."
+    # Mostly English, so the voice can read the book (one that is mostly Russian is refused
+    # sooner, as the voice can't read it at all), but the check can't hear the Russian.
+    russian = (
+        "The rain kept falling on the old grey roofs of the town, and nobody went out. "
+        "Она сказала, что никогда не вернётся домой."
+    )
     assert cli.main(["convert", str(_jabberwock_epub(tmp_path, russian))]) == 1
 
     err = capsys.readouterr().err
@@ -2162,3 +2163,353 @@ def test_the_error_for_skipped_words_names_them() -> None:
                          "It occurred to have wondered.")  # fmt: skip
     error = WordsSkippedError("c001", "It occurred…", "It occurred…", comparison, 6)
     assert "her that she ought" in str(error) and "6 tries" in str(error)
+
+
+# --- The book's language and the voice --------------------------------------------------------
+
+_ANALECTS = (  # 論語 (the Analects), public domain
+    "學而時習之，不亦說乎？有朋自遠方來，不亦樂乎？人不知而不慍，不亦君子乎？\n\n"
+    "巧言令色，鮮矣仁！\n"
+)
+
+
+def test_a_book_the_voice_cant_read_is_refused_before_any_download(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    book = tmp_path / "lunyu.txt"
+    book.write_text(_ANALECTS, encoding="utf-8")
+    asset = Asset(
+        "Kokoro voice model", "https://example.invalid/m.gguf", "0" * 64, 190_000_000, "m"
+    )
+    monkeypatch.setattr(audiocpp, "required_assets", lambda use_gpu: (asset,))
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+
+    assert cli.main(["convert", str(book)]) == 1
+
+    captured = capsys.readouterr()
+    assert (
+        "tomecast: error: this book is mostly Chinese characters (Han), but the voice af_heart "
+        "reads American English, so it can't read the words: they'd come out as letter names or "
+        "noise. The Mandarin Chinese voices read it (see `tomecast voices`).\n"
+    ) in captured.err
+    assert "Kokoro voice model" not in captured.out  # no download offered for it
+    assert FakeKokoro.made == []
+    assert not book.with_suffix(".m4b").exists()
+
+
+def test_a_voice_that_reads_the_book_voices_every_character(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    book = tmp_path / "lunyu.txt"
+    book.write_text(_ANALECTS, encoding="utf-8")
+
+    assert cli.main(["convert", str(book), "--voice", "zf_xiaobei"]) == 0
+
+    out = capsys.readouterr().out
+    assert (  # this TXT book doesn't say its language
+        "Note: This book doesn't say what language it's in, so its numbers and dates are read "
+        "as English, but the voice zf_xiaobei reads Mandarin Chinese. If the book is in "
+        "Chinese, add --language zh.\n"
+    ) in out
+    spoken = "".join("".join(text.split()) for text in FakeKokoro.texts)
+    assert "".join(_ANALECTS.split()) in spoken
+
+    book.with_suffix(".m4b").unlink()
+    assert cli.main(["convert", str(book), "--voice", "zf_xiaobei", "--language", "zh"]) == 0
+    captured = capsys.readouterr()
+    assert "--language" not in captured.out + captured.err
+
+
+def test_text_the_voice_cant_read_gets_a_note_and_is_still_voiced(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    quote = "ἐπὶ οἴνοπα πόντον"
+    voiced = "επι οινοπα πόντον"  # the English rules make polytonic Greek plain (marks.folded)
+    book = build_epub(
+        tmp_path / "sea.epub",
+        [Page("one.xhtml", f"<h1>The Sea</h1><p>As Homer wrote, {quote}, it was dark.</p>")],
+        toc=[NavPoint("The Sea", "one.xhtml")],
+    )
+
+    assert cli.main(["convert", str(book)]) == 0
+
+    assert (
+        "Note: Chapter 1, “The Sea”, has Greek text that the voice af_heart can't read, so it "
+        f"will come out as letter names or noise: “{voiced}”.\n"
+    ) in capsys.readouterr().err
+    assert any(voiced in text for text in FakeKokoro.texts)
+
+
+def _txt(tmp_path: Path, text: str = "It cost $5 on 4 July 1776.\n") -> Path:
+    book = tmp_path / "story.txt"
+    book.write_text(text, encoding="utf-8")
+    return book
+
+
+def test_language_picks_the_number_rules_and_says_when_the_voice_differs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    book = _txt(tmp_path)
+
+    assert cli.main(["convert", str(book), "--language", "fr"]) == 0
+
+    assert "It cost $5 on 4 July 1776." in FakeKokoro.texts  # as written: no English rules
+    assert (
+        "Note: This book's language is French (fr), but the voice af_heart reads American "
+        "English, so it will read the French words with English sounds, and number and date "
+        "rules are English only. See `tomecast voices` for the French voices; use --language "
+        "if the book's language is wrong.\n"
+    ) in capsys.readouterr().out
+
+
+def test_a_book_in_another_language_gets_one_note_about_it(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Routing's note and the language check's are one note, not two about the same thing."""
+    book = build_epub(
+        tmp_path / "miserables.epub",
+        [Page("one.xhtml", "<h1>Livre premier</h1><p>En 1815, M. Myriel était évêque.</p>")],
+        toc=[NavPoint("Livre premier", "one.xhtml")],
+        language="fr",
+    )
+
+    assert cli.main(["convert", str(book)]) == 0
+
+    captured = capsys.readouterr()
+    notes = [line for line in (captured.out + captured.err).splitlines() if "French" in line]
+    assert notes == [
+        "Note: This book's language is French (fr), but the voice af_heart reads American "
+        "English, so it will read the French words with English sounds, and number and date "
+        "rules are English only. See `tomecast voices` for the French voices; use --language "
+        "if the book's language is wrong."
+    ]
+    assert "larger voice file" not in captured.out
+
+
+@pytest.mark.parametrize("language", ["English", "eng", "und", " en"])
+def test_a_book_in_english_however_it_says_so_gets_no_language_note(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], language: str
+) -> None:
+    book = build_epub(
+        tmp_path / "story.epub",
+        [Page("one.xhtml", "<h1>One</h1><p>It cost $5 on 4 July 1776.</p>")],
+        toc=[NavPoint("One", "one.xhtml")],
+        language=language,
+    )
+
+    assert cli.main(["convert", str(book)]) == 0
+
+    assert "It cost five dollars on the fourth of July, seventeen seventy-six." in (
+        FakeKokoro.texts
+    )
+    captured = capsys.readouterr()
+    assert "voice speaks" not in captured.out + captured.err
+    assert "language" not in captured.out + captured.err
+
+
+@pytest.mark.parametrize("language", ["eng", "English", "en-GB"])
+def test_language_takes_any_spelling_of_english(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], language: str
+) -> None:
+    assert cli.main(["convert", str(_txt(tmp_path)), "--language", language]) == 0
+
+    assert "It cost five dollars on the fourth of July, seventeen seventy-six." in (
+        FakeKokoro.texts
+    )
+    captured = capsys.readouterr()
+    assert "--language" not in captured.out + captured.err
+
+
+def test_a_voice_in_another_language_suggests_language(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    book = _txt(tmp_path, "Il était une fois une petite fille.\n")
+
+    assert cli.main(["convert", str(book), "--voice", "ff_siwis"]) == 0
+    assert "If the book is in French, add --language fr." in capsys.readouterr().out
+
+    book.with_suffix(".m4b").unlink()
+    assert cli.main(["convert", str(book), "--voice", "ff_siwis", "--language", "French"]) == 0
+    captured = capsys.readouterr()
+    assert "--language" not in captured.out + captured.err
+
+
+@pytest.mark.parametrize("command", [["convert", "book.epub"], ["preview", "Hello"]])
+@pytest.mark.parametrize("language", ["und", "zzzz", "日本語", "-"])
+def test_a_language_that_isnt_a_code_is_refused(
+    capsys: pytest.CaptureFixture[str], command: list[str], language: str
+) -> None:
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main([*command, "--language", language])
+    assert exit_info.value.code == 2
+    assert "isn't a language code, like en, fr or zh" in capsys.readouterr().err
+
+
+# --- Where the audiobook goes, and plain messages for files -----------------------------------
+
+
+@pytest.mark.parametrize("slash", ["", "/"])
+def test_an_output_folder_gets_the_book_named_inside_it(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], slash: str
+) -> None:
+    book = _epub(tmp_path)
+    folder = tmp_path / "Audiobooks"
+    folder.mkdir()
+
+    assert cli.main(["convert", str(book), "-o", f"{folder}{slash}"]) == 0
+
+    assert [p.name for p in folder.iterdir()] == ["story.m4b"]
+    assert f"Done: {folder / 'story.m4b'}" in capsys.readouterr().out
+    assert cli.main(["convert", str(book), "-o", f"{folder}{slash}"]) == 1
+    assert "story.m4b already exists (use --force" in capsys.readouterr().err
+
+
+def test_an_mp3_folder_can_end_in_a_slash(tmp_path: Path) -> None:
+    book = _epub(tmp_path)
+
+    assert cli.main(["convert", str(book), "--format", "mp3", "-o", f"{tmp_path}/chapters/"]) == 0
+
+    assert len(list((tmp_path / "chapters").glob("*.mp3"))) == 2
+
+
+@pytest.mark.parametrize("command", ["convert", "names"])
+def test_a_folder_given_as_the_book_is_named_as_a_folder(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], command: str
+) -> None:
+    folder = tmp_path / "story.epub"
+    folder.mkdir()
+
+    assert cli.main([command, str(folder)]) == 1
+
+    assert f"tomecast: error: {folder} is a folder, not a book file\n" in capsys.readouterr().err
+
+
+def _locked(path: Path) -> PermissionError:
+    return PermissionError(errno.EACCES, "Permission denied", str(path))
+
+
+@pytest.mark.parametrize("command", ["convert", "names"])
+def test_a_book_that_cant_be_opened_gets_a_plain_message(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+) -> None:
+    book = _epub(tmp_path)
+
+    def locked(path: Path) -> NoReturn:
+        raise _locked(path)
+
+    monkeypatch.setattr(cli, "read_book", locked)
+
+    assert cli.main([command, str(book)]) == 1
+
+    err = capsys.readouterr().err
+    assert "tomecast: error: couldn't open story.epub: permission denied\n" in err
+
+
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (PermissionError(errno.EACCES, "Permission denied"),
+         "couldn't write to {data} (Tomecast's data folder): permission denied"),
+        (OSError(errno.ENOSPC, "No space left on device"), "the disk holding {data} is full"),
+    ],
+)  # fmt: skip
+def test_a_data_folder_that_cant_be_written_gets_a_plain_message(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    error: OSError,
+    message: str,
+) -> None:
+    def unwritable(*args: object, **kwargs: object) -> NoReturn:
+        raise error
+
+    monkeypatch.setattr(cli, "work_folder", unwritable)
+
+    assert cli.main(["convert", str(_epub(tmp_path))]) == 1
+
+    err = capsys.readouterr().err
+    assert f"tomecast: error: {message.format(data=tmp_path / 'data')}\n" in err
+    assert "Errno" not in err
+    assert FakeKokoro.voiced == 0
+
+
+def test_preview_refuses_a_folder_or_a_name_that_isnt_wav(
+    tmp_path: Path, played: list[Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert cli.main(["preview", "Galadriel", "-o", str(tmp_path)]) == 1
+    assert (
+        f"tomecast: error: {tmp_path} is a folder: give the preview a file name ending in .wav\n"
+    ) in capsys.readouterr().err
+
+    mp3 = tmp_path / "hello.mp3"
+    assert cli.main(["preview", "Galadriel", "-o", str(mp3)]) == 1
+    assert (
+        f"tomecast: error: {mp3} doesn't end in .wav: the preview is a WAV file, so give it a "
+        "name like hello.wav\n"
+    ) in capsys.readouterr().err
+    assert not mp3.exists()
+    assert FakeKokoro.texts == []
+
+    assert cli.main(["preview", "Galadriel", "-o", str(tmp_path / "HELLO.WAV")]) == 0
+
+
+def test_preview_says_when_the_file_cant_be_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = tmp_path / "word.wav"
+
+    def locked(source: Path, target: Path) -> NoReturn:
+        raise _locked(target)
+
+    monkeypatch.setattr("tomecast.cli.shutil.copyfile", locked)
+
+    assert cli.main(["preview", "Galadriel", "-o", str(out)]) == 1
+    err = capsys.readouterr().err
+    assert f"tomecast: error: couldn't write to {out}: permission denied\n" in err
+
+
+def test_preview_refuses_a_book_that_doesnt_exist(
+    tmp_path: Path, played: list[Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    missing = tmp_path / "stroy.epub"
+    assert cli.main(["preview", "Zorp", "--book", str(missing)]) == 1
+    assert f"tomecast: error: {missing} doesn't exist\n" in capsys.readouterr().err
+    assert FakeKokoro.texts == []
+
+
+def _french_epub(tmp_path: Path) -> Path:
+    return build_epub(
+        tmp_path / "conte.epub",
+        [Page("one.xhtml", "<h1>Un</h1><p>Il était une fois.</p>")],
+        language="fr",
+    )
+
+
+def test_preview_uses_the_books_language_rules(tmp_path: Path, played: list[Path]) -> None:
+    book = _french_epub(tmp_path)
+
+    assert cli.main(["preview", "Dr. Smith paid $5.", "--book", str(book)]) == 0
+    assert FakeKokoro.texts[-1] == "Dr. Smith paid $5."  # as written, like the book will be
+
+    assert cli.main(["preview", "Dr. Smith paid $5.", "--book", str(book), "--language", "en"]) == 0
+    assert FakeKokoro.texts[-1] == "Doctor Smith paid five dollars."
+
+    assert cli.main(["preview", "Dr. Smith paid $5.", "--language", "fr"]) == 0
+    assert FakeKokoro.texts[-1] == "Dr. Smith paid $5."
+
+
+def test_preview_with_a_book_it_cant_read_uses_english_and_says_so(
+    tmp_path: Path, played: list[Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    book = tmp_path / "broken.epub"
+    book.write_bytes(b"not a zip")
+
+    assert cli.main(["preview", "Dr. Smith paid $5.", "--book", str(book)]) == 0
+
+    assert FakeKokoro.texts == ["Doctor Smith paid five dollars."]
+    err = capsys.readouterr().err
+    assert "Note: couldn't read broken.epub (" in err
+    assert "), so the English rules are used.\n" in err

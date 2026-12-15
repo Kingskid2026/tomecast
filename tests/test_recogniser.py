@@ -119,7 +119,7 @@ def test_it_never_speaks(tmp_path: Path, fake_server: Path) -> None:
 @pytest.mark.parametrize(
     ("language", "supported"),
     [(None, True), ("", True), ("en", True), ("en-GB", True), ("EN_us", True), ("de", False),
-     ("zh-Hans", False)],
+     ("zh-Hans", False), ("eng", True), ("English", True), ("und", True), ("fra", False)],
 )  # fmt: skip
 def test_it_hears_english_only(language: str | None, supported: bool) -> None:
     assert language_supported(language) is supported

@@ -1,0 +1,440 @@
+"""Book languages and scripts: what a language tag means, which language a voice reads, which
+script a text is written in, and which letters no voice has a sound for.
+
+**Language tags.** Books say their language in many ways: ``en``, ``en-GB``, ``eng`` (the
+three-letter code, common in EPUB metadata), ``English``, `` en`` with a stray space, or
+``und`` ("undetermined"). :func:`normalize_language` turns all of these into one two-letter
+code, or ``None`` when the book doesn't say. Text prep (:func:`tomecast.textprep.rules_for`),
+language routing (:func:`tomecast.voices.route`), the listen-back check and the voice
+check in :func:`tomecast.convert.plan_chunks` all go through it.
+
+**Voices.** A Kokoro voice's first letter is its language (:func:`voice_language`):
+``af_heart`` reads American English, ``ff_siwis`` French, ``zf_xiaobei`` Mandarin Chinese. A
+premium voice (``UK_George``, ``US_Emma``...) reads English, the only language Tomecast lets it
+read so far.
+
+**Scripts.** :func:`script_of` tells which script a letter is in, from its Unicode name
+("GREEK SMALL LETTER ALPHA" is Greek). A voice reads only its own language's scripts
+(:func:`reads`): English, Spanish, French, Italian and Portuguese voices read Latin letters,
+the Hindi voices Devanagari, and the Chinese voices Chinese characters. Everything else comes
+out wrong. (Kokoro's Japanese voices, for kanji and kana, aren't offered:
+:data:`tomecast.engines.audiocpp.VOICES`.) The English voices go through eSpeak NG,
+which reads Greek, Cyrillic, Hebrew, Arabic, Chinese or Thai letter by letter ("lambda
+omicron gamma", "Chinese letter"), and switches language for Hangul, Indic, Georgian and
+Armenian words, whose switch tags audio.cpp's G2P doesn't remove, so the voice says "(ko)" and
+"(en-us)" around the word. The Chinese voices pass Latin letters to the model as raw
+sounds ("iPhone" becomes "ihone"), and the Chinese voices skip the rare Chinese characters
+outside Unicode's main CJK block (U+4E00 to U+9FFF).
+:func:`script_counts` and :func:`unreadable_runs` find what a voice can't read.
+
+**Letters with no sound.** eSpeak NG 1.52 says nothing at all for some letters and digits:
+Cherokee, circled numbers, digits of many scripts, the newest CJK extensions and Unicode's
+newest scripts. A piece of text made only of them gives Kokoro an empty phoneme string, which
+it refuses ("Kokoro phoneme string must not be empty"), so the book would stop there, hours
+in. :func:`has_no_sound` says when a piece is like that, so it's refused before anything is
+voiced. The table was measured with eSpeak's own phonemes and no audio, one character at a
+time, for every letter and digit, in each language a Kokoro voice uses eSpeak for (en-us, en,
+es, fr, hi, it, pt-br); ``tests/test_language.py`` measures it again (``-m integration``).
+"""
+
+from __future__ import annotations
+
+import bisect
+import re
+import unicodedata
+from collections import Counter
+from dataclasses import dataclass
+
+# --- Language tags --------------------------------------------------------------------------
+
+# The two-letter codes of the languages Kokoro and Ming read, with their names.
+LANGUAGE_NAMES = {
+    "en": "English",
+    "es": "Spanish",
+    "fr": "French",
+    "it": "Italian",
+    "pt": "Portuguese",
+    "hi": "Hindi",
+    "zh": "Chinese",
+    "ja": "Japanese",
+    "de": "German",
+    "ko": "Korean",
+}
+
+# The other ways books write those languages: the ISO 639-2 codes (B and T) and the English
+# names.
+_ALIASES = {
+    "eng": "en", "english": "en",
+    "spa": "es", "spanish": "es",
+    "fre": "fr", "fra": "fr", "french": "fr",
+    "ita": "it", "italian": "it",
+    "por": "pt", "portuguese": "pt",
+    "hin": "hi", "hindi": "hi",
+    "jpn": "ja", "japanese": "ja",
+    "chi": "zh", "zho": "zh", "chinese": "zh", "cmn": "zh", "mandarin": "zh",
+    "ger": "de", "deu": "de", "german": "de",
+    "kor": "ko", "korean": "ko",
+}  # fmt: skip
+
+# Codes that say no language: undetermined, several, no language content, uncoded.
+_NO_LANGUAGE = frozenset({"und", "mul", "zxx", "mis"})
+_PRIMARY = re.compile(r"[^-_\s(),;/]+")
+
+
+def normalize_language(tag: str | None) -> str | None:
+    """A book's language as a two-letter code where there is one: ``"en-GB"``, ``"eng"``,
+    ``"English"`` and ``" en"`` are all ``"en"``. Another code comes back as its primary
+    subtag in lowercase (``"grc"``, ``"ru"``). ``None`` when the book doesn't say: no tag, an
+    empty one, or ``und``, ``mul``, ``zxx`` and ``mis``."""
+    if tag is None:
+        return None
+    found = _PRIMARY.search(tag.strip().lower())
+    if found is None:
+        return None
+    primary = found.group()
+    if primary in _NO_LANGUAGE:
+        return None
+    return _ALIASES.get(primary, primary)
+
+
+def language_name(code: str) -> str:
+    """``"French"`` for ``"fr"``; a code without a name here comes back as it is."""
+    return LANGUAGE_NAMES.get(code, code)
+
+
+# --- Voices ---------------------------------------------------------------------------------
+
+# A Kokoro voice's first letter: its language, and what it reads, for messages.
+_VOICE_LANGUAGES = {
+    "a": ("en", "American English"),
+    "b": ("en", "British English"),
+    "e": ("es", "Spanish"),
+    "f": ("fr", "French"),
+    "h": ("hi", "Hindi"),
+    "i": ("it", "Italian"),
+    "p": ("pt", "Brazilian Portuguese"),
+    "z": ("zh", "Mandarin Chinese"),
+}
+_KOKORO_VOICE = re.compile(r"[a-z][fm]_\w+")
+# A premium (Ming) voice's name starts with its accent: UK_George, US_Emma. It reads English:
+# Tomecast tells it to read only the languages it's been checked for
+# (tomecast.engines.ming.CHECKED_LANGUAGES, English so far), and a book in another language
+# goes to a Kokoro voice (tomecast.voices.route). The Kokoro voice that stands in for it, when
+# the graphics card fails or for a piece the listen-back check can't fix, is English too.
+_PREMIUM_VOICES = {"UK": "British English", "US": "American English"}
+_PREMIUM_VOICE = re.compile(r"(UK|US)_[A-Z][a-z]+")
+
+
+def voice_language(voice: str) -> str | None:
+    """The language a voice reads (``"af_heart"`` -> ``"en"``, ``"UK_George"`` -> ``"en"``),
+    or ``None`` for a voice whose name doesn't say."""
+    if _PREMIUM_VOICE.fullmatch(voice):
+        return "en"
+    if _KOKORO_VOICE.fullmatch(voice) is None or voice[0] not in _VOICE_LANGUAGES:
+        return None
+    return _VOICE_LANGUAGES[voice[0]][0]
+
+
+def voice_reads(voice: str) -> str:
+    """What a voice reads, for messages: ``"American English"``, ``"French"``."""
+    if voice_language(voice) is None:
+        return "another language"
+    if _PREMIUM_VOICE.fullmatch(voice):
+        return _PREMIUM_VOICES[voice[:2]]
+    return _VOICE_LANGUAGES[voice[0]][1]
+
+
+def voices_for(*languages: str) -> str | None:
+    """The Kokoro voices that read any of ``languages``, for messages: ``"the French
+    voices"``, ``"the American English and British English voices"``, or ``None`` if none
+    does."""
+    names = list(
+        dict.fromkeys(name for code, name in _VOICE_LANGUAGES.values() if code in languages)
+    )
+    if not names:
+        return None
+    listed = names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
+    return f"the {listed} voices"
+
+
+# --- Scripts --------------------------------------------------------------------------------
+
+LATIN = "Latin"
+HAN = "Han"
+# Rare Chinese characters: the ones outside Unicode's main CJK block (U+4E00 to U+9FFF), which
+# is all audio.cpp's Chinese G2P knows (its han(c)), so the Chinese voices skip them without a
+# sound. They're CJK Extension A, the compatibility ideographs, and Extension B and on (all of
+# planes 2 and 3). eSpeak reads them as "Chinese letter", or says nothing for the newest.
+RARE_HAN = "Rare Han"
+_RARE_HAN = ((0x3400, 0x4DBF), (0xF900, 0xFAFF), (0x20000, 0x3FFFF))
+_RARE_HAN_TABLE = " ".join(f"{first:04X}-{last:04X}" for first, last in _RARE_HAN)
+
+# What each language's voices read, and so how the language is written. Anything else they
+# read as letter names or noise. (No Japanese voice is offered, but a Japanese book's note
+# needs to know it isn't in Latin letters.)
+_READS = {
+    "en": frozenset({LATIN}),
+    "es": frozenset({LATIN}),
+    "fr": frozenset({LATIN}),
+    "it": frozenset({LATIN}),
+    "pt": frozenset({LATIN}),
+    "hi": frozenset({"Devanagari"}),
+    "ja": frozenset({HAN, "Hiragana", "Katakana"}),
+    "zh": frozenset({HAN}),
+}
+
+# Scripts in which one character is a word (or a syllable), so one on its own counts.
+_WORD_SCRIPTS = frozenset({HAN, RARE_HAN, "Hiragana", "Katakana", "Hangul"})
+
+# Scripts named by the first word of their letters' names, whatever comes after it.
+_ONE_WORD_SCRIPTS = frozenset({
+    "LATIN", "GREEK", "CYRILLIC", "ARMENIAN", "HEBREW", "ARABIC", "SYRIAC", "THAANA", "NKO",
+    "DEVANAGARI", "BENGALI", "GURMUKHI", "GUJARATI", "ORIYA", "TAMIL", "TELUGU", "KANNADA",
+    "MALAYALAM", "SINHALA", "THAI", "LAO", "TIBETAN", "MYANMAR", "GEORGIAN", "HANGUL",
+    "ETHIOPIC", "CHEROKEE", "MONGOLIAN", "KHMER", "HIRAGANA", "KATAKANA", "BOPOMOFO", "YI",
+    "COPTIC", "GLAGOLITIC", "TIFINAGH", "RUNIC", "OGHAM", "JAVANESE", "BALINESE", "SUNDANESE",
+    "ADLAM", "VAI", "BAMUM",
+})  # fmt: skip
+# Where a script's name ends in a letter's name: "OLD ITALIC LETTER A" is Old Italic.
+_NAME_ENDS = frozenset({
+    "LETTER", "CAPITAL", "SMALL", "SYLLABLE", "SYLLABICS", "CHARACTER", "IDEOGRAPH",
+    "HIEROGLYPH", "LIGATURE", "LOGOGRAM", "VOWEL", "CONSONANT", "SIGN", "DIGIT", "NUMBER",
+    "SYMBOL", "MARK", "COMPONENT",
+})  # fmt: skip
+# Letters that belong to no script in particular: modifier letters, maths letters, and the
+# letter-like symbols (U+2100 to U+214F: the ohm sign, Planck's constant...).
+_NO_SCRIPT = frozenset({"MODIFIER", "MATHEMATICAL"})
+_LETTERLIKE = (0x2100, 0x214F)
+_WIDTHS = ("FULLWIDTH ", "HALFWIDTH ")
+
+_script_cache: dict[str, str | None] = {}
+
+
+def script_of(character: str) -> str | None:
+    """The script of a letter: ``"Latin"``, ``"Greek"``, ``"Han"``, ``"Hangul"``... ``None``
+    for anything else (digits, punctuation, spaces, combining marks), and for letters that
+    belong to no script in particular (modifier letters, maths letters, the ohm sign)."""
+    if character < "ɐ":  # ASCII, Latin-1 and Latin Extended-A and B, the usual case
+        return LATIN if character.isalpha() else None
+    if character in _script_cache:
+        return _script_cache[character]
+    script = _script(character)
+    _script_cache[character] = script
+    return script
+
+
+def _script(character: str) -> str | None:
+    if not character.isalpha():
+        return None
+    code = ord(character)
+    if any(first <= code <= last for first, last in _RARE_HAN):
+        return RARE_HAN
+    if _LETTERLIKE[0] <= code <= _LETTERLIKE[1]:
+        return None
+    name = unicodedata.name(character, "")
+    for width in _WIDTHS:
+        name = name.removeprefix(width)
+    words = name.split()
+    if not words or words[0] in _NO_SCRIPT:
+        return None
+    if words[0] in {"CJK", "IDEOGRAPHIC"}:
+        return HAN
+    if words[0] == "KATAKANA-HIRAGANA":  # the long-vowel mark of both
+        return "Katakana"
+    if words[0] in _ONE_WORD_SCRIPTS:
+        return words[0].title()
+    # "OLD ITALIC LETTER A", "TAI THAM LETTER HIGH KA": the words before the letter's name.
+    named = words[:1]
+    if len(words) > 2 and words[1] not in _NAME_ENDS:
+        named = words[:2]
+    return " ".join(named).title()
+
+
+def reads(language: str | None, script: str) -> bool:
+    """Whether a voice for ``language`` reads ``script``. A language without voices here
+    (``None``, or one only Ming reads) reads everything, as far as this module can tell."""
+    readable = _READS.get(language or "")
+    return readable is None or script in readable
+
+
+def written_in(language: str) -> frozenset[str]:
+    """The scripts ``language`` is written in, as far as this module knows: ``{"Latin"}`` for
+    French, Chinese characters and kana for Japanese. Empty for a language it doesn't know."""
+    return _READS.get(language, frozenset())
+
+
+def reads_writing_of(reader: str, language: str) -> bool:
+    """Whether a voice for ``reader`` reads the script ``language`` is written in: an English
+    voice reads French (with English sounds), but not Chinese or Hindi. ``True`` when either
+    language has no voices here, as far as this module can tell."""
+    readable, written = _READS.get(reader), _READS.get(language)
+    return readable is None or written is None or not readable.isdisjoint(written)
+
+
+def script_text(script: str) -> str:
+    """How messages name text in ``script``: ``"Greek text"``, ``"Chinese characters
+    (Han)"``."""
+    special = {
+        HAN: "Chinese characters (Han)",
+        RARE_HAN: "rare Chinese characters (outside the main CJK block)",
+        "Hiragana": "Japanese kana (Hiragana)",
+        "Katakana": "Japanese kana (Katakana)",
+        "Hangul": "Korean Hangul",
+        LATIN: "Latin letters",
+    }
+    return special.get(script, f"{script} text")
+
+
+def script_counts(text: str) -> Counter[str]:
+    """How many letters of each script ``text`` has."""
+    counts: Counter[str] = Counter()
+    for character in text:
+        script = script_of(character)
+        if script is not None:
+            counts[script] += 1
+    return counts
+
+
+@dataclass(frozen=True, slots=True)
+class ScriptRun:
+    """A stretch of text in a script the voice can't read: from its first such letter to its
+    last, with the spaces and punctuation between."""
+
+    script: str  # the script most of its letters are in
+    text: str
+
+
+def unreadable_runs(text: str, language: str) -> list[ScriptRun]:
+    """The stretches of ``text`` that a voice for ``language`` can't read.
+
+    A stretch ends at a letter the voice reads; spaces, punctuation, digits and marks don't
+    end it, so a quoted Greek phrase is one stretch. A lone letter keeps its name: "the beta
+    particle" written with the Greek letter, or "x" in a formula, is read rightly as the
+    letter's name, so a stretch counts only if it has a word of two letters or more, or a
+    character that is a word on its own (Chinese, Japanese kana, Korean)."""
+    runs: list[ScriptRun] = []
+    start = end = -1
+    scripts: Counter[str] = Counter()
+    longest = word = 0  # letters in the longest word of the stretch, and in the current word
+
+    def close() -> None:
+        if start >= 0 and (longest >= 2 or not scripts.keys().isdisjoint(_WORD_SCRIPTS)):
+            runs.append(ScriptRun(scripts.most_common(1)[0][0], text[start:end]))
+
+    for index, character in enumerate(text):
+        script = script_of(character)
+        if script is None:
+            if not unicodedata.category(character).startswith("M"):
+                word = 0
+            elif start >= 0 and word:  # a mark is part of its word (vowel signs, accents)
+                end = index + 1
+            continue
+        if reads(language, script):
+            close()
+            start, scripts, longest, word = -1, Counter(), 0, 0
+            continue
+        if start < 0:
+            start = index
+        end = index + 1
+        scripts[script] += 1
+        word += 1
+        longest = max(longest, word)
+    close()
+    return runs
+
+
+# --- Letters with no sound ------------------------------------------------------------------
+
+# The letters and digits eSpeak NG 1.52 gives no phonemes for in every language Kokoro uses it
+# for, as ranges of code points (hex). Fullwidth digits are left out: the Chinese voices, which
+# don't use eSpeak, read them.
+_SILENT_RANGES = """
+    0660-0669 06F0-06F9 07C0-07C9 0870-0887 0889-088E 08B5 08BE-08C9 0B66-0B6F 0B72-0B77
+    0C66-0C6F 0C78-0C7E 0E50-0E59 0E86 0E89 0E8C 0E8E-0E93 0E98 0EA0 0EA8-0EA9 0EAC 0EAF
+    0ED0-0ED9 0F20-0F33 1040-1049 1090-1099 1369-137C 13A0-13EF 170D 171F 17E0-17E9 17F0-17F9
+    1810-1819 1946-194F 19D0-19DA 1A80-1A89 1A90-1A99 1B4C 1B50-1B59 1BB0-1BB9 1C40-1C49
+    1C50-1C59 1C89-1C8A 1CFA 2150-2152 2155-215F 2189 2460-249B 24EA-24FF 2776-2793 2C2F 2C5F
+    2CFD A717-A71F A722-A77C A77E-A788 A78B-A78C A78E-A7A9 A7AF A7B3-A7CD A7D0-A7D1 A7D3
+    A7D5-A7DC A7F2-A801 A803-A805 A807-A80A A80C-A822 A830-A835 A840-A873 A882-A8B3 A8D0-A8D9
+    A8F2-A8F7 A8FB A8FD-A8FE A900-A925 A930-A946 A960-A97C A984-A9B2 A9CF-A9D9 A9E0-A9E4
+    A9E6-A9FE AA00-AA28 AA40-AA42 AA44-AA4B AA50-AA59 AA60-AA76 AA7A AA7E-AAAF AAB1 AAB5-AAB6
+    AAB9-AABD AAC0 AAC2 AADB-AADD AAE0-AAEA AAF2-AAF4 AB01-AB06 AB09-AB0E AB11-AB16 AB20-AB26
+    AB28-AB2E AB30-AB5A AB5C-AB69 AB70-ABE2 ABF0-ABF9 D7B0-D7C6 D7CB-D7FB 10107-10133
+    10175-10178 1018A-1018B 102E1-102FB 10320-10323 104A0-104A9 10570-1057A 1057C-1058A
+    1058C-10592 10594-10595 10597-105A1 105A3-105B1 105B3-105B9 105BB-105BC 105C0-105F3
+    10780-10785 10787-107B0 107B2-107BA 10858-1085F 10879-1087F 108A7-108AF 108FB-108FF
+    10916-1091B 109BC-109BD 109C0-109CF 109D2-109FF 10A40-10A48 10A7D-10A7E 10A9D-10A9F
+    10AEB-10AEF 10B58-10B5F 10B78-10B7F 10BA9-10BAF 10CFA-10CFF 10D30-10D39 10D40-10D65
+    10D6F-10D85 10E60-10E7E 10E80-10EA9 10EB0-10EB1 10EC2-10EC4 10F1D-10F26 10F51-10F54
+    10F70-10F81 10FB0-10FCB 10FE0-10FF6 11052-1106F 11071-11072 11075 110F0-110F9 11136-1113F
+    11147 111D0-111D9 111E1-111F4 1123F-11240 112F0-112F9 11380-11389 1138B 1138E 11390-113B5
+    113B7 113D1 113D3 11450-11459 1145F-11461 114D0-114D9 11650-11659 116B8 116C0-116C9
+    116D0-116E3 11730-1173B 11740-11746 118E0-118F2 11900-11906 11909 1190C-11913 11915-11916
+    11918-1192F 1193F 11941 11950-11959 119A0-119A7 119AA-119D0 119E1 119E3 11A84-11A85
+    11AB0-11ABF 11BC0-11BE0 11BF0-11BF9 11C50-11C6C 11D50-11D59 11DA0-11DA9 11F02 11F04-11F10
+    11F12-11F33 11F50-11F59 11FB0 11FC0-11FD4 12F90-12FF0 1342F 13441-13446 13460-143FA
+    16100-1611D 16130-16139 16A60-16A69 16A70-16ABE 16AC0-16AC9 16B50-16B59 16B5B-16B61
+    16D40-16D6C 16D70-16D79 16E80-16E96 16F45-16F4A 16FE3 187F2-187F7 18AF3-18CD5 18CFF-18D08
+    1AFF0-1AFF3 1AFF5-1AFFB 1AFFD-1AFFE 1B11F-1B122 1B132 1B150-1B152 1B155 1B164-1B167
+    1CCF0-1CCF9 1D2C0-1D2D3 1D2E0-1D2F3 1D360-1D378 1D7CE-1D7FF 1DF00-1DF1E 1DF25-1DF2A
+    1E030-1E06D 1E100-1E12C 1E137-1E13D 1E140-1E149 1E14E 1E290-1E2AD 1E2C0-1E2EB 1E2F0-1E2F9
+    1E4D0-1E4EB 1E4F0-1E4F9 1E5D0-1E5ED 1E5F0-1E5FA 1E7E0-1E7E6 1E7E8-1E7EB 1E7ED-1E7EE
+    1E7F0-1E7FE 1E8C7-1E8CF 1E94B 1E950-1E959 1EC71-1ECAB 1ECAD-1ECAF 1ECB1-1ECB4 1ED01-1ED2D
+    1ED2F-1ED3D 1F100-1F10C 1FBF0-1FBF9 2A6D7-2A6DF 2B735-2B739 2EBF0-2EE5D 30000-3134A
+    31350-323AF
+"""
+# And the ones only some languages' voices have no sound for, measured the same way: alone,
+# eSpeak's English says nothing for the okina (U+02BB), and Spanish and Hindi nothing for the
+# three-quarters sign. Hindi reads Devanagari digits, and the other languages don't. The Chinese
+# voices skip every rare Chinese character (they read only U+4E00 to U+9FFF).
+_DEVANAGARI_DIGITS = "0966-096F"
+_FULLWIDTH_DIGITS = "FF10-FF19"
+_SILENT_ALSO = {
+    "en": f"02BB {_DEVANAGARI_DIGITS} {_FULLWIDTH_DIGITS}",
+    "es": f"00BE {_DEVANAGARI_DIGITS} {_FULLWIDTH_DIGITS}",
+    "fr": f"{_DEVANAGARI_DIGITS} {_FULLWIDTH_DIGITS}",
+    "it": f"{_DEVANAGARI_DIGITS} {_FULLWIDTH_DIGITS}",
+    "pt": f"{_DEVANAGARI_DIGITS} {_FULLWIDTH_DIGITS}",
+    "hi": f"00BE {_FULLWIDTH_DIGITS}",
+    "zh": _RARE_HAN_TABLE,
+}
+
+
+def _ranges(table: str) -> list[tuple[int, int]]:
+    ranges = []
+    for item in table.split():
+        first, _, last = item.partition("-")
+        ranges.append((int(first, 16), int(last or first, 16)))
+    return sorted(ranges)
+
+
+_SILENT = _ranges(_SILENT_RANGES)
+_SILENT_STARTS = [first for first, _ in _SILENT]
+_SILENT_EXTRA = {language: _ranges(table) for language, table in _SILENT_ALSO.items()}
+
+
+def silent_letters(language: str | None = None) -> list[tuple[int, int]]:
+    """The code point ranges eSpeak NG has no sound for, for a voice reading ``language``
+    (``None``: the ones no voice has a sound for)."""
+    return sorted(_SILENT + _SILENT_EXTRA.get(language or "", []))
+
+
+def _silent(character: str, language: str | None) -> bool:
+    code = ord(character)
+    index = bisect.bisect_right(_SILENT_STARTS, code) - 1
+    if index >= 0 and code <= _SILENT[index][1]:
+        return True
+    return any(first <= code <= last for first, last in _SILENT_EXTRA.get(language or "", ()))
+
+
+def has_no_sound(text: str, language: str | None = None) -> bool:
+    """True if ``text`` has letters or digits but a voice reading ``language`` has no sound
+    for any of them, so it would get nothing to say. ``None`` (the voice isn't known) counts
+    only the letters no voice has a sound for."""
+    found = False
+    for character in text:
+        if character.isalnum():
+            if character < "¾" or not _silent(character, language):
+                return False
+            found = True
+    return found
