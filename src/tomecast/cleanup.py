@@ -590,7 +590,7 @@ _CAPTION = re.compile(
     r"^\s*(?:"
     r"(?:fig(?:ure)?\.?|plate|illus(?:tration)?\.?|table|map|chart|diagram|exhibit)\s+"
     r"(?:\d+[\d.\-]*[a-z]?|[ivxlc]+)\s*[:.\u2014\u2013|]"
-    r"|\[\s*illustration\b[^\]]*\]\s*$"
+    r"|\[\s*illustration\b(?:[^\[\]]|\[[^\[\]]*\])*\]\s*$"  # "[_Copyright 1894_]" may be inside
     r")",
     re.IGNORECASE,
 )
