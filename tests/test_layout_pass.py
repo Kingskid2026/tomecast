@@ -7,6 +7,7 @@ draws boxes by hand (as tests/test_pdf_layout.py does), and the "download" is a 
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import threading
 from collections import Counter
 from pathlib import Path
@@ -240,8 +241,13 @@ def test_the_add_on_is_heron_and_stays_out_of_the_default_downloads() -> None:
 
 
 def test_the_extra_is_found_by_its_modules() -> None:
-    assert layout_pass.ADDON.extra_installed()  # the dev install has ONNX Runtime
-    missing = AddOn("x", "--x", (), "MIT", "x", ("tomecast_no_such_module",))
+    assert layout_pass.ADDON.modules == ("numpy", "onnxruntime")
+    # CI's Python 3.15 job has no ONNX Runtime (there's no build for it yet).
+    has_onnxruntime = importlib.util.find_spec("onnxruntime") is not None
+    assert layout_pass.ADDON.extra_installed() is has_onnxruntime
+    there = AddOn("x", "--x", (), "MIT", "x", ("pypdfium2",))
+    assert there.extra_installed()
+    missing = AddOn("x", "--x", (), "MIT", "x", ("pypdfium2", "tomecast_no_such_module"))
     assert not missing.extra_installed()
 
 

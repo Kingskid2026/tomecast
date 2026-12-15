@@ -100,6 +100,8 @@ def fake_pass(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Pass:
         "models/docling-layout-heron.onnx", opt_in=True,
     )  # fmt: skip
     monkeypatch.setattr(layout_pass, "MODEL", model)
+    # The fake pass needs no ONNX Runtime, which CI's Python 3.15 job doesn't have.
+    monkeypatch.setattr(layout_pass, "ADDON", dataclasses.replace(layout_pass.ADDON, modules=()))
     fake = Pass()
     monkeypatch.setattr(layout_pass, "heron_layout", fake)
     return fake

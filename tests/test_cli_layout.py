@@ -71,6 +71,8 @@ def fake_pass(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Pass:
         "models/docling-layout-heron.onnx", opt_in=True,
     )  # fmt: skip
     monkeypatch.setattr(layout_pass, "MODEL", model)
+    # The fake pass needs no ONNX Runtime, which CI's Python 3.15 job doesn't have.
+    monkeypatch.setattr(layout_pass, "ADDON", dataclasses.replace(layout_pass.ADDON, modules=()))
     fake = Pass()
     monkeypatch.setattr(layout_pass, "heron_layout", fake)
     monkeypatch.setattr(layout_pass, "voice_threads", lambda: 8)
@@ -439,6 +441,7 @@ def test_doctor_says_when_the_add_on_is_installed_or_lacks_its_extra(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    # The fixture's add-on, whose extra counts as installed, with the fixture's model.
     addon = dataclasses.replace(layout_pass.ADDON, assets=(layout_pass.MODEL,))
     monkeypatch.setattr(cli, "ADDONS", (addon,))
     layout_pass.download(tmp_path / "data")
