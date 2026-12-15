@@ -1028,6 +1028,33 @@ def test_a_numbered_book_says_its_numerals_as_numbers() -> None:
     assert [chunks[0].text for chunks in plan] == ["one", "two", "five", "ten"]
 
 
+def _numbered_poems(titles: tuple[str, ...]) -> Book:
+    """A book of poems numbered past 1000, as Dickinson's are in Johnson's numbering, or of
+    sections titled by year, as a diary's are."""
+    return Book(
+        "Poems", ("A",), "en",
+        tuple(Chapter(title, ("Because I could not stop for Death.",)) for title in titles),
+    )  # fmt: skip
+
+
+def test_a_book_numbered_past_a_thousand_says_its_titles_as_numbers() -> None:
+    book = _numbered_poems(("998", "999", "1000", "1001", "1263"))
+    plan = plan_chunks(book, 200)
+    assert [chunks[0].text for chunks in plan] == [
+        "nine hundred ninety-eight", "nine hundred ninety-nine", "one thousand",
+        "one thousand one", "one thousand two hundred sixty-three",
+    ]  # fmt: skip
+    for chapter, chunks in zip(book.chapters, plan, strict=True):
+        written = " ".join(chapter.spoken_paragraphs())
+        spoken = " ".join(chunk.text for chunk in chunks)
+        assert words_lost(written, spoken, EnglishRules.consumed_words) == []
+    # A book titled by year still says its titles as years.
+    plan = plan_chunks(_numbered_poems(("1914", "1915", "1916")), 200)
+    assert [chunks[0].text for chunks in plan] == [
+        "nineteen fourteen", "nineteen fifteen", "nineteen sixteen",
+    ]  # fmt: skip
+
+
 # --- The voice check: text the voice can't say is found before anything is voiced ----------
 
 _ANALECTS = (  # 論語 (the Analects), public domain

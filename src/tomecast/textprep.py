@@ -99,6 +99,8 @@ _PRONOUN_I = re.compile(rf"(?<![^\W\d_])I(?=\s+(?!{NUMBERED_I_BEFORE})[a-z])")
 _JOINED_LETTER = re.compile(r"(?<![^\W\d_'\u2019])[^\W\d_](?=[-\u2010\u2011][^\W\d_])")
 # A title that is one letter, as a dictionary's sections are: "C", "Q.".
 _LETTER_TITLE = re.compile(r"\s*([^\W\d_])\.?\s*")
+# A title that is only a number, as a hymnal's or a book of poems' sections are: "998", "12.".
+_NUMBER_TITLE = re.compile(r"\s*(\d+)\.?\s*")
 
 
 def _words(text: str) -> list[str]:
@@ -170,6 +172,24 @@ def titled_by_letter(chapters: Iterable[Chapter]) -> bool:
     return len(letters - set("IVXLCDM")) >= 2
 
 
+def titled_by_number(chapters: Iterable[Chapter]) -> bool:
+    """True if a book's sections are titled by counting numbers, as a hymnal's or Dickinson's
+    poems' are ("998", "999", "1000", "1001").
+
+    In such a book a title "1001" is that number; elsewhere a title that is only a number from
+    1000 to 2099 is a year, as in a diary or a history ("1914", "1915"). It takes two titles
+    that are only a number and can't be a year: below 1000 or above 2099.
+    """
+    counted = 0
+    for chapter in chapters:
+        found = _NUMBER_TITLE.fullmatch(chapter.title)
+        if found is not None and not 1000 <= int(found.group(1)) <= 2099:
+            counted += 1
+            if counted == 2:
+                return True
+    return False
+
+
 @dataclass(frozen=True, slots=True)
 class TextPrep:
     """Prepares the text of a book for the voice: letters and marks the voice would read out
@@ -194,16 +214,21 @@ class TextPrep:
         """Prepare one paragraph."""
         return self._prepare(text, self.rules.body, by_sentence=True)
 
-    def chapter(self, chapter: Chapter, *, by_letter: bool = False) -> tuple[str, ...]:
+    def chapter(
+        self, chapter: Chapter, *, by_letter: bool = False, by_number: bool = False
+    ) -> tuple[str, ...]:
         """The paragraphs to voice for ``chapter``, title first: what
         :meth:`Chapter.spoken_paragraphs` is, after text prep.
 
         ``by_letter`` says the book's sections are titled by letter (:func:`titled_by_letter`),
-        so a one-letter title is that letter, not a chapter number."""
+        so a one-letter title is that letter, not a chapter number. ``by_number`` says they are
+        titled by counting numbers (:func:`titled_by_number`), so a title "1001" is that
+        number, not a year."""
         prepared = [self.body(paragraph) for paragraph in chapter.paragraphs]
         if chapter.title:
             letter = by_letter and _LETTER_TITLE.fullmatch(chapter.title) is not None
-            title = self.body(chapter.title) if letter else self.heading(chapter.title)
+            number = by_number and _NUMBER_TITLE.fullmatch(chapter.title) is not None
+            title = self.body(chapter.title) if letter or number else self.heading(chapter.title)
             prepared.insert(0, title)
         return tuple(prepared)
 

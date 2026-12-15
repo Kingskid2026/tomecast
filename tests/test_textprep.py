@@ -18,6 +18,7 @@ from tomecast.textprep import (
     _sentences,
     rules_for,
     titled_by_letter,
+    titled_by_number,
     words_lost,
 )
 from tomecast.textprep_en import (
@@ -589,6 +590,12 @@ def _prepared_whole(written: str) -> str:
         ("1.000.000 people", "one million people"),
         ("12.345.678",
          "twelve million three hundred forty-five thousand six hundred seventy-eight"),
+        ("1.000.000.000", "one billion"),
+        # Four numbers up to 255 are a network address, not thousands.
+        ("at 192.168.100.200 today",
+         "at one hundred ninety-two point one hundred sixty-eight point one hundred point "
+         "two hundred today"),
+        ("10.0.0.1", "ten point zero point zero point one"),
         # Two numbers are still a decimal.
         ("3.14", "three point one four"),
         # Three numbers or more joined by hyphens are no range.
@@ -806,6 +813,19 @@ def test_years(written: str, spoken: str) -> None:
         # The words linking two years still link them before a count word.
         ("Between 1914 and 1918 men died.",
          "Between nineteen fourteen and nineteen eighteen men died."),
+        # A word for more than one thing without an "s" follows a count too.
+        ("the 1234 sheep grazed.", "the one thousand two hundred thirty-four sheep grazed."),
+        ("the 1860 sheep", "the one thousand eight hundred sixty sheep"),
+        ("the 1500 cattle", "the one thousand five hundred cattle"),
+        ("In 1850, 1900 sheep died.",
+         "In eighteen fifty, one thousand nine hundred sheep died."),
+        ("In 1850, 1900 horses died.",
+         "In eighteen fifty, one thousand nine hundred horses died."),
+        # A word that ends in "s" but is no plural doesn't make a count.
+        ("Copyright 1894 was renewed.", "Copyright eighteen ninety-four was renewed."),
+        ("Published 1894 as a serial.", "Published eighteen ninety-four as a serial."),
+        ("In 1860, 1861 was a hard year.",
+         "In eighteen sixty, eighteen sixty-one was a hard year."),
     ],
 )  # fmt: skip
 def test_a_year_in_a_clear_year_place_is_a_year(written: str, spoken: str) -> None:
@@ -2638,6 +2658,42 @@ def test_a_heading_that_is_only_a_year_is_a_year() -> None:
     assert prep.heading("London, 1888") == "London, eighteen eighty-eight"
     assert prep.heading("AD 1066") == "AD ten sixty-six"
     assert prep.heading("Paris, May 1871") == "Paris, May eighteen seventy-one"
+
+
+# Dickinson's poems in Johnson's numbering, or a hymnal: sections numbered past 1000.
+COUNTED_TITLES = ("Poems", "998", "999", "1000", "1001.", "1263")
+# A diary or a history with a section for each year.
+YEAR_TITLES = ("Preface", "1914", "1915", "1916", "1917", "1918")
+
+
+def test_a_book_titled_by_number_is_recognised() -> None:
+    assert titled_by_number(_titled(*COUNTED_TITLES))
+    assert titled_by_number(_titled("1", "2.", "3"))
+    assert not titled_by_number(_titled(*YEAR_TITLES))
+    assert not titled_by_number(_titled(*NUMBERED_TITLES))  # Roman numerals
+    assert not titled_by_number(_titled("Preface", "1", "1914"))  # one number title
+    assert not titled_by_number(_titled("Chapter 1", "Chapter 2", "1914"))
+    assert not titled_by_number(())
+
+
+def test_a_number_title_in_a_book_titled_by_number_is_a_number() -> None:
+    prep = TextPrep.for_language("en")
+    chapters = _titled(*COUNTED_TITLES)
+    titles = [prep.chapter(chapter, by_number=True)[0] for chapter in chapters]
+    assert titles == [
+        "Poems", "nine hundred ninety-eight", "nine hundred ninety-nine", "one thousand",
+        "one thousand one.", "one thousand two hundred sixty-three",
+    ]  # fmt: skip
+    # In a book of years they are years.
+    titles = [prep.chapter(chapter)[0] for chapter in _titled(*YEAR_TITLES)]
+    assert titles == [
+        "Preface", "nineteen fourteen", "nineteen fifteen", "nineteen sixteen",
+        "nineteen seventeen", "nineteen eighteen",
+    ]  # fmt: skip
+    for chapter in chapters:
+        prepared = prep.chapter(chapter, by_number=True)
+        written = " ".join(chapter.spoken_paragraphs())
+        assert words_lost(written, " ".join(prepared), english.consumed_words) == []
 
 
 # --- a whole sentence -------------------------------------------------------------------------

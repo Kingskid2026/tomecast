@@ -1736,7 +1736,8 @@ def _roman_numerals(text: str) -> str:
     return _AFTER_NAME.sub(after_name, text)
 
 
-# A title that is only a year, from 1000 to 2099, as in a diary or a history: "1914".
+# A title that is only a year, from 1000 to 2099, as in a diary or a history: "1914". (In a
+# book whose sections are numbered, it is a number: see :func:`tomecast.textprep.titled_by_number`.)
 _YEAR_HEADING = re.compile(r"(?P<lead>\s*)(?P<y>1\d{3}|20\d{2})(?P<rest>\s*)")
 
 
@@ -1809,6 +1810,18 @@ _NOT_NAMED_BY_A_YEAR = _NOT_A_NOUN | frozenset(
         "who whom whose which what we you they he she i had have has did do will would could "
         "should may might must can shall more odd strong head horse foot infantry cavalry "
         "wounded remaining left missing"
+    ).split()
+)
+# Words for more than one thing without an "s", which a count comes before too: "the 1234
+# sheep", "In 1850, 1900 cattle died".
+_PLURAL_WITHOUT_S = frozenset(
+    "sheep deer swine cattle kine oxen geese mice lice teeth brethren poultry livestock".split()
+)
+# Words that end in "s" but are no plural: "Copyright 1894 was renewed", "In 1860, 1861 has".
+_NOT_PLURAL = frozenset(
+    (
+        "as has was his its does goes says yes hers ours yours theirs always perhaps towards "
+        "afterwards besides sometimes whereas"
     ).split()
 )
 _NEXT_WORD = re.compile(r"\s+([^\W\d_]+)")
@@ -1961,8 +1974,11 @@ def _next_word(text: str, end: int) -> str:
 
 
 def _is_plural(word: str) -> bool:
-    """True for "horses" and "articles", which a count comes before; not "census" or "crisis"."""
-    return word.endswith("s") and not word.endswith(("ss", "us", "is"))
+    """True for "horses", "articles" and "sheep", which a count comes before; not "census",
+    "crisis" or "was"."""
+    if word in _PLURAL_WITHOUT_S:
+        return True
+    return word.endswith("s") and not word.endswith(("ss", "us", "is")) and word not in _NOT_PLURAL
 
 
 def _names_the_next_word(text: str, match: re.Match[str]) -> bool:
@@ -2013,14 +2029,16 @@ def _is_year_context(text: str, match: re.Match[str]) -> bool:
 def _linked_year(text: str, match: re.Match[str], last_end: int, last_year: int) -> bool:
     """True if the year at ``match`` is linked to the year before it, which ended at
     ``last_end``: "1914 and 1918", "1860, 1861, and 1872". A comma alone links only a later
-    year that counts nothing, so "in 1860, 1500 horses" and "in 1860, 1870 men" are counts."""
+    year that counts nothing, so "in 1860, 1500 horses", "in 1860, 1870 men" and "In 1850,
+    1900 sheep" are counts."""
     if match.start() - last_end > 12:
         return False
     between = text[last_end : match.start()]
     words = between.replace(",", " ").split()
     if words:
         return len(words) == 1 and words[0].lower() in _YEAR_LINKS
-    counted = _next_word(text, match.end()) in _QUANTITY_WORDS
+    next_word = _next_word(text, match.end())
+    counted = next_word in _QUANTITY_WORDS or _is_plural(next_word)
     return "," in between and int(match["y"]) > last_year and not counted
 
 
@@ -2373,7 +2391,16 @@ def _grouped_numbers(text: str) -> str:
 # Three or more numbers joined by full stops. With three digits in every group after the first
 # they are thousands, grouped the European way ("1.000.000" -> "one million"); otherwise a
 # version or a section number, said with "point" ("2.3.4" -> "two point three point four").
+# Four numbers from 0 to 255 with no leading zero are a network address, said with "point"
+# too ("192.168.100.200"): a group of thousands is "000" or "050" as often as not.
 _DOTTED_CHAIN = re.compile(rf"{_NOT_AFTER}\d+(?:\.\d+){{2,}}(?![\w]|[.,]\d)")
+_ADDRESS_PART = re.compile(r"0|[1-9]\d{0,2}")
+
+
+def _is_network_address(groups: list[str]) -> bool:
+    return len(groups) == 4 and all(
+        _ADDRESS_PART.fullmatch(group) and int(group) <= 255 for group in groups
+    )
 
 
 def _dotted_numbers(text: str) -> str:
@@ -2381,7 +2408,8 @@ def _dotted_numbers(text: str) -> str:
 
     def replace(match: re.Match[str]) -> str:
         groups = match.group(0).split(".")
-        if len(groups[0]) <= 3 and all(len(group) == 3 for group in groups[1:]):
+        thousands = len(groups[0]) <= 3 and all(len(group) == 3 for group in groups[1:])
+        if thousands and not _is_network_address(groups):
             return spoken_number(",".join(groups))
         return " point ".join(spoken_number(group) for group in groups)
 
