@@ -222,6 +222,7 @@ class LlamaServer:
         self._own_log = False  # the log is a temporary file this server made, removed on stop
         self._key = ""  # the random key every request must carry, made for each start
         self._lock = threading.Lock()
+        self._aborted = False  # abort() came during this start, or since
 
     @property
     def pid(self) -> int | None:
@@ -268,6 +269,12 @@ class LlamaServer:
             reasoning_budget=self.reasoning_budget if self.thinking else None,
         )
         environment = {**os.environ, "LLAMA_API_KEY": self._key}
+        with self._lock:
+            self._aborted = False
+        # Known as running before it starts, so stop_all_servers() can't miss one that's
+        # starting: an abort() before the process is there stops it as soon as it is.
+        with _RUNNING_LOCK:
+            _RUNNING.add(self)
         try:
             with self._log_file.open("ab") as log:
                 process = oslayer.start_tied(
@@ -282,10 +289,16 @@ class LlamaServer:
             raise LlamaError(f"llama-server couldn't start: {error}") from None
         with self._lock:
             self._process = process
-        with _RUNNING_LOCK:
-            _RUNNING.add(self)
+            aborted = self._aborted
+        if aborted:
+            process.kill()
         deadline = time.monotonic() + self._startup_timeout
         while time.monotonic() < deadline:
+            with self._lock:
+                aborted = self._aborted
+            if aborted:
+                self.stop()
+                raise LlamaError("llama-server was stopped while it was starting")
             if process.poll() is not None:
                 tail = self._tail()
                 self.stop()
@@ -327,8 +340,10 @@ class LlamaServer:
 
     def abort(self) -> None:
         """Kill the server now, from any thread: a request waiting on it fails at once
-        (:class:`LlamaError`). The thread running it still calls :meth:`stop` to tidy up."""
+        (:class:`LlamaError`), and so does a :meth:`start` in progress, even one that hasn't
+        made the process yet. The thread running it still calls :meth:`stop` to tidy up."""
         with self._lock:
+            self._aborted = True
             process = self._process
         if process is not None:
             process.kill()  # does nothing if it has already exited
