@@ -328,8 +328,8 @@ def test_front_matter_before_the_first_numbered_chapter() -> None:
 
 def test_a_short_preface_or_prologue_is_read() -> None:
     """The rule that sections under 100 words are front matter is for title pages and
-    epigraphs: a preface, foreword, introduction or prologue is read however short, and the
-    front matter after it is still found."""
+    epigraphs: a preface, foreword, introduction or prologue is read however short (if it has
+    any text), and the front matter after it is still found."""
     opening = (
         ("", ("The Gift of the Magi",)),
         ("Author's Preface", ("Written in a hurry, at Christmas.",)),
@@ -341,12 +341,13 @@ def test_a_short_preface_or_prologue_is_read() -> None:
         ("Introduction", ("Della and Jim are poor, and very much in love.",)),
         ("Prologue", ("It was the night before Christmas.",)),
         ("Epigraph", ("The magi were wise men.",)),
+        ("Introduction", ()),  # only a heading over the sections after it: nothing to read
         ("Chapter 1", (WORDS_200,)),
     )
     unnumbered = _book(*opening, ("The Story", (WORDS_200,)))
 
     assert find_matter(book) == (
-        Matter.FRONT, None, Matter.CONTENTS, None, None, None, Matter.FRONT, None,
+        Matter.FRONT, None, Matter.CONTENTS, None, None, None, Matter.FRONT, Matter.FRONT, None,
     )  # fmt: skip
     assert find_matter(unnumbered) == (Matter.FRONT, None, Matter.CONTENTS, None)
 

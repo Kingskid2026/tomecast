@@ -667,8 +667,8 @@ def _find_matter(
 
     Front matter is looked for before the first numbered chapter ("Chapter 1", "IV."): a
     section is front matter if its title or text says what it is (contents, copyright,
-    "Also by", title page, dedication…) or if it's under 100 words and not a preface,
-    foreword, introduction or prologue by its title. Back matter is looked for
+    "Also by", title page, dedication…) or if it's under 100 words, unless its title says
+    it's a preface, foreword, introduction or prologue and it has text. Back matter is looked for
     after the last numbered chapter: index, "Also by", copyright, and previews of another
     book, which run from their introduction ("Read on for an excerpt…") to the end. In a
     book without numbered chapters, only the opening and closing runs of such sections
@@ -690,8 +690,9 @@ def _find_matter(
         kind = _kind_by_title(chapter, book_title) or _kind_by_text(
             chapter, lines[index], front=True, listed=marked[index]
         )
-        if kind is None and _words(chapter) < FRONT_MATTER_WORDS:
-            if _WRITTEN_TO_BE_READ.match(chapter.title):
+        words = _words(chapter)
+        if kind is None and words < FRONT_MATTER_WORDS:
+            if words and _WRITTEN_TO_BE_READ.match(chapter.title):
                 continue  # read however short, and the front matter may go on after it
             kind = Matter.FRONT
         if kind is Matter.INDEX:  # an index can't come first
