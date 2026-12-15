@@ -791,6 +791,10 @@ def test_a_page_number_needs_more_than_its_shape() -> None:
         # Reputations" (The King in Yellow, 1895)
         "[EDITOR\u2019S NOTE.\u2014Mr. Castaigne died yesterday in the Asylum for Criminal "
         "Insane.]",
+        # A plain-text book's own footnotes and sidenotes: left to the footnote rules.
+        "[Footnote 1: Pope.]",
+        "[Footnote 2: The author was then living at Highbury.]",
+        "[Sidenote: The king returns]",
     ],
 )
 def test_short_real_lines_are_kept_whatever_the_model_says(line: str) -> None:
@@ -832,6 +836,25 @@ def test_the_lines_inside_an_editors_note_split_over_lines() -> None:
     # A note that isn't an editor's ("[Published in") marks nothing.
     lines = ['[Published in "A Masque of Poets"', "at the request of a friend.]"]
     assert junk_signs(lines) == (None, None)
+
+
+def test_a_footnote_split_over_lines_is_never_half_left_out() -> None:
+    """A plain-text footnote is the book's own: none of it has a sign of junk, so a model
+    that drops everything can't leave out its opening and have the rest read alone."""
+    lines = (
+        "It was a fine day.",
+        "[Footnote 4: This is a longer note",
+        "that goes over two lines of text",
+        "and ends here]",
+        "[Sidenote: The king",
+        "returns]",
+        "The end.",
+    )
+    assert set(junk_signs(lines)) == {None}
+    book = Book("Notes", (), "en", (Chapter("Notes", lines),))
+    judged = judge_book(book, FakeModel([DROP_EVERYTHING]))
+    assert judged.dropped == 0
+    assert judged.book.chapters[0].paragraphs == lines
 
 
 @pytest.mark.parametrize(
