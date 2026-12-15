@@ -199,7 +199,9 @@ def test_judge_downloads_are_pinned_opt_in_and_not_in_the_default_set() -> None:
         assert len(asset.sha256) == 64
         assert asset not in manifest.ASSETS
         assert "/resolve/main/" not in asset.url  # pinned to a commit, never "latest"
-    assert assets.LLAMA_SERVER.startswith(f"llama-{assets.LLAMA_CPP_BUILD}/")
+    # The judge runs Tomecast's own llama.cpp build, the one the other AI add-ons use.
+    assert assets.JUDGE_ASSETS[0] is manifest.LLAMACPP_CPU
+    assert assets.LLAMA_SERVER == manifest.LLAMACPP_SERVER
 
 
 def test_the_lfm3_licence_notice_names_the_revenue_cap_and_the_pinned_licence() -> None:
