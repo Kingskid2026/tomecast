@@ -885,6 +885,10 @@ def test_every_word_around_a_date_is_said_once() -> None:
             f"cost £{n} {n % 20}s. {n % 12}d. or {n % 20}s, the 2d, ${n}-{n + 5}m, .5, 2/6"
             for n in range(3_000)
         ),
+        # The review's repros: each "20s" looked back through every decade listed before it.
+        "Ages: " + ", ".join(f"{(n % 9 + 1) * 10}s" for n in range(10_000)),
+        "Ages: " + " - ".join(f"{(n % 9 + 1) * 10}s" for n in range(10_000)),
+        "Ages: " + " and ".join(f"{(n % 9 + 1) * 10}s" for n in range(10_000)),
     ],
     ids=[
         "commas",
@@ -902,6 +906,9 @@ def test_every_word_around_a_date_is_said_once() -> None:
         "spaced ranges",
         "footnote marks",
         "money",
+        "decades",
+        "decade ranges",
+        "decade ands",
     ],
 )
 def test_a_long_paragraph_is_prepared_in_time_that_grows_with_its_length(paragraph: str) -> None:
@@ -1238,6 +1245,9 @@ def test_shillings_on_their_own_need_a_money_signal(written: str, spoken: str) -
         ("Cloth at 2/6 a yard.", "Cloth at two and six a yard."),
         ("It cost 2/- and 3/6 more.", "It cost two shillings and three and six more."),
         ("It cost £1 and 10/6 more.", "It cost one pound and ten and six more."),
+        # A range of them is still money: only a measure after it makes it something else.
+        ("It cost 1s. Wages were 10/6 to 12/6 a week.",
+         "It cost one shilling. Wages were ten and six to twelve and six a week."),
     ],
 )  # fmt: skip
 def test_a_slash_is_money_only_with_a_money_signal(written: str, spoken: str) -> None:
@@ -1385,6 +1395,52 @@ def test_smaller_misreadings_in_modern_text(written: str, spoken: str) -> None:
 )
 def test_days_ago_and_batting_averages_read_as_on_main(written: str, spoken: str) -> None:
     assert TextPrep.for_language("en").body(written) == spoken
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        # The third review's repros: after "a", or with a "#" glued to it, "32d" needs the same
+        # sign as "2d" to be an ordinal, so these read as on main.
+        ("The color was #22d", "The color was #twenty-two d"),
+        ("Use a 32d embedding", "Use a thirty-two d embedding"),
+        # Still ordinals: a sign after "a", or no "a" at all.
+        ("a 22d Regiment", "a twenty-second Regiment"),
+        ("a 22d time", "a twenty-second time"),
+        ("an 83d birthday", "an eighty-third birthday"),
+        ("the 33d Illinois", "the thirty-third Illinois"),
+        ("He was in the 42d. It was hard.", "He was in the forty-second. It was hard."),
+    ],
+)
+def test_22d_after_a_or_a_hash_needs_a_sign_it_is_an_ordinal(written: str, spoken: str) -> None:
+    assert TextPrep.for_language("en").body(written) == spoken
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        # The third review's repros (Mrs Beeton): a broken "1 1/2" before the other end of a
+        # range and a measure is a measure, not money, even with old money in the paragraph.
+        "Bake it from 11/2 to 2 hours.",
+        "Bake it from 13/4 to 2 hours.",
+        "Boil it 11/2-2 hours.",
+        "Stew it 11/2 or 2½ hours.",
+    ],
+)
+def test_a_slash_before_a_range_of_a_measure_is_not_money(written: str) -> None:
+    prep = TextPrep.for_language("en")
+    assert prep.body(f"It cost 2s. {written}") == f"It cost two shillings. {prep.body(written)}"
+    assert "and two" not in prep.body(f"It cost 2s. {written}")
+
+
+def test_a_long_list_of_decades_stays_decades() -> None:
+    """A decade looks back through at most six listed before it, for speed; a longer list is
+    still decades, even with old money in the paragraph."""
+    written = "It cost 1s. 3d. for men in their 10s, 20s, 30s, 40s, 50s, 60s, 70s, 80s and 90s."
+    assert TextPrep.for_language("en").body(written) == (
+        "It cost one shilling and threepence for men in their tens, twenties, thirties, "
+        "forties, fifties, sixties, seventies, eighties and nineties."
+    )
 
 
 # --- abbreviations ----------------------------------------------------------------------------

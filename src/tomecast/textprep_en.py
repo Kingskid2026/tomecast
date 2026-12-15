@@ -681,7 +681,7 @@ _ORDINAL_NOUNS = frozenset(
         "infantry cavalry artillery dragoons army armies company companies squadron battery "
         "batteries district ward precinct lieutenant lieut sergeant edition ed session congress "
         "inst ult instant ultimo prox proximo day days time year week month century generation "
-        "son daughter wife husband grade floor story storey reading"
+        "son daughter wife husband grade floor story storey reading birthday anniversary"
     ).split()
 )
 # Words "the 2d" and "the 3d" are the ordinal of, but "a 3d part" is three-dimensional: "the 2d
@@ -725,13 +725,19 @@ _DIMENSION_WORDS = frozenset(
 )
 # "Dec. 3d." and "the 3d." are dates; the full stop of a month's abbreviation is allowed.
 _WORD_RIGHT_BEFORE = re.compile(r"\b([^\W\d_]+\.?)\s+$")
-# What a number before them counts, so "21/2 hours" isn't "twenty-one and two" (shillings).
+# What a number before them counts, so "21/2 hours" isn't "twenty-one and two" (shillings), and
+# nor is "from 11/2 to 2 hours".
 _MEASURES = _QUANTITY_WORDS | frozenset(
     (
         "hour minute day week weeks month months mile foot inch inches yard yards lb lbs oz "
         "ounce ounces pint pints quart quarts gallon gallons bushel bushels peck pecks cwt "
         "dozen"
     ).split()
+)
+# The other end of a range after "11/2", up to what it counts: " to 2 hours", "-2 hours".
+_RANGE_END = re.compile(
+    r"(?:\s?[-\u2013]\s?|\s+(?:to|or|and)\s+)"
+    rf"(?:\d+(?:[.,/]\d+)*(?:\s?[{_VULGAR_CHARS}])?|[{_VULGAR_CHARS}])"
 )
 _PENCE_FRACTIONS = {(1, 2): "a halfpenny", (1, 4): "a farthing", (3, 4): "three farthings"}
 
@@ -782,13 +788,18 @@ def _old_money_words(pounds: str | None, shillings: str | None, pence: str | Non
 
 def _is_decade(text: str, start: int) -> bool:
     """True if the "20s" at ``start`` is a decade or an age: "the 20s", "her early 30s",
-    "the 50s and 60s"."""
-    while listed := _LISTED_DECADE.search(text, max(0, start - 20), start):
+    "the 50s and 60s". It looks back through at most six listed before it, so a long run of
+    them costs the same at every one, and a longer list than that is of decades or ages
+    ("in their 10s, 20s, 30s, 40s, 50s, 60s and 70s")."""
+    for _ in range(6):
+        listed = _LISTED_DECADE.search(text, max(0, start - 20), start)
+        if listed is None:
+            return _word_before(text, start).lower() in _DECADE_WORDS
         item = listed["item"]
         if not item[0].isdigit() or not item[-2].isdigit() or len(item) == 5:
             return True  # "the '50s and 60s", "the 1950s and 60s"
         start = listed.start()
-    return _word_before(text, start).lower() in _DECADE_WORDS
+    return True
 
 
 def _is_label(word: str) -> bool:
@@ -1064,7 +1075,10 @@ def _old_money(text: str) -> str:
         text = match.string
         previous = _word_before(text, match.start()).lower()
         following = _next_word(text, match.end())
-        if following in _MEASURES:
+        # What it counts, after the other end of a range: "from 11/2 to 2 hours".
+        range_end = _RANGE_END.match(text, match.end())
+        counted = following if range_end is None else _next_word(text, range_end.end())
+        if counted in _MEASURES:
             return match.group(0)  # "for 21/2 hours" is a broken "2 1/2"
         if previous in _DATE_WORDS:
             return match.group(0)  # "we met on 10/6" is a date
@@ -1613,9 +1627,12 @@ _BATTING_AFTER = frozenset({"hitter", "hitters", "batter", "batters", "season"})
 _CALIBERS = frozenset(
     "22 25 30 32 36 38 40 41 44 45 50 58 69 223 243 270 303 308 357 380 410 454".split()
 )
-# Words before "32d" that make "d" days, not an old ordinal: "Valid for 32d only", "within
-# 22d". After it, "ago" does: "Updated 32d ago".
-_SPAN_WORDS = frozenset("for within every after over past last next in about around".split())
+# Words before "32d" that make it need the same sign as "2d" to be an old ordinal: a span of
+# time, where "d" is days ("Valid for 32d only", "within 22d"; after it, "ago" does: "Updated
+# 32d ago"), and "a", which an ordinal hardly ever has ("a 32d embedding").
+_NOT_ON_ITS_OWN = frozenset(
+    "for within every after over past last next in about around a an".split()
+)
 
 
 def _decades(text: str) -> str:
@@ -1693,9 +1710,9 @@ def _is_old_ordinal(match: re.Match[str], number: int) -> bool:
     """True if "2d", "3d" or "22d" is an ordinal, as in old American books ("the 2d
     Regiment"). Not a label ("Section 2d") or three-dimensional ("a 3d model"). "22d" and
     "43d" are ordinals unless a word next to them gives a span of time ("Valid for 32d only",
-    "32d ago", where "d" is days), but "2d" and "3d" always need a sign
-    (:func:`_says_old_ordinal`).
-    Pence ("cost 3d.") were said before this."""
+    "32d ago", where "d" is days), "a" comes before them ("a 32d embedding") or a "#" is
+    glued to them ("#22d"); then, like "2d" and "3d" always, they need a sign
+    (:func:`_says_old_ordinal`). Pence ("cost 3d.") were said before this."""
     text, start, end = match.string, match.start(), match.end()
     previous = _word_before(text, start)
     if not _is_old_ordinal_number(number) or _is_label(previous):
@@ -1703,7 +1720,9 @@ def _is_old_ordinal(match: re.Match[str], number: int) -> bool:
     following = _next_word(text, end)
     if following in _DIMENSION_WORDS or following == "ago":
         return False
-    if number > 3 and previous.lower() not in _SPAN_WORDS:
+    # "22d" is an ordinal on its own, except after a word like "for" or "a", or glued to a "#"
+    # ("#22d" is a colour).
+    if number > 3 and previous.lower() not in _NOT_ON_ITS_OWN and text[start - 1 : start] != "#":
         return True
     return _says_old_ordinal(text, start, end)
 
