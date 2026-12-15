@@ -9,6 +9,7 @@ import json
 import math
 import os
 import signal
+import sys
 import tarfile
 import threading
 import time
@@ -253,6 +254,8 @@ def test_convert_refuses_to_overwrite_without_force(
         (["-o", "{tmp}/Audiobooks/"], None, "the folder {tmp}/Audiobooks/ doesn't exist"),
         (["--format", "mp3", "-o", "{tmp}/mine"], "file", "mine is a file, but --format mp3"),
         (["-o", "{tmp}/story.mp3"], None, "story.mp3 ends in .mp3, but the audiobook is an M4B"),
+        (["-o", "{tmp}/story.txt"], None, "story.txt doesn't end in .m4b, but the audiobook is"),
+        (["-o", "{tmp}/story"], None, "story doesn't end in .m4b, but the audiobook is an M4B"),
     ],
 )
 def test_convert_refuses_an_output_that_cant_work_before_voicing_anything(
@@ -289,10 +292,215 @@ def test_convert_mp3_of_a_book_without_an_extension_doesnt_aim_at_the_book(
 
     assert cli.main(["convert", str(book), "--format", "mp3", "--force"]) == 1
 
-    assert "story is a file, but --format mp3" in capsys.readouterr().err
+    assert f"the audiobook would replace the book itself ({book})" in capsys.readouterr().err
     assert FakeKokoro.voiced == 0
     assert book.read_bytes() == original
     assert cli.main(["convert", str(book), "--format", "mp3", "-o", str(tmp_path / "s")]) == 0
+
+
+@pytest.mark.parametrize("output_format", ["m4b", "mp3"])
+@pytest.mark.parametrize("force", [[], ["--force"]])
+def test_convert_never_writes_the_audiobook_over_the_book(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], force: list[str], output_format: str
+) -> None:
+    """-o naming the book itself: with --force, the ebook used to be replaced by the M4B."""
+    book = tmp_path / "small.txt"
+    book.write_text("Chapter One\n\nIt began. It went on.\n", encoding="utf-8")
+    original = book.read_bytes()
+
+    arguments = ["convert", str(book), "--format", output_format, "-o", str(book), *force]
+    assert cli.main(arguments) == 1
+
+    err = capsys.readouterr().err
+    assert f"the audiobook would replace the book itself ({book}); choose another name" in err
+    assert FakeKokoro.voiced == 0
+    assert book.read_bytes() == original
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["small.txt"]
+
+
+@pytest.mark.parametrize("name", ["story.m4b", "story.M4B", "story.m4a", "story.mp4"])
+def test_an_m4b_may_end_in_any_of_its_usual_extensions(tmp_path: Path, name: str) -> None:
+    book = _epub(tmp_path)
+
+    cli._check_output(tmp_path / name, "m4b", book, force=False)  # no error
+
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["story.epub"]  # the probe is gone
+
+
+@pytest.mark.posix_only
+@pytest.mark.skipif(
+    sys.platform != "win32" and os.geteuid() == 0, reason="root can write to any folder"
+)
+@pytest.mark.parametrize(
+    ("case", "output_format"),
+    [
+        ("book's folder", "m4b"),
+        ("book's folder", "mp3"),
+        ("-o", "m4b"),
+        ("-o", "mp3"),
+        ("existing folder", "mp3"),  # --force: the new MP3s are moved into it
+    ],
+)
+def test_convert_to_a_folder_it_cant_write_to_stops_before_voicing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], case: str, output_format: str
+) -> None:
+    """The output folder is checked by writing to it at the start: it used to be found only
+    when ffmpeg failed, after the whole book was voiced, and running it again failed too."""
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    book = _epub(tmp_path)
+    if case == "book's folder":  # where the audiobook goes without -o
+        book = book.rename(locked / book.name)
+        arguments = ["convert", str(book)]
+    elif case == "-o":
+        mine = locked / ("mine.m4b" if output_format == "m4b" else "mine")
+        arguments = ["convert", str(book), "-o", str(mine)]
+    else:
+        arguments = ["convert", str(book), "-o", str(locked), "--force"]
+    locked.chmod(0o555)
+    try:
+        assert cli.main([*arguments, "--format", output_format]) == 1
+        assert os.listdir(locked) == ([book.name] if case == "book's folder" else [])
+    finally:
+        locked.chmod(0o755)
+
+    err = capsys.readouterr().err
+    assert f"can't save the audiobook in {locked}: use -o to save it somewhere else" in err
+    assert "Run the same command again" not in err
+    assert FakeKokoro.voiced == 0
+    assert not list(tmp_path.rglob("*.wav"))  # not one piece was voiced
+
+
+@pytest.mark.parametrize("output_format", ["m4b", "mp3"])
+@pytest.mark.parametrize(
+    ("code", "message"),
+    [
+        (errno.EINVAL, "the name “{name}” isn't allowed on the disk holding {tmp}: choose another"),
+        (errno.ENAMETOOLONG, "the name “{name}” is too long for the disk holding {tmp}: choose a"),
+        (errno.ENOSPC, "the disk holding {tmp} is full: free some space on it, or use -o to save"),
+        (errno.EROFS, "can't save the audiobook in {tmp}: use -o to save it somewhere else"),
+        (errno.EIO, "can't save the audiobook in {tmp} (Input/output error): use -o to save it"),
+    ],
+    ids=["EINVAL", "ENAMETOOLONG", "ENOSPC", "EROFS", "EIO"],
+)
+def test_convert_says_plainly_why_the_output_cant_be_saved(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    output_format: str,
+    code: int,
+    message: str,
+) -> None:
+    """A name a FAT32 stick refuses (":"), a full disk, a read-only disk: said in a sentence
+    at the start, not as ffmpeg's log after the whole book is voiced."""
+    book = _epub(tmp_path)
+    output = tmp_path / ("Dune: Messiah.m4b" if output_format == "m4b" else "Dune: Messiah")
+    making = "mkdir" if output_format == "mp3" else "open"
+    real = getattr(os, making)
+
+    def refuse(path: str | Path, *args: Any, **kwargs: Any) -> Any:
+        if ".partial" in os.fspath(path):
+            raise OSError(code, os.strerror(code), os.fspath(path))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, making, refuse)
+    arguments = ["convert", str(book), "--format", output_format, "-o", str(output)]
+
+    assert cli.main(arguments) == 1
+
+    err = capsys.readouterr().err
+    assert message.format(name=output.name, tmp=tmp_path) in err
+    assert "ffmpeg" not in err
+    assert FakeKokoro.voiced == 0
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["story.epub"]
+
+
+@pytest.mark.parametrize("output_format", ["m4b", "mp3"])
+def test_a_disk_with_no_room_left_is_found_before_voicing(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    output_format: str,
+) -> None:
+    """An empty file can often still be made on a full disk, so the probe writes a byte; it
+    is removed again whatever happens."""
+    book = _epub(tmp_path)
+
+    def full(handle: int, data: bytes) -> int:  # the probe's byte is the first thing written
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    monkeypatch.setattr(os, "write", full)
+
+    assert cli.main(["convert", str(book), "--format", output_format]) == 1
+
+    assert f"the disk holding {tmp_path} is full" in capsys.readouterr().err
+    assert FakeKokoro.voiced == 0
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["story.epub"]
+
+
+@pytest.mark.posix_only
+@pytest.mark.parametrize("output_format", ["m4b", "mp3"])
+@pytest.mark.parametrize(
+    "length",
+    [
+        245,  # the name fits, but the hidden name packaging writes first doesn't
+        300,  # the name itself doesn't fit: even asking whether it exists fails
+    ],
+)
+def test_an_output_name_too_long_for_the_disk_is_said_plainly(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], output_format: str, length: int
+) -> None:
+    """Real names, so the disk itself refuses them. A name over the disk's limit (255 bytes
+    on ext4) used to crash with a Python traceback when the output was first looked at."""
+    if os.pathconf(tmp_path, "PC_NAME_MAX") > 255:
+        pytest.skip("this disk allows longer names")
+    book = _epub(tmp_path)
+    output = tmp_path / ("a" * length + (".m4b" if output_format == "m4b" else ""))
+
+    assert cli.main(["convert", str(book), "--format", output_format, "-o", str(output)]) == 1
+
+    err = capsys.readouterr().err
+    assert (
+        f"the name “{output.name}” is too long for the disk holding {tmp_path}: choose a "
+        "shorter one with -o"
+    ) in err
+    assert FakeKokoro.voiced == 0
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["story.epub"]
+
+
+@pytest.mark.posix_only
+@pytest.mark.skipif(
+    sys.platform != "win32" and os.geteuid() == 0, reason="root can look in any folder"
+)
+@pytest.mark.parametrize(
+    ("name", "output_format"),
+    [
+        ("mine.m4b", "m4b"),
+        ("Audiobooks" + os.sep, "m4b"),  # a folder: asking whether it is one fails too
+        ("mine", "mp3"),
+    ],
+)
+def test_an_output_in_a_folder_it_cant_look_in_is_said_plainly(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], name: str, output_format: str
+) -> None:
+    """Like `-o /root/mine.m4b` for anyone else: asking whether the name was taken used to
+    crash with a Python traceback."""
+    shut = tmp_path / "shut"
+    shut.mkdir()
+    book = _epub(tmp_path)
+    output = os.path.join(shut, name)
+    shut.chmod(0o000)
+    try:
+        arguments = ["convert", str(book), "--format", output_format, "-o", output]
+        assert cli.main(arguments) == 1
+    finally:
+        shut.chmod(0o755)
+
+    err = capsys.readouterr().err
+    assert f"can't save the audiobook in {shut}: use -o to save it somewhere else" in err
+    assert FakeKokoro.voiced == 0
+    assert not list(shut.iterdir())
+    assert not list(tmp_path.rglob("*.wav"))  # not one piece was voiced
 
 
 @pytest.mark.parametrize("output_format", ["m4b", "mp3"])
