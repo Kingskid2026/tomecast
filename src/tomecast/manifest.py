@@ -180,9 +180,9 @@ ASSETS: tuple[Asset, ...] = (
     RECOGNISER,
 )
 
-# The optional AI add-ons (0.3.0), in the order `tomecast doctor` lists them. Each is off by
-# default and downloads its files only after the user turns it on and agrees; none of their
-# files is in ASSETS. The OCR and AI cleanup add-ons join this list as they're wired in.
+# The optional AI add-ons (0.3.0), listed by `tomecast doctor` (ADDONS, below). Each is off
+# by default and downloads its files only after the user turns it on and agrees; none of their
+# files is in ASSETS. The OCR add-on joins them as it's wired in.
 LAYOUT_ADDON = AddOn(
     name="AI page layout for PDFs (Docling Heron)",
     switch="--ai-layout",
@@ -191,8 +191,6 @@ LAYOUT_ADDON = AddOn(
     extra="layout",
     modules=("numpy", "onnxruntime"),
 )
-ADDONS: tuple[AddOn, ...] = (LAYOUT_ADDON,)
-
 LLAMACPP_VERSION = "1.1.1"
 # Tomecast's own build of that release (upstream build b12977), published as a release of the
 # Tomecast repo by .github/workflows/llamacpp-build.yml. A new build of the same source gets a
@@ -292,3 +290,15 @@ LFM3_LICENCE = LicenceNotice(
     ),
     short="Free for personal use, and for companies under US$10M a year in revenue",
 )
+
+# The AI cleanup pass as an add-on (the licence's terms are shown, in full, before it's
+# downloaded: LFM3_LICENCE).
+AI_CLEANUP_ADDON = AddOn(
+    name="AI cleanup (LFM3-1.7B by Liquid AI)",
+    switch="--ai-cleanup",
+    assets=AI_CLEANUP_ASSETS,
+    licence=LFM3_LICENCE.name,
+)
+
+# The optional AI add-ons, in the order `tomecast doctor` lists them.
+ADDONS: tuple[AddOn, ...] = (LAYOUT_ADDON, AI_CLEANUP_ADDON)

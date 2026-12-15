@@ -1357,6 +1357,32 @@ def test_convert_without_ai_cleanup_never_runs_the_pass(
     assert ai_pass == [] and _DropAllServer.started == 0
 
 
+def test_doctor_lists_the_ai_cleanup_add_on_without_downloading_it(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from tomecast import manifest
+
+    assert manifest.AI_CLEANUP_ADDON in manifest.ADDONS
+    assert manifest.AI_CLEANUP_ADDON.assets == manifest.AI_CLEANUP_ASSETS
+    assert cli.main(["doctor"]) == 0
+    out = capsys.readouterr().out
+    assert (
+        "  --ai-cleanup, AI cleanup (LFM3-1.7B by Liquid AI): not installed (1,065 MB, LFM Open "
+        "License v1.0; downloaded when first used, after asking)" in out
+    )
+    assert not (tmp_path / "data" / "models").exists()
+
+
+def test_ai_cleanup_is_an_add_on_of_convert_only(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["convert", "--help"])
+    add_ons = capsys.readouterr().out.split("AI add-ons:")[1]
+    assert "--ai-layout" in add_ons and "--ai-cleanup" in add_ons
+    with pytest.raises(SystemExit):
+        cli.main(["names", "--help"])
+    assert "--ai-cleanup" not in capsys.readouterr().out
+
+
 def test_convert_rejects_an_unknown_footnote_choice(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

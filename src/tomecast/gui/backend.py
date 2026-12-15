@@ -706,6 +706,7 @@ class Backend(QObject):
         self._ai_restored: frozenset[tuple[int, int]] = frozenset()
         self._ai_restore_job: int | None = None
         self._ai_then_voice = False  # Choose a voice was pressed while lines were put back
+        self._ai_consented = False  # the pass running may download its files
         self._refresh_ai_note()
 
         hints = QGuiApplication.styleHints()
@@ -1003,6 +1004,8 @@ class Backend(QObject):
         self._update("errorMessage", "")
         if self._aiLayoutBusy:
             self._stop_layout()  # the new book replaces the one it reads
+        if self._ai_job is not None:
+            self._reset_ai()  # so does the AI cleanup pass, which would hold up the reading
         self._update("loading", True)
         self._cancel_read_job()  # the new book replaces one still being read
         self._read_job = next(self._jobs)
@@ -1071,9 +1074,16 @@ class Backend(QObject):
         self._update("aiLayoutNote", LAYOUT_READING)
         self._update("aiLayoutBusy", True)
         threads = max(1, min(LAYOUT_THREADS, self._cpu_threads))
+        # The worker does one job at a time, so an AI cleanup pass that's running stops, and
+        # starts again after the layout pass: on its reading, or on this one if it's stopped.
+        cleaning = self._ai_job is not None
+        if cleaning:
+            self._stop_ai()
         self._jobRequested.emit(
             LayoutJob(self._layout_job, self._book_path, self._layout_stop, threads)
         )
+        if cleaning:
+            self._start_ai(consented=self._ai_consented)
 
     @Slot()
     def stopAiLayout(self) -> None:
@@ -1646,6 +1656,7 @@ class Backend(QObject):
             return
         self._raw_book = book
         self._update("names", names)
+        self._rejudge()
         self._apply_cleanup(keep_selection=True)
 
     def _cancel_read_job(self) -> None:
@@ -1701,6 +1712,7 @@ class Backend(QObject):
         self._ai_job = next(self._jobs)
         self._ai_cancel = threading.Event()
         self._ai_started = None
+        self._ai_consented = consented
         self._update("aiChaptersDone", 0)
         self._update("aiChaptersTotal", units)
         if consented and not self._ai_installed():
@@ -1732,6 +1744,7 @@ class Backend(QObject):
         self._ai_restored = frozenset()
         self._ai_restore_job = None
         self._ai_then_voice = False
+        self._ai_consented = False
         for name, value in (
             ("aiCleanup", False), ("aiStep", "off"), ("aiProgressLabel", ""),
             ("aiChaptersDone", 0), ("aiChaptersTotal", 0), ("aiLeftOut", []),
@@ -1739,6 +1752,23 @@ class Backend(QObject):
         ):  # fmt: skip
             self._update(name, value)
         self._refresh_ai_note()
+
+    def _rejudge(self) -> None:
+        """The book is read another way now (the AI layout pass, on or off). What the AI
+        cleanup pass did, or is doing, was for the other reading, so it's forgotten, and if
+        "Tidy up with AI" is on, the pass runs again on this one (its files are here)."""
+        if self._judged is None and self._ai_job is None:
+            return  # it hasn't run (off, or still asking about the download)
+        self._stop_ai()
+        self._judged = None
+        self._ai_groups = []
+        self._ai_restored = frozenset()
+        self._ai_restore_job = None
+        self._ai_then_voice = False
+        self._update("aiLeftOut", [])
+        self._update("aiLeftOutLabel", "")
+        if self._aiCleanup:
+            self._start_ai(consented=self._ai_consented)
 
     def _set_restored(self, places: set[tuple[int, int]] | frozenset[tuple[int, int]]) -> None:
         """Put back exactly these left-out lines: the list shows it now, and the book is made

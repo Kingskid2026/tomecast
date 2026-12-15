@@ -1252,7 +1252,13 @@ def test_the_ai_layout_switch_joins_the_skip_switches_for_pdfs(
     assert _qml_type(app_window.get("aiLayoutSwitch")) == _qml_type(
         app_window.get("footnotesAtEndSwitch")
     )
-    assert app_window.get("aiLayoutSwitch").parentItem().objectName() == "skipSwitches"
+    # In its slot in the switches' Flow, before "Tidy up with AI", the last.
+    slot = app_window.get("aiLayoutSwitch").parentItem()
+    assert slot.parentItem().objectName() == "skipSwitches"
+    switches = slot.parentItem().childItems()
+    assert switches[-1] == app_window.get("aiCleanupSwitch")
+    assert switches[-2] == slot
+    assert slot.width() == app_window.get("aiLayoutSwitch").width() + 14
     # Its note names the model, its size and its licence: ticking it is the consent.
     assert app_window.text("aiLayoutNote") == demo_backend.LAYOUT_NOTES["off"]
     assert app_window.get("aiLayoutNote").property("color") == QColor("#7E7E7E")  # Theme.muted

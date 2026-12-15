@@ -5170,6 +5170,11 @@ class AiFiles:
 
 @pytest.fixture
 def ai_files(monkeypatch: pytest.MonkeyPatch) -> AiFiles:
+    return fake_ai_files(monkeypatch)
+
+
+def fake_ai_files(monkeypatch: pytest.MonkeyPatch) -> AiFiles:
+    """Fake the AI pass's files (see :class:`AiFiles`)."""
     files = AiFiles()
 
     def prepare(

@@ -459,3 +459,30 @@ def test_doctor_says_when_the_add_on_is_installed_or_lacks_its_extra(
         "--ai-layout, AI page layout for PDFs (Docling Heron): downloaded, but needs the "
         f"layout extra: {no_extra.install_extra}\n" in capsys.readouterr().out
     )
+
+
+@pytest.mark.parametrize("ai_layout", [True, False])
+def test_ai_cleanup_judges_the_pdf_as_it_was_read(
+    tmp_path: Path, fake_pass: Pass, monkeypatch: pytest.MonkeyPatch, ai_layout: bool
+) -> None:
+    """With both add-ons, the AI cleanup pass gets the layout pass's reading; without
+    --ai-layout, the rules' reading."""
+    from tomecast.ai import cleanup_pass
+
+    judged: list[Any] = []
+
+    def run_pass(book: Any, root: Path, **kwargs: object) -> cleanup_pass.PassResult:
+        judged.append(book)
+        return cleanup_pass.PassResult(book, None)
+
+    monkeypatch.setattr(cleanup_pass, "run_pass", run_pass)
+    book = _pdf(tmp_path)
+    switches = ["--ai-layout"] if ai_layout else []
+    assert cli.main(["convert", str(book), *switches, "--ai-cleanup", "--yes"]) == 0
+    assert len(judged) == 1
+    by_the_rules = read_pdf(book)
+    if ai_layout:
+        assert fake_pass.detector.pages == 7  # the layout was read first
+        assert judged[0] != by_the_rules
+    else:
+        assert judged[0] == by_the_rules
