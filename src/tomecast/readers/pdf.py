@@ -10,6 +10,11 @@ the book from where the characters are:
    glyph of its own goes on its letter.
 2. **Bands:** a short line on its own at the very top or bottom of a page (a running header,
    a footer, a page number) is kept apart, so cleanup can decide whether it's page furniture.
+   A line in pieces with a wide gap between them ("12 ... THE GIFT OF THE MAGI") counts as
+   short. A bare roman numeral at the top of a page that has its number in the footer, and
+   that carries on the count of the numerals on lines of their own before it in its chapter
+   ("III" after "II"), is a section number, so it's a heading in the chapter instead (or,
+   right over a chapter's title, the chapter's number: see 6).
 3. **Columns:** if the page's narrow segments leave a clear vertical gap down the middle, the
    page has two columns. Lines that cross the gap (a title over both columns) split the page
    into bands that are read in turn; within a two-column band the left column comes first.
@@ -25,8 +30,9 @@ the book from where the characters are:
    that isn't mostly entries. Otherwise a heading line starts a chapter: one in a noticeably
    larger font than the body, or one that reads "Chapter N" on its own, except an entry on a
    contents page (many of its lines end in a page number, and so does the line after its own
-   title, or the dotted entry under it). Short pages before the first chapter (title page,
-   copyright page, contents) become sections of their own, so cleanup can spot them.
+   title, or the dotted entry under it). A bare numeral right over a chapter's heading opens
+   its title ("II. The Comb"). Short pages before the first chapter (title page, copyright
+   page, contents) become sections of their own, so cleanup can spot them.
 7. **Project Gutenberg:** the header and license outside the ``*** START`` and ``*** END``
    markers are dropped, as the TXT and HTML readers do, with the chapters that hold nothing
    else.
@@ -35,8 +41,15 @@ The result keeps this layout in ``Book.raw``, and ``Book.chapters`` holds every 
 as found. :func:`tomecast.cleanup.clean` then removes page numbers, headers, footnotes and the
 like, and joins paragraphs split by page and column breaks.
 
+Pages are read the way their text stands upright: as they're shown, turned by their /Rotate,
+so a landscape page made the pdflscape way reads upright, or as they're drawn when more of
+their text stands upright that way (a page turned in a viewer and saved). Text set sideways
+on the page as it's read is left out, and the pages it's on are named in ``Book.warnings``.
+So is a page that lost its text (nothing on it, with a paragraph running on across it),
+which is what a damaged content stream looks like.
+
 Encrypted and damaged PDFs raise :class:`InvalidEbookError`, and so do scans (pages that are
-pictures with no text layer), which need OCR.
+pictures with no text layer), which need OCR, and PDFs whose pages are mostly set sideways.
 """
 
 from __future__ import annotations
@@ -50,7 +63,7 @@ import struct
 import unicodedata
 import zlib
 from collections import Counter
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence, Set
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol
@@ -71,6 +84,7 @@ from tomecast.book import (
 from tomecast.cleanup import (
     NUMBER_PATTERN,
     CleanupOptions,
+    carries_on,
     clean,
     is_chapter_heading,
     is_page_number,
@@ -78,11 +92,13 @@ from tomecast.cleanup import (
 )
 from tomecast.readers._markup import GUTENBERG_END, GUTENBERG_START, _repeats
 from tomecast.readers.errors import InvalidEbookError
+from tomecast.textprep_en import ROMAN_PATTERN, roman_value
 
 # Lines and gaps are measured in ems (multiples of the font size).
 SEGMENT_GAP_EMS = 1.0  # a wider gap between two characters on a line starts a new segment
 BAND_SHARE = 0.2  # headers and footers sit in the top or bottom fifth of the page...
 BAND_GAP_EMS = 1.8  # ...with at least this much space between them and the text
+BAND_PIECE_GAP_EMS = 2.0  # a line with a gap this wide between two pieces isn't running text
 HEADING_RATIO = 1.15  # text this much larger than the body is a heading
 CHAPTER_RATIO = 1.25  # and this much larger starts a chapter
 FOOTNOTE_RATIO = 0.9  # footnotes are set smaller than the body
@@ -90,7 +106,7 @@ FRONT_PAGE_WORDS = 150  # pages this short before the first chapter are sections
 COVER_IMAGE_SHARE = 0.5  # the first page is the cover if pictures fill this much of it
 COVER_WIDTH = 600  # pixels
 SCAN_SHARE = 0.5  # a PDF is a scan if more than this share of its pages are text-less pictures
-SIDEWAYS_SHARE = 0.2  # refuse a PDF if more of its text than this is set sideways
+SIDEWAYS_SHARE = 0.5  # refuse a PDF if more of its pages with text are mostly sideways
 OUTLINE_LEVELS = 2  # bookmark levels used as chapters (chapters, and sections in them)
 DEST_SLACK_EMS = 0.3  # a bookmark may point this far below the top of its heading's line
 PROSE_LINES = 3  # a body-size paragraph this long, after a table of contents, isn't part of it
@@ -170,6 +186,8 @@ _CHAPTER_NUMBER = re.compile(
     rf"^\s*(?:chapter|chap\.|part|book|stave)\s+{NUMBER_PATTERN}\b", re.IGNORECASE
 )
 _LAST_NUMBER = re.compile(r"(\d+)\s*$")
+# "II" or "II." on its own: a section's number, or a page's.
+_SECTION_NUMBER = re.compile(rf"(?:{ROMAN_PATTERN})\.?")
 _JUNK_TITLE = re.compile(
     r"^(?:microsoft\s+word\s*-\s*|untitled\b)|\.(?:docx?|pdf|indd|tex|rtf)$", re.I
 )
@@ -244,6 +262,8 @@ def _read_document(document: Any, path: Path, layout: PageLayout | None = None) 
 
     chars = sum(page.chars for page in pages)
     sideways = sum(page.sideways for page in pages)
+    with_text = sum(1 for page in pages if page.chars or page.sideways)
+    mostly_sideways = sum(1 for page in pages if page.sideways > page.chars)
     pictures_only = sum(1 for page in pages if page.chars == 0 and page.picture_share > 0.5)
     if (chars == 0 and pictures_only) or (
         pictures_only >= 2 and pictures_only > SCAN_SHARE * len(pages)
@@ -252,13 +272,19 @@ def _read_document(document: Any, path: Path, layout: PageLayout | None = None) 
             f"{path.name} is a scan: its pages are pictures, with no text layer to read. "
             "Reading scanned PDFs (OCR) comes with an add-on"
         )
-    if sideways > SIDEWAYS_SHARE * (chars + sideways):
+    # One sideways page (a table turned to fit) is left out and named; only a PDF that is
+    # mostly sideways is refused.
+    if (chars == 0 and sideways) or (
+        mostly_sideways >= 2 and mostly_sideways > SIDEWAYS_SHARE * with_text
+    ):
         raise InvalidEbookError(f"{path.name} has text set sideways, which Tomecast can't read yet")
     if chars == 0:
         raise InvalidEbookError(f"{path.name} has no readable text")
 
     body_size = _body_size(pages)
     blocks = _classify(pages, body_size)
+    bookmarked = _bookmark_starts(document, pages, blocks)
+    _number_sections(blocks, body_size, {start.block for start in bookmarked})
     warnings: list[str] = []
     private_pages = [page.index for page in pages if page.mostly_private]
     if private_pages:
@@ -266,9 +292,20 @@ def _read_document(document: Any, path: Path, layout: PageLayout | None = None) 
             f"Most of the text on {_page_list(private_pages)} is in private-use characters, "
             "which mean something only to the font that draws them, so it's left out."
         )
-    starts = _outline_starts(document, pages, blocks) or _heading_starts(
-        blocks, body_size, len(pages)
-    )
+    sideways_pages = [page.index for page in pages if page.sideways]
+    if sideways_pages:
+        warnings.append(
+            f"Text set sideways on {_page_list(sideways_pages)} is left out: Tomecast can't "
+            "read sideways text yet."
+        )
+    lost = _lost_pages(pages, blocks)
+    if lost:
+        warnings.append(
+            f"{_page_list(lost).capitalize()} of the PDF can't be read (the file seems to be "
+            f"damaged there), so {'its' if len(lost) == 1 else 'their'} text is missing."
+        )
+    starts = _outline_starts(bookmarked, blocks, body_size)
+    starts = starts or _heading_starts(blocks, body_size, len(pages))
     blocks, starts = _without_gutenberg_boilerplate(blocks, starts)
     raw = _assemble(blocks, starts, pages, body_size)
     title, authors = _metadata(document, path)
@@ -286,6 +323,35 @@ def _read_document(document: Any, path: Path, layout: PageLayout | None = None) 
     if not as_found:
         raise InvalidEbookError(f"{path.name} has no readable text")
     return Book(book.title, book.authors, None, as_found, book.cover, raw, book.warnings)
+
+
+def _lost_pages(pages: Sequence[_Page], blocks: Sequence[_PageBlock]) -> list[int]:
+    """The pages that lost their text: nothing at all is drawn on them, yet a paragraph runs on
+    across them, from the page of text before to the one after.
+
+    A book never leaves a page blank in the middle of a paragraph, so such a page had text that
+    can't be read: PDFium shows a content stream it can't decode as an empty page. The
+    paragraph isn't joined across the gap either, so the block after it no longer carries on.
+    A blank page anywhere else (before a chapter, after the index) is just blank: PDFium can't
+    tell it from a damaged one.
+    """
+    lost: list[int] = []
+    previous: _PageBlock | None = None
+    for block in blocks:
+        if block.band is not None or block.role is not Role.BODY:
+            continue
+        if previous is not None and block.page > previous.page + 1:
+            between = range(previous.page + 1, block.page)
+            if (
+                all(pages[index].objects == 0 for index in between)
+                and block.continues
+                and carries_on([line.text for line in previous.lines],
+                               [line.text for line in block.lines])
+            ):  # fmt: skip
+                lost.extend(between)
+                block.continues = False
+        previous = block
+    return lost
 
 
 def _page_list(indices: Sequence[int]) -> str:
@@ -324,8 +390,22 @@ class _Char:
     pen_x1: float | None = None
 
 
-def _page_chars(textpage: Any, *, private: list[str] | None = None) -> tuple[list[_Char], int]:
+def _page_chars(
+    textpage: Any,
+    rotation: int = 0,
+    width: float = 0.0,
+    height: float = 0.0,
+    *,
+    private: list[str] | None = None,
+) -> tuple[list[_Char], int]:
     """The page's characters in drawing order, and how many were set sideways (skipped).
+
+    ``rotation`` is how far the page is turned to be read (clockwise, in degrees: its /Rotate,
+    or 0, see :func:`_reading_turn`), and ``width`` and ``height`` its size as drawn, before
+    it's turned. Characters are placed and judged as the page is read: PDFium gives each
+    one's angle and box as drawn, so text drawn turned a quarter on a page shown turned back
+    (a landscape page made the pdflscape way) is upright, and text drawn upright on that page
+    is sideways.
 
     A glyph that stands for several characters stays one character with all of them, so a
     ligature never splits its word. PDFium hands such a glyph (ﬁ, ﬄ, or one its font maps to
@@ -341,6 +421,8 @@ def _page_chars(textpage: Any, *, private: list[str] | None = None) -> tuple[lis
     """
     chars: list[_Char] = []
     sideways = 0
+    shown = _shown(rotation, width, height)
+    turn = math.radians(rotation)
     count = textpage.count_chars()
     left, right = ctypes.c_double(), ctypes.c_double()
     bottom, top = ctypes.c_double(), ctypes.c_double()
@@ -377,8 +459,8 @@ def _page_chars(textpage: Any, *, private: list[str] | None = None) -> tuple[lis
         if not text or text.isspace():
             space = True
             continue
-        angle = float(pdfium_c.FPDFText_GetCharAngle(textpage, index))
-        if 0.05 < angle < 2 * math.pi - 0.05:
+        # PDFium measures the angle clockwise, as /Rotate turns the page.
+        if not _upright(float(pdfium_c.FPDFText_GetCharAngle(textpage, index)) + turn):
             sideways += 1
             continue
         if not pdfium_c.FPDFText_GetCharBox(textpage, index, left, right, bottom, top):
@@ -390,29 +472,34 @@ def _page_chars(textpage: Any, *, private: list[str] | None = None) -> tuple[lis
             kept = last
             continue
         kept, place = last, here
+        x0, y0 = shown(left.value, bottom.value)
+        x1, y1 = shown(right.value, top.value)
+        pen_x0, baseline = shown(origin_x.value, origin_y.value)
         size = float(pdfium_c.FPDFText_GetFontSize(textpage, index))
         if pdfium_c.FPDFText_GetMatrix(textpage, index, matrix):
             size *= math.sqrt(abs(matrix.a * matrix.d - matrix.b * matrix.c)) or 1.0
         if size <= 0:
-            size = max(1.0, top.value - bottom.value)
+            size = max(1.0, abs(y1 - y0))
         # The "loose" box runs from the glyph's origin to where its width (from the font)
         # takes the pen. PDFium falls back to the ink box if the font has no ascent and
-        # descent, so the pen then seems to stop where the ink does. Like the ink box, the
-        # pen's x is a position on the page as PDFium gives it: whatever moves or turns the
-        # ink box (a page's /Rotate) must move these the same way, or _gap compares the ink
-        # with pen positions on another axis.
+        # descent, so the pen then seems to stop where the ink does. Like the ink box, it's
+        # given as the page is drawn, so it's turned the same way, or _gap would compare the
+        # ink with pen positions on another axis: the pen ends at its far side as it's read.
         pen_x1 = None
         if pdfium_c.FPDFText_GetLooseCharBox(textpage, index, loose):
-            pen_x1 = float(loose.right)
+            pen_x1 = max(
+                shown(float(loose.left), float(loose.bottom))[0],
+                shown(float(loose.right), float(loose.top))[0],
+            )
         chars.append(
             _Char(
                 text,
-                left.value,
-                right.value,
-                origin_y.value,
+                min(x0, x1),
+                max(x0, x1),
+                baseline,
                 size,
                 space_before=space,
-                pen_x0=origin_x.value,
+                pen_x0=pen_x0,
                 pen_x1=pen_x1,
             )
         )
@@ -522,6 +609,51 @@ def _next_to(char: _Char, following: _Char) -> bool:
         and following.x0 >= char.x0
         and not _gap(char, following)
     )
+
+
+def _upright(angle: float) -> bool:
+    """Whether a character turned ``angle`` radians (clockwise) stands upright."""
+    angle %= 2 * math.pi
+    return not 0.05 < angle < 2 * math.pi - 0.05
+
+
+def _reading_turn(textpage: Any, rotation: int) -> int:
+    """How far to turn a page to read it (clockwise, in degrees), given its /Rotate.
+
+    Pages are read as they're shown, turned by /Rotate, when that's how their text stands
+    upright: a landscape page made the pdflscape way is turned a quarter and its text drawn
+    turned back. But a page turned in a viewer and saved keeps its text drawn upright, as it
+    was before, and only its /Rotate changed: its text stands upright as drawn, so it's read
+    that way (0). Whichever way more of its characters stand upright wins, so only text that
+    is sideways both ways, or set in more than one direction, is left out.
+    """
+    if not rotation:
+        return 0
+    turn = math.radians(rotation)
+    blank = {0xA0, *_HYPHEN_CODES, *_SKIPPED_CODES}  # and everything up to a space
+    as_drawn = as_shown = 0
+    for index in range(textpage.count_chars()):
+        code = int(pdfium_c.FPDFText_GetUnicode(textpage, index))
+        if code <= 0x20 or code in blank:
+            continue
+        angle = float(pdfium_c.FPDFText_GetCharAngle(textpage, index))
+        as_drawn += _upright(angle)
+        as_shown += _upright(angle + turn)
+    return 0 if as_drawn > as_shown else rotation
+
+
+def _shown(
+    rotation: int, width: float, height: float
+) -> Callable[[float, float], tuple[float, float]]:
+    """Where a point on a page as drawn ends up when the page is shown turned clockwise by
+    ``rotation`` degrees. ``width`` and ``height`` are the page's before it's turned."""
+    if rotation == 90:
+        return lambda x, y: (y, width - x)
+    if rotation == 180:
+        return lambda x, y: (width - x, height - y)
+    if rotation == 270:
+        return lambda x, y: (height - y, x)
+    return lambda x, y: (x, y)
 
 
 def _same_glyph(here: Sequence[float], place: Sequence[float]) -> bool:
@@ -712,6 +844,7 @@ class _PageBlock:
     role: Role = Role.BODY
     furniture: bool = False  # a layout model marked it as a page header or footer
     document_index: bool = False  # a layout model marked it as a contents list or index
+    section: bool = False  # a bare numeral that numbers a section (see _number_sections)
 
     @property
     def size(self) -> float:
@@ -741,18 +874,35 @@ class _Page:
     sizes: Counter[float]
     mostly_private: bool = False  # most of its text is in private-use characters, unread
     labelled: bool = False  # laid out by the AI pass (``PageLayout``), not by the rules
+    objects: int = 0  # everything drawn on it: text, pictures, lines and shapes
+    rotation: int = 0  # it's read turned this many degrees clockwise (see _reading_turn)
+
+    def shown(self, x: float, y: float) -> tuple[float, float]:
+        """Where a point on the page as drawn is on the page as it's read (see :func:`_shown`)."""
+        across = self.rotation in (90, 270)
+        drawn = (self.height, self.width) if across else (self.width, self.height)
+        return _shown(self.rotation, *drawn)(x, y)
 
 
 def _read_page(page: Any, index: int, layout: PageLayout | None = None) -> _Page:
-    width, height = (float(value) for value in page.get_size())
+    width, height = (float(value) for value in page.get_size())  # as shown: turned
+    rotation = int(page.get_rotation()) % 360
+    drawn = (height, width) if rotation in (90, 270) else (width, height)
     textpage = page.get_textpage()
     private: list[str] = []
     try:
-        chars, sideways = _page_chars(textpage, private=private)
+        rotation = _reading_turn(textpage, rotation)
+        if not rotation:  # read as drawn
+            width, height = drawn
+        chars, sideways = _page_chars(textpage, rotation, *drawn, private=private)
     finally:
         textpage.close()
     sizes: Counter[float] = Counter(round(char.size, 1) for char in chars)
-    blocks = layout.page_blocks(page, index, chars, width, height) if layout and chars else None
+    blocks = None
+    # The AI pass gives its boxes as the page is drawn, so a page read turned (a pdflscape
+    # landscape page) is left to the rules, whose characters are turned with it.
+    if layout and chars and not rotation:
+        blocks = layout.page_blocks(page, index, chars, width, height)
     labelled = blocks is not None
     if blocks is None:
         blocks = _page_blocks(_segments(chars), index, width, height)
@@ -768,6 +918,8 @@ def _read_page(page: Any, index: int, layout: PageLayout | None = None) -> _Page
         sizes=sizes,
         mostly_private=len(private) >= _PRIVATE_NOTE_MIN and len(private) > readable,
         labelled=labelled,
+        objects=int(pdfium_c.FPDFPage_CountObjects(page)),
+        rotation=rotation,
     )
 
 
@@ -800,7 +952,9 @@ def _page_blocks(
 
     blocks: list[_PageBlock] = []
     if top is not None:
-        blocks.append(_PageBlock([top], page, 0, Band.TOP))
+        after = page_lines[1] if len(page_lines) > 1 else None
+        section = _is_section_number(top, after, bottom, band_size)
+        blocks.append(_PageBlock([top], page, 0, Band.TOP, section=section))
     units = _reading_units(rest)
     table_unit = _table_unit(units, table_rows)
     for number, unit in enumerate(units, start=1):
@@ -830,7 +984,7 @@ def _bands(lines: Sequence[_Line], size: float, height: float) -> tuple[_Line | 
         if neighbour is None:
             return False
         isolated = abs(line.baseline - neighbour.baseline) >= BAND_GAP_EMS * max(size, line.size)
-        short = line.x1 - line.x0 <= 0.6 * (right - left) or len(lines) < 4
+        short = _is_short(line, right - left) or len(lines) < 4
         return isolated and short and line.size <= 1.1 * size
 
     first, last = lines[0], lines[-1]
@@ -842,6 +996,39 @@ def _bands(lines: Sequence[_Line], size: float, height: float) -> tuple[_Line | 
         if is_band(last, before, last.baseline <= BAND_SHARE * height) and last is not top:
             bottom = last
     return top, bottom
+
+
+def _is_short(line: _Line, width: float) -> bool:
+    """Whether a line is short next to the page's text (``width`` wide), as a header is.
+
+    Its width is judged from its segments: a running header often spans the page in pieces,
+    the page number at one margin and the title in the middle or at the other margin ("12 ...
+    THE GIFT OF THE MAGI"). A gap that wide between two pieces never comes in a line of
+    running text, so such a line is as short as its pieces.
+    """
+    if line.x1 - line.x0 <= 0.6 * width:
+        return True
+    return any(
+        later.x0 - earlier.x1 >= BAND_PIECE_GAP_EMS * line.size
+        for earlier, later in itertools.pairwise(line.segments)
+    )
+
+
+def _is_section_number(line: _Line, after: _Line | None, footer: _Line | None, size: float) -> bool:
+    """Whether the header ``line``, a bare roman numeral at the top of a page ("II", "II."), may
+    number a section rather than the page: the page already has its number in the footer,
+    and the numeral is well formed ("IV", not "IIII" or "DID"), in body type (``size``, or
+    larger) and with new text after it, not a sentence running on. Whether it does depends on
+    the numerals around it (see :func:`_number_sections`)."""
+    return (
+        footer is not None
+        and is_page_number(footer.text)
+        and _SECTION_NUMBER.fullmatch(line.text) is not None
+        and line.size >= 0.9 * size
+        and after is not None
+        and after is not footer
+        and not _first_letter_is_lowercase(after.text)
+    )
 
 
 def _reading_units(segments: list[_Segment]) -> list[list[_Segment]]:
@@ -1052,6 +1239,107 @@ def _classify(pages: Sequence[_Page], body: float) -> list[_PageBlock]:
     return result
 
 
+def _number_sections(blocks: Sequence[_PageBlock], body: float, chapter_starts: Set[int]) -> None:
+    """Make the headers that may be section numbers (see :func:`_is_section_number`) headings
+    when they are.
+
+    The bare numerals on lines of their own, wherever on their pages those are, make two
+    kinds of count: the chapters' numbers, each set right over its chapter's title ("II" over
+    "THE COMB"), which count through the book, and the section numbers inside each chapter,
+    which count afresh from each chapter's start (a heading that starts a chapter, a
+    chapter's number, or a block a bookmark points at). A header numeral counts when it
+    carries on its count ("III" after "II", or "I" to start one), neither the numeral before
+    it nor the one after is the same again, and another numeral counts with it, before or
+    after it: a run of numbers is two or more, so a lone "I" isn't one.
+
+    A section number stays in its chapter as a heading of its own, as one in the middle of a
+    page does, and never starts a chapter: a story's sections aren't the book's chapters. A
+    numeral that doesn't count stays a header, which cleanup removes as a page number, and
+    breaks the count: the letters of an index ("C", "D", "M"), or a running head that repeats
+    the chapter's number ("I", "I", "II", "II"), or gives it once in a short chapter ("I" in
+    the first chapter, "II" in the second).
+    """
+    chapter_numbers: list[_PageBlock] = []
+    sections: list[list[_PageBlock]] = [[]]  # each chapter's numerals
+    for index, block in enumerate(blocks):
+        following = blocks[index + 1] if index + 1 < len(blocks) else None
+        numeral = block.section or _is_bare_numeral(block)
+        numbers_chapter = numeral and (
+            _opens_chapter(block, body)
+            or (
+                following is not None
+                and (index + 1 in chapter_starts or _opens_chapter(following, body))
+                and _over_title(block, following, body)
+            )
+        )
+        if index in chapter_starts or numbers_chapter or _opens_chapter(block, body):
+            sections.append([])
+        if numbers_chapter:
+            chapter_numbers.append(block)
+        elif numeral:
+            sections[-1].append(block)
+    for numerals in (chapter_numbers, *sections):
+        _count_numerals(numerals)
+
+
+def _count_numerals(numerals: Sequence[_PageBlock]) -> None:
+    """Make the header numerals in one count headings when they count on (see
+    :func:`_number_sections`). The numerals in the text always count."""
+    values = [roman_value(block.text.rstrip(".")) for block in numerals]
+    counted = [not block.section for block in numerals]
+    count = 0  # the last numeral that counted
+    for number, (block, value) in enumerate(zip(numerals, values, strict=True)):
+        if block.section:
+            again = any(
+                0 <= other < len(numerals) and values[other] == value
+                for other in (number - 1, number + 1)
+            )
+            if value not in (1, count + 1) or again:
+                count = 0
+                continue
+            counted[number] = True
+        count = value
+
+    def runs_on(earlier: int, later: int) -> bool:
+        return (
+            earlier >= 0
+            and later < len(numerals)
+            and counted[earlier]
+            and counted[later]
+            and values[later] == values[earlier] + 1
+        )
+
+    for number, block in enumerate(numerals):
+        if not block.section:
+            continue
+        if counted[number] and (runs_on(number - 1, number) or runs_on(number, number + 1)):
+            block.band, block.role = None, Role.HEADING
+        else:
+            block.section = False
+
+
+def _opens_chapter(block: _PageBlock, body: float) -> bool:
+    """Whether a block in the text is a heading that starts a chapter (see
+    :func:`_heading_starts`): one in type noticeably larger than the body, or a "Chapter N"
+    line."""
+    return (
+        block.band is None
+        and block.role is Role.HEADING
+        and (block.size >= CHAPTER_RATIO * body or is_chapter_heading(block.text))
+    )
+
+
+def _is_bare_numeral(block: _PageBlock) -> bool:
+    """Whether a block in the text (not a page's header or footer) is a bare roman numeral on a
+    line of its own ("II", "II."): a section's number, or a chapter's over its title."""
+    return (
+        block.band is None
+        and block.role in (Role.BODY, Role.HEADING)
+        and len(block.lines) == 1
+        and _SECTION_NUMBER.fullmatch(block.text) is not None
+    )
+
+
 def _is_heading(block: _PageBlock, body: float) -> bool:
     if len(block.lines) > 4 or len(block.text) > 200:
         return False
@@ -1101,10 +1389,11 @@ class _Start:
     from_outline: bool = False
 
 
-def _outline_starts(
+def _bookmark_starts(
     document: Any, pages: Sequence[_Page], blocks: Sequence[_PageBlock]
 ) -> list[_Start]:
-    """Chapter starts from the PDF's bookmarks, if it has at least two usable ones."""
+    """Where the PDF's bookmarks (the top levels) point: the blocks their chapters start at,
+    in the bookmarks' order."""
     first_on_page: dict[int, list[int]] = {}
     for index, block in enumerate(blocks):
         first_on_page.setdefault(block.page, []).append(index)
@@ -1123,25 +1412,56 @@ def _outline_starts(
         page = destination.get_index()
         if page is None or not 0 <= int(page) < len(pages):
             continue
-        target = _block_at(int(page), _destination_top(destination), first_on_page, blocks)
+        top = _destination_top(destination, pages[int(page)])
+        target = _block_at(int(page), top, first_on_page, blocks)
         if target is not None:
             starts.append(_Start(target, title, from_outline=True))
+    return starts
+
+
+def _outline_starts(
+    bookmarked: Sequence[_Start], blocks: Sequence[_PageBlock], body: float
+) -> list[_Start]:
+    """Chapter starts from the PDF's bookmarks (see :func:`_bookmark_starts`), if it has at
+    least two usable ones. A chapter's number set right over the point its bookmark gives
+    ("II" over "THE COMB", with the bookmark at the title) starts the chapter too, so it isn't
+    read in the one before."""
+    targets = {start.block for start in bookmarked}
+    starts = [
+        _Start(start.block - 1, start.title, from_outline=True)
+        if start.block > 0
+        and start.block - 1 not in targets
+        and _numbers_title(blocks[start.block - 1], blocks[start.block], body)
+        else start
+        for start in bookmarked
+    ]
     if len({start.block for start in starts}) < 2:
         return []
     return sorted(starts, key=lambda start: start.block)  # stable: same block keeps its order
 
 
-def _destination_top(destination: Any) -> float | None:
+def _destination_top(destination: Any, page: _Page) -> float | None:
+    """How high up ``page``, as it's shown, a bookmark points, or None for the page's top.
+
+    The destination is a point in the page's own space, as drawn (as the PDF spec has it, and
+    as hyperref writes it), so it's turned the way the page is. On a page turned a quarter (a
+    pdflscape landscape page) how far down it's shown is the point's x, so a destination that
+    gives only a y (FitH) can't say.
+    """
     try:
         mode, values = destination.get_view()
     except (pdfium.PdfiumError, ValueError, TypeError):
         return None
     values = list(values)
+    x: float | None = None  # 0 is how PDFium gives a null: "keep the current view"
+    y: float | None = None
     if mode == pdfium_c.PDFDEST_VIEW_XYZ and len(values) >= 2:
-        return float(values[1]) or None
-    if mode in (pdfium_c.PDFDEST_VIEW_FITH, pdfium_c.PDFDEST_VIEW_FITBH) and values:
-        return float(values[0]) or None
-    return None
+        x, y = float(values[0]) or None, float(values[1]) or None
+    elif mode in (pdfium_c.PDFDEST_VIEW_FITH, pdfium_c.PDFDEST_VIEW_FITBH) and values:
+        y = float(values[0]) or None
+    if (x if page.rotation in (90, 270) else y) is None:
+        return None
+    return page.shown(x or 0.0, y or 0.0)[1]
 
 
 def _block_at(
@@ -1227,10 +1547,14 @@ def _heading_starts(blocks: Sequence[_PageBlock], body: float, pages: int) -> li
     """Chapter starts at large headings and "Chapter N" lines. A run of headings (with only
     page headers between them) makes one title: "Chapter One. The Gift". A "Chapter N" line
     that is an entry on a contents page ("CHAPTER I." over "The Gift . . . 3") isn't a start.
-    ``pages`` is the PDF's number of pages."""
+    A section number ("II") after a title is no part of one: it's read in the chapter. But a
+    bare numeral right over the title is the chapter's number, so the chapter starts there
+    and the numeral opens the title: "II. The Comb". ``pages`` is the PDF's number of
+    pages."""
     contents = _contents_pages(blocks, pages)
     starts: list[_Start] = []
     index = 0
+    end = 0  # where the last chapter's title ends
     while index < len(blocks):
         block = blocks[index]
         starts_chapter = block.role is Role.HEADING and (
@@ -1243,19 +1567,36 @@ def _heading_starts(blocks: Sequence[_PageBlock], body: float, pages: int) -> li
         if not starts_chapter:
             index += 1
             continue
-        parts = [block.text]
+        first = index
+        if index > end and _numbers_title(blocks[index - 1], block, body):
+            first = index - 1
+        parts = [b.text for b in blocks[first : index + 1]]
         end = index + 1
         while (
             end < len(blocks)
             and blocks[end].role is Role.HEADING
-            and len(parts) < 3
+            and not blocks[end].section
+            and end - index < 3
             and sum(map(len, parts)) < 150
         ):
             parts.append(blocks[end].text)
             end += 1
-        starts.append(_Start(index, _join_title(parts), title_blocks=end - index))
+        starts.append(_Start(first, _join_title(parts), title_blocks=end - first))
         index = end
     return starts
+
+
+def _numbers_title(numeral: _PageBlock, title: _PageBlock, body: float) -> bool:
+    """Whether ``numeral``, the block right before the chapter title ``title``, is the
+    chapter's number set over it ("II" over "THE COMB"): a bare roman numeral on the same
+    page, in body type or larger. Set that way, it's not a page number or a section's."""
+    return _is_bare_numeral(numeral) and _over_title(numeral, title, body)
+
+
+def _over_title(numeral: _PageBlock, title: _PageBlock, body: float) -> bool:
+    """Whether a numeral right before ``title`` is set over it as its number: on the same page,
+    in body type or larger."""
+    return numeral.page == title.page and numeral.size >= FOOTNOTE_RATIO * body
 
 
 def _join_title(parts: Sequence[str]) -> str:
@@ -1380,9 +1721,9 @@ def _assemble(
         if not start.from_outline:
             chapters.append(RawChapter(start.title, tuple(_block(b) for b in body)))
             continue
-        body = _drop_repeated_headings(body, start.title)
-        for title, section in _split_at_contents(start.title, body, body_size):
-            chapters.append(RawChapter(title, tuple(_block(b) for b in section)))
+        body, title = _drop_repeated_headings(body, start.title)
+        for part_title, section in _split_at_contents(title, body, body_size):
+            chapters.append(RawChapter(part_title, tuple(_block(b) for b in section)))
     return tuple(chapter for chapter in chapters if chapter.title or chapter.blocks)
 
 
@@ -1536,20 +1877,31 @@ def _is_entry(block: _PageBlock) -> bool:
     return len(_TOPIC_ENTRY.findall(block.text)) >= 2
 
 
-def _drop_repeated_headings(body: list[_PageBlock], title: str) -> list[_PageBlock]:
+def _drop_repeated_headings(body: list[_PageBlock], title: str) -> tuple[list[_PageBlock], str]:
     """Drop the headings at a bookmarked chapter's start that say its title again, since the
-    title is read first. Page headers before them stay (cleanup decides about those)."""
-    kept: list[_PageBlock] = []
-    leading = True
-    for block in body:
-        if leading and block.band is not None:
-            kept.append(block)
+    title is read first, with the chapter's number if it's set over one on its own ("II",
+    then "THE COMB"). Page headers before them stay (cleanup decides about those).
+
+    Returns what's left and the title to read. A number the bookmark's title doesn't give
+    opens it ("II. The Comb"), as it does a title found without bookmarks, so the number is
+    read whether the PDF has bookmarks or not.
+    """
+    dropped: set[int] = set()
+    numerals: list[int] = []  # bare numerals at the start, over a heading or not
+    for number, block in enumerate(body):
+        if block.band is not None:
             continue
-        if leading and block.role is Role.HEADING and _repeats(block.text, title):
-            continue
-        leading = False
-        kept.append(block)
-    return kept
+        if block.role is Role.HEADING and _repeats(block.text, title):
+            missing = [body[n].text for n in numerals if not _repeats(body[n].text, title)]
+            if missing:
+                title = _join_title([*missing, title])
+            dropped.update((*numerals, number))
+            numerals = []
+        elif _is_bare_numeral(block):
+            numerals.append(number)
+        else:
+            break
+    return [block for number, block in enumerate(body) if number not in dropped], title
 
 
 def _front_sections(blocks: Sequence[_PageBlock]) -> list[RawChapter]:
@@ -1568,7 +1920,7 @@ def _front_sections(blocks: Sequence[_PageBlock]) -> list[RawChapter]:
     for page_blocks in by_page.values():
         all_short = all_short and sum(len(b.text.split()) for b in page_blocks) < FRONT_PAGE_WORDS
         content = [block for block in page_blocks if block.band is None]
-        opens_with_heading = bool(content) and content[0].role is Role.HEADING
+        opens_with_heading = bool(content) and _titles(content[0])
         if all_short or opens_with_heading or not sections:
             sections.append(list(page_blocks))
         else:
@@ -1577,11 +1929,17 @@ def _front_sections(blocks: Sequence[_PageBlock]) -> list[RawChapter]:
     for section in sections:
         content = [block for block in section if block.band is None]
         title = ""
-        if content and content[0].role is Role.HEADING:
+        if content and _titles(content[0]):
             title = _join_title([content[0].text])
             section = [block for block in section if block is not content[0]]
         chapters.append(RawChapter(title, tuple(_block(block) for block in section)))
     return chapters
+
+
+def _titles(block: _PageBlock) -> bool:
+    """Whether a block opening a page before the first chapter titles a section of its own: a
+    heading, but not a section number, which is read where it is."""
+    return block.role is Role.HEADING and not block.section
 
 
 def _block(block: _PageBlock) -> Block:

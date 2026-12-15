@@ -23,7 +23,7 @@ from epub_factory import NavPoint, Page, build_epub, without_file
 from fake_speech import FakeKokoroServer, FakeRecogniserServer, skipping, write_speech
 from format_factory import book_in_format
 from machine_factory import ON_BATTERY, PLUGGED_IN, pin_machine
-from pdf_factory import PageBuilder, build_pdf
+from pdf_factory import Line, PageBuilder, build_pdf, spans
 
 from tomecast import __version__, cli, listen_back, machine, packaging
 from tomecast.audio import wav_info
@@ -962,6 +962,25 @@ def test_convert_reads_a_pdf_and_leaves_out_the_page_furniture(
     assert " ".join(FakeKokoro.texts) == (
         "Chapter One It began. It went on. Chapter Two It ended without a period"
     )
+
+
+def test_convert_says_what_the_reader_left_out_before_it_starts(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Text the reader couldn't read (here, a stamp set up a page's margin) is named with the
+    cleanup notes, before the voice starts, not only when the audiobook is done."""
+    first = PageBuilder()
+    first.paragraph(["It began. It went on."])
+    second = PageBuilder()
+    second.paragraph(["It ended."])
+    second.page.lines.append(Line(24, 200, spans("Project Gutenberg EBook #7256", 8), angle=90))
+    book = build_pdf(tmp_path / "story.pdf", [first.page, second.page], title="A Story")
+
+    assert cli.main(["convert", str(book)]) == 0
+
+    out = capsys.readouterr().out
+    note = "Note: Text set sideways on page 2 is left out: Tomecast can't read sideways text yet."
+    assert out.index(note) < out.index("Converting “A Story”")
 
 
 def test_convert_cleanup_options(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
