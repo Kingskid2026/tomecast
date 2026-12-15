@@ -10,6 +10,7 @@ from pathlib import Path
 
 import imageio_ffmpeg  # type: ignore[import-untyped]
 import pytest
+from epub_factory import Page, build_epub
 
 from tomecast.audio import write_silence
 from tomecast.book import Book, Chapter, Cover
@@ -23,6 +24,7 @@ from tomecast.convert import (
     convert_book,
     plan_chunks,
 )
+from tomecast.readers import read_epub
 from tomecast.textprep import TextPrep, words_lost
 from tomecast.textprep_en import EnglishRules
 
@@ -310,6 +312,47 @@ def test_a_transliteration_table_is_voiced_row_by_row(tmp_path: Path) -> None:
     ]  # fmt: skip
     assert all(chunk.speakable for chunk in plan_chunks(book, engine.max_chars)[0])
     assert result.warnings == ()
+
+
+def test_ellipses_nested_quotes_and_abbreviations_stay_in_their_sentences(
+    tmp_path: Path,
+) -> None:
+    """Spaced ellipses, a quote closing a nested quote after a hair space (how Standard Ebooks
+    write it) and abbreviations text prep leaves as written used to end sentences early, and
+    each lone ".", "”" or "!”" became a chunk with no letters, voiced as a scene break's
+    silence. Read from an EPUB, each now stays in its sentence, and nothing is lost."""
+    paragraphs = [
+        "while he, Passepartout. . . . This thought haunted him.",  # Gutenberg #103
+        "\u2026 He paused . . . and then spoke.",
+        "\u201cTell me about this new science you call \u2018strategy.\u2019\u200a\u201d",
+        "\u201cOh, my bower\u200a\u2026\u200a!\u201d Then she wept.",
+        "Messrs. Smith and Jones met Mme. Bovary in the U.S. Army camp; Smith v. Jones.",
+    ]
+    body = "".join(f"<p>{paragraph}</p>" for paragraph in paragraphs)
+    book = read_epub(build_epub(tmp_path / "book.epub", [Page("book.xhtml", body)]))
+    assert [p for chapter in book.chapters for p in chapter.paragraphs] == [
+        normalize_whitespace(paragraph) for paragraph in paragraphs
+    ]
+
+    plan = [chunk for chapter in plan_chunks(book, 200) for chunk in chapter]
+    assert [chunk.text for chunk in plan] == [
+        "while he, Passepartout. . . .",
+        "This thought haunted him.",
+        "\u2026 He paused . . . and then spoke.",
+        "\u201cTell me about this new science you call \u2018strategy.\u2019 \u201d",
+        "\u201cOh, my bower \u2026 !\u201d",
+        "Then she wept.",
+        "Messrs. Smith and Jones met Mme. Bovary in the U.S. Army camp; Smith v. Jones.",
+    ]
+    assert all(chunk.speakable for chunk in plan)
+
+    engine = FakeEngine()
+    convert_book(book, engine, tmp_path / "b.m4b", workdir=tmp_path / "w")
+    # Every piece went to the voice (none became a silence), and every word with it.
+    voiced = [chunk for chapter in plan_chunks(book, engine.max_chars) for chunk in chapter]
+    assert engine.texts == [chunk.text for chunk in voiced]
+    assert all(any(character.isalnum() for character in text) for text in engine.texts)
+    verify_coverage(book.chapters[0].paragraphs, voiced)
 
 
 def test_an_interrupted_conversion_resumes_without_redoing_work(tmp_path: Path) -> None:
