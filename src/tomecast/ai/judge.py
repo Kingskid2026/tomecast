@@ -542,7 +542,7 @@ def looks_like_sentence(line: str) -> bool:
 # "[Note the hour.]" are the book's own text, and so is "[Greek: …]", the words it stands for.
 _EDITORS_NOTE = re.compile(
     r"(?:(?:illustrations?|frontispiece|transcriber|footnotes?|sidenotes?|copyright)\b|"
-    r"editor['\u2019]?s\s+note|blank\s+page|(?:pg|page|p\.)\s*(?:\d+|[ivxlc]+\b)|"
+    r"blank\s+page|(?:pg|page|p\.)\s*(?:\d+|[ivxlc]+\b)|"
     r"(?:image|picture|plate|figure|fig\.?)\s*(?::|\d|[ivxlc]+\b))",
     re.IGNORECASE,
 )
@@ -934,14 +934,23 @@ def _ends_sentence(text: str) -> bool:
 
 
 def _splits_a_sentence(texts: Sequence[str], index: int) -> bool:
-    """Whether the line comes in the middle of a sentence: the line before it doesn't end
-    one, and the line after it carries it on in lowercase ("…when suddenly a White Rabbit
-    with pink", "2", "eyes ran close by her."). A page number left in an ebook made from a
-    scan sits there; a section's number never does."""
+    """Whether the line comes in the middle of running prose: the line before it is prose
+    (4 words or more) that doesn't end a sentence, and the line after it carries the
+    sentence on in lowercase (3 words or more): "…when suddenly a White Rabbit with pink",
+    "2", "eyes ran close by her.". A page number left in an ebook made from a scan sits
+    there; a section's number never does, and nor does a number in a table or a list, set
+    a line to itself between short lines ("a", "1", "b", "2" in *War and Peace*, or a
+    gardening book's "Plantdiepte:", "10", "c.M.;"), or after a label ending in a colon."""
     before = next((texts[i] for i in range(index - 1, -1, -1) if texts[i]), "")
     after = next((texts[i] for i in range(index + 1, len(texts)) if texts[i]), "")
     first = next((char for char in after if char.isalpha()), "")
-    return bool(before) and not _ends_sentence(before) and first.islower()
+    return (
+        len(before.split()) >= 4
+        and not _ends_sentence(before)
+        and not before.rstrip().endswith(":")
+        and len(after.split()) >= 3
+        and first.islower()
+    )
 
 
 def junk_signs(

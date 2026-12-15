@@ -740,6 +740,13 @@ def test_a_page_number_needs_more_than_its_shape() -> None:
     assert junk_signs(["When the White Rabbit with pink", "2", "eyes ran by."])[1] == PAGE_NUMBER
     assert junk_signs(["The end of a poem.", "2", "The next poem"])[1] is None
     assert junk_signs(["XII", "12", "When I was one-and-twenty"])[1] is None
+    # From the corpus sweep: a number in a table or a list, on a line of its own between
+    # short lines, or after a label, is the book's own. War and Peace (Standard Ebooks), and
+    # a Dutch gardening book (Project Gutenberg #76005): "planting depth: 10 cm".
+    letters = ["in which the first nine letters", "a", "1", "b", "2", "c", "3"]
+    assert [junk_signs(letters)[i] for i in (2, 4, 6)] == [None, None, None]
+    assert junk_signs(["Hyacinthen:", "Plantdiepte:", "10", "c.M.;"])[2] is None
+    assert junk_signs(["The bulbs are set at a depth of:", "10", "centimetres or so"])[1] is None
     # The heading of a contents list only counts over a list.
     assert junk_signs(["CONTENTS", "I wrote it all down."]) == (None, None)
     assert junk_signs(["List of Illustrations", "Text."]) == (None, None)
@@ -770,6 +777,10 @@ def test_a_page_number_needs_more_than_its_shape() -> None:
         "XII",
         "12",
         "Produced by Mr. Charles Frohman",  # a play's programme
+        # The story's own editor's note, at the end of Chambers's "The Repairer of
+        # Reputations" (The King in Yellow, 1895)
+        "[EDITOR\u2019S NOTE.\u2014Mr. Castaigne died yesterday in the Asylum for Criminal "
+        "Insane.]",
     ],
 )
 def test_short_real_lines_are_kept_whatever_the_model_says(line: str) -> None:
@@ -1362,7 +1373,9 @@ def test_judge_book_keeps_the_readers_warnings() -> None:
     """What the reader couldn't read must still be said: convert.py starts its warnings
     from the book's, and cleanup passes them on."""
     warning = "Page 3 couldn't be read."
-    chapter = Chapter("One", ("Hello there and", "12", "more text."))
+    chapter = Chapter(
+        "One", ("And sixty cents of it was in", "12", "pennies, saved one at a time.")
+    )
     book = Book("T", ("A",), "en", (chapter,), warnings=(warning,))
     judged = judge_book(book, FakeModel([DROP_EVERYTHING]))
     assert judged.dropped == 1
