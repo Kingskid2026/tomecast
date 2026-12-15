@@ -12,6 +12,9 @@ from pathlib import Path
 
 import pytest
 
+# install.sh is Linux's installer (install.ps1 is Windows'), and these run it with sh.
+pytestmark = pytest.mark.posix_only
+
 INSTALL_SH = Path(__file__).resolve().parent.parent / "install.sh"
 
 # What uv's own installer (0.13.7, the one install.sh pins) does with its install folder: the

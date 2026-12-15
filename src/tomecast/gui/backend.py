@@ -342,6 +342,8 @@ class Backend(QObject):
         engine_check: SelfCheckFor | None = None,
     ) -> None:
         super().__init__(parent)
+        # A file in tomecast.oslayer.config_dir(), never the Windows registry: run() calls
+        # tomecast.gui.settings.use_settings_file() before this.
         self._settings = settings if settings is not None else QSettings()
         self._data_root = data_root if data_root is not None else data_dir()
         self._player = find_player() if player == "auto" else player
