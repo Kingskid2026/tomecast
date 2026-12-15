@@ -1,3 +1,7 @@
+import re
+import time
+from itertools import pairwise
+
 import pytest
 
 from tomecast.book import Chapter
@@ -228,6 +232,244 @@ def test_years(written: str, spoken: str) -> None:
 )
 def test_dates(written: str, spoken: str) -> None:
     assert say(written) == spoken
+
+
+def _no_word_doubled_or_lost(written: str, prepared: str) -> None:
+    words = prepared.lower().split()
+    assert [w for w, after in pairwise(words) if w == after] == []
+    assert words_lost(written, prepared, english.consumed_words) == []
+
+
+# Each of these once came out with a word doubled ("the the twenty-first of May") or added.
+ORDINAL_DATES = [
+    ("the 21st of May", "the twenty-first of May"),
+    ("It happened on the 21st of May.", "It happened on the twenty-first of May."),
+    ("May 21st", "May twenty-first"),
+    ("21st May", "the twenty-first of May"),
+    ("on 21st May", "on the twenty-first of May"),
+    ("on the 21st May", "on the twenty-first of May"),
+    ("the 21 May", "the twenty-first of May"),
+    ("the 21 of May", "the twenty-first of May"),
+    ("the 1st", "the first"),
+    ("He came on the 1st.", "He came on the first."),
+    ("the 2nd and 3rd", "the second and third"),
+    ("the 2nd and 3rd of May", "the second and third of May"),
+    ("The 2nd and 3rd of May were warm.", "The second and third of May were warm."),
+    ("from the 1st to the 3rd of May", "from the first to the third of May"),
+    ("the 22nd of June, 1815", "the twenty-second of June, eighteen fifteen"),
+    (
+        "On the 22nd of June, 1815, the battle ended.",
+        "On the twenty-second of June, eighteen fifteen, the battle ended.",
+    ),
+    ("the 4 July 1776", "the fourth of July, seventeen seventy-six"),
+    ("the 21st of Mar. 1815", "the twenty-first of March, eighteen fifteen"),
+    ("21st-century", "twenty-first-century"),
+    ("a 21st-century city", "a twenty-first-century city"),
+    ("The 21st of May was warm.", "The twenty-first of May was warm."),
+    ("The 21st was a Tuesday.", "The twenty-first was a Tuesday."),
+    ("The 21st May 1815", "The twenty-first of May, eighteen fifteen"),
+    ("THE 21st of May", "THE twenty-first of May"),
+    ("the\n21st of May", "the\ntwenty-first of May"),
+    ("Tuesday the 21st of May", "Tuesday the twenty-first of May"),
+    ("on the 21st, the 22nd of May.", "on the twenty-first, the twenty-second of May."),
+    ("He left. The 21 May was warm.", "He left. The twenty-first of May was warm."),
+    # With "of" written, the date gets its "the" too, unless a determiner is already there.
+    ("Every 4th of July we met.", "Every fourth of July we met."),
+    ("On 21st of May he left.", "On the twenty-first of May he left."),
+    ("He was born on 21st of May 1850.", "He was born on the twenty-first of May, eighteen fifty."),
+    ("closed from 24th of December until 2nd of January",
+     "closed from the twenty-fourth of December until the second of January"),
+    ("Monday, 21st of May.", "Monday, the twenty-first of May."),
+    ("By 4th of July the war was over.", "By the fourth of July the war was over."),
+    # A paragraph starting with an ordinal.
+    ("21st of May was warm.", "the twenty-first of May was warm."),
+    ("21st May was warm.", "the twenty-first of May was warm."),
+    ("1st of all, listen.", "first of all, listen."),
+    # An article before the date is its article: "a 4th of July picnic", not "a the fourth".
+    ("A 4th of July party.", "A fourth of July party."),
+    ("They planned an 11th of May wedding.", "They planned an eleventh of May wedding."),
+    ("Any 4 July will do.", "Any fourth of July will do."),
+    ("There was no 4th of July parade.", "There was no fourth of July parade."),
+]  # fmt: skip
+
+
+@pytest.mark.parametrize(("written", "spoken"), ORDINAL_DATES)
+def test_ordinal_dates_say_every_word_once(written: str, spoken: str) -> None:
+    prepared = TextPrep.for_language("en").body(written)
+    assert prepared == spoken
+    _no_word_doubled_or_lost(written, prepared)
+
+
+# Words that can only be a determiner right before a date: "21 May" gets no "the" of its own.
+@pytest.mark.parametrize(
+    "word",
+    ["the", "a", "an", "any", "another", "no", "every", "each", "this", "next", "last", "same",
+     "my", "your", "his", "our", "their", "its", "This", "EVERY"],
+)  # fmt: skip
+def test_a_determiner_is_the_dates_article(word: str) -> None:
+    written = f"We met {word} 4 July."
+    prepared = TextPrep.for_language("en").body(written)
+    assert prepared == f"We met {word} fourth of July."
+    _no_word_doubled_or_lost(written, prepared)
+
+
+# Words that are often something else before a date: it gets its "the", as on main.
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        ("He said that 21 May was fine.", "He said that the twenty-first of May was fine."),
+        ("We hoped that 4 July 1776 would be remembered.",
+         "We hoped that the fourth of July, seventeen seventy-six would be remembered."),
+        ("Is it true that 3rd May is a holiday?",
+         "Is it true that the third of May is a holiday?"),
+        ("I told her 21 May was fine.", "I told her the twenty-first of May was fine."),
+        ("They met her 3rd May 1815 in Paris.",
+         "They met her the third of May, eighteen fifteen in Paris."),
+        ("At last 4 July came.", "At last the fourth of July came."),
+        ("At long last 4 July came.", "At long last the fourth of July came."),
+        ("bathe 4 July", "bathe the fourth of July"),  # "the" inside a word doesn't count
+        # A capital A inside a sentence is a label, not the article "a".
+        ("Plan A 4 May was set.", "Plan A the fourth of May was set."),
+        ("Vitamin A 4 May", "Vitamin A the fourth of May"),
+        ("See Appendix A 21 May.", "See Appendix A the twenty-first of May."),
+        ("We met A 4 July.", "We met A the fourth of July."),
+    ],
+)  # fmt: skip
+def test_a_word_that_may_not_be_a_determiner_keeps_the_dates_article(
+    written: str, spoken: str
+) -> None:
+    prepared = TextPrep.for_language("en").body(written)
+    assert prepared == spoken
+    _no_word_doubled_or_lost(written, prepared)
+
+
+# A capital A that starts a sentence is the article "a".
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        ("A 4th of July party.", "A fourth of July party."),
+        ("He left. A 4th of July party followed.", "He left. A fourth of July party followed."),
+        ("Why not? A 4 July picnic.", "Why not? A fourth of July picnic."),
+        ('He said, "A 4th of July party."', 'He said, "A fourth of July party."'),
+        ('He left. "A 4th of July party."', 'He left. "A fourth of July party."'),
+        ("(A 4th of July party.)", "(A fourth of July party.)"),
+    ],
+)
+def test_a_capital_a_starting_a_sentence_is_the_dates_article(written: str, spoken: str) -> None:
+    prepared = TextPrep.for_language("en").body(written)
+    assert prepared == spoken
+    _no_word_doubled_or_lost(written, prepared)
+
+
+# A day right after a month goes with that month, so only the days after it are listed before
+# the next month: "April 2 - 3 May" is the second of April to the third of May.
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        ("Rain fell from April 2 - 3 May.", "Rain fell from April second - the third of May."),
+        ("Between May 3 and 4 June we waited.",
+         "Between May third and the fourth of June we waited."),
+        ("From June 30 and 1 July.", "From June thirtieth and the first of July."),
+        ("Apr. 2 - 3 May", "April second - the third of May"),
+        ("Apr 2-3 May", "April second-the third of May"),
+        ("Sept. 30th\u20131st Oct.", "September thirtieth\u2013the first of October"),
+        ("April 30, 1 and 2 May", "April thirtieth, the first and second of May"),
+        ("Sept. 30, 1 and 2 Oct. 1815",
+         "September thirtieth, the first and second of October, eighteen fifteen"),
+        ("April 30, 12, 4 May", "April thirtieth, twelve, the fourth of May"),
+        # Not right after a month: the days are all this month's.
+        ("In April, 2 and 3 May came.", "In April, the second and third of May came."),
+        ("April the 2nd and 3rd May", "April the second and third of May"),
+        ("April 1815 2 and 3 May", "April eighteen fifteen the second and third of May"),
+    ],
+)  # fmt: skip
+def test_a_day_right_after_a_month_is_that_months(written: str, spoken: str) -> None:
+    prepared = TextPrep.for_language("en").body(written)
+    assert prepared == spoken
+    _no_word_doubled_or_lost(written, prepared)
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        ("the 2nd and 3rd May", "the second and third of May"),
+        ("the 2nd, 3rd and 4th May", "the second, third and fourth of May"),
+        ("the 2nd, 3rd May", "the second, third of May"),
+        ("the 2nd or 3rd May", "the second or third of May"),
+        ("the 2 and 3 May", "the second and third of May"),
+        ("2, 3 and 4 May", "the second, third and fourth of May"),
+        ("the 3 & 4 May", "the third and fourth of May"),
+        ("the 3-4 May", "the third to fourth of May"),
+        ("the 3rd-4th May", "the third to fourth of May"),
+        ("3\u20134 May 1815", "the third to fourth of May, eighteen fifteen"),
+        ("from the 3rd to 4th May", "from the third to the fourth of May"),
+        ("It was warm on 2 and 3 May.", "It was warm on the second and third of May."),
+        # Not lists of days: only the last number is part of the date, as on main.
+        ("of the 12, 4 May have gone", "of the twelve, the fourth of May have gone"),
+        ("the 2nd, 3 May", "the second, the third of May"),
+        ("1, 2nd and 3rd May", "one, second and the third of May"),
+        ("the 4-3 May", "the four-the third of May"),
+        ("pages 40-41 May", "pages forty to forty-one May"),
+    ],
+)  # fmt: skip
+def test_days_listed_before_a_month_are_all_ordinals(written: str, spoken: str) -> None:
+    prepared = TextPrep.for_language("en").body(written)
+    assert prepared == spoken
+    _no_word_doubled_or_lost(written, prepared)
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        ("the 2-3-4 May", "the two to three-the fourth of May"),  # as on main
+        ("2 and 3-4 May", "two and three-the fourth of May"),  # as on main
+    ],
+)
+def test_a_range_is_two_days(written: str, spoken: str) -> None:
+    assert say(written) == spoken
+
+
+# Words that come before a date in books, and the ways a date is written, for the test below.
+_BEFORE_A_DATE = [
+    "", "He left.", "On", "It rained on", "the", "Every", "every other", "a", "An", "any",
+    "that", "her", "at last", "Monday,", "from the 1st to", "By", "April", "Sept.",
+]  # fmt: skip
+_WRITTEN_DATES = [
+    "21 May", "21st May", "21st of May", "the 21st of May", "The 21 May", "11th of May",
+    "2 and 3 May", "the 2nd, 3rd and 4th May", "3-4 May", "3\u20134 May 1815", "4 July 1776",
+    "12, 4 May", "the 1st",
+]  # fmt: skip
+_ARTICLES_TOGETHER = re.compile(r"\b(?:a|an|the) the\b")
+
+
+def test_every_word_around_a_date_is_said_once() -> None:
+    """Over every pairing of the words above, no word is lost, no word is said twice in a
+    row, and no "the" is added after an article."""
+    for before in _BEFORE_A_DATE:
+        for date in _WRITTEN_DATES:
+            written = f"{before} {date} came.".strip()
+            if _ARTICLES_TOGETHER.search(written.lower()):
+                continue  # "a the 21st of May" is the book's own
+            prepared = say(written)
+            _no_word_doubled_or_lost(written, prepared)
+            assert not _ARTICLES_TOGETHER.search(prepared.lower()), (written, prepared)
+
+
+@pytest.mark.parametrize(
+    "paragraph",
+    [
+        "Index: " + ", ".join(str(n % 30 + 1) for n in range(10_000)),
+        "Index: " + "-".join(str(n % 30 + 1) for n in range(10_000)),
+        "Index: " + " and ".join(str(n % 30 + 1) for n in range(10_000)),
+        "Scores: " + ", ".join(f"{n % 5}-{n % 3}" for n in range(10_000)),
+        ("He left. 5 men came on 21 May. " * 5_000),
+    ],
+    ids=["commas", "hyphens", "ands", "scores", "sentences"],
+)
+def test_a_long_paragraph_is_prepared_in_time_that_grows_with_its_length(paragraph: str) -> None:
+    started = time.perf_counter()
+    TextPrep.for_language("en").body(paragraph)
+    assert time.perf_counter() - started < 5  # linear: well under a second; quadratic: minutes
 
 
 @pytest.mark.parametrize(

@@ -214,10 +214,78 @@ _MONTH_FIRST = re.compile(
 _MONTH_YEAR = re.compile(
     rf"\b(?P<month>{_MONTH_FULL}|(?:{_MONTH_SHORT})\b\.?)\s+(?P<year>\d{{4}})\b"
 )
+# Days listed before the last one: "2nd, 3rd and 4th May", "2 or 3 May", "3-4 May". At most
+# six, so a long run of small numbers (an index, a table) costs the same at every number.
+_LISTED_DAY = r"\d{1,2}(?:st|nd|rd|th)?"
+_DAY_SEPARATOR = r"\s*,\s*(?:(?:and|or|&)\s+)?|\s+(?:and|or|&)\s+|\s?[-\u2013]\s?"
 _DAY_FIRST = re.compile(
-    rf"{_NOT_AFTER}(?P<day>\d{{1,2}})(?:st|nd|rd|th)?(?:\s+of)?\s+"
+    rf"{_NOT_AFTER}(?P<days>(?:{_LISTED_DAY}(?:{_DAY_SEPARATOR})){{0,6}})"
+    rf"(?P<day>\d{{1,2}})(?P<suffix>st|nd|rd|th)?(?:\s+of)?\s+"
     rf"(?P<month>{_MONTH_FULL}|(?:{_MONTH_SHORT})\.)(?:,?\s+(?P<year>\d{{4}})\b(?![,.]\d))?"
 )
+_DAY_LIST_ITEM = re.compile(r"(\d{1,2}(?:st|nd|rd|th)?)")
+_FIRST_LISTED_DAY = re.compile(r"\d{1,2}(?:st|nd|rd|th)?\D*")  # the day and its separator
+# A month right before a list of days: in "April 2 - 3 May" the 2 is April's.
+_MONTH_BEFORE = re.compile(rf"\b(?:{_MONTH_FULL}|(?:{_MONTH_SHORT})\b\.?)\s+$")
+_DASHES = ("-", "\u2013")
+# Words that already give "21 May" its article, so it gets no "the" of its own: "a 4th of July
+# picnic" is "a fourth of July picnic". After any other word it still gets one, as before:
+# "that" ("he said that 21 May was fine"), "her" ("I told her 21 May") and "last" in "at last"
+# are often not determiners there.
+_DATE_DETERMINERS = frozenset(
+    "the a an any another no every each this next last same my your his our their its".split()
+)
+_WORDS_BEFORE = re.compile(r"(?:\b(?P<previous>[^\W\d_]+)\s+)?\b(?P<word>[^\W\d_]+)\s+$")
+# What comes before a word that starts a sentence: nothing, a full stop and a space, or an
+# opening quote or bracket.
+_SENTENCE_START_BEFORE = re.compile(
+    rf"(?:^|[.!?][{re.escape(_CLOSERS)}]*\s|[{re.escape(_OPENERS)}])[\s{re.escape(_OPENERS)}]*$"
+)
+
+
+def _has_determiner(text: str, start: int) -> bool:
+    """True if the word right before ``start`` already gives a date its article."""
+    found = _WORDS_BEFORE.search(text, max(0, start - 40), start)
+    if found is None:
+        return False
+    word, previous = found["word"].lower(), (found["previous"] or "").lower()
+    if word not in _DATE_DETERMINERS:
+        return False
+    if found["word"] == "A":  # "Plan A 4 May": a capital A inside a sentence is a label
+        word_start = found.start("word")
+        return _SENTENCE_START_BEFORE.search(text, max(0, word_start - 40), word_start) is not None
+    return not (word == "last" and previous in {"at", "long"})
+
+
+def _spoken_day_list(days: str, last: int, last_suffixed: bool) -> str | None:
+    """The days listed before the last one, said as ordinals: ``"2nd and "`` -> ``"second and
+    "``, ``"3-"`` -> ``"third to "``. ``None`` if they aren't a list of days, as in "of the
+    12, 4 May have gone"."""
+    if not days:
+        return ""
+    parts = _DAY_LIST_ITEM.split(days)
+    items, separators = parts[1::2], parts[2::2]
+    numbers = [int(item.rstrip("stndrh")) for item in items]
+    if not all(_valid_day(number) for number in numbers):
+        return None
+    dashed = [separator.strip() in _DASHES for separator in separators]
+    if any(dashed):
+        if len(items) != 1 or numbers[0] >= last:
+            return None  # a range is two days, the first one earlier: "3-4 May"
+    else:
+        suffixed = [not item.isdigit() for item in items] + [last_suffixed]
+        joined = any(
+            word in {"and", "or", "&"}
+            for separator in separators
+            for word in separator.replace(",", " ").split()
+        )
+        # "2nd, 3rd May" and "2 and 3 May" are lists; "12, 4 May" is a count and a date.
+        if not (all(suffixed) or (joined and not any(suffixed))):
+            return None
+    spoken = []
+    for number, separator, dash in zip(numbers, separators, dashed, strict=True):
+        spoken.append(ordinal(number) + (" to " if dash else separator))
+    return "".join(spoken)
 
 
 def _iso_dates(text: str) -> str:
@@ -247,9 +315,22 @@ def _dates(text: str) -> str:
         day = int(match["day"])
         if not _valid_day(day):
             return match.group(0)
+        kept, days, start = "", match["days"], match.start()
+        first = _FIRST_LISTED_DAY.match(days)
+        if first and _MONTH_BEFORE.search(match.string, max(0, start - 20), start):
+            # "April 2 - 3 May", "May 3 and 4 June": the first day goes with the month before
+            # it, which says it, and only the days after it are listed before this month.
+            kept, days, start = first.group(0), days[first.end() :], start + first.end()
+        listed = _spoken_day_list(days, day, bool(match["suffix"]))
+        if listed is None:  # only the last day is part of the date
+            kept, listed, start = match["days"], "", match.start("day")
         month = MONTHS[_month_number(match["month"]) - 1]
-        spoken = f"the {ordinal(day)} of {month}"
-        return spoken + (f", {_year_text(match['year'])}" if match["year"] else "")
+        spoken = f"{listed}{ordinal(day)} of {month}"
+        # "21 May" and "21st of May" are said "the twenty-first of May", but "the 21 May"
+        # and "every 4th of July" already have their article.
+        if not _has_determiner(match.string, start):
+            spoken = "the " + spoken
+        return kept + spoken + (f", {_year_text(match['year'])}" if match["year"] else "")
 
     text = _DAY_FIRST.sub(day_first, text)
     text = _MONTH_FIRST.sub(month_first, text)
