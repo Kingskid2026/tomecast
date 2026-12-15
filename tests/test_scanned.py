@@ -762,6 +762,38 @@ def test_a_page_of_text_taken_for_an_unsure_picture_is_flagged_not_skipped(
     assert plate.missed is None and blank.missed is None
 
 
+@pytest.mark.parametrize(
+    ("heading", "reads"),
+    [
+        (replace(HEADING, label=Label.PAGE_HEADER, score=0.5), ["CHAPTER IV"]),  # header line
+        (HEADING, ["CHAPTER IV"]),  # read as a heading
+        (replace(HEADING, label=Label.PAGE_HEADER, score=0.95), []),  # furniture: not read
+    ],
+    ids=["unsure-header", "heading", "furniture"],
+)
+def test_text_under_an_unsure_picture_is_flagged_whatever_else_the_page_has(
+    tmp_path: Path, heading: Region, reads: list[str]
+) -> None:
+    """A chapter's opening page whose body the layout model took for a picture it isn't sure
+    of: the heading is read (or left as furniture), and the body's ten lines aren't, so the
+    page is named, whether or not something else on it was read. Under a picture it's sure
+    of (a plate), nothing is flagged."""
+    document = pdfium.PdfDocument(_ink_page(tmp_path))
+    unsure = replace(PARAGRAPH, label=Label.PICTURE, score=0.6)
+    sure = replace(unsure, score=0.95)
+    try:
+        page = read_page(document, 0, FakeDetector([[heading, unsure]]), FakeReader(reads))
+        plate = read_page(document, 0, FakeDetector([[heading, sure]]), FakeReader(reads))
+    finally:
+        document.close()
+    assert [block.text for block in page.blocks] == reads  # what was read is kept
+    assert page.missed == (
+        "the layout model left 10 printed lines out of its boxes, so they weren't read"
+    )
+    assert page.problem == page.missed
+    assert plate.missed is None and plate.problem is None
+
+
 def _ink_page_only() -> PdfPage:
     heading = PageBuilder().ink_lines(1, y=560, x=150, marks=10, size=12)
     return heading.ink_lines(10, y=500).page
