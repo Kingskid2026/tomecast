@@ -32,7 +32,7 @@ from tomecast import listen_back, machine, packaging, pronunciations
 from tomecast import voices as voices_module
 from tomecast.audio import wav_info, write_silence
 from tomecast.book import Book, Chapter
-from tomecast.cleanup import Matter, is_numbered_chapter
+from tomecast.cleanup import CleanupOptions, CleanupResult, Matter, clean, is_numbered_chapter
 from tomecast.convert import plan_chunks
 from tomecast.downloads import (
     UPDATE_FAILED_NOTE,
@@ -412,6 +412,56 @@ def test_opening_a_book_lists_its_chapters(
         "make": "ABOUT 1 MIN TO MAKE HERE",
     }
     assert backend.previewText == "Preface word word word word word word word word word."
+
+
+def test_the_window_uses_the_book_the_worker_cleaned(
+    qtbot: QtBot, make_backend: MakeBackend, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The worker cleans the book with the window's switches as it reads it, for the name
+    finder and the chapter list both, so the window doesn't clean it again until a switch
+    changes."""
+    cleaned: list[CleanupOptions | None] = []
+
+    def counting_clean(book: Book, options: CleanupOptions | None = None) -> CleanupResult:
+        cleaned.append(options)
+        return clean(book, options)
+
+    monkeypatch.setattr(backend_module, "clean", counting_clean)
+    backend = make_backend()
+
+    _open(qtbot, backend, _book_with_front_matter(tmp_path))
+
+    assert cleaned == []
+    assert [row["title"] for row in _rows(backend.chapters)] == [
+        "Test Book", "Contents", "Preface", "The Start", "The End"
+    ]  # fmt: skip
+    backend.setFootnotesAtEnd(True)
+    assert len(cleaned) == 1
+
+
+@pytest.mark.parametrize("same_switches", [True, False])
+def test_a_switch_changed_while_the_book_was_read_cleans_it_again(
+    qtbot: QtBot, make_backend: MakeBackend, same_switches: bool
+) -> None:
+    """The worker's cleaned book is used only if it was cleaned with the switches the window
+    has now."""
+    backend = make_backend()
+    book = Book("Stranger", ("Z",), None, (Chapter("Elsewhere", ("Not this one.",)),))
+    options = backend._cleanup_options()
+    as_read = clean(book, options)
+    from_worker = dataclasses.replace(
+        as_read, book=dataclasses.replace(as_read.book, chapters=(Chapter("Worker", ("A.",)),))
+    )
+    if not same_switches:
+        options = dataclasses.replace(options, footnotes="end")
+    backend._read_job = 99
+    backend._update("loading", True)
+
+    backend._worker.bookRead.emit(99, BookRead(book, (), None, from_worker, options))
+    qtbot.waitUntil(lambda: backend.screen == "chapters")
+
+    titles = [row["title"] for row in _rows(backend.chapters)]
+    assert titles == (["Worker"] if same_switches else ["Elsewhere"])
 
 
 def test_a_new_cover_gets_a_new_image_url(

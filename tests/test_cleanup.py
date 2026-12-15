@@ -4,6 +4,7 @@ footnotes, and front and back matter."""
 from __future__ import annotations
 
 import dataclasses
+import re
 from pathlib import Path
 
 import pytest
@@ -20,10 +21,12 @@ from tomecast.cleanup import (
     find_matter,
     is_caption,
     is_chapter_heading,
+    is_numbered_chapter,
     is_page_number,
     join_lines,
 )
-from tomecast.readers import read_book
+from tomecast.gui.models import display_title
+from tomecast.readers import read_book, read_html
 
 WORDS_200 = " ".join(["word"] * 199) + " end."
 
@@ -320,6 +323,28 @@ def test_a_title_with_a_note_over_only_that_note_is_not_a_section_of_notes() -> 
             ["www.example.org/find?q=gift& page=2"],
         ),
         ("Is it at www.example.org? Yes, it is.", "Is it at? Yes, it is.", ["www.example.org"]),
+        # A bracketed part is the address's own; a bracket it didn't open isn't.
+        (
+            "See https://en.wikipedia.org/wiki/Bleak_House_(novel) for more.",
+            "See for more.",
+            ["https://en.wikipedia.org/wiki/Bleak_House_(novel)"],
+        ),
+        (
+            "Free (see https://en.wikipedia.org/wiki/Bleak_House_(novel)) for all.",
+            "Free (see) for all.",
+            ["https://en.wikipedia.org/wiki/Bleak_House_(novel)"],
+        ),
+        # One hyphen is part of an address, and so is a punycode domain name's "xn--".
+        (
+            "See https://www.self-help.org/a-b-c for more.",
+            "See for more.",
+            ["https://www.self-help.org/a-b-c"],
+        ),
+        (
+            "See http://xn--bcher-kva.example.com/list for more.",
+            "See for more.",
+            ["http://xn--bcher-kva.example.com/list"],
+        ),
     ],
 )
 def test_links_are_removed(paragraph: str, cleaned: str, removed: list[str]) -> None:
@@ -327,6 +352,127 @@ def test_links_are_removed(paragraph: str, cleaned: str, removed: list[str]) -> 
 
     assert result.book.chapters[0].paragraphs[0] == cleaned
     assert [r.text for r in result.removed if r.rule == "links"] == removed
+
+
+@pytest.mark.parametrize(
+    ("paragraph", "address", "cleaned"),
+    [
+        (
+            "The report is at www.census.gov—and it says the population doubled.",
+            "www.census.gov",
+            "The report is at —and it says the population doubled.",
+        ),
+        (
+            "He went to www.example.com—and never came back to us again.",
+            "www.example.com",
+            "He went to —and never came back to us again.",
+        ),
+        (
+            "Read it on gutenberg.org/ebooks/11—it is free.",
+            "gutenberg.org/ebooks/11",
+            "Read it on —it is free.",
+        ),
+        (
+            "It is at www.example.org/news–so they say.",
+            "www.example.org/news",
+            "It is at –so they say.",
+        ),
+        (
+            "He typed http://example.com/path…and waited for the page to load.",
+            "http://example.com/path",
+            "He typed…and waited for the page to load.",
+        ),
+        (
+            "He typed www.example.com...and waited.",
+            "www.example.com",
+            "He typed...and waited.",
+        ),
+        (
+            "See http://example.com/a(1)and the rest of the page.",
+            "http://example.com/a(1)",
+            "See and the rest of the page.",
+        ),
+        (
+            "Write to me at info@example.org—or better, come and see me.",
+            "info@example.org",
+            "Write to me at —or better, come and see me.",
+        ),
+        (
+            "Write to mailto:me@example.org—or come.",
+            "mailto:me@example.org",
+            "Write to —or come.",
+        ),
+        (
+            "Then he wrote to me (see http://example.com/a,b and then left).",
+            "http://example.com/a,b",
+            "Then he wrote to me (see and then left).",
+        ),
+        (
+            "Retrieved from https://en.wikisource.org/w/index.php? title=Gift—on Eve.",
+            "https://en.wikisource.org/w/index.php? title=Gift",
+            "Retrieved from —on Eve.",
+        ),
+        # A plain-text book (Project Gutenberg's TXT) types its dashes as "--".
+        (
+            "The report is at www.census.gov--and it says the population doubled.",
+            "www.census.gov",
+            "The report is at --and it says the population doubled.",
+        ),
+        (
+            "Visit www.gutenberg.org/ebooks/98.txt.utf-8--or else.",
+            "www.gutenberg.org/ebooks/98.txt.utf-8",
+            "Visit --or else.",
+        ),
+        (
+            "Read it on gutenberg.org/ebooks/11--it is free.",
+            "gutenberg.org/ebooks/11",
+            "Read it on --it is free.",
+        ),
+        (
+            "He typed http://example.com/some-path---and then he waited.",
+            "http://example.com/some-path",
+            "He typed ---and then he waited.",
+        ),
+        (
+            "Write to me at info@example.org--or better, come.",
+            "info@example.org",
+            "Write to me at --or better, come.",
+        ),
+        # The rarer dashes: a horizontal bar (some translations' dash), a figure dash and a
+        # minus sign.
+        (
+            "Text www.ex.com/―and bar.",
+            "www.ex.com/",
+            "Text ―and bar.",
+        ),
+        (
+            "It is at www.example.org/news‒so they say.",
+            "www.example.org/news",
+            "It is at ‒so they say.",
+        ),
+        (
+            "He typed http://example.com/a−and then waited.",
+            "http://example.com/a",
+            "He typed −and then waited.",
+        ),
+        (
+            "See http://example.com/a(b―c) and the rest.",
+            "http://example.com/a",
+            "See (b―c) and the rest.",
+        ),
+    ],
+)
+def test_a_link_takes_no_word_after_it(paragraph: str, address: str, cleaned: str) -> None:
+    """An address ends at a dash, an ellipsis or a bracket it didn't open, even with no space
+    before the next word: only the address goes, and every other word is still spoken."""
+    result = clean(_book(("One", (paragraph, "More text."))))
+
+    spoken = result.book.chapters[0].paragraphs[0]
+    assert spoken == cleaned
+    assert [r.text for r in result.removed if r.rule == "links"] == [address]
+    assert re.findall(r"[^\W\d_]+", spoken) == re.findall(
+        r"[^\W\d_]+", paragraph.replace(address, " ")
+    )
 
 
 def test_a_paragraph_that_was_only_a_link_goes() -> None:
@@ -584,6 +730,343 @@ def test_each_kind_of_matter_is_its_own_switch() -> None:
     ]
 
 
+# --- Contents and lists of illustrations under other titles ----------------------------------
+
+# Tom Sawyer's list of illustrations (Twain, 1876): no page numbers.
+TOM_SAWYER_PICTURES = (
+    "Tom Sawyer", "Tom at Home", "Aunt Polly Beguiled", "A Good Opportunity", "Who\u2019s Afraid",
+    "Late Home", "Jim", "\u2019Tendin\u2019 to Business", "Ain\u2019t that Work?", "Cat and Toys",
+    "Amusement", "Becky Thatcher", "Paying Off", "After the Battle", "\u201cShowing Off\u201d",
+    "Not Amiss", "Mary", "Tom Contemplating", "Dampened Ardor", "Youth", "Boyhood",
+    "Using the \u201cBarlow\u201d", "The Church", "Necessities", "Tom as a Sunday-School Hero",
+    "The Prize", "At Church", "The Model Boy", "The Church Choir", "A Side Show",
+    "Result of Playing in Church", "The Pinch-Bug", "Sid", "Dentistry", "Huckleberry Finn",
+    "Mother Hopkins", "Result of Tom\u2019s Truthfulness", "Tom as an Artist",
+    "Interrupted Courtship", "The Master", "Vain Pleading", "Tail Piece",
+    "The Grave in the Woods", "Tom Meditates", "Robin Hood and his Foe",
+)  # fmt: skip
+# The Pickwick Papers' detailed contents (Dickens, 1837), run together as one paragraph.
+PICKWICK_CONTENTS = (
+    "1. The Pickwickians 2. The first Day\u2019s Journey, and the first Evening\u2019s "
+    "Adventures; with their Consequences 3. A new Acquaintance\u2014The Stroller\u2019s "
+    "Tale\u2014A disagreeable Interruption, and an unpleasant Encounter 4. A Field Day and "
+    "Bivouac\u2014More new Friends\u2014An Invitation to the Country 5. A short "
+    "one\u2014Showing, among other Matters, how Mr. Pickwick undertook to drive, and Mr. "
+    "Winkle to ride, and how they both did it 6. An old-fashioned Card-party\u2014The "
+    "Clergyman\u2019s verses\u2014The Story of the Convict\u2019s Return 7. How Mr. Winkle, "
+    "instead of shooting at the Pigeon and killing the Crow, shot at the Crow and wounded the "
+    "Pigeon"
+)
+# The opening of Tom Sawyer's preface: prose, under a title that names the pictures.
+PREFACE_PROSE = (
+    "Most of the adventures recorded in this book really occurred; one or two were "
+    "experiences of my own, the rest those of boys who were schoolmates of mine. Huck Finn is "
+    "drawn from life; Tom Sawyer also, but not from an individual\u2014he is a combination of "
+    "the characteristics of three boys whom I knew."
+)
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "DETAILED CONTENTS",
+        "Analytical Table of Contents",
+        "General Contents",
+        "Contents of Volume I.",
+        "CONTENTS OF THE FIRST VOLUME",
+    ],
+)
+def test_contents_under_a_longer_title(title: str) -> None:
+    """CLEAN-17: Pickwick's 1,268-word "DETAILED CONTENTS" was read in full."""
+    book = _book(
+        ("THE PICKWICK PAPERS", ("By Charles Dickens",)),
+        (title, (PICKWICK_CONTENTS,)),
+        ("CHAPTER I. THE PICKWICKIANS", (WORDS_200,)),
+        ("CHAPTER II. THE FIRST DAY\u2019S JOURNEY", (WORDS_200,)),
+        title="The Pickwick Papers",
+    )
+    assert find_matter(book) == (Matter.FRONT, Matter.CONTENTS, None, None)
+
+
+@pytest.mark.parametrize("title", ["ILLUSTRATIONS", "List of Illustrations", "PLATES"])
+def test_a_list_of_illustrations_is_contents_at_any_length(title: str) -> None:
+    """CLEAN-17: Tom Sawyer's 438-word list of illustrations was read in full."""
+    book = _book(
+        ("Contents", ("CHAPTER I. Y-o-u-u Tom", "CHAPTER II. Strong Temptations")),
+        (title, TOM_SAWYER_PICTURES * 3),
+        ("PREFACE", (PREFACE_PROSE, WORDS_200)),
+        ("CHAPTER I. Y-o-u-u Tom", (WORDS_200,)),
+        ("CHAPTER II. Strong Temptations", (WORDS_200,)),
+    )
+
+    result = clean(book)
+
+    assert sum(len(entry.split()) for entry in TOM_SAWYER_PICTURES * 3) > 200
+    assert result.matter == (Matter.CONTENTS, Matter.CONTENTS, None, None, None)
+    assert result.book.chapters[2].paragraphs == (PREFACE_PROSE, WORDS_200)
+
+
+def test_prose_titled_like_a_list_of_illustrations_is_read() -> None:
+    """A section called "Illustrations" that is prose about them isn't a list."""
+    book = _book(
+        ("Illustrations", (PREFACE_PROSE, PREFACE_PROSE, "Tom Sawyer", "Aunt Polly")),
+        ("CHAPTER I. Y-o-u-u Tom", (WORDS_200,)),
+        ("CHAPTER II. Strong Temptations", (WORDS_200,)),
+    )
+
+    result = clean(book)
+
+    assert result.matter == (None, None, None)
+    spoken = " ".join(result.book.chapters[0].paragraphs)
+    for sentence in split_sentences(PREFACE_PROSE):
+        assert sentence in spoken
+
+
+def test_a_short_illustrations_note_that_isnt_a_list_is_still_front_matter() -> None:
+    """A section under 100 words titled as a list of illustrations, but not a list of them,
+    is front matter by its title (#107's rule), as it was before lists counted as contents."""
+    book = _book(
+        ("ILLUSTRATIONS", ("The pictures in this edition are by John Leech.",)),
+        ("CHAPTER I. Y-o-u-u Tom", (WORDS_200,)),
+        ("CHAPTER II. Strong Temptations", (WORDS_200,)),
+    )
+    assert find_matter(book) == (Matter.FRONT, None, None)
+
+
+@pytest.mark.parametrize("title", ["Contents of the Box", "The Contents", "Discontents"])
+def test_a_story_titled_with_contents_is_read(title: str) -> None:
+    book = _book((title, (WORDS_200,)), ("Chapter 1", (WORDS_200,)))
+    assert find_matter(book) == (None, None)
+
+
+# --- Copyright pages, and the afterwords that only mention printing --------------------------
+
+# The opening of A Tale of Two Cities (Dickens, 1859).
+BEST_OF_TIMES = (
+    "It was the best of times, it was the worst of times, it was the age of wisdom, it was the "
+    "age of foolishness, it was the epoch of belief, it was the epoch of incredulity, it was "
+    "the season of Light, it was the season of Darkness, it was the spring of hope, it was the "
+    "winter of despair."
+)
+STRAND_AFTERWORD = (
+    "This story was first printed in the Strand Magazine in the winter of 1891, and readers "
+    "wrote in their hundreds to ask what became of Alice. I have tried to answer them here, "
+    "and to thank the friends who read every chapter as it was written."
+)
+
+
+@pytest.mark.parametrize(
+    "afterword",
+    [
+        STRAND_AFTERWORD,
+        "The story was first printed in England in 1891, in a monthly magazine.",
+        "The letters she wrote that winter are now in the Library of Congress.",
+    ],
+)
+def test_an_afterword_that_mentions_printing_is_read(afterword: str) -> None:
+    """CLEAN-06: an afterword that says where its story was printed isn't a copyright page."""
+    book = _book(
+        ("Chapter 1", (WORDS_200,)),
+        ("Chapter 2", (WORDS_200,)),
+        ("Afterword", (afterword,)),
+    )
+
+    result = clean(book)
+
+    assert result.matter == (None, None, None)
+    assert result.book.chapters[2].paragraphs == (afterword,)
+    assert 2 in result.kept
+
+
+def test_an_afterword_in_an_html_book_is_read(tmp_path: Path) -> None:
+    """CLEAN-06, as the bug sweep found it: a 46-word afterword after Chapter 5."""
+    chapters = "".join(f"<h2>Chapter {n}</h2><p>{BEST_OF_TIMES}</p>" for n in range(1, 6))
+    path = tmp_path / "afterword.html"
+    path.write_text(
+        "<!DOCTYPE html><html lang='en'><head><title>The Long Afternoon</title></head><body>"
+        f"{chapters}<h2>Afterword</h2><p>{STRAND_AFTERWORD}</p></body></html>",
+        encoding="utf-8",
+    )
+
+    result = clean(read_html(path))
+
+    assert [result.book.chapters[i].title for i in result.kept][-1] == "Afterword"
+    spoken = " ".join(p for i in result.kept for p in result.book.chapters[i].paragraphs)
+    for sentence in split_sentences(STRAND_AFTERWORD):
+        assert sentence in spoken
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        "Copyright \u00a9 1998 by the Estate of the Author. All rights reserved.",
+        "ISBN 0-00-000000-0",
+        "Printed in the United States of America. Library of Congress Cataloging-in-Publication "
+        "Data is available.",
+    ],
+)
+def test_a_copyright_page_at_the_back_is_still_found(page: str) -> None:
+    book = _book(("Chapter 1", (WORDS_200,)), ("Chapter 2", (WORDS_200,)), ("", (page,)))
+    assert find_matter(book) == (None, None, Matter.COPYRIGHT)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "PRINTED IN THE UNITED STATES OF AMERICA",
+        "Printed in Great Britain by R. Clay and Sons, Ltd., Bungay, Suffolk.",
+    ],
+)
+def test_a_printers_line_at_the_back_is_a_copyright_page(line: str) -> None:
+    """A section that is only a printer's line, after the story, is skipped, as on 0.2."""
+    book = _book(("Chapter 1", (WORDS_200,)), ("Chapter 2", (WORDS_200,)), ("", (line,)))
+
+    result = clean(book)
+
+    assert result.matter == (None, None, Matter.COPYRIGHT)
+    assert result.kept == [0, 1]
+
+
+@pytest.mark.parametrize(
+    "section",
+    [
+        # Under 15 words, but not starting with where it was printed: a note.
+        ("Afterword", ("This tale was printed in England in 1891.",)),
+        # Starting with it, but 15 words or more: more than a printer's line.
+        (
+            "Afterword",
+            ("Printed in England in 1891, the tale was read aloud at Christmas by many families.",),
+        ),
+        # A verse with the printer's line under it: the verse is read.
+        ("L'Envoi", ("So ends the tale of the long afternoon.", "Printed in Great Britain.")),
+    ],
+)
+def test_a_short_section_at_the_back_that_says_where_it_was_printed_is_read(
+    section: tuple[str, tuple[str, ...]],
+) -> None:
+    book = _book(("Chapter 1", (WORDS_200,)), ("Chapter 2", (WORDS_200,)), section)
+
+    result = clean(book)
+
+    assert result.matter == (None, None, None)
+    assert result.kept == [0, 1, 2]
+    assert result.book.chapters[2].paragraphs == section[1]
+
+
+def test_a_copyright_page_at_the_front_needs_one_sign() -> None:
+    book = _book(
+        ("", ("Printed in Great Britain by Butler and Tanner Ltd, Frome and London.",)),
+        ("Preface", (STRAND_AFTERWORD, WORDS_200)),  # "printed in the Strand": not a sign
+        ("Chapter 1", (WORDS_200,)),
+    )
+    assert find_matter(book) == (Matter.COPYRIGHT, None, None)
+
+
+# The opening of "All in the golden afternoon", Carroll's poem before Alice (1865).
+GOLDEN_AFTERNOON = (
+    "All in the golden afternoon Full leisurely we glide; For both our oars, with little "
+    "skill, By little arms are plied, While little hands make vain pretence Our wanderings to "
+    "guide. Ah, cruel Three! In such an hour, Beneath such dreamy weather, To beg a tale of "
+    "breath too weak To stir the tiniest feather! Yet what can one poor voice avail Against "
+    "three tongues together? Imperious Prima flashes forth Her edict \u2018to begin it\u2019: In "
+    "gentler tone Secunda hopes \u2018There will be nonsense in it!\u2019 While Tertia interrupts "
+    "the tale Not more than once a minute. Anon, to sudden silence won, In fancy they pursue "
+    "The dream-child moving through a land Of wonders wild and new, In friendly chat with bird "
+    "or beast, And half believe it true."
+)
+
+
+def test_a_poem_on_the_page_that_says_where_it_was_printed_is_read() -> None:
+    """Rackham's Alice (Project Gutenberg): "Printed in England" shares a section with
+    Carroll's poem. A sign of a copyright page doesn't make a section of prose one."""
+    book = _book(
+        ("ALICE'S ADVENTURES IN WONDERLAND", ("Printed in England", GOLDEN_AFTERNOON)),
+        ("CHAPTER I", (WORDS_200,)),
+        ("CHAPTER II", (WORDS_200,)),
+        title="Alice's Adventures in Wonderland / Illustrated by Arthur Rackham",
+    )
+
+    result = clean(book)
+
+    assert result.matter == (None, None, None)
+    for sentence in split_sentences(GOLDEN_AFTERNOON):
+        assert sentence in " ".join(result.book.chapters[0].paragraphs)
+
+
+# --- Chapters numbered with ordinals ----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("title", "numbered"),
+    [
+        ("Chapter the First", True),
+        ("CHAPTER FIRST", True),
+        ("Book the Second\u2014the Golden Thread", True),
+        ("Stave the Third", True),
+        ("CHAPTER THE LAST", True),
+        ("Chapter the Twenty-First", True),
+        ("The First Snow", False),
+        ("Book the Thief", False),
+        # Words that start like a Roman numeral aren't one.
+        ("Chapter Love", False),
+        ("Part Diamonds", False),
+    ],
+)
+def test_chapters_numbered_with_ordinals(title: str, numbered: bool) -> None:
+    """CLEAN-22: "Chapter the First" and "Book the Second" are numbered chapters."""
+    assert is_numbered_chapter(title) is numbered
+
+
+def test_a_part_numbered_with_an_ordinal_is_read() -> None:
+    """CLEAN-22, A Tale of Two Cities: "Book the First" was skipped as front matter, while
+    the second and third parts were read."""
+    book = _book(
+        ("A TALE OF TWO CITIES", ("A STORY OF THE FRENCH REVOLUTION",)),
+        ("Contents", ("Book the First\u2014Recalled to Life", "CHAPTER I. The Period")),
+        ("Book the First\u2014Recalled to Life", ()),
+        ("CHAPTER I. The Period", (BEST_OF_TIMES,)),
+        ("Book the Second\u2014the Golden Thread", ()),
+        ("CHAPTER I. Five Years Later", (WORDS_200,)),
+        title="A Tale of Two Cities",
+    )
+
+    result = clean(book)
+
+    assert result.matter == (Matter.FRONT, Matter.CONTENTS, None, None, None, None)
+    assert [result.book.chapters[i].title for i in result.kept] == [
+        "Book the First\u2014Recalled to Life",
+        "CHAPTER I. The Period",
+        "Book the Second\u2014the Golden Thread",
+        "CHAPTER I. Five Years Later",
+    ]
+    assert result.book.chapters[3].paragraphs == (BEST_OF_TIMES,)
+
+
+def test_numbering_by_ordinals_that_starts_again_is_a_preview() -> None:
+    book = _book(
+        ("Chapter the First", (WORDS_200,)),
+        ("Chapter the Second", (WORDS_200,)),
+        ("Chapter the Third", (WORDS_200,)),
+        ("Chapter the Fourth", (WORDS_200,)),
+        ("", ("Read on for an excerpt from The Ransom of Red Chief.",)),
+        ("Chapter the First", (WORDS_200,)),
+    )
+    assert find_matter(book) == (None,) * 4 + (Matter.PREVIEW,) * 2
+
+
+@pytest.mark.parametrize(
+    ("title", "shown"),
+    [
+        ("Chapter the First\u2014Recalled to Life", "Recalled to Life"),
+        ("CHAPTER FIRST. The Period", "The Period"),
+        ("Chapter the First", "Chapter the First"),
+    ],
+)
+def test_the_window_shows_an_ordinal_chapter_by_its_title(title: str, shown: str) -> None:
+    """The window's chapter list strips "Chapter N" with cleanup's NUMBER_PATTERN."""
+    assert display_title(title) == shown
+
+
 @pytest.mark.parametrize(
     ("line", "heading"),
     [
@@ -594,6 +1077,10 @@ def test_each_kind_of_matter_is_its_own_switch() -> None:
         ("Chapter 3. The Watch", True),
         ("Chapter 3 was the hardest to write.", False),
         ("Chapters 3 and 4", False),
+        ("Book the First\u2014Recalled to Life", True),
+        ("CHAPTER FIRST", True),
+        ("Chapter the Twenty-First. The Mail", True),
+        ("Book the first of these was lost.", False),
     ],
 )
 def test_chapter_heading_lines(line: str, heading: bool) -> None:

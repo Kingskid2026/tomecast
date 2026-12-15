@@ -893,7 +893,7 @@ class Backend(QObject):
         self._update("loading", True)
         self._read_job = next(self._jobs)
         self._read_path = path
-        self._jobRequested.emit(ReadJob(self._read_job, path))
+        self._jobRequested.emit(ReadJob(self._read_job, path, self._cleanup_options()))
 
     @Slot(int, bool)
     def setChapterSelected(self, row: int, selected: bool) -> None:
@@ -1215,7 +1215,7 @@ class Backend(QObject):
         self._update("aiLayoutPages", 0)
         self._update("aiLayoutPagesDone", 0)
         self._update("aiLayoutNote", self._layout_offer() if book.has_pages else "")
-        self._apply_cleanup(keep_selection=False)
+        self._apply_cleanup(keep_selection=False, read=read)
         self._update("bookTitle", book.title)
         self._update("bookAuthors", ", ".join(book.authors))
         self._set_cover(book.cover.data if book.cover else None)
@@ -1418,11 +1418,17 @@ class Backend(QObject):
             skip=frozenset(),
         )
 
-    def _apply_cleanup(self, *, keep_selection: bool) -> None:
-        """Clean the book as read with the current switches and refresh the chapter list."""
+    def _apply_cleanup(self, *, keep_selection: bool, read: BookRead | None = None) -> None:
+        """Clean the book as read with the current switches and refresh the chapter list. The
+        worker cleans a book as it reads it (``read``): that result is used if the switches
+        haven't changed since."""
         if self._raw_book is None:
             return
-        result = clean(self._raw_book, self._cleanup_options())
+        options = self._cleanup_options()
+        if read is not None and read.cleaned is not None and read.cleaned_with == options:
+            result = read.cleaned
+        else:
+            result = clean(self._raw_book, options)
         self._book = result.book
         self._chapters.set_book(
             result.book,

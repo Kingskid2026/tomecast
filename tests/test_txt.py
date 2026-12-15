@@ -904,7 +904,10 @@ def test_headings_numbered_again_are_chapters_even_with_short_chapters(tmp_path:
     ]
     assert paragraphs_of(book)[2] == ["The bishop was an old man of about seventy-five."]
     result = clean(book)
-    assert [result.book.chapters[i].title for i in result.kept][:2] == ["CHAPTER I", "CHAPTER II"]
+    # "BOOK FIRST" is numbered (CLEAN-22), so the first one is read, like the second.
+    assert [result.book.chapters[i].title for i in result.kept] == [
+        "BOOK FIRST", "CHAPTER I", "CHAPTER II", "BOOK FIRST", "CHAPTER I", "CHAPTER II"
+    ]  # fmt: skip
     _assert_no_words_lost(text, book)
 
 

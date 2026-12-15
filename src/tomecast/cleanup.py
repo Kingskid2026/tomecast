@@ -455,16 +455,31 @@ _NOTE_LABEL = re.compile(
     rf"^\s*(?:{MARKER_START}[^{MARKER_END}]*{MARKER_END}|\d{{1,3}}[.)]?|[*\u2020\u2021\u00a7\u00b6#]+)\s*"
 )
 _TLD = r"(?:com|org|net|edu|gov|int|mil|info|biz|io|co|uk|us|ca|au|de|fr|eu)"
+# The rest of an address. It ends at a space, a quote, a dash ("www.census.gov—and", or
+# "www.census.gov--and" where a plain-text book types its dashes), an ellipsis ("…" or
+# "...") or a closing bracket it didn't open. A bracketed part ("a(1)") stays in it, unless a
+# letter comes straight after the bracket ("a(1)and"). The "xn--" of a punycode domain name
+# isn't a dash. The dashes are the em and en dashes, the horizontal bar some translations
+# use, the figure dash and the minus sign.
+_URL_DASHES = r"\u2014\u2013\u2015\u2012\u2212"
+_URL_CHARACTER = (
+    rf"[^\s<>\"\u201c\u201d()\[\]{{}}{_URL_DASHES}\u2026.-]|\.(?!\.\.)|-(?!-)|(?<=\bxn)--"
+)
+_URL_INSIDE = rf"[^\s<>\"\u201c\u201d()\[\]{{}}{_URL_DASHES}\u2026]*"
+_URL_BRACKETS = rf"\({_URL_INSIDE}\)|\[{_URL_INSIDE}\]|\{{{_URL_INSIDE}\}}"
+_URL_TAIL = rf"(?:{_URL_CHARACTER}|(?:{_URL_BRACKETS})(?![^\W\d_]))*(?:{_URL_BRACKETS})?"
 # A query that a line break split from its address after "?" or "&" ("title=...").
-_QUERY_WRAP = r"(?:(?<=[?&])\s+[\w.~%+-]+=[^\s<>\"\u201c\u201d]*)*"
+_QUERY_WRAP = rf"(?:(?<=[?&])\s+[\w.~%+-]+={_URL_TAIL})*"
 _URL = re.compile(
-    rf"(?:\b(?:https?|ftp)://|\bwww\.)[^\s<>\"\u201c\u201d]+{_QUERY_WRAP}"
-    rf"|\b(?:[a-z0-9-]+\.)+{_TLD}/[^\s<>\"\u201c\u201d]*{_QUERY_WRAP}"
-    r"|\bmailto:[^\s<>\"]+"
+    rf"(?:\b(?:https?|ftp)://|\bwww\.)(?={_URL_CHARACTER}|[(\[{{]){_URL_TAIL}{_QUERY_WRAP}"
+    rf"|\b(?:[a-z0-9-]+\.)+{_TLD}/{_URL_TAIL}{_QUERY_WRAP}"
+    rf"|\bmailto:(?={_URL_CHARACTER}){_URL_TAIL}"
     r"|\b[\w.+-]+@(?:[a-z0-9-]+\.)+[a-z]{2,}\b",
     re.IGNORECASE,
 )
-_URL_TRAILING = ".,;:!?)]}'\"\u2019\u201d"
+# Punctuation after an address, which stays in the text. A closing bracket in the address is
+# always one it opened (".../Python_(language)"), so it stays in the address.
+_URL_TRAILING = ".,;:!?'\"\u2019\u201d"
 _EMPTY_BRACKETS = re.compile(r"\(\s*\)|\[\s*\]|<\s*>|\{\s*\}")
 _SPACE_BEFORE_PUNCTUATION = re.compile(r"\s+([,.;:!?\u2026)\]])")
 _CAPTION = re.compile(
@@ -539,9 +554,18 @@ _NUMBER_WORD = (
     "fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|"
     "eighty|ninety|hundred"
 )
-_ROMAN = r"(?=[ivxlcdm])m{0,4}(?:cm|cd|d?c{0,3})(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})"
-NUMBER_PATTERN = rf"(?:\d+|{_ROMAN}|(?:{_NUMBER_WORD})(?:[- ](?:{_NUMBER_WORD}))?)"
-"""A chapter number: "12", "XII" or "Twelve" (matched case-insensitively)."""
+_ORDINAL_WORD = (
+    "first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|eleventh|twelfth|"
+    "thirteenth|fourteenth|fifteenth|sixteenth|seventeenth|eighteenth|nineteenth|twentieth|"
+    "thirtieth|fortieth|fiftieth|sixtieth|seventieth|eightieth|ninetieth|hundredth"
+)
+# "First", "the Second", "the Twenty-First", and "the Last" (Dickens's last chapters).
+_ORDINAL = rf"(?:the\s+)?(?:(?:{_NUMBER_WORD})[- ])?(?:{_ORDINAL_WORD})|the\s+last"
+# A Roman numeral of one letter or more (the look-behind stops an empty match before "Love").
+_ROMAN = r"(?=[ivxlcdm])m{0,4}(?:cm|cd|d?c{0,3})(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})(?<=[ivxlcdm])"
+NUMBER_PATTERN = rf"(?:\d+|{_ROMAN}|{_ORDINAL}|(?:{_NUMBER_WORD})(?:[- ](?:{_NUMBER_WORD}))?)"
+"""A chapter number: "12", "XII", "Twelve", "First" or "the Twelfth" (matched
+case-insensitively)."""
 
 # "Chapter 3", "PART IV", "Book Two", "Stave I"…
 _NUMBERED_HEADING = re.compile(
@@ -614,7 +638,12 @@ FRONT_MATTER_WORDS = 100
 SHORT_SECTION_WORDS = 400
 
 _TITLES: dict[Matter, re.Pattern[str]] = {
-    Matter.CONTENTS: re.compile(r"^\W*(?:table\s+of\s+)?contents\W*$", re.IGNORECASE),
+    Matter.CONTENTS: re.compile(  # "Contents", "DETAILED CONTENTS", "Contents of Volume I."
+        r"^\W*(?:(?:detailed|analytical|general|full|complete|synoptical)\s+)?"
+        r"(?:table\s+of\s+)?contents"
+        r"(?:\s+of\s+(?:the\s+)?(?:\w+\s+)?(?:volume|vol\.|book|part)(?:\s+\w+)?)?\W*$",
+        re.IGNORECASE,
+    ),
     Matter.COPYRIGHT: re.compile(r"\b(?:(?:un)?copyright|imprint|legal\s+notice)\b", re.I),
     Matter.INDEX: re.compile(r"^\W*(?:general\s+|subject\s+)?index\b", re.IGNORECASE),
     Matter.ALSO_BY: re.compile(
@@ -631,11 +660,14 @@ _TITLES: dict[Matter, re.Pattern[str]] = {
         r"\b(?:title\s*page|half[\s-]*title|dedication|frontispiece)\b", re.IGNORECASE
     ),
 }
+# A list of the book's pictures, which is read no more than its contents (when it reads as a
+# list: see _reads_as_list).
+_PICTURE_LIST = re.compile(r"^\W*(?:list\s+of\s+(?:the\s+)?)?(?:illustrations|plates)\W*$", re.I)
 # Titles of front matter that is under FRONT_MATTER_WORDS: a long section called "Preface to
 # the Second Edition" is a preface.
 _SHORT_FRONT_TITLE = re.compile(
     r"\b(?:editions?|epigraphs?|transcriber[\u2019']?s\s+notes?|(?:front|main|back)\s+matter)\b|"
-    r"^\W*(?:list\s+of\s+(?:the\s+)?)?(?:illustrations|plates)\W*$",
+    + _PICTURE_LIST.pattern,
     re.IGNORECASE,
 )
 # A title page's credit line: "BY MARK TWAIN", "Translated by Isabel F. Hapgood".
@@ -652,11 +684,32 @@ _PRODUCER_NOTE = re.compile(
 _EDGE_PUNCTUATION = re.compile(r"^[\W_]+|[\W_]+$")
 # A chapter's entry in a list of chapters: "CHAPTER 1.", "CHAPTER II", "Chap. IV".
 _CHAPTER_ENTRY = re.compile(r"\bchap(?:ter|\.)\s+(?:\d+|[ivxlcdm]+)\b", re.IGNORECASE)
-_COPYRIGHT_TEXT = re.compile(
+# A list's entries are short: under LIST_ENTRY_WORDS words. A paragraph of prose has
+# PROSE_WORDS or more and ends a sentence.
+LIST_ENTRY_WORDS = 15
+PROSE_WORDS = 40
+# What a copyright page says. A notice ("All rights reserved", "Copyright © 1998") or an ISBN
+# makes one. Where it was printed ("Printed in the United States of America") and the Library
+# of Congress's data are signs of one, but a note or an afterword can mention them too ("first
+# printed in England in 1891"; "her letters are in the Library of Congress"): see
+# _says_copyright.
+_COPYRIGHT_NOTICE = re.compile(
     r"\ball\s+rights\s+reserved\b|\bcopyright\s*(?:\u00a9|\(c\))?\s*\d{4}|\u00a9\s*\d{4}|"
-    r"\bISBN\b|\bprinted\s+in\s+the\b|\blibrary\s+of\s+congress\b",
+    r"\bISBN\b",
     re.IGNORECASE,
 )
+_PRINTED_IN = re.compile(
+    r"\bprinted\s+in\s+(?:the\s+)?(?:united\s+states(?:\s+of\s+america)?|u\.\s?s\.(?:\s?a\.)?|usa|"
+    r"united\s+kingdom|u\.\s?k\.|uk|great\s+britain|britain|england|scotland|wales|ireland|"
+    r"canada|australia|new\s+zealand|india|hong\s+kong|singapore|china|japan|germany|"
+    r"france|italy|spain|netherlands|holland|belgium|mexico|south\s+africa)(?!\w)",
+    re.IGNORECASE,
+)
+_LIBRARY_OF_CONGRESS = re.compile(r"\blibrary\s+of\s+congress\b", re.IGNORECASE)
+# A printer's line on its own page at the back: "PRINTED IN THE UNITED STATES OF AMERICA",
+# "Printed in Great Britain by R. Clay and Sons" (under PRINTER_LINE_WORDS words in all).
+_PRINTER_LINE = re.compile(rf"^\W*(?:{_PRINTED_IN.pattern})", re.IGNORECASE)
+PRINTER_LINE_WORDS = 15
 _ALSO_BY_TEXT = re.compile(
     r"^\W*(?:also\s+by|other\s+books\s+by|books\s+by|by\s+the\s+same\s+author)\b", re.IGNORECASE
 )
@@ -717,7 +770,27 @@ def _comparable(text: str) -> str:
     return "".join(character for character in text.casefold() if character.isalnum())
 
 
+def _has_prose(chapter: Chapter) -> bool:
+    """Whether a section has a paragraph of prose: PROSE_WORDS words or more, ending a
+    sentence."""
+    return any(
+        len(paragraph.split()) >= PROSE_WORDS and _ENDS_SENTENCE.search(paragraph)
+        for paragraph in chapter.paragraphs
+    )
+
+
+def _reads_as_list(chapter: Chapter) -> bool:
+    """Whether a section reads as a list: three entries or more, most of its words in short
+    entries ("Aunt Polly Beguiled"), and no paragraph of prose. A preface that talks about
+    the pictures isn't a list of them."""
+    entries = [p for p in chapter.paragraphs if len(p.split()) < LIST_ENTRY_WORDS]
+    listed = sum(len(p.split()) for p in entries)
+    return len(entries) >= 3 and listed * 2 >= _words(chapter) and not _has_prose(chapter)
+
+
 def _kind_by_title(chapter: Chapter, book_title: str) -> Matter | None:
+    if _PICTURE_LIST.search(chapter.title) and _reads_as_list(chapter):
+        return Matter.CONTENTS  # a list of illustrations, however long
     words = _words(chapter)
     for kind, pattern in _TITLES.items():
         if kind is not Matter.PREVIEW and pattern.search(chapter.title):
@@ -827,6 +900,22 @@ def _front_by_look(chapter: Chapter, book_title: str, authors: Sequence[str]) ->
     return None
 
 
+def _says_copyright(chapter: Chapter, *, front: bool) -> bool:
+    """Whether a short section's text says it's a copyright page. A notice or an ISBN does.
+    Where it was printed and the Library of Congress's data are only signs, which a note or
+    an afterword can mention too: they count in a section without a paragraph of prose, and
+    after the story it takes both, or a printer's line that is all the section says."""
+    text = " ".join(chapter.paragraphs)
+    if _COPYRIGHT_NOTICE.search(text):
+        return True
+    if _has_prose(chapter):
+        return False
+    signs = sum(1 for sign in (_PRINTED_IN, _LIBRARY_OF_CONGRESS) if sign.search(text))
+    if front or signs >= 2:
+        return signs >= 1
+    return bool(_PRINTER_LINE.match(text)) and len(text.split()) < PRINTER_LINE_WORDS
+
+
 def _kind_by_text(
     chapter: Chapter, lines: Sequence[str], *, front: bool, listed: Sequence[str] = ()
 ) -> Matter | None:
@@ -834,7 +923,7 @@ def _kind_by_text(
     short = _words(chapter) < SHORT_SECTION_WORDS
     if short and _ALSO_BY_TEXT.match(opening):
         return Matter.ALSO_BY
-    if short and _COPYRIGHT_TEXT.search(" ".join(chapter.paragraphs)):
+    if short and _says_copyright(chapter, front=front):
         return Matter.COPYRIGHT
     if _looks_listed(lines, _INDEX_LINE) and not front:
         return Matter.INDEX
@@ -959,7 +1048,7 @@ def _chapter_number(title: str) -> int | None:
     match = _CHAPTER_NUMBER.match(title)
     if match is None or not is_numbered_chapter(title):
         return None
-    number = match.group(1).casefold()
+    number = re.sub(r"^the\s+", "", match.group(1).casefold())  # "the first": "first"
     if number.isdigit():
         return int(number)
     return _SMALL_NUMBERS.get(number, 99)
