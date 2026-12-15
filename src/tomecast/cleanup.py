@@ -586,6 +586,10 @@ _PREVIEW_TEXT = re.compile(
     r"a\s+sneak\s+peek|preview\s+of)\b",
     re.IGNORECASE,
 )
+# A preface, foreword, introduction or prologue is written to be read, however short.
+_WRITTEN_TO_BE_READ = re.compile(
+    r"^\W*(?:[\w'\u2019]+\s+)?(?:preface|foreword|introduction|prologue)\b", re.IGNORECASE
+)
 # A contents or index line ends with a page number: "Down the Rabbit-Hole ..... 1".
 _ENDS_WITH_PAGE = re.compile(r"[^\W\d_].*?(?:\.{2,}|\s)\s*(?:\d{1,4}|[ivxlc]{1,6})\s*$", re.I)
 _INDEX_LINE = re.compile(r"[^\W\d_].*?,\s*\d{1,4}(?:\s*[-\u2013,]\s*\d{1,4})*\s*$")
@@ -663,7 +667,8 @@ def _find_matter(
 
     Front matter is looked for before the first numbered chapter ("Chapter 1", "IV."): a
     section is front matter if its title or text says what it is (contents, copyright,
-    "Also by", title page, dedication…) or if it's under 100 words. Back matter is looked for
+    "Also by", title page, dedication…) or if it's under 100 words and not a preface,
+    foreword, introduction or prologue by its title. Back matter is looked for
     after the last numbered chapter: index, "Also by", copyright, and previews of another
     book, which run from their introduction ("Read on for an excerpt…") to the end. In a
     book without numbered chapters, only the opening and closing runs of such sections
@@ -686,6 +691,8 @@ def _find_matter(
             chapter, lines[index], front=True, listed=marked[index]
         )
         if kind is None and _words(chapter) < FRONT_MATTER_WORDS:
+            if _WRITTEN_TO_BE_READ.match(chapter.title):
+                continue  # read however short, and the front matter may go on after it
             kind = Matter.FRONT
         if kind is Matter.INDEX:  # an index can't come first
             kind = Matter.CONTENTS

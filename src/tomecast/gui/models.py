@@ -61,11 +61,12 @@ def display_title(title: str) -> str:
 
 def matter_labels(matter: Sequence[Matter | None]) -> list[str]:
     """``"FRONT MATTER"`` for flagged sections before the story, ``"BACK MATTER"`` after it,
-    ``""`` for the rest."""
+    ``""`` for the rest. A flagged section between two read ones (the contents after a
+    preface, an "Also by" list between an afterword and the notes) goes with the nearer end."""
     story = [i for i, kind in enumerate(matter) if kind is None]
-    first = story[0] if story else len(matter)
+    first, last = (story[0], story[-1]) if story else (len(matter), len(matter))
     return [
-        "" if kind is None else (FRONT_MATTER_LABEL if i < first else BACK_MATTER_LABEL)
+        "" if kind is None else (FRONT_MATTER_LABEL if i - first <= last - i else BACK_MATTER_LABEL)
         for i, kind in enumerate(matter)
     ]
 
