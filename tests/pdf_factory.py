@@ -4,8 +4,9 @@ Only public-domain text goes into these files (see AGENTS.md). The PDF syntax is
 hand, so the tests need no PDF library besides the one under test, and every byte is known.
 
 Text uses the standard Times and Helvetica fonts (not embedded; every PDF reader has their
-metrics) with WinAnsiEncoding, so text is encoded as Windows-1252. A line is a list of spans;
-a span may be raised and smaller, for superscript footnote markers.
+metrics) with WinAnsiEncoding, so text is encoded as Windows-1252, or TeX's symbol font (see
+:data:`FONTS`). A line is a list of spans; a span may be raised and smaller, for superscript
+footnote markers.
 
 The "typeset" fonts set text the way TeX does, for books typeset with ligatures: see
 :data:`TYPESET_FONTS`.
@@ -32,6 +33,9 @@ FONTS = {
     "italic": "Times-Italic",
     "sans": "Helvetica",
     "mono": "Courier",  # monospaced: every glyph is 0.6 em wide, however narrow its ink
+    # Computer Modern's symbol font, as many TeX books embed it: with no ToUnicode map, so its
+    # prime, at the code of "0", reads "0".
+    "tex-symbols": "CMSY8",
 }
 
 # Type 3 fonts of plain rectangles, set like a TeX book: "ﬀ", "ﬁ", "ﬂ", "ﬃ" and "ﬄ" in a
@@ -140,12 +144,23 @@ class Picture:
     height: float
 
 
+@dataclass(frozen=True, slots=True)
+class Rule:
+    """A thin horizontal line drawn as a filled box, like the short rule over footnotes."""
+
+    x: float
+    y: float
+    width: float
+    thickness: float = 0.4
+
+
 @dataclass(slots=True)
 class PdfPage:
-    """One page: lines of text and pictures."""
+    """One page: lines of text, pictures and rules."""
 
     lines: list[Line] = field(default_factory=list)
     pictures: list[Picture] = field(default_factory=list)
+    rules: list[Rule] = field(default_factory=list)
     width: float = PAGE_WIDTH
     height: float = PAGE_HEIGHT
 
@@ -275,6 +290,12 @@ class PageBuilder:
         self.page.pictures.append(Picture(x, y, width, height))
         return self
 
+    def rule(self, y: float, width: float = 144.0, *, x: float | None = None) -> PageBuilder:
+        """A rule ``width`` points long at height ``y``, from the column's left edge (or
+        ``x``): LaTeX and Word draw a 2-inch one over a page's footnotes."""
+        self.page.rules.append(Rule(self.x if x is None else x, y, width))
+        return self
+
 
 def wrap(text: str, width: int = 62, *, hyphenate: bool = False) -> list[str]:
     """Break a paragraph into lines of about ``width`` characters (for long sample text).
@@ -313,6 +334,13 @@ def _pdf_string(text: str) -> bytes:
     except UnicodeEncodeError:
         data = b"\xfe\xff" + text.encode("utf-16-be")
     return b"<" + data.hex().encode() + b">"
+
+
+def typeset_width(text: str, size: float) -> float:
+    """How far ``text`` set in a typeset font moves the pen, in points (printable ASCII and
+    spaces only), so tests can place text exactly."""
+    letters = len(text) - text.count(" ")
+    return size * (letters * _TYPESET_LETTER + text.count(" ") * _TYPESET_SPACE) / 1000
 
 
 def _typeset_text(text: str) -> bytes:
@@ -399,6 +427,8 @@ def _typeset_font(objects: _Objects, ligatures: str, name: str | None = None) ->
 
 def _content(page: PdfPage) -> bytes:
     out: list[bytes] = []
+    for rule in page.rules:
+        out.append(f"{rule.x:.2f} {rule.y:.2f} {rule.width:.2f} {rule.thickness:.2f} re f".encode())
     for number, picture in enumerate(page.pictures, start=1):
         out.append(
             f"q {picture.width:.2f} 0 0 {picture.height:.2f} {picture.x:.2f} {picture.y:.2f} cm "

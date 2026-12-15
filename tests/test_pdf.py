@@ -16,6 +16,7 @@ from pathlib import Path
 import pypdfium2 as pdfium
 import pytest
 from pdf_factory import (
+    BODY_SIZE,
     LEADING,
     MARGIN,
     PAGE_HEIGHT,
@@ -32,6 +33,7 @@ from pdf_factory import (
     build_sample_book,
     plain,
     spans,
+    typeset_width,
     wrap,
 )
 
@@ -1292,6 +1294,463 @@ def test_every_sentence_of_the_body_survives_cleanup(tmp_path: Path) -> None:
         "page-numbers", "footnote-markers", "footnotes", "captions", Matter.FRONT,
         Matter.CONTENTS,
     }  # fmt: skip
+
+
+# --- Footnotes, markers and exponents ------------------------------------------------------------
+
+# Exercises from Casey's edition of Euclid's Elements (1885, public domain), which sets them in
+# smaller type than the propositions, on whichever part of the page they fall, and a worked
+# example of our own that starts with a bare number.
+PROOF = [
+    "Any two angles of a triangle are together less than two right",
+    "angles. Produce the base; then the exterior angle is greater",
+    "than either interior and opposite angle, and to each we add",
+    "the angle at the base, and we have the sum required.",
+]
+EXERCISES = (
+    "1. Prove this Proposition by a direct demonstration.",
+    "2. The smallest median of a triangle corresponds to the greatest side.",
+    "3. Inscribe a square in a triangle having its base on a side of the triangle.",
+    "27. Inscribe in a given triangle a parallelogram whose diagonals",
+    "shall intersect in a given point.",
+    "200 feet is the base of a triangle whose sides are 150 and 130 feet;",
+    "find its area.",
+)
+NOTE_PAGE = [
+    "One dollar and eighty-seven cents. That was all. And sixty",
+    "cents of it was in pennies. Pennies saved one and two at a",
+    "time by bulldozing the grocer and the vegetable man and the",
+    "butcher until one's cheeks burned with the silent imputation",
+    "of parsimony that such close dealing implied. Three times",
+    "Della^1^ counted it.",
+]
+NOTE_PAGE_TEXT = (
+    "One dollar and eighty-seven cents. That was all. And sixty cents of it was in pennies. "
+    "Pennies saved one and two at a time by bulldozing the grocer and the vegetable man and "
+    "the butcher until one's cheeks burned with the silent imputation of parsimony that such "
+    "close dealing implied. Three times Della counted it."
+)
+# PageBuilder.footnotes sets a single note's baseline at MARGIN + 6; a rule goes over it.
+NOTE_RULE_Y = MARGIN + 6 + 8.5 + 6
+
+
+def _exercises_page(page: PageBuilder, exercises: Sequence[str] = EXERCISES) -> PageBuilder:
+    """Exercises in 9-point type in the lower half of the page, under an "Exercises" line."""
+    page.y = 300
+    page.line("Exercises.")
+    for text in exercises:
+        page.line(text, size=9, indent=0 if text[0].isdigit() else 12)
+    return page
+
+
+def _spoken_text(result: CleanupResult) -> str:
+    return " ".join(p for index in result.kept for p in result.book.chapters[index].paragraphs)
+
+
+def _assert_every_sentence(text: str, lines: Sequence[str]) -> None:
+    """Every sentence of ``lines`` (one paragraph's lines) is in ``text``, in order."""
+    position = 0
+    for sentence in split_sentences(" ".join(lines)):
+        found = text.find(sentence, position)
+        assert found >= 0, f"missing or out of order: {sentence!r}"
+        position = found + len(sentence)
+
+
+def test_numbered_exercises_in_small_type_are_spoken(tmp_path: Path) -> None:
+    """Numbered exercises set small in the lower half of a page look like footnotes ("1. ",
+    "200 "), but nothing on the page says they are: no raised marker with their number, no
+    rule over them. So they are read where they are, with the default footnotes="drop"."""
+    story = [plain(line) for line in NOTE_PAGE]
+    first = PageBuilder()
+    first.paragraph(PROOF).paragraph(story)
+    _exercises_page(first, EXERCISES[:3]).footer("47")
+    second = PageBuilder()
+    second.paragraph(story)
+    _exercises_page(second, EXERCISES[3:]).footer("48")
+    book = read_pdf(build_pdf(tmp_path / "euclid.pdf", [first.page, second.page]))
+    result = clean(book, CleanupOptions(footnotes="drop"))
+
+    assert not [b for c in book.raw for b in c.blocks if b.role is Role.FOOTNOTE]
+    assert not any(r.rule == "footnotes" for r in result.removed)
+    text = _spoken_text(result)
+    _assert_every_sentence(
+        text, [*PROOF, *story, "Exercises.", *EXERCISES[:3], *story, "Exercises.", *EXERCISES[3:]]
+    )
+
+
+@pytest.mark.parametrize("evidence", ["marker", "rule", "none"])
+def test_a_plain_numbered_note_needs_a_raised_marker_or_a_rule(
+    tmp_path: Path, evidence: str
+) -> None:
+    """A note labelled with a plain "1." is a note when a raised "1" in the text points at
+    it, or a rule is drawn over it. With neither, it might be body text, so it is read."""
+    page = PageBuilder()
+    page.paragraph(NOTE_PAGE if evidence == "marker" else [plain(line) for line in NOTE_PAGE])
+    if evidence == "rule":
+        page.rule(NOTE_RULE_Y)
+    page.footnotes(["1. Della is the wife of James Dillingham Young."]).footer("3")
+    result = clean(read_pdf(build_pdf(tmp_path / "note.pdf", [page.page])))
+
+    removed = [(r.rule, r.text) for r in result.removed if r.rule != "page-numbers"]
+    if evidence == "none":
+        assert spoken(result) == [
+            ("", (NOTE_PAGE_TEXT, "1. Della is the wife of James Dillingham Young."))
+        ]
+        assert removed == []
+    else:
+        assert spoken(result) == [("", (NOTE_PAGE_TEXT,))]
+        assert ("footnotes", "Della is the wife of James Dillingham Young.") in removed
+
+
+def test_a_number_without_words_is_not_a_note_label(tmp_path: Path) -> None:
+    """A display formula in small type leaves a row of its exponents on a line of their own
+    ("1 1 1") when its letters aren't in the PDF's text. It starts with a number, and the
+    page's text has a raised "1", but a note's label comes before words."""
+    page = PageBuilder()
+    page.paragraph(NOTE_PAGE)
+    page.y = 300
+    page.line("1 1 1", size=9, indent=60)
+    page.line("Prob. 88. Find the modulus and amplitude of the sum.", size=9)
+    page.footer("3")
+    result = clean(read_pdf(build_pdf(tmp_path / "formula.pdf", [page.page])))
+
+    assert spoken(result) == [
+        ("", (NOTE_PAGE_TEXT, "1 1 1 Prob. 88. Find the modulus and amplitude of the sum."))
+    ]
+
+
+def test_a_real_footnote_under_exercises_is_still_dropped(tmp_path: Path) -> None:
+    """A raised marker in the text and a raised label under a rule make a footnote, as
+    always. The exercises above it in the same small type stay, even the one numbered 1:
+    the text's raised "1" points at the note that carries a raised "1" itself."""
+    page = PageBuilder()
+    page.paragraph(NOTE_PAGE)
+    page.y = 300
+    for text in EXERCISES[:3]:
+        page.line(text, size=9)
+    page.rule(NOTE_RULE_Y)
+    page.footnotes(["^1^ Della is the wife of James Dillingham Young."]).footer("3")
+    book = read_pdf(build_pdf(tmp_path / "both.pdf", [page.page]))
+    result = clean(book)
+
+    notes = [b.lines for c in book.raw for b in c.blocks if b.role is Role.FOOTNOTE]
+    assert notes == [(f"{MARKER_START}1{MARKER_END} Della is the wife of James Dillingham Young.",)]
+    text = _spoken_text(result)
+    assert text.startswith(NOTE_PAGE_TEXT)
+    _assert_every_sentence(text, EXERCISES[:3])
+    assert "Della is the wife" not in text
+    assert {(r.rule, r.text) for r in result.removed if r.rule != "page-numbers"} == {
+        ("footnote-markers", "1"),
+        ("footnotes", "Della is the wife of James Dillingham Young."),
+    }
+
+
+@pytest.mark.parametrize(
+    ("next_page", "carried_on"),
+    [
+        ("lowercase", True),  # it carries on mid-sentence
+        ("ruled", True),  # a rule sets it apart as a note
+        ("exercises", False),  # small type, but nothing says it's the note
+    ],
+)
+def test_a_note_carries_on_to_the_next_page_only_when_that_page_shows_it(
+    tmp_path: Path, next_page: str, carried_on: bool
+) -> None:
+    """A note that doesn't end at the foot of its page carries on at the foot of the next,
+    but only into a block that shows it: one that starts mid-sentence, or has a rule over it.
+    Small numbered exercises there are read, not swallowed into the note."""
+    first = PageBuilder()
+    first.paragraph(NOTE_PAGE)
+    first.footnotes(["^1^ Della is the wife of"]).footer("1")  # the note doesn't end here
+    second = PageBuilder()
+    second.paragraph(["There was clearly nothing to do but flop down on the shabby",
+                      "little couch and howl. So Della did it."])  # fmt: skip
+    rest = {
+        "lowercase": "her Jim, Mr. James Dillingham Young.",
+        "ruled": "Mr. James Dillingham Young, her Jim.",
+    }
+    if next_page == "exercises":
+        second.y = 300
+        second.line("Exercises.", size=9)
+        for text in EXERCISES[:2]:
+            second.line(text, size=9)
+    else:
+        if next_page == "ruled":
+            second.rule(NOTE_RULE_Y)
+        second.footnotes([rest[next_page]])
+    second.footer("2")
+    result = clean(read_pdf(build_pdf(tmp_path / "run-on.pdf", [first.page, second.page])))
+
+    text = _spoken_text(result)
+    notes = [r.text for r in result.removed if r.rule == "footnotes"]
+    if carried_on:
+        assert notes == [f"Della is the wife of {rest[next_page]}"]
+        assert text.endswith("So Della did it.")
+    else:
+        assert notes == ["Della is the wife of"]
+        _assert_every_sentence(text, ["Exercises.", *EXERCISES[:2]])
+
+
+def _fraction(page: PageBuilder, y: float, before: str, top: str, bottom: str, after: str) -> None:
+    """``before``, a stacked fraction (small ``top`` raised over small ``bottom`` lowered, as
+    TeX sets "8/9" in a line of text), then ``after``. In the typeset font, whose glyph widths
+    are known, so the fraction sits exactly between the words."""
+    small = round(BODY_SIZE * 0.62, 1)
+    x = MARGIN + typeset_width(f"{before} ", BODY_SIZE)
+    page.page.lines += [
+        Line(MARGIN, y, (Span(before, font="typeset"),)),
+        Line(x, y, (Span(top, size=small, font="typeset", rise=BODY_SIZE * 0.36),)),
+        Line(x, y, (Span(bottom, size=small, font="typeset", rise=-BODY_SIZE * 0.3),)),
+        Line(
+            x + typeset_width(max(top, bottom, key=len), small) + 0.5,
+            y,
+            (Span(after, font="typeset"),),
+        ),
+    ]
+
+
+def test_exponents_and_fractions_are_kept(tmp_path: Path) -> None:
+    """Small raised digits after a number, a letter in a formula or a closing bracket are
+    exponents, not footnote markers, and the top of a stacked fraction is its numerator: all
+    are read, and nothing is logged as a removed marker."""
+    page = PageBuilder()
+    page.paragraph(
+        [
+            "The flat measured 10^6^ square inches, or so Della reckoned,",
+            "and if y = x^2^ then the rent grew as the square of the floor.",
+            "A furnished flat at $8 per week was dear at a price of 3^4^ cents.",
+            "On the hypotenuse AB^2^ = AC^2^ + BC^2^, and (a + b)^2^ is more.",
+        ]
+    )
+    _fraction(page, page.y - 2 * LEADING, "The first is expressed by", "8", "9", ", the second")
+    result = clean(read_pdf(build_pdf(tmp_path / "powers.pdf", [page.page])))
+
+    assert spoken(result) == [
+        ("", (
+            "The flat measured 10^6 square inches, or so Della reckoned, and if y = x^2 then "
+            "the rent grew as the square of the floor. A furnished flat at $8 per week was "
+            "dear at a price of 3^4 cents. On the hypotenuse AB^2 = AC^2 + BC^2, and "
+            "(a + b)^2 is more.",
+            "The first is expressed by 8/9, the second",
+        )),
+    ]  # fmt: skip
+    assert result.removed == ()
+
+
+def test_a_raised_number_after_a_formula_is_a_marker_if_its_note_is_on_the_page(
+    tmp_path: Path,
+) -> None:
+    """A raised number after a formula ("1885¹ and") could be an exponent or a marker. It's
+    a marker when a note on the page has its number and no other marker points at that note.
+    "x² was" and "z²," aren't markers: note 2 has its marker already, "home.²"."""
+    page = PageBuilder()
+    page.paragraph(
+        [
+            "Della was born in 1885^1^ and married in 1905, when x^2^ was",
+            "still a mystery to her. Jim came home.^2^ She counted z^2^, then",
+            "sat down.",
+        ]
+    )
+    page.footnotes(["^1^ Some say 1886.", "^2^ At seven o'clock."]).footer("3")
+    result = clean(read_pdf(build_pdf(tmp_path / "which.pdf", [page.page])))
+
+    assert spoken(result) == [
+        ("", (
+            "Della was born in 1885 and married in 1905, when x^2 was still a mystery to her. "
+            "Jim came home. She counted z^2, then sat down.",
+        )),
+    ]  # fmt: skip
+    assert [(r.rule, r.text) for r in result.removed if r.rule != "page-numbers"] == [
+        ("footnote-markers", "1"),
+        ("footnote-markers", "2"),
+        ("footnotes", "Some say 1886."),
+        ("footnotes", "At seven o'clock."),
+    ]
+
+
+@pytest.mark.parametrize("before", ["1905", "Bern"])
+def test_a_raised_number_after_a_formula_confirms_its_plain_numbered_note(
+    tmp_path: Path, before: str
+) -> None:
+    """A raised "1" after a year ("1905¹ and") is a marker only if a note on the page has
+    its number, and a note with a plain "1" and no rule over it is a note only if a raised
+    "1" in the text points at it. Each is the evidence for the other, so the note is dropped
+    and the marker removed, as after a word ("Bern¹ and")."""
+    page = PageBuilder()
+    page.paragraph([f"Einstein published it in {before}^1^ and Bohr replied soon after that."])
+    page.footnotes(["1 Annalen der Physik, vol. 17."]).footer("3")
+    result = clean(read_pdf(build_pdf(tmp_path / "plain-label.pdf", [page.page])))
+
+    assert spoken(result) == [
+        ("", (f"Einstein published it in {before} and Bohr replied soon after that.",))
+    ]
+    assert [(r.rule, r.text) for r in result.removed if r.rule != "page-numbers"] == [
+        ("footnote-markers", "1"),
+        ("footnotes", "Annalen der Physik, vol. 17."),
+    ]
+
+
+def test_exercises_under_an_exponent_with_their_number_stay_text(tmp_path: Path) -> None:
+    """A raised number after a formula is weaker evidence than a marker: "AB² is" may be an
+    exponent. It confirms a plain-numbered note only if every label from there to the foot's
+    end has a raised number in the text too. Exercises "1.", "2.", "3." under "AB² is" (from
+    Casey's Euclid) don't: they are read, and the 2s stay exponents."""
+    page = PageBuilder()
+    page.paragraph(PROOF)
+    page.paragraph(["Therefore AB^2^ is greater than BC^2^ + CA^2^ by 2BC . CD."])
+    page.y = 300
+    page.line("Exercises.")
+    for text in EXERCISES[:3]:  # each on its own, indented: a block of its own
+        page.line(text, size=9, indent=12)
+    page.footer("72")
+    book = read_pdf(build_pdf(tmp_path / "exercises.pdf", [page.page]))
+    result = clean(book)
+
+    # Each exercise is a block of its own, so "2." could start the notes.
+    numbered = [b.lines for c in book.raw for b in c.blocks if b.lines[0][0] in "123"]
+    assert numbered == [(text,) for text in EXERCISES[:3]]
+    assert not any(r.rule in ("footnotes", "footnote-markers") for r in result.removed)
+    text = _spoken_text(result)
+    assert "Therefore AB^2 is greater than BC^2 + CA^2 by 2BC . CD." in text
+    _assert_every_sentence(text, [*PROOF, "Exercises.", *EXERCISES[:3]])
+
+
+def test_a_raised_number_after_the_word_i_is_a_marker(tmp_path: Path) -> None:
+    """The word "I" isn't a formula's letter, so a raised number after it is a marker, even
+    on a page with no notes (a book with its notes at the end). "x² then" stays an exponent."""
+    page = PageBuilder()
+    page.paragraph(["Bohr replied in kind, and I^4^ watched while x^2^ then grew."])
+    page.footer("3")
+    result = clean(read_pdf(build_pdf(tmp_path / "pronoun.pdf", [page.page])))
+
+    assert spoken(result) == [("", ("Bohr replied in kind, and I watched while x^2 then grew.",))]
+    assert [(r.rule, r.text) for r in result.removed if r.rule != "page-numbers"] == [
+        ("footnote-markers", "4")
+    ]
+
+
+def test_raised_markers_in_brackets_are_markers(tmp_path: Path) -> None:
+    """Browsers print Wikisource and Wikipedia's footnote references as raised "[1]"."""
+    page = PageBuilder()
+    page.paragraph(
+        [
+            "Three times Della^[1]^ counted it. One dollar and eighty-seven",
+            "cents. And the next day would be Christmas.^[2]^",
+        ]
+    )
+    result = clean(read_pdf(build_pdf(tmp_path / "brackets.pdf", [page.page])))
+
+    assert spoken(result) == [
+        ("", (
+            "Three times Della counted it. One dollar and eighty-seven cents. And the next day "
+            "would be Christmas.",
+        )),
+    ]  # fmt: skip
+    assert [(r.rule, r.text) for r in result.removed] == [
+        ("footnote-markers", "[1]"),
+        ("footnote-markers", "[2]"),
+    ]
+
+
+def test_raised_labels_in_round_brackets_are_text(tmp_path: Path) -> None:
+    """A raised "(k)", "(n)" or "(13)" labels a formula: the kth derivative f⁽ᵏ⁾(x), the
+    terms a⁽ⁿ⁾ of a series. Only square brackets make a marker, so these are read."""
+    page = PageBuilder()
+    page.paragraph(
+        [
+            "The kth derivative f^(k)^(x) is found by differentiating k times,",
+            "and the values a^(n)^, A^(n)^ are tabulated; we find a^(13)^ = 0.3183099;",
+            "A^(13)^ = 0.3183099, as Della^[1]^ said.",
+        ]
+    )
+    result = clean(read_pdf(build_pdf(tmp_path / "labels.pdf", [page.page])))
+
+    assert spoken(result) == [
+        ("", (
+            "The kth derivative f(k)(x) is found by differentiating k times, and the values "
+            "a(n), A(n) are tabulated; we find a(13) = 0.3183099; A(13) = 0.3183099, as Della "
+            "said.",
+        )),
+    ]  # fmt: skip
+    assert [(r.rule, r.text) for r in result.removed] == [("footnote-markers", "[1]")]
+
+
+def _tex_spans(text: str) -> tuple[Span, ...]:
+    """``text`` as spans (``^...^`` is raised), with each "\u2032" set as TeX sets a prime:
+    a raised "0" in its symbol font, with no Unicode map (see ``FONTS["tex-symbols"]``)."""
+    result: list[Span] = []
+    for number, part in enumerate(text.split("\u2032")):
+        if number:
+            small = round(BODY_SIZE * 0.62, 1)
+            result.append(Span("0", size=small, font="tex-symbols", rise=BODY_SIZE * 0.36))
+        result += spans(part)
+    return tuple(result)
+
+
+def test_tex_primes_read_as_primes(tmp_path: Path) -> None:
+    """TeX's symbol font has its prime at the code of "0", and with no Unicode map the PDF's
+    text reads "f0(x)", the 0 raised like an exponent. A "0" in that font is a prime, not
+    "f zero x" or a marker. A raised 0 in a text font is still an exponent ("x⁰ = 1")."""
+    lines = [
+        "We call f\u2032(x) the (first) derivative of f, and f\u2032\u2032(x) the",
+        "second. The line passes from AB to A\u2032B\u2032, and (uv)\u2032 = u\u2032v + uv\u2032,",
+        "while x^0^ = 10^0^ = 1.",
+    ]
+    page = PageBuilder()
+    for number, text in enumerate(lines):
+        page.page.lines.append(Line(MARGIN + (18 if number == 0 else 0), page.y, _tex_spans(text)))
+        page.y -= LEADING
+    result = clean(read_pdf(build_pdf(tmp_path / "primes.pdf", [page.page])))
+
+    assert spoken(result) == [
+        ("", (
+            "We call f\u2032(x) the (first) derivative of f, and f\u2032\u2032(x) the second. "
+            "The line passes from AB to A\u2032B\u2032, and (uv)\u2032 = u\u2032v + uv\u2032, "
+            "while x^0 = 10^0 = 1.",
+        )),
+    ]  # fmt: skip
+    assert result.removed == ()
+
+
+def test_a_marker_before_a_spaced_number_is_a_marker(tmp_path: Path) -> None:
+    """A number after a marker, with a space between, doesn't make it an exponent: after a
+    word ("Paris¹ 30 years") it's a marker. After a formula ("1885² 12 more") the page
+    decides, as for a word after it: a marker if a note has its number, else an exponent. A
+    subscript stacked under an exponent ("rx₁²") isn't spaced from it, though: it starts back
+    under the exponent, so the exponent stays."""
+    page = PageBuilder()
+    page.paragraph(
+        [
+            "He died in Paris^1^ 30 years later, and in 1885^2^ 12 more were",
+            "born; a table of 10^6^ 10^7^ entries was kept.",
+        ]
+    )
+    small = round(BODY_SIZE * 0.62, 1)
+    before, after = "Then the sum rx", " + sx = 0 holds."
+    x = MARGIN + typeset_width(before, BODY_SIZE) + 0.5
+    y = page.y - LEADING
+    page.page.lines += [
+        Line(MARGIN, y, (Span(before, font="typeset"),)),
+        Line(x, y, (Span("2", size=small, font="typeset", rise=BODY_SIZE * 0.4),)),
+        Line(x - 0.3, y, (Span("1", size=small, font="typeset", rise=-BODY_SIZE * 0.25),)),
+        Line(x + typeset_width("2", small) + 0.5, y, (Span(after, font="typeset"),)),
+    ]
+    page.footnotes(["^1^ Some say Lyon.", "^2^ Or 13."]).footer("3")
+    result = clean(read_pdf(build_pdf(tmp_path / "spaced.pdf", [page.page])))
+
+    assert spoken(result) == [
+        ("", (
+            "He died in Paris 30 years later, and in 1885 12 more were born; a table of 10^6 "
+            "10^7 entries was kept.",
+            "Then the sum rx^2 1 + sx = 0 holds.",
+        )),
+    ]  # fmt: skip
+    assert [(r.rule, r.text) for r in result.removed if r.rule != "page-numbers"] == [
+        ("footnote-markers", "1"),
+        ("footnote-markers", "2"),
+        ("footnotes", "Some say Lyon."),
+        ("footnotes", "Or 13."),
+    ]
 
 
 # --- Ligatures ---------------------------------------------------------------------------------
