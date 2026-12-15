@@ -4614,6 +4614,66 @@ def test_a_scan_read_before_opens_straight_to_its_chapters(
     assert _chapter_words(backend) == " ".join(SCANNED).split()
 
 
+def test_the_read_job_carries_the_switches_and_where_ocr_would_read(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A book is read with the window's cleanup switches (#112) and, for a scan's time
+    estimate, the card and the CPU threads OCR would use (#14): one ReadJob carries both."""
+    _eight_threads(monkeypatch, tmp_path)
+    backend = make_backend()
+    backend._gpuAvailable = backend._useGpu = True
+    backend.setFootnotesAtEnd(True)
+    jobs: list[object] = []
+    backend._jobRequested.connect(jobs.append)
+
+    backend.openBook(_url(_scan_pdf(tmp_path)))
+
+    reads = [job for job in jobs if isinstance(job, worker_module.ReadJob)]
+    assert len(reads) == 1
+    assert reads[0].options == backend._cleanup_options()
+    assert reads[0].options.footnotes == "end"
+    assert (reads[0].use_gpu, reads[0].threads) == (True, backend._cpu_threads)
+    qtbot.waitUntil(lambda: backend.scanState == "question" or bool(backend.errorMessage))
+
+
+def test_a_scan_read_with_ocr_is_cleaned_on_the_worker_with_the_window_s_switches(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The pages OCR read come back cleaned, as a book read as usual does (#112), with the
+    switches the window had when Read the pages was pressed. The window doesn't clean the
+    book again on its own thread, and every word read is in the chapters."""
+    no_real_ocr(monkeypatch, FakeReader(SCANNED))
+    on_worker: list[CleanupOptions | None] = []
+    on_window: list[CleanupOptions | None] = []
+
+    def recorded(into: list[CleanupOptions | None]) -> Callable[..., CleanupResult]:
+        def counting_clean(book: Book, options: CleanupOptions | None = None) -> CleanupResult:
+            into.append(options)
+            return clean(book, options)
+
+        return counting_clean
+
+    monkeypatch.setattr(worker_module, "clean", recorded(on_worker))
+    monkeypatch.setattr(backend_module, "clean", recorded(on_window))
+    backend = make_backend()
+    _asked(qtbot, backend, _scan_pdf(tmp_path))
+    backend.setFootnotesAtEnd(True)
+    jobs: list[object] = []
+    backend._jobRequested.connect(jobs.append)
+
+    backend.readScannedPages()
+    qtbot.waitUntil(lambda: backend.screen == "chapters", timeout=10_000)
+
+    (job,) = [job for job in jobs if isinstance(job, worker_module.OcrJob)]
+    assert job.options == backend._cleanup_options() and job.options.footnotes == "end"
+    assert on_worker == [job.options]
+    assert on_window == []
+    assert _chapter_words(backend) == " ".join(SCANNED).split()
+    backend.setSkipPageNumbers(False)  # a switch changed later still cleans it again
+    assert len(on_window) == 1
+    assert _chapter_words(backend) == " ".join(SCANNED).split()
+
+
 def test_a_text_pdf_s_picture_pages_are_named_over_the_chapters_and_on_done(
     qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
 ) -> None:
