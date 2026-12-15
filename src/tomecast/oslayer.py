@@ -226,9 +226,11 @@ def start_tied(args: Sequence[str], **popen_kwargs: Any) -> subprocess.Popen[Any
     """``subprocess.Popen(args, **popen_kwargs)``, for a child that must stop if Tomecast
     dies (crash, ``kill -9``, Task Manager), so a voice engine is never left running alone.
 
-    Linux: a ``preexec_fn`` sets ``PR_SET_PDEATHSIG`` to SIGTERM. Linux sends it when the
+    Linux: a ``preexec_fn`` sets ``PR_SET_PDEATHSIG`` to SIGKILL. Linux sends it when the
     *thread* that started the child exits, so start long-lived children from a thread that
-    lives as long as they should. ``prctl`` is looked up here, in the parent: loading a
+    lives as long as they should. It's SIGKILL, like every other stop of the engine: audio.cpp
+    handles SIGTERM itself and can crash while it shuts down (see
+    ``KokoroServer._stop_process``). ``prctl`` is looked up here, in the parent: loading a
     library in the forked child could deadlock if Tomecast has threads.
 
     Windows: the child starts suspended and with no console window (``CREATE_SUSPENDED |
@@ -262,7 +264,7 @@ def start_tied(args: Sequence[str], **popen_kwargs: Any) -> subprocess.Popen[Any
         prctl = _linux_prctl()
 
         def stop_with_parent() -> None:  # runs in the child, after fork: only calls prctl
-            prctl(_PR_SET_PDEATHSIG, signal.SIGTERM)
+            prctl(_PR_SET_PDEATHSIG, signal.SIGKILL)
 
         return subprocess.Popen(args, preexec_fn=stop_with_parent, **popen_kwargs)
     return subprocess.Popen(args, **popen_kwargs)

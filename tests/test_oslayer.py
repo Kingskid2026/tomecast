@@ -192,12 +192,17 @@ def test_it_conflicts_with_the_flock_older_tomecasts_take(tmp_path: Path) -> Non
 
 # --- Child processes that stop with Tomecast --------------------------------------------------
 
-# The grandchild: holds a lock until it's stopped, so the test can tell when it has gone.
+# The grandchild: holds a lock until it's stopped, so the test can tell when it has gone. It
+# ignores SIGTERM and Ctrl-C, as an engine busy shutting down would: only a stop it can't
+# ignore (SIGKILL on Linux, the Job Object on Windows) ends it.
 _HOLDER = textwrap.dedent(
     """
-    import sys, time
+    import signal, sys, time
     from pathlib import Path
     from tomecast.oslayer import FileLock
+
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
 
     lock = FileLock(Path(sys.argv[1]))
     assert lock.acquire()
@@ -258,8 +263,8 @@ def test_a_child_stops_when_tomecast_dies(tmp_path: Path) -> None:
             assert time.monotonic() < deadline, "the child outlived Tomecast"
             time.sleep(0.1)
     finally:
-        if not lock.held:  # don't leave it running for a minute
-            os.kill(pid, signal.SIGTERM)  # TerminateProcess on Windows
+        if not lock.held:  # don't leave it running for a minute (it ignores SIGTERM)
+            os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))  # TerminateProcess on Windows
     lock.release()
 
 
