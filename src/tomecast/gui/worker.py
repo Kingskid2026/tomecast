@@ -25,7 +25,7 @@ import time
 import urllib.error
 import wave
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal, Protocol
 
@@ -35,6 +35,7 @@ from tomecast import layout_pass, listen_back, voices
 from tomecast.audio import concatenate_wavs, wav_info
 from tomecast.book import Book
 from tomecast.chunking import Chunk, CoverageError, chunk_paragraphs
+from tomecast.cleanup import CleanupOptions, CleanupResult, clean
 from tomecast.convert import (
     ConversionCancelled,
     ConversionControl,
@@ -223,8 +224,11 @@ class TimedControl(ConversionControl):
 
 @dataclass(frozen=True, slots=True)
 class ReadJob:
+    """Read a book, and clean it with the window's switches (``options``)."""
+
     job: int
     path: Path
+    options: CleanupOptions = field(default_factory=CleanupOptions)
 
 
 @dataclass(frozen=True, slots=True)
@@ -285,11 +289,14 @@ Job = ReadJob | ScanJob | PreviewJob | LayoutJob | ConvertJob
 
 @dataclass(frozen=True, slots=True)
 class BookRead:
-    """A book as read, the names its Names screen lists, and its pronunciation lists."""
+    """A book as read, the names its Names screen lists, its pronunciation lists, and the
+    book cleaned with the switches the read job asked for."""
 
     book: Book
     names: tuple[Name, ...] = ()  # find_book_names(), most frequent first
     fixes: FixLists | None = None  # handed over to the window, which owns it from then on
+    cleaned: CleanupResult | None = None  # ``book`` cleaned with ``cleaned_with``
+    cleaned_with: CleanupOptions | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -602,13 +609,17 @@ class ConversionWorker(QObject):
         except OSError as error:
             self.failed.emit(job.job, f"Couldn't open {job.path.name}: {error.strerror or error}.")
             return
-        # The names (as `tomecast names` lists them, without leaving out the ones that have a
-        # fix, since the Names screen shows and edits those) and the two lists, read here so
-        # the window never waits on the disk.
+        # The book cleaned with the window's switches, which the chapter list shows, and the
+        # names in it (as `tomecast names` lists them, without leaving out the ones that have
+        # a fix, since the Names screen shows and edits those), worked out here once, so the
+        # window doesn't clean the book again. The two lists are read here too, so the window
+        # never waits on the disk.
+        cleaned = clean(book, job.options)
+        names = tuple(find_book_names(book, cleaned=cleaned))
         fixes = FixLists(
             ListFile.read(book_list_path(job.path)), ListFile.read(global_list_path(self._root))
         )
-        self.bookRead.emit(job.job, BookRead(book, tuple(find_book_names(book)), fixes))
+        self.bookRead.emit(job.job, BookRead(book, names, fixes, cleaned, job.options))
 
     # --- The AI layout pass (PDFs) -------------------------------------------------------
 

@@ -31,6 +31,7 @@ from importlib import resources
 
 from tomecast.book import Book
 from tomecast.chunking import ABBREVIATIONS
+from tomecast.cleanup import CleanupResult, clean
 from tomecast.marks import speakable
 from tomecast.textprep import TextPrep
 from tomecast.textprep_en import EXPANDED_ABBREVIATIONS
@@ -60,12 +61,6 @@ def common_words() -> frozenset[str]:
     """The list of ordinary English words that are not worth listing as names."""
     text = (resources.files("tomecast") / "data" / "common_words.txt").read_text(encoding="utf-8")
     return frozenset(line for line in text.splitlines() if line and not line.startswith("#"))
-
-
-def book_paragraphs(book: Book) -> Iterable[str]:
-    """Every title and paragraph of ``book``."""
-    for chapter in book.chapters:
-        yield from chapter.spoken_paragraphs()
 
 
 def find_names(
@@ -171,6 +166,23 @@ def find_book_names(
     *,
     min_count: int = DEFAULT_MIN_COUNT,
     skip: Iterable[str] = (),
+    cleaned: CleanupResult | None = None,
 ) -> list[Name]:
-    """:func:`find_names` for a whole book. This is the function the window calls."""
-    return find_names(book_paragraphs(book), min_count=min_count, skip=skip)
+    """:func:`find_names` for a whole book, as the window and ``tomecast names`` list them.
+
+    Only the words a conversion will say count: the book is cleaned with the default
+    switches first, so running headers, page numbers, the contents, the index and other
+    front and back matter that cleanup leaves out are never listed.
+
+    ``cleaned`` is ``book`` cleaned already (the window cleans it with its own switches as it
+    reads it), so it isn't cleaned twice. The sections it flags as front or back matter are
+    left out, whichever of them its switches skip.
+    """
+    result = cleaned if cleaned is not None else clean(book)
+    spoken = (
+        paragraph
+        for chapter, matter in zip(result.book.chapters, result.matter, strict=True)
+        if matter is None
+        for paragraph in chapter.spoken_paragraphs()
+    )
+    return find_names(spoken, min_count=min_count, skip=skip)
