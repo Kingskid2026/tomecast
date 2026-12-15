@@ -967,8 +967,9 @@ def test_convert_reads_a_pdf_and_leaves_out_the_page_furniture(
 def test_convert_says_what_the_reader_left_out_before_it_starts(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Text the reader couldn't read (here, a stamp set up a page's margin) is named with the
-    cleanup notes, before the voice starts, not only when the audiobook is done."""
+    """Text the reader couldn't read (here, a line set up the side of a short last page) is
+    named with the cleanup notes, before the voice starts, not only when the audiobook is
+    done."""
     first = PageBuilder()
     first.paragraph(["It began. It went on."])
     second = PageBuilder()

@@ -890,24 +890,36 @@ def test_a_page_without_entries_ends_the_contents(tmp_path: Path) -> None:
     assert all(line in spoken_text for couplet in TYGER for line in couplet)
 
 
+@pytest.mark.parametrize("layout", ["one-page", "smaller-part-heading", "heading-again"])
 def test_a_page_that_opens_with_a_heading_as_large_as_the_contents_heading_ends_them(
-    tmp_path: Path,
+    tmp_path: Path, layout: str
 ) -> None:
     """A page that opens with a heading as large as the contents heading starts a section of
     its own, though it holds no prose and half its lines end in a number as entries do (an
-    epigraph and its date)."""
+    epigraph and its date). A part's heading among the entries doesn't change that when it's
+    smaller than the page's heading, and nor does the contents heading again at the top of
+    their second page."""
     preface_text = SAMPLE_CHAPTERS[0][1]
     introduction_text = SAMPLE_CHAPTERS[1][1]
     chapter_text = SAMPLE_CHAPTERS[2][1]
     preface = _story_page("PREFACE.", [wrap(plain(p)) for p in preface_text])
-    contents = _contents_page(FOUR_MILLION, first=1, heading="CONTENTS.")
+    contents = PageBuilder().heading("CONTENTS.", size=16)
+    more_contents = PageBuilder().heading("CONTENTS.", size=16)
+    split = 9 if layout == "heading-again" else len(FOUR_MILLION)
+    if layout == "smaller-part-heading":
+        contents.heading("PART I.", size=14)
+    for number, entry in enumerate(FOUR_MILLION):
+        page = contents if number < split else more_contents
+        page.line(f"{entry} . . . . . . . . {1 + 7 * number}")
     epigraph = PageBuilder().heading("INTRODUCTION", size=16).gap(40)
     epigraph.line("Lost time is never found again.", x=150).gap(12)
     epigraph.line("Poor Richard's Almanack, 1748", x=200)
     introduction = _story_page(None, [wrap(p) for p in introduction_text])
     chapter = _story_page("CHAPTER I.", [wrap(p) for p in chapter_text])
-    pages = [preface, contents, epigraph.page, introduction, chapter]
-    outline = [Bookmark("Preface", 0), Bookmark("Chapter I", 4)]
+    pages = [preface, contents.page, epigraph.page, introduction, chapter]
+    if layout == "heading-again":
+        pages.insert(2, more_contents.page)
+    outline = [Bookmark("Preface", 0), Bookmark("Chapter I", len(pages) - 1)]
     path = build_pdf(tmp_path / "contents.pdf", pages, outline=outline)
 
     result = clean(read_pdf(path))
@@ -947,6 +959,52 @@ def test_a_large_heading_inside_the_contents_does_not_end_them(tmp_path: Path) -
     contents_text = " ".join(result.book.chapters[1].paragraphs)
     assert "PART II." in contents_text and FOUR_MILLION[-1] in contents_text
     _assert_all_spoken(result, [*preface_text, *chapter_text])
+
+
+@pytest.mark.parametrize("foot", ["entry", "chapter-entry"])
+def test_a_contents_page_that_opens_with_a_part_heading_goes_on_with_them(
+    tmp_path: Path, foot: str
+) -> None:
+    """As in Ball's "History of Mathematics": a later page of the contents opens with a part's
+    heading ("SECOND PERIOD."), larger than the contents heading, once its running head (in
+    pieces) is banded. A part's heading that size already came among the entries on the
+    first page ("FIRST PERIOD."), so this one is theirs too, and the contents go on, whether
+    the page before ends in an entry or in a chapter's line of the contents. So does the
+    last entry, whose dot leaders run over to a line of their own ("Index . . ." over ". . .
+    61"). Nothing of the contents is read, and the first chapter keeps its heading."""
+    preface_text = SAMPLE_CHAPTERS[0][1]
+    chapter_text = SAMPLE_CHAPTERS[1][1]
+    last_text = SAMPLE_CHAPTERS[2][1]
+    preface = _story_page("PREFACE.", [wrap(plain(p)) for p in preface_text])
+    contents = PageBuilder().heading("CONTENTS.", size=14).heading("FIRST PERIOD.", size=16)
+    for number, entry in enumerate(FOUR_MILLION[:9]):
+        contents.line(f"{entry} . . . . . . . . {1 + 7 * number}")
+    if foot == "chapter-entry":  # its entries come on the next page
+        contents.gap(12).heading("CHAPTER III. The Byzantine School.", size=12)
+    more_contents = PageBuilder().running_head(6, "TABLE OF CONTENTS")
+    more_contents.heading("SECOND PERIOD.", size=16)
+    for number, entry in enumerate(FOUR_MILLION[9:]):
+        more_contents.line(f"{entry} . . . . . . . . {64 + 7 * number}")
+    more_contents.gap(12).line("Index . . . . . . . . .").gap(12).line(". . . . . . . . 61")
+    chapter = _story_page("CHAPTER I.", [wrap(plain(p)) for p in chapter_text], size=14)
+    last = _story_page("CHAPTER II.", [wrap(plain(p)) for p in last_text])
+    pages = [preface, contents.page, more_contents.page, chapter, last]
+    outline = [Bookmark("Preface", 0), Bookmark("Chapter II", 4)]
+    path = build_pdf(tmp_path / "contents.pdf", pages, outline=outline)
+
+    result = clean(read_pdf(path))
+
+    assert [c.title for c in result.book.chapters] == [
+        "Preface", "CONTENTS.", "CHAPTER I.", "Chapter II",
+    ]  # fmt: skip
+    assert result.matter == (None, Matter.CONTENTS, None, None)
+    contents_text = " ".join(result.book.chapters[1].paragraphs)
+    assert "SECOND PERIOD." in contents_text and FOUR_MILLION[-1] in contents_text
+    assert "Index" in contents_text and "61" in contents_text
+    spoken_text = _spoken_text(result)
+    assert "PERIOD" not in spoken_text and "Index" not in spoken_text
+    assert not any(entry in spoken_text for entry in FOUR_MILLION)
+    _assert_all_spoken(result, [*preface_text, *chapter_text, *last_text])
 
 
 def test_a_contents_heading_over_prose_leaves_its_section_whole(tmp_path: Path) -> None:
@@ -1697,7 +1755,9 @@ def test_a_running_head_of_the_chapter_s_numeral_is_not_a_section(
     assert [r.text for r in result.removed] == ["1", one, "2", one, "3", "4", two, "5"]
 
 
-@pytest.mark.parametrize("chapters", ["headings", "bookmarks"])
+@pytest.mark.parametrize(
+    "chapters", ["headings", "full-stop-headings", "body-type-headings", "bookmarks"]
+)
 def test_a_chapter_s_numeral_heading_one_page_of_it_is_not_a_section(
     tmp_path: Path, chapters: str
 ) -> None:
@@ -1706,13 +1766,19 @@ def test_a_chapter_s_numeral_heading_one_page_of_it_is_not_a_section(
     Across the book those count on, but a chapter's section numbers count afresh from its
     start (its heading, or where its bookmark points), so "II" in the second chapter doesn't
     count, and a lone "I" is no count either. They're removed as page numbers, not read in
-    the middle of each chapter, splitting its paragraph at the page turn."""
+    the middle of each chapter, splitting its paragraph at the page turn. A chapter starts
+    at the same headings for both: "CHAPTER I." with a full stop, in type too small to start
+    one by its size, and in body type at the top of its page, where it's a header line."""
     pages = []
     names = []
     for number, numeral in enumerate(("I", "II", "III")):
         opening = PageBuilder()
         if chapters == "headings":
             opening.heading(f"Chapter {numeral}", size=16)
+        elif chapters == "full-stop-headings":
+            opening.heading(f"CHAPTER {numeral}.", size=13)
+        elif chapters == "body-type-headings":
+            opening.heading(f"CHAPTER {numeral}.", size=11)
         else:  # a title in body type: only the bookmark says where the chapter starts
             opening.line(_TITLES[number].title(), x=PAGE_WIDTH / 2 - 30).gap(2 * LEADING)
         opening.paragraph([*SECTIONS[0], "Della counted it three times, and"])
@@ -1936,14 +2002,16 @@ def test_text_set_sideways_is_left_out_and_its_page_named(
 ) -> None:
     """Text that is sideways however the page is turned (a page of text turned to fit, upright
     neither as drawn nor as shown) can't be read yet. It's left out and the warning names its
-    page, but one sideways page doesn't make the rest of the book unreadable."""
+    page, but one sideways page doesn't make the rest of the book unreadable. A stamp up the
+    margin of the other pages, the same on each, is page furniture: it isn't named."""
     first = PageBuilder()
     first.paragraph(SECTIONS[0])
     sideways = _turned_page(SECTIONS[1], rotate, angle=angle)
     last = PageBuilder()
     last.paragraph(SECTIONS[2])
-    stamp = Line(24, 200, spans("Project Gutenberg EBook #7256", 8), angle=90)
-    last.page.lines.append(stamp)  # a stamp up the margin
+    for page, number in ((first, 1), (last, 3)):  # a stamp up the margin
+        stamp = spans(f"Project Gutenberg EBook #7256, page {number}", 8)
+        page.page.lines.append(Line(24, 200, stamp, angle=90))
 
     book = read_pdf(build_pdf(tmp_path / "sideways.pdf", [first.page, sideways, last.page]))
 
@@ -1951,10 +2019,40 @@ def test_text_set_sideways_is_left_out_and_its_page_named(
         " ".join(SECTIONS[0]), " ".join(SECTIONS[2]),
     )  # fmt: skip
     assert book.warnings == (
-        "Text set sideways on pages 2 and 3 is left out: Tomecast can't read sideways text yet.",
+        "Text set sideways on page 2 is left out: Tomecast can't read sideways text yet.",
     )
     two_pages = read_pdf(build_pdf(tmp_path / "two.pdf", [first.page, sideways]))
     assert two_pages.chapters[0].paragraphs == (" ".join(SECTIONS[0]),)
+
+
+def test_sideways_labels_and_stamps_are_left_out_without_a_word(tmp_path: Path) -> None:
+    """Sideways text is named only where it's a real part of its page. A few labels up a
+    figure's side on a page of text aren't (as in a fact sheet's graph), and nor is a stamp
+    up the margin of every page, even a page with little else on it (as NIST's and the Federal
+    Register's PDFs have): the same letters on two pages or more are page furniture, like a
+    running head. Neither was ever read, and the book's text is read in full."""
+    chapters = [lines for _, paragraphs in SAMPLE_CHAPTERS for lines in paragraphs]
+    pages = []
+    for number, lines in enumerate(chapters[:3], start=1):
+        page = PageBuilder()
+        page.paragraph(wrap(plain(lines)))
+        stamp = spans(f"This publication is available free of charge, page {number}", 8)
+        page.page.lines.append(Line(24, 200, stamp, angle=90))
+        pages.append(page)
+    pages[0].page.lines.append(Line(80, 300, spans("Horizontal intensity, in nT", 8), angle=90))
+    short = PageBuilder()  # little on it but the stamp
+    short.paragraph(["The End."], indent=0)
+    short.page.lines.append(
+        Line(24, 200, spans("This publication is available free of charge, page 4", 8), angle=90)
+    )
+    pages.append(short)
+
+    book = read_pdf(build_pdf(tmp_path / "stamped.pdf", [page.page for page in pages]))
+
+    assert book.warnings == ()
+    assert clean(book).book.chapters[0].paragraphs == (
+        *(plain(lines) for lines in chapters[:3]), "The End.",
+    )  # fmt: skip
 
 
 def test_a_pdf_set_mostly_sideways_is_refused(tmp_path: Path) -> None:

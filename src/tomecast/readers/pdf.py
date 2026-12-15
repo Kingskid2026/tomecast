@@ -44,7 +44,8 @@ like, and joins paragraphs split by page and column breaks.
 Pages are read the way their text stands upright: as they're shown, turned by their /Rotate,
 so a landscape page made the pdflscape way reads upright, or as they're drawn when more of
 their text stands upright that way (a page turned in a viewer and saved). Text set sideways
-on the page as it's read is left out, and the pages it's on are named in ``Book.warnings``.
+on the page as it's read is left out, and the pages where it's a real part of the page (not
+a stamp up every page's margin, or a figure's labels) are named in ``Book.warnings``.
 So is a page that lost its text (nothing on it, with a paragraph running on across it),
 which is what a damaged content stream looks like.
 
@@ -107,6 +108,7 @@ COVER_IMAGE_SHARE = 0.5  # the first page is the cover if pictures fill this muc
 COVER_WIDTH = 600  # pixels
 SCAN_SHARE = 0.5  # a PDF is a scan if more than this share of its pages are text-less pictures
 SIDEWAYS_SHARE = 0.5  # refuse a PDF if more of its pages with text are mostly sideways
+SIDEWAYS_NOTE_SHARE = 0.1  # name a page's own sideways text if it's this much of its letters
 OUTLINE_LEVELS = 2  # bookmark levels used as chapters (chapters, and sections in them)
 DEST_SLACK_EMS = 0.3  # a bookmark may point this far below the top of its heading's line
 PROSE_LINES = 3  # a body-size paragraph this long, after a table of contents, isn't part of it
@@ -173,6 +175,7 @@ _NOTE_START = re.compile(
     rf"^\s*(?:{MARKER_START}|(?:\d{{1,3}}|[*\u2020\u2021\u00a7\u00b6]+)[.)]?\s)"
 )
 _SENTENCE_END = re.compile(r"[.!?\u2026:][\"'\u201d\u2019)\]]*$")
+_WORD = re.compile(r"[^\W\d_]+")  # a run of letters
 # A line of a contents page ends in a page number: "Down the Rabbit-Hole . . . . 1", "Preface xi".
 _CONTENTS_LINE = re.compile(r"[^\W\d_].*?(?:\.\s*\.|\s)\s*(?:\d{1,4}|[ivxlc]{1,6})\s*$", re.I)
 # A contents entry with dot leaders ends in a page number: "The Gift . . . . 3", "Preface . . .
@@ -197,9 +200,12 @@ _GUTENBERG_END_NOTE = re.compile(r"^\W*end\s+of\s+(?:the\s+|this\s+)?project\s+g
 # A heading that says it's the table of contents (as cleanup's title check reads it).
 _CONTENTS_HEADING = re.compile(r"^\W*(?:table\s+of\s+)?contents\W*$", re.I)
 # A line of a table of contents ends in a page number, after dot leaders or a space: "Down
-# the Rabbit-Hole . . . . 1", "Preface ix". Roman page numbers count only in lower case and
-# up to xxxix, so lines of prose that end in "I" or "civil" don't.
-_ENTRY_LINE = re.compile(r"[^\W\d_].*?[\s.](?:\d{1,4}|(?=[ivx])x{0,3}(?:ix|iv|v?i{0,3}))\s*$")
+# the Rabbit-Hole . . . . 1", "Preface ix", or the end of an entry whose leaders ran over to
+# a line of their own (". . . . 410"). Roman page numbers count only in lower case and up to
+# xxxix, so lines of prose that end in "I" or "civil" don't.
+_ENTRY_LINE = re.compile(
+    r"(?:[^\W\d_].*?[\s.]|^[\s.]*\.\s*\.\s*)(?:\d{1,4}|(?=[ivx])x{0,3}(?:ix|iv|v?i{0,3}))\s*$"
+)
 # A chapter's heading set in body type on a line of its own: "CHAPTER I.", "Part Two".
 _CHAPTER_LINE = re.compile(rf"^\W*(?:chapter|chap\.|part|book|stave)\s+{NUMBER_PATTERN}\W*$", re.I)
 # An analytical contents runs a chapter's topics together: "Square Roots, 1. Cube Roots, 3."
@@ -284,7 +290,9 @@ def _read_document(document: Any, path: Path, layout: PageLayout | None = None) 
     body_size = _body_size(pages)
     blocks = _classify(pages, body_size)
     bookmarked = _bookmark_starts(document, pages, blocks)
-    _number_sections(blocks, body_size, {start.block for start in bookmarked})
+    contents = _contents_pages(blocks, len(pages))
+    chapter_starts = {start.block for start in bookmarked}
+    _number_sections(blocks, body_size, chapter_starts, contents, len(pages))
     warnings: list[str] = []
     private_pages = [page.index for page in pages if page.mostly_private]
     if private_pages:
@@ -292,7 +300,7 @@ def _read_document(document: Any, path: Path, layout: PageLayout | None = None) 
             f"Most of the text on {_page_list(private_pages)} is in private-use characters, "
             "which mean something only to the font that draws them, so it's left out."
         )
-    sideways_pages = [page.index for page in pages if page.sideways]
+    sideways_pages = _sideways_pages(pages)
     if sideways_pages:
         warnings.append(
             f"Text set sideways on {_page_list(sideways_pages)} is left out: Tomecast can't "
@@ -305,7 +313,7 @@ def _read_document(document: Any, path: Path, layout: PageLayout | None = None) 
             f"damaged there), so {'its' if len(lost) == 1 else 'their'} text is missing."
         )
     starts = _outline_starts(bookmarked, blocks, body_size)
-    starts = starts or _heading_starts(blocks, body_size, len(pages))
+    starts = starts or _heading_starts(blocks, body_size, contents, len(pages))
     blocks, starts = _without_gutenberg_boilerplate(blocks, starts)
     raw = _assemble(blocks, starts, pages, body_size)
     title, authors = _metadata(document, path)
@@ -354,6 +362,23 @@ def _lost_pages(pages: Sequence[_Page], blocks: Sequence[_PageBlock]) -> list[in
     return lost
 
 
+def _sideways_pages(pages: Sequence[_Page]) -> list[int]:
+    """The pages whose sideways text, which is left out, the warnings name: those where it's
+    a real part of the page, at least SIDEWAYS_NOTE_SHARE of its letters (a table turned to
+    fit). A few labels up a figure's side aren't, and nor is page furniture: words set
+    sideways on two pages or more, such as a stamp up every page's margin that says where the
+    PDF came from, which is no more the book's text than a running head is. Neither was ever
+    read."""
+    words = [_WORD.findall(page.sideways_text.casefold()) for page in pages]
+    on_pages = Counter(word for page_words in words for word in set(page_words))
+    named: list[int] = []
+    for page, page_words in zip(pages, words, strict=True):
+        own = sum(len(word) for word in page_words if on_pages[word] == 1)
+        if own and own >= SIDEWAYS_NOTE_SHARE * (sum(map(len, page_words)) + page.letters):
+            named.append(page.index)
+    return named
+
+
 def _page_list(indices: Sequence[int]) -> str:
     """Pages (0-based indices) as people number them: "page 3", "pages 3 and 5", "pages 3,
     5\u20138 and 12"."""
@@ -397,6 +422,7 @@ def _page_chars(
     height: float = 0.0,
     *,
     private: list[str] | None = None,
+    turned: list[str] | None = None,
 ) -> tuple[list[_Char], int]:
     """The page's characters in drawing order, and how many were set sideways (skipped).
 
@@ -417,7 +443,9 @@ def _page_chars(
     is put on the letter (see :func:`_combine_accents`).
 
     Private-use characters that mean nothing outside their font (an ornament, an icon, a
-    symbol font's letter) are skipped too. If ``private`` is given, they're added to it.
+    symbol font's letter) are skipped too. If ``private`` is given, they're added to it, and
+    if ``turned`` is, the sideways characters are, with a space before each that doesn't
+    follow the last right away (after a space, a line break or upright text).
     """
     chars: list[_Char] = []
     sideways = 0
@@ -433,6 +461,7 @@ def _page_chars(
     kept = -1  # PDFium's index of the last character kept
     place: tuple[float, ...] = ()  # and where its glyph is: origin and box
     pair = -1  # PDFium's index of the second half of a surrogate pair, read with the first
+    turned_end = -2  # PDFium's index of the last sideways character's last code unit
     for index in range(count):
         if index == pair:
             continue
@@ -462,6 +491,9 @@ def _page_chars(
         # PDFium measures the angle clockwise, as /Rotate turns the page.
         if not _upright(float(pdfium_c.FPDFText_GetCharAngle(textpage, index)) + turn):
             sideways += 1
+            if turned is not None:
+                turned.append(text if index == turned_end + 1 else " " + text)
+                turned_end = last
             continue
         if not pdfium_c.FPDFText_GetCharBox(textpage, index, left, right, bottom, top):
             continue
@@ -876,6 +908,8 @@ class _Page:
     labelled: bool = False  # laid out by the AI pass (``PageLayout``), not by the rules
     objects: int = 0  # everything drawn on it: text, pictures, lines and shapes
     rotation: int = 0  # it's read turned this many degrees clockwise (see _reading_turn)
+    letters: int = 0  # the letters read
+    sideways_text: str = ""  # the text set sideways, left out, with its words apart
 
     def shown(self, x: float, y: float) -> tuple[float, float]:
         """Where a point on the page as drawn is on the page as it's read (see :func:`_shown`)."""
@@ -890,11 +924,12 @@ def _read_page(page: Any, index: int, layout: PageLayout | None = None) -> _Page
     drawn = (height, width) if rotation in (90, 270) else (width, height)
     textpage = page.get_textpage()
     private: list[str] = []
+    turned: list[str] = []
     try:
         rotation = _reading_turn(textpage, rotation)
         if not rotation:  # read as drawn
             width, height = drawn
-        chars, sideways = _page_chars(textpage, rotation, *drawn, private=private)
+        chars, sideways = _page_chars(textpage, rotation, *drawn, private=private, turned=turned)
     finally:
         textpage.close()
     sizes: Counter[float] = Counter(round(char.size, 1) for char in chars)
@@ -920,6 +955,8 @@ def _read_page(page: Any, index: int, layout: PageLayout | None = None) -> _Page
         labelled=labelled,
         objects=int(pdfium_c.FPDFPage_CountObjects(page)),
         rotation=rotation,
+        letters=sum(letter.isalpha() for char in chars for letter in char.text),
+        sideways_text="".join(turned),
     )
 
 
@@ -1239,18 +1276,26 @@ def _classify(pages: Sequence[_Page], body: float) -> list[_PageBlock]:
     return result
 
 
-def _number_sections(blocks: Sequence[_PageBlock], body: float, chapter_starts: Set[int]) -> None:
+def _number_sections(
+    blocks: Sequence[_PageBlock],
+    body: float,
+    chapter_starts: Set[int],
+    contents: Set[int],
+    pages: int,
+) -> None:
     """Make the headers that may be section numbers (see :func:`_is_section_number`) headings
-    when they are.
+    when they are. ``chapter_starts`` are the blocks bookmarks point at, and ``contents`` and
+    ``pages`` tell which headings start chapters (see :func:`_starts_chapter`).
 
     The bare numerals on lines of their own, wherever on their pages those are, make two
     kinds of count: the chapters' numbers, each set right over its chapter's title ("II" over
     "THE COMB"), which count through the book, and the section numbers inside each chapter,
-    which count afresh from each chapter's start (a heading that starts a chapter, a
-    chapter's number, or a block a bookmark points at). A header numeral counts when it
-    carries on its count ("III" after "II", or "I" to start one), neither the numeral before
-    it nor the one after is the same again, and another numeral counts with it, before or
-    after it: a run of numbers is two or more, so a lone "I" isn't one.
+    which count afresh from each chapter's start (a heading that starts a chapter, by the
+    same rule as :func:`_heading_starts`, a chapter's number, or a block a bookmark points
+    at). A header numeral counts when it carries on its count ("III" after "II", or "I" to
+    start one), neither the numeral before it nor the one after is the same again, and
+    another numeral counts with it, before or after it: a run of numbers is two or more, so
+    a lone "I" isn't one.
 
     A section number stays in its chapter as a heading of its own, as one in the middle of a
     page does, and never starts a chapter: a story's sections aren't the book's chapters. A
@@ -1261,18 +1306,19 @@ def _number_sections(blocks: Sequence[_PageBlock], body: float, chapter_starts: 
     """
     chapter_numbers: list[_PageBlock] = []
     sections: list[list[_PageBlock]] = [[]]  # each chapter's numerals
+    opens = [_starts_chapter(blocks, index, body, contents, pages) for index in range(len(blocks))]
     for index, block in enumerate(blocks):
         following = blocks[index + 1] if index + 1 < len(blocks) else None
         numeral = block.section or _is_bare_numeral(block)
         numbers_chapter = numeral and (
-            _opens_chapter(block, body)
+            opens[index]
             or (
                 following is not None
-                and (index + 1 in chapter_starts or _opens_chapter(following, body))
+                and (index + 1 in chapter_starts or opens[index + 1])
                 and _over_title(block, following, body)
             )
         )
-        if index in chapter_starts or numbers_chapter or _opens_chapter(block, body):
+        if index in chapter_starts or numbers_chapter or opens[index]:
             sections.append([])
         if numbers_chapter:
             chapter_numbers.append(block)
@@ -1318,14 +1364,22 @@ def _count_numerals(numerals: Sequence[_PageBlock]) -> None:
             block.section = False
 
 
-def _opens_chapter(block: _PageBlock, body: float) -> bool:
-    """Whether a block in the text is a heading that starts a chapter (see
-    :func:`_heading_starts`): one in type noticeably larger than the body, or a "Chapter N"
-    line."""
-    return (
-        block.band is None
-        and block.role is Role.HEADING
-        and (block.size >= CHAPTER_RATIO * body or is_chapter_heading(block.text))
+def _starts_chapter(
+    blocks: Sequence[_PageBlock], index: int, body: float, contents: Set[int], pages: int
+) -> bool:
+    """Whether ``blocks[index]`` is a heading that starts a chapter in a PDF without bookmarks:
+    one in type noticeably larger than the body, or a "Chapter N" line ("CHAPTER I.", even at
+    the top of a page in body type), unless that line is an entry on a contents page (one of
+    ``contents``, see :func:`_contents_pages` and :func:`_is_contents_entry`). ``pages`` is
+    the PDF's number of pages. The section numbers count afresh from the same headings (see
+    :func:`_number_sections`), so they agree with the chapters."""
+    block = blocks[index]
+    return block.role is Role.HEADING and (
+        block.size >= CHAPTER_RATIO * body
+        or (
+            is_chapter_heading(block.text)
+            and not (block.page in contents and _is_contents_entry(blocks, index, pages))
+        )
     )
 
 
@@ -1543,28 +1597,22 @@ def _is_contents_entry(blocks: Sequence[_PageBlock], index: int, pages: int) -> 
     return False
 
 
-def _heading_starts(blocks: Sequence[_PageBlock], body: float, pages: int) -> list[_Start]:
+def _heading_starts(
+    blocks: Sequence[_PageBlock], body: float, contents: Set[int], pages: int
+) -> list[_Start]:
     """Chapter starts at large headings and "Chapter N" lines. A run of headings (with only
     page headers between them) makes one title: "Chapter One. The Gift". A "Chapter N" line
     that is an entry on a contents page ("CHAPTER I." over "The Gift . . . 3") isn't a start.
     A section number ("II") after a title is no part of one: it's read in the chapter. But a
     bare numeral right over the title is the chapter's number, so the chapter starts there
-    and the numeral opens the title: "II. The Comb". ``pages`` is the PDF's number of
-    pages."""
-    contents = _contents_pages(blocks, pages)
+    and the numeral opens the title: "II. The Comb". See :func:`_starts_chapter` for
+    ``contents`` and ``pages``."""
     starts: list[_Start] = []
     index = 0
     end = 0  # where the last chapter's title ends
     while index < len(blocks):
         block = blocks[index]
-        starts_chapter = block.role is Role.HEADING and (
-            block.size >= CHAPTER_RATIO * body
-            or (
-                is_chapter_heading(block.text)
-                and not (block.page in contents and _is_contents_entry(blocks, index, pages))
-            )
-        )
-        if not starts_chapter:
+        if not _starts_chapter(blocks, index, body, contents, pages):
             index += 1
             continue
         first = index
@@ -1788,8 +1836,9 @@ def _contents_end(body: Sequence[_PageBlock], heading: int, body_size: float) ->
     """Where the table of contents headed by ``body[heading]`` ends: an index into ``body``.
 
     The contents run on page by page while each page is mostly entries (see
-    :func:`_continues_contents`). On the contents heading's own page, a paragraph of prose
-    ends them just after the last entry above it. On any of their pages, so does other text
+    :func:`_continues_contents`, which the headings among their entries so far help judge).
+    On the contents heading's own page, a paragraph of prose ends them just after the last
+    entry above it. On any of their pages, so does other text
     after their last entry (the first chapter's heading, with a few lines of dialogue or a
     short paragraph under it), unless the next page goes on with the contents: then it's
     theirs, such as a part's heading ("PART II.") or an entry's title that carries on over
@@ -1809,7 +1858,8 @@ def _contents_end(body: Sequence[_PageBlock], heading: int, body_size: float) ->
     for number, (start, stop) in enumerate(pages):
         blocks = body[start:stop]
         later_page = blocks[0].page != contents_heading.page
-        if later_page and not _continues_contents(blocks, contents_heading, body_size):
+        parts = _part_size(body[heading + 1 : end])
+        if later_page and not _continues_contents(blocks, contents_heading, parts, body_size):
             return start
         for offset, block in enumerate(blocks):
             if _is_prose(block, body_size):
@@ -1818,19 +1868,24 @@ def _contents_end(body: Sequence[_PageBlock], heading: int, body_size: float) ->
                 end = start + offset + 1
         following = body[slice(*pages[number + 1])] if number + 1 < len(pages) else ()
         trailing = any(block.band is None for block in body[end:stop])
-        if trailing and not _continues_contents(following, contents_heading, body_size):
+        parts = _part_size(body[heading + 1 : end])
+        if trailing and not _continues_contents(following, contents_heading, parts, body_size):
             return end  # text after the last entry, and the contents don't go on
         end = stop
     return end
 
 
 def _continues_contents(
-    blocks: Sequence[_PageBlock], contents_heading: _PageBlock, body_size: float
+    blocks: Sequence[_PageBlock], contents_heading: _PageBlock, parts: float, body_size: float
 ) -> bool:
     """Whether a page after the contents heading's own page goes on with the contents: it
     is mostly entries (see :func:`_mostly_entries`), holds no paragraph of prose, and doesn't
-    open with a heading as large as the contents heading. (The contents' own headings, such
-    as "CHAPTER IV" at the top of their second page, are set smaller.)"""
+    open with a heading of its own as large as the contents heading. (The contents' own
+    headings, such as "CHAPTER IV" at the top of their second page, are set smaller.)
+
+    A heading about as large as one among their entries so far (``parts``, the largest one's
+    size: see :func:`_part_size`) is one of theirs, though: a part's heading ("Second
+    Period") at the top of a later page, after "First Period" on the first."""
     text = [block for block in blocks if block.band is None]
     if not text or any(_is_prose(block, body_size) for block in text):
         return False
@@ -1839,9 +1894,26 @@ def _continues_contents(
         first.role is Role.HEADING
         and first.size >= 0.95 * contents_heading.size
         and not _CONTENTS_HEADING.match(_join_title([first.text]))
+        and parts < 0.95 * first.size
     ):
         return False
     return _mostly_entries(text)
+
+
+def _part_size(blocks: Sequence[_PageBlock]) -> float:
+    """The size of the largest heading among a table of contents' entries (``blocks``), such
+    as a part's ("FIRST PERIOD."), or 0 if there's none. The contents heading again at the
+    top of a later page isn't one of them."""
+    return max(
+        (
+            block.size
+            for block in blocks
+            if block.band is None
+            and block.role is Role.HEADING
+            and not _CONTENTS_HEADING.match(_join_title([block.text]))
+        ),
+        default=0.0,
+    )
 
 
 def _mostly_entries(blocks: Sequence[_PageBlock]) -> bool:
