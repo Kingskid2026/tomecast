@@ -20,11 +20,12 @@ the book from where the characters are:
    noticeably larger than the body is a heading; rows of three or more aligned cells are a
    table.
 6. **Chapters** come from the PDF's bookmarks (its outline) when it has them. A "Contents"
-   heading partway through a bookmarked section starts a section of its own, which ends at
-   the first page that isn't a list of entries. Otherwise a
-   heading line starts a chapter: one in a noticeably larger font than the body, or one that
-   reads "Chapter N" on its own. Short pages before the first chapter (title page, copyright
-   page, contents) become sections of their own, so cleanup can spot them.
+   heading partway through a bookmarked section starts a section of its own, which ends
+   after its last entry when other text follows on the same page, or at the first page
+   that isn't mostly entries. Otherwise a heading line starts a chapter: one in a noticeably
+   larger font than the body, or one that reads "Chapter N" on its own. Short pages before
+   the first chapter (title page, copyright page, contents) become sections of their own, so
+   cleanup can spot them.
 7. **Project Gutenberg:** the header and license outside the ``*** START`` and ``*** END``
    markers are dropped, as the TXT and HTML readers do, with the chapters that hold nothing
    else.
@@ -67,6 +68,7 @@ from tomecast.book import (
     Role,
 )
 from tomecast.cleanup import (
+    NUMBER_PATTERN,
     CleanupOptions,
     clean,
     is_chapter_heading,
@@ -75,7 +77,7 @@ from tomecast.cleanup import (
 )
 from tomecast.readers._markup import _repeats
 from tomecast.readers.errors import InvalidEbookError
-from tomecast.readers.txt import _GUTENBERG_END, _GUTENBERG_START
+from tomecast.readers.gutenberg import END_MARKER, START_MARKER
 
 # Lines and gaps are measured in ems (multiples of the font size).
 SEGMENT_GAP_EMS = 1.0  # a wider gap between two characters on a line starts a new segment
@@ -165,6 +167,8 @@ _CONTENTS_HEADING = re.compile(r"^\W*(?:table\s+of\s+)?contents\W*$", re.I)
 # the Rabbit-Hole . . . . 1", "Preface ix". Roman page numbers count only in lower case and
 # up to xxxix, so lines of prose that end in "I" or "civil" don't.
 _ENTRY_LINE = re.compile(r"[^\W\d_].*?[\s.](?:\d{1,4}|(?=[ivx])x{0,3}(?:ix|iv|v?i{0,3}))\s*$")
+# A chapter's heading set in body type on a line of its own: "CHAPTER I.", "Part Two".
+_CHAPTER_LINE = re.compile(rf"^\W*(?:chapter|chap\.|part|book|stave)\s+{NUMBER_PATTERN}\W*$", re.I)
 # An analytical contents runs a chapter's topics together: "Square Roots, 1. Cube Roots, 3."
 _TOPIC_ENTRY = re.compile(r"[^\W\d_],\s*\d{1,4}\.(?=\s|$)")
 
@@ -1196,9 +1200,9 @@ def _gutenberg_bounds(blocks: Sequence[_PageBlock]) -> tuple[_Position, _Positio
     lines = [
         (b, n, line.text) for b, block in enumerate(blocks) for n, line in enumerate(block.lines)
     ]
-    marker = next((i for i, (_, _, text) in enumerate(lines) if _GUTENBERG_START.match(text)), None)
+    marker = next((i for i, (_, _, text) in enumerate(lines) if START_MARKER.match(text)), None)
     first = marker + 1 if marker is not None else 0
-    stop = next((i for i in range(first, len(lines)) if _GUTENBERG_END.match(lines[i][2])), None)
+    stop = next((i for i in range(first, len(lines)) if END_MARKER.match(lines[i][2])), None)
     if marker is None and stop is None:
         return None
     if stop is not None:
@@ -1296,7 +1300,8 @@ def _split_at_contents(
     the contents. Cut at the heading, each part is judged on its own: the contents part is
     titled by its heading, so cleanup skips it as contents. Whatever follows the contents
     under the same bookmark (an introduction, the first chapter) is a third part, titled by
-    the heading it opens with, if any (see :func:`_contents_end` for where the contents end).
+    the heading it opens with, or by its first line if that reads "CHAPTER I." on its own
+    (see :func:`_contents_end` for where the contents end).
 
     Only the first "Contents" heading cuts, and only if a list of entries follows it, so a
     section is left whole when its "contents" aren't a list.
@@ -1315,62 +1320,102 @@ def _split_at_contents(
         return [(title, list(body))]  # no contents, or they open the section anyway
     end = _contents_end(body, heading, body_size)
     contents = list(body[heading + 1 : end])
-    if not any(_is_entry(block) for block in contents):
+    if not _mostly_entries(contents):
         return [(title, list(body))]
     rest = list(body[end:])
     text = [block for block in rest if block.band is None]
     if not text:  # only a page header or footer left: it goes with the contents
         contents, rest = contents + rest, []
     sections = [(title, list(body[:heading])), (_join_title([body[heading].text]), contents)]
-    if text and text[0].role is Role.HEADING:
+    if text and _is_title(text[0]):
         sections.append((_join_title([text[0].text]), [b for b in rest if b is not text[0]]))
     elif rest:
         sections.append(("", rest))
     return sections
 
 
+def _is_title(block: _PageBlock) -> bool:
+    """Whether a block can title the section it opens: a heading, or one line in body type
+    that reads as a chapter's heading ("CHAPTER I.", which cleanup's stricter line check
+    leaves as body text)."""
+    if block.role is Role.HEADING:
+        return True
+    return (
+        block.role is Role.BODY
+        and len(block.lines) == 1
+        and _CHAPTER_LINE.match(block.text) is not None
+    )
+
+
 def _contents_end(body: Sequence[_PageBlock], heading: int, body_size: float) -> int:
     """Where the table of contents headed by ``body[heading]`` ends: an index into ``body``.
 
-    The contents run on page by page while each page lists entries (lines that end in page
-    numbers) and holds no paragraph of prose. A later page ends them where it starts if it has
-    no entries, or has a paragraph, or opens with a heading as large as the contents heading
-    (not their own entries, such as "CHAPTER IV" at the top of their second page, which are
-    set smaller). On the contents heading's own page, a paragraph ends them just after the
-    last entry above it. When in doubt they end early: a few entries read aloud cost less
-    than the book's text skipped with the contents.
+    The contents run on page by page while each page is mostly entries (see
+    :func:`_continues_contents`). On the contents heading's own page, a paragraph of prose
+    ends them just after the last entry above it. So does any other text after their last
+    entry (the first chapter's heading, with a few lines of dialogue or a short paragraph
+    under it), unless the next page goes on with the contents: then it's theirs, such as a
+    part's heading ("PART II.") or an entry's title that carries on over the page. When in
+    doubt they end early: a few entries read aloud cost less than the book's text skipped
+    with the contents.
     """
     contents_heading = body[heading]
+    pages: list[tuple[int, int]] = []  # each page's blocks after the heading, as index ranges
+    start = heading + 1
+    while start < len(body):
+        stop = start
+        while stop < len(body) and body[stop].page == body[start].page:
+            stop += 1
+        pages.append((start, stop))
+        start = stop
     end = heading + 1
-    index = heading + 1
-    while index < len(body):
-        page = body[index].page
-        page_end = index
-        while page_end < len(body) and body[page_end].page == page:
-            page_end += 1
-        blocks = body[index:page_end]
-        if page == contents_heading.page:
-            for offset, block in enumerate(blocks):
-                if _is_prose(block, body_size):
-                    return end
-                if _is_entry(block):
-                    end = index + offset + 1
-        else:
-            text = [block for block in blocks if block.band is None]
-            opens_with_heading = (
-                bool(text)
-                and text[0].role is Role.HEADING
-                and text[0].size >= 0.95 * contents_heading.size
-                and not _CONTENTS_HEADING.match(_join_title([text[0].text]))
-            )
-            if (
-                opens_with_heading
-                or any(_is_prose(block, body_size) for block in blocks)
-                or not any(_is_entry(block) for block in blocks)
-            ):
-                return index
-        end = index = page_end
+    for number, (start, stop) in enumerate(pages):
+        blocks = body[start:stop]
+        if blocks[0].page != contents_heading.page:
+            if not _continues_contents(blocks, contents_heading, body_size):
+                return start
+            end = stop
+            continue
+        for offset, block in enumerate(blocks):
+            if _is_prose(block, body_size):
+                return end
+            if _is_entry(block):
+                end = start + offset + 1
+        following = body[slice(*pages[number + 1])] if number + 1 < len(pages) else ()
+        trailing = any(block.band is None for block in body[end:stop])
+        if trailing and not _continues_contents(following, contents_heading, body_size):
+            return end  # text after the last entry, and the contents don't go on
+        end = stop
     return end
+
+
+def _continues_contents(
+    blocks: Sequence[_PageBlock], contents_heading: _PageBlock, body_size: float
+) -> bool:
+    """Whether a page after the contents heading's own page goes on with the contents: it
+    is mostly entries (see :func:`_mostly_entries`), holds no paragraph of prose, and doesn't
+    open with a heading as large as the contents heading. (The contents' own headings, such
+    as "CHAPTER IV" at the top of their second page, are set smaller.)"""
+    text = [block for block in blocks if block.band is None]
+    if not text or any(_is_prose(block, body_size) for block in text):
+        return False
+    first = text[0]
+    if (
+        first.role is Role.HEADING
+        and first.size >= 0.95 * contents_heading.size
+        and not _CONTENTS_HEADING.match(_join_title([first.text]))
+    ):
+        return False
+    return _mostly_entries(text)
+
+
+def _mostly_entries(blocks: Sequence[_PageBlock]) -> bool:
+    """Whether entries of a table of contents (see :func:`_is_entry`) hold at least half the
+    lines of ``blocks`` that aren't headings or page headers and footers. A page of
+    dialogue with one line that ends in a year isn't a list."""
+    text = [block for block in blocks if block.band is None and block.role is not Role.HEADING]
+    listed = sum(len(block.lines) for block in text if _is_entry(block))
+    return listed > 0 and 2 * listed >= sum(len(block.lines) for block in text)
 
 
 def _is_prose(block: _PageBlock, body_size: float) -> bool:
@@ -1385,11 +1430,14 @@ def _is_prose(block: _PageBlock, body_size: float) -> bool:
 
 
 def _is_entry(block: _PageBlock) -> bool:
-    """Whether a block reads as entries of a table of contents: a line that ends in a page
-    number, or topics with their page numbers run together."""
+    """Whether a block reads as entries of a table of contents: its last line ends in a page
+    number (an entry's title may wrap onto the lines before it), or most of its lines do, or
+    it runs topics together with their page numbers. A wrapped line of prose that happens to
+    end in a number ("in the year 1850 / that the house was sold.") isn't an entry."""
     if block.band is not None or block.role not in (Role.BODY, Role.TABLE):
         return False
-    if any(_ENTRY_LINE.search(line.text) for line in block.lines):
+    entries = [bool(_ENTRY_LINE.search(line.text)) for line in block.lines]
+    if entries[-1] or 2 * sum(entries) > len(entries):
         return True
     return len(_TOPIC_ENTRY.findall(block.text)) >= 2
 
