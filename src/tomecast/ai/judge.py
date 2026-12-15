@@ -540,8 +540,10 @@ def looks_like_sentence(line: str) -> bool:
 # colon or its number ("[Picture: Title page]", "[Plate IV"). A word that a play's stage
 # direction can open with doesn't count on its own: "[Music.]", "[Page brings a letter.]",
 # "[Note the hour.]" are the book's own text, and so is "[Greek: …]", the words it stands for.
+# A plain-text "[Footnote 1: …]" or "[Sidenote: …]" is the book's own note, not an editor's:
+# footnotes are left to the cleanup rules and the "Read footnotes at chapter end" switch.
 _EDITORS_NOTE = re.compile(
-    r"(?:(?:illustrations?|frontispiece|transcriber|footnotes?|sidenotes?|copyright)\b|"
+    r"(?:(?:illustrations?|frontispiece|transcriber|copyright)\b|"
     r"blank\s+page|(?:pg|page|p\.)\s*(?:\d+|[ivxlc]+\b)|"
     r"(?:image|picture|plate|figure|fig\.?)\s*(?::|\d|[ivxlc]+\b))",
     re.IGNORECASE,
