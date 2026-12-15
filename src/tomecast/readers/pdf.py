@@ -409,7 +409,7 @@ def _combine_accents(chars: list[_Char]) -> list[_Char]:
         for accent in chars[number:end]:
             letter = max(
                 (c for c in (before, after) if c is not None and _accent_over(accent, c)),
-                key=lambda c: _overlap(accent, c),
+                key=lambda c: _ink_overlap(accent, c),
                 default=None,
             )
             if letter is None:
@@ -450,12 +450,13 @@ def _accent_over(accent: _Char, letter: _Char) -> bool:
         letter.text[:1].isalpha()
         and all(unicodedata.combining(mark) for mark in letter.text[1:])
         and width > 0
-        and _overlap(accent, letter) >= _ACCENT_OVERLAP * width
+        and _ink_overlap(accent, letter) >= _ACCENT_OVERLAP * width
         and abs(accent.baseline - letter.baseline) < 0.45 * size
     )
 
 
-def _overlap(accent: _Char, letter: _Char) -> float:
+def _ink_overlap(accent: _Char, letter: _Char) -> float:
+    """How far two characters' ink overlaps across the line (less than 0 if it doesn't)."""
     return min(accent.x1, letter.x1) - max(accent.x0, letter.x0)
 
 
