@@ -3161,51 +3161,43 @@ def _picture_page(lines: Sequence[str] = (), *, top: bool = False, size: float =
     [
         lambda number: _picture_page(STAMP),
         lambda number: _picture_page(STAMP, top=True),
-        lambda number: _picture_page([f"Page {number + 1}", STAMP[0]]),  # numbers differ
-        lambda number: _picture_page([STAMP[0]], size=9),
+        # The time it was made changes from page to page.
+        lambda number: _picture_page([STAMP[0].replace("15:32", f"15:{32 + number}"), STAMP[1]]),
+        lambda number: _picture_page([STAMP[0]], size=8),
     ],
-    ids=["footer", "header", "page-numbers", "one-line"],
+    ids=["footer", "header", "times-differ", "one-line"],
 )
 def test_scanned_pages_with_a_text_stamp_are_a_scan(
     tmp_path: Path, stamp: Callable[[int], PdfPage]
 ) -> None:
-    """HathiTrust and Google-digitised scans have a little real text on each page picture.
-    It's a stamp, not the book: the PDF is still a scan, not an audiobook of the stamp."""
+    """HathiTrust and Google-digitised scans have a little real text, in small print, on each
+    page picture. It's a stamp, not the book: the PDF is still a scan, not an audiobook of the
+    stamp. Numbers in its dates and times are set aside, so a stamp whose time changes from
+    page to page is still the same stamp."""
     path = build_pdf(tmp_path / "stamped.pdf", [stamp(number) for number in range(4)])
 
     with pytest.raises(InvalidEbookError, match=rf"stamped\.pdf {SCAN_ERROR}"):
         read_pdf(path)
 
 
-@pytest.mark.parametrize(
-    "stamp",
-    [
-        lambda number: STAMP[0],
-        lambda number: f"Fig. {number + 1}. The magi at the door.",  # the same, numbers aside
-    ],
-    ids=["stamp", "repeated-captions"],
-)
-def test_stamped_pages_in_a_book_of_text_are_named_and_their_text_read(
-    tmp_path: Path, stamp: Callable[[int], str]
-) -> None:
-    """Picture pages in a book of text whose only text repeats on them (a stamp, or captions
-    the same but for their numbers) are named in the warnings like any picture page. Their
-    text is still read, as nothing that might be text is dropped, and the warning says so."""
+def test_stamped_pages_in_a_book_of_text_are_named_and_their_text_read(tmp_path: Path) -> None:
+    """Picture pages in a book of text whose only text is a stamp are named in the warnings
+    like any picture page. The stamp is still read, as nothing that might be text is dropped.
+    The warning doesn't say it was read, as cleanup may yet take it for a running head."""
     pages = [
-        _picture_page([stamp(number)]) if number in (1, 3) else _story_page(None, [list(CAPTIONS)])
+        _picture_page([STAMP[0]]) if number in (1, 3) else _story_page(None, [list(CAPTIONS)])
         for number in range(5)
     ]
     book = read_pdf(build_pdf(tmp_path / "mixed.pdf", pages))
 
     assert book.warnings == (
-        "Pages 2 and 4 are pictures with only a few lines of text at the edge, so only those "
-        "were read. They may need OCR.",
+        "Pages 2 and 4 are pictures with only a few lines of text at the edge. They may need OCR.",
     )
     assert [p for chapter in book.chapters for p in chapter.paragraphs] == [
         " ".join(CAPTIONS),
-        stamp(1),
+        STAMP[0],
         " ".join(CAPTIONS),
-        stamp(3),
+        STAMP[0],
         " ".join(CAPTIONS),
     ]
 
@@ -3240,8 +3232,7 @@ def test_stamped_pages_make_a_scan_only_when_the_stamps_are_most_of_the_text(
     assert read[: len(front)] == [" ".join(lines) for lines in front]
     assert " ".join(read[len(front) :]) == " ".join(STAMP * (len(pages) - len(front)))
     assert book.warnings == (
-        "Pages 4–8 are pictures with only a few lines of text at the edge, so only those "
-        "were read. They may need OCR.",
+        "Pages 4–8 are pictures with only a few lines of text at the edge. They may need OCR.",
     )
 
 
@@ -3249,17 +3240,21 @@ STORY = tuple(plain(text) for text in (*SAMPLE_CHAPTERS[0][1][1:], SAMPLE_CHAPTE
 PLATE_TEXT: dict[str, Callable[[int], list[str]]] = {
     "page-numbers": lambda number: [str(number + 1)],
     "running-head": lambda number: ["THE GIFT OF THE MAGI", str(number + 1)],
+    "small-running-head": lambda number: ["THE GIFT OF THE MAGI"],
     "figure-numbers": lambda number: [f"Fig. {number + 1}."],
 }
 
 
 def _plate(number: int, kind: str) -> PdfPage:
     """A plate of an illustrated book: a picture over two thirds of the page, with only its
-    page number, a running head and its page number, or a figure number on it."""
+    page number, a running head and its page number, a running head in small print, or a
+    figure number on it."""
     page = PageBuilder().picture(36, 100, 360, 504)
     if kind == "figure-numbers":
         page.line(f"Fig. {number + 1}.", y=60, x=MARGIN, size=10)
         return page.page
+    if kind == "small-running-head":
+        return page.header("THE GIFT OF THE MAGI", size=7).page
     if kind == "running-head":
         page.header("THE GIFT OF THE MAGI")
     return page.footer(str(number + 1)).page
@@ -3267,10 +3262,11 @@ def _plate(number: int, kind: str) -> PdfPage:
 
 @pytest.mark.parametrize("kind", PLATE_TEXT)
 def test_an_illustrated_book_whose_plates_are_most_of_it_is_read(tmp_path: Path, kind: str) -> None:
-    """Plates are most of this book's pages, and each has a little text on it that repeats
-    once its numbers are set aside: a page number, a running head, or a figure number. That
-    isn't a scan's stamp. A page number or "Fig. 3." has too few words to be one, and a
-    running head is a sliver of the book's text. Every line of the book is read."""
+    """Plates are most of this book's pages, and each has a little text on it: a page number,
+    a running head, or a figure number. That isn't a scan's stamp. A page number or "Fig. 3."
+    has too few words to be one, and differs from plate to plate. A running head with a page
+    number differs too, and one in small print alone is a sliver of the book's text, so it
+    only gets the plates named. Every line of the book is read."""
     pages = [PageBuilder().picture(36, 100, 360, 504).page]  # a frontispiece, the cover
     for number in range(1, 7):
         if number % 2:
@@ -3288,13 +3284,15 @@ def test_an_illustrated_book_whose_plates_are_most_of_it_is_read(tmp_path: Path,
         else:
             expected += PLATE_TEXT[kind](number)
     assert [p for chapter in book.chapters for p in chapter.paragraphs] == expected
+    spoken = [p for chapter in clean(book).book.chapters for p in chapter.paragraphs]
+    assert [p for p in spoken if p in STORY] == list(STORY)
     assert book.cover is not None
     assert book.warnings == (
         ()
-        if kind != "running-head"
+        if kind != "small-running-head"
         else (
-            "Pages 3, 5 and 7 are pictures with only a few lines of text at the edge, so only "
-            "those were read. They may need OCR.",
+            "Pages 3, 5 and 7 are pictures with only a few lines of text at the edge. They may "
+            "need OCR.",
         )
     )
 
@@ -3328,6 +3326,60 @@ def test_picture_pages_with_their_own_text_are_read(
 
     assert [p for chapter in book.chapters for p in chapter.paragraphs] == list(expected)
     assert not book.warnings
+
+
+RHYME = [
+    [f"{n} little kittens sat down by the door;", f"One ran off, and then there were {n - 1}."]
+    for n in range(10, 0, -1)
+]
+REFRAIN = ["Run, run, as fast as you can!"] * 6 + [
+    "The fox was waiting by the river.",
+    "And that was the end of him.",
+]
+# Picture books whose lines at the foot of each picture are the same from page to page, or
+# the same but for their numbers: (title page, the lines on each picture page, type size).
+PICTURE_BOOKS: dict[str, tuple[list[str], list[list[str]], float]] = {
+    "counting": (["TEN LITTLE KITTENS", "A counting rhyme"], RHYME, 12),
+    "small-counting": (["TEN LITTLE KITTENS", "A counting rhyme"], RHYME, 8),
+    "refrain": (["THE GINGERBREAD MAN"], [[line] for line in REFRAIN], 12),
+    "plates": (
+        ["BIRDS OF THE MEADOW"],
+        [[f"Plate {n}. Drawn by the author."] for n in range(1, 9)],
+        8,
+    ),
+}
+
+
+@pytest.mark.parametrize("kind", PICTURE_BOOKS)
+def test_a_picture_book_whose_lines_repeat_is_read(tmp_path: Path, kind: str) -> None:
+    """A counting book's rhyme, a refrain, or plates captioned "Plate 3. Drawn by the author."
+    repeat from page to page, or do but for their numbers. They aren't a scan's stamp: a
+    stamp is in small print, and its numbers are set aside only in dates, times and links, so
+    a count or a plate number still makes each page's text its own. The book isn't refused,
+    and every line of it is read."""
+    title, lines, size = PICTURE_BOOKS[kind]
+    title_page = PageBuilder(top=500).heading(title[0], size=24)
+    for line in title[1:]:
+        title_page.line(line)
+    pages = [title_page.page]
+    for page_lines in lines:  # a picture over two thirds of the page, the lines at its foot
+        page = PageBuilder().picture(36, 180, 360, 432)
+        y = 40 + (len(page_lines) - 1) * size * 1.3
+        for line in page_lines:
+            page.line(line, size=size, y=y, x=MARGIN)
+            y -= size * 1.3
+        pages.append(page.page)
+
+    book = read_pdf(build_pdf(tmp_path / f"{kind}.pdf", pages))
+
+    assert not book.warnings
+    # Cleanup leaves out captions such as "Plate 3. Drawn by the author.", as it did before.
+    for read in [book] if kind == "plates" else [book, clean(book).book]:
+        text, position = " ".join(p for c in read.chapters for p in c.spoken_paragraphs()), 0
+        for line in [*title, *(line for page_lines in lines for line in page_lines)]:
+            found = text.find(line, position)
+            assert found >= 0, f"not read: {line!r}"
+            position = found + len(line)
 
 
 @pytest.mark.parametrize(

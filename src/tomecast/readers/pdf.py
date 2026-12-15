@@ -70,7 +70,7 @@ import struct
 import unicodedata
 import zlib
 from collections import Counter
-from collections.abc import Callable, Iterator, Sequence, Set
+from collections.abc import Callable, Iterable, Iterator, Sequence, Set
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol
@@ -119,7 +119,8 @@ COVER_MAX_PIXELS = 2400  # and no side of a cover is drawn bigger than this
 MAX_PAGES = 20_000  # a PDF with more pages than this is refused before any page is read
 MAX_CHARS = 50_000_000  # and so is one with more characters than this, once they're read
 STAMP_LINES = 4  # a stamp on a scanned page ("Generated on ... / Public Domain") is this short,
-STAMP_WORDS = 3  # and has this many words, so a page number or "Fig. 3." alone isn't one
+STAMP_WORDS = 3  # and has this many words, so a page number or "Fig. 3." alone isn't one,
+STAMP_SIZE = 8.0  # in small print, no bigger than this (points), unlike a picture book's lines
 _FEW_PAGES = 5  # a warning names this many pages (or runs of pages), then says how many more
 SCAN_SHARE = 0.5  # a PDF is a scan if more than this share of its pages are text-less pictures
 SIDEWAYS_SHARE = 0.5  # refuse a PDF if more of its pages with text are mostly sideways
@@ -374,7 +375,7 @@ def _read_document(document: Any, path: Path, layout: PageLayout | None = None) 
     cover = _cover(document, pages)
     # Picture pages that aren't a scan are left out, but never silently: they're named,
     # except the first page when it's the cover. Stamped pages get a line of their own, as
-    # their stamp is read.
+    # their few lines are read (unless cleanup takes them for running heads).
     unread = [index for index in blank if index or cover is None]
     if unread:
         what = (
@@ -386,11 +387,9 @@ def _read_document(document: Any, path: Path, layout: PageLayout | None = None) 
     unread = [index for index in stamped if index or cover is None]
     if unread:
         what = (
-            "is a picture with only a few lines of text at the edge, so only those were read. "
-            "It may need OCR."
+            "is a picture with only a few lines of text at the edge. It may need OCR."
             if len(unread) == 1
-            else "are pictures with only a few lines of text at the edge, so only those were "
-            "read. They may need OCR."
+            else "are pictures with only a few lines of text at the edge. They may need OCR."
         )
         warnings.append(f"{_some_pages(unread).capitalize()} {what}")
     private_pages = [page.index for page in pages if page.mostly_private]
@@ -527,20 +526,39 @@ def _stamp(page: _Page) -> str | None:
     real text ("Generated on 2026-12-14 / Public Domain, Google-digitized"), so a scan isn't
     a PDF with no text. A stamp is a few short lines (pictures cover more than half the page,
     so there are fewer than 200 characters: see :func:`_read_page`), all in the top or the
-    bottom fifth of the page. Its numbers are given as "#", so a stamp with a page number or
-    a time in it is the same on every page, but it has words as well: a page number, or a
-    caption like "Fig. 3.", isn't a stamp. Only the same text on two or more picture pages
-    counts as a stamp: a picture book's captions, or a plate's, differ from page to page,
-    and are read.
+    bottom fifth of the page, in small print: a picture book's lines, or a refrain that comes
+    back page after page, are set bigger. Numbers in its dates, times and links are given as
+    "#" (see :func:`_stamp_text`), so a stamp is the same on every page, but it has words as
+    well: a page number, or a caption like "Fig. 3.", isn't a stamp. Only the same text on two
+    or more picture pages counts as a stamp: a picture book's captions, or a plate's, differ
+    from page to page, and are read.
     """
     if not page.chars or page.picture_share <= 0.5:
         return None
     lines = [line for block in page.blocks for line in block.lines]
     edge = BAND_SHARE * page.height
-    if len(lines) > STAMP_LINES or any(edge < line.baseline < page.height - edge for line in lines):
+    if len(lines) > STAMP_LINES or any(
+        edge < line.baseline < page.height - edge or round(line.size, 1) > STAMP_SIZE
+        for line in lines
+    ):
         return None
-    stamp = re.sub(r"\d+", "#", " ".join(" ".join(line.text.split()) for line in lines))
+    stamp = _stamp_text(line.text for line in lines)
     return stamp if len(re.findall(r"[^\W\d_]{2,}", stamp)) >= STAMP_WORDS else None
+
+
+_WORD_EDGES = "\"'()[]{}.,;:!?\u2018\u2019\u201c\u201d"  # punctuation around a word
+
+
+def _stamp_text(lines: Iterable[str]) -> str:
+    """Lines as one string, to compare with other pages' stamps. A number joined to other
+    characters, as in a date, a time or a link ("2026-12-14", "15:32", "uc1.b304"), is given
+    as "#", since a stamp's time can change from page to page. A number that is a word of
+    its own ("Plate 3.", "10 little kittens") is kept: it's a page's own text, and counts."""
+    words = []
+    for word in " ".join(lines).split():
+        own = word.strip(_WORD_EDGES).isdecimal()
+        words.append(word if own else re.sub(r"\d+", "#", word))
+    return " ".join(words)
 
 
 # --- Characters ------------------------------------------------------------------------------
