@@ -41,6 +41,15 @@ with it) change how it behaves:
                           and the server stays up
 ``FAKE_LOST_VULKAN_START`` on the Vulkan backend, log ggml's line for a lost card and exit
                           (``FAKE_LOST_HANG``: and keep running without ever serving)
+``FAKE_RATE``             the sample rate it voices at (default: the model's, 44100 for Ming and
+                          24000 for Kokoro)
+``FAKE_ONLY_MODEL``       the failures above (crashes, out of memory) only happen to this model
+                          (``ming``, ``kokoro`` or ``asr``), so one voice fails on the card and the other
+                          doesn't
+``FAKE_CARD_LOST_AFTER``  the graphics card is lost after this many requests voiced on the
+                          Vulkan backend, counted across restarts: the next one crashes the
+                          engine, and from then on every Vulkan start exits and
+                          ``--list-devices`` fails (as with a lost device), until the test ends
 ``FAKE_HEARD``            what a transcription request hears (``/v1/audio/transcriptions``,
                           the speech recogniser), unless a file next to the WAV, its name plus
                           ``.heard``, says otherwise; ``FAKE_TRANSCRIBE_FAIL``: fail with this
@@ -99,7 +108,10 @@ FAKE_SERVER = textwrap.dedent(
     """
     import http.server, json, math, os, socket, struct, sys, time, wave, io
 
+    CARD_LOST = os.environ.get("FAKE_LOG", "fake.log") + ".card-lost"
     if "--list-devices" in sys.argv:
+        if os.path.exists(CARD_LOST):
+            sys.exit(3)  # the driver has lost the device
         if os.environ.get("FAKE_LOG"):
             with open(os.environ["FAKE_LOG"], "a") as listed:
                 listed.write(json.dumps({"event": "list", "exe": sys.argv[0]}) + "\\n")
@@ -139,9 +151,16 @@ FAKE_SERVER = textwrap.dedent(
     signal.signal(signal.SIGTERM, on_signal)
 
     time.sleep(float(os.environ.get("FAKE_START_DELAY", "0")))  # a slow first start
+    MODEL = config["models"][0]["id"]
+    TARGETED = os.environ.get("FAKE_ONLY_MODEL", MODEL) == MODEL
+    if config["backend"] == "vulkan" and os.path.exists(CARD_LOST):
+        print("ggml_vulkan: vk::DeviceLostError", flush=True)
+        sys.exit(1)
     ON_THE_CARD = config["backend"] == "vulkan" and START >= int(
         os.environ.get("FAKE_FAILS_FROM_START", "1"))  # the start-up failures on the card
-    if os.environ.get("FAKE_CRASH") or (os.environ.get("FAKE_CRASH_VULKAN") and ON_THE_CARD):
+    if TARGETED and (os.environ.get("FAKE_CRASH") or (
+        os.environ.get("FAKE_CRASH_VULKAN") and ON_THE_CARD
+    )):
         print("model failed to load", flush=True)
         sys.exit(3)
     if os.environ.get("FAKE_OOM_LOG"):
@@ -156,7 +175,7 @@ FAKE_SERVER = textwrap.dedent(
         if os.environ.get("FAKE_LOST_HANG"):
             time.sleep(60)
         sys.exit(1)
-    if os.environ.get("FAKE_OOM_VULKAN_START") and ON_THE_CARD:
+    if TARGETED and os.environ.get("FAKE_OOM_VULKAN_START") and ON_THE_CARD:
         print("\\n".join(OOM_MING_START), file=sys.stderr, flush=True)
         if os.environ.get("FAKE_OOM_HANG"):
             time.sleep(60)
@@ -165,11 +184,12 @@ FAKE_SERVER = textwrap.dedent(
         sys.exit(0)
 
     def wav_for(text):
-        frames = max(1, int(len(text) / 15 * 24000))
+        rate = int(os.environ.get("FAKE_RATE") or (44100 if MODEL == "ming" else 24000))
+        frames = max(1, int(len(text) / 15 * rate))
         loud = 0 if os.environ.get("FAKE_SILENT") else 8000
         buf = io.BytesIO()
         with wave.open(buf, "wb") as w:
-            w.setnchannels(1); w.setsampwidth(2); w.setframerate(24000)
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate)
             w.writeframes(b"".join(
                 struct.pack("<h", int(loud * math.sin(i / 10))) for i in range(frames)))
         return buf.getvalue()
@@ -212,9 +232,20 @@ FAKE_SERVER = textwrap.dedent(
             if os.environ.get("FAKE_BUSY"):
                 open(os.environ["FAKE_BUSY"], "a").close()
             time.sleep(float(os.environ.get("FAKE_DELAY", "0")))
+            lost_after = os.environ.get("FAKE_CARD_LOST_AFTER")
+            if lost_after is not None and config["backend"] == "vulkan":
+                counter = CARD_LOST + ".count"
+                done = int(open(counter).read()) if os.path.exists(counter) else 0
+                if done >= int(lost_after):
+                    open(CARD_LOST, "w").close()
+                    print("ggml_vulkan: vk::DeviceLostError", file=sys.stderr, flush=True)
+                    os._exit(1)
+                with open(counter, "w") as count:
+                    count.write(str(done + 1))
             die_after = os.environ.get("FAKE_DIE_AFTER")
             if (
-                die_after is not None
+                TARGETED
+                and die_after is not None
                 and REQUESTS[0] > int(die_after)
                 and START <= int(os.environ.get("FAKE_DIE_STARTS", "1000"))
             ):
@@ -238,7 +269,8 @@ FAKE_SERVER = textwrap.dedent(
                 return self.fail("something broke")
             oom_after = os.environ.get("FAKE_OOM_VULKAN_AFTER")
             if (
-                oom_after is not None
+                TARGETED
+                and oom_after is not None
                 and (config["backend"] == "vulkan" or os.environ.get("FAKE_OOM_CPU_TOO"))
                 and REQUESTS[0] > int(oom_after)
             ):
@@ -259,7 +291,8 @@ FAKE_SERVER = textwrap.dedent(
                 log.flush()
                 return self.fail(LOST_REPLY)
             log.write(json.dumps(
-                {"event": "voiced", "body": body, "backend": config["backend"]}) + "\\n")
+                {"event": "voiced", "body": body, "backend": config["backend"], "model": MODEL})
+                + "\\n")
             log.flush()
             data = wav_for(text)
             self.send_response(200)
