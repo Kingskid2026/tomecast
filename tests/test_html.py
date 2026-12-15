@@ -1005,6 +1005,29 @@ def test_a_page_with_its_pictures_inside_it_is_read_completely(tmp_path: Path) -
     assert paragraphs_of(book) == expected
 
 
+def test_a_page_as_large_as_a_single_file_book_may_be_is_never_too_much_in_all() -> None:
+    """A page's pictures count toward the book's limit on markup (base64 in text is text the
+    reader keeps), and the page is the whole book, so the most a page may have is within it.
+    The 24 MB page above, and Pride and Prejudice with its 164 pictures (34 MB), are read."""
+    assert _markup.MAX_FILE_BYTES <= _markup.MAX_BOOK_MARKUP_BYTES
+
+
+def test_a_page_s_pictures_count_toward_the_limit_on_markup_in_all(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_markup, "MAX_DOCUMENT_BYTES", 20_000)
+    monkeypatch.setattr(_markup, "MAX_BOOK_MARKUP_BYTES", 100_000)
+    picture = f'<p><img alt="" src="{_picture(60_000, 1)}"/></p>'
+
+    book = read_html(_write(tmp_path, _page(picture + f"<p>{ALICE_1}</p>")))
+    assert paragraphs_of(book) == [[ALICE_1]]
+
+    with pytest.raises(
+        InvalidEbookError, match=r"^book\.html has more text than Tomecast can read safely$"
+    ):
+        read_html(_write(tmp_path, _page(picture * 2 + f"<p>{ALICE_1}</p>")))
+
+
 def test_a_page_s_pictures_let_no_more_markup_in(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

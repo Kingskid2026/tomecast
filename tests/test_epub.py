@@ -2014,6 +2014,24 @@ def test_pictures_dont_count_toward_the_limits_on_markup(
     assert all_paragraphs(book) == ["Text."]
 
 
+def test_base64_in_text_counts_toward_the_limit_on_markup_in_all(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Base64 that's text is text the reader keeps, so it counts toward the book's limit: an
+    EPUB of 34 files, each of 15 MB of "data:text/plain;base64,QUJD…" in paragraphs, took
+    2.1 GB to read when it didn't. Each file here is under the limit on one file."""
+    monkeypatch.setattr(_markup, "MAX_DOCUMENT_BYTES", 20_000)
+    monkeypatch.setattr(_markup, "MAX_BOOK_MARKUP_BYTES", 60_000)
+    text = "data:text/plain;base64," + "QUJD" * 3_000
+    pages = [Page(f"part{n}.xhtml", f"<p>{text}</p>") for n in range(5)]
+
+    assert all_paragraphs(read_epub(build_epub(tmp_path / "one.epub", pages[:1]))) == [text]
+    with pytest.raises(
+        InvalidEbookError, match=r"^book\.epub has more text than Tomecast can read safely$"
+    ):
+        read_epub(build_epub(tmp_path / "book.epub", pages))
+
+
 def test_a_book_as_large_as_the_complete_works_of_shakespeare_is_read_completely(
     tmp_path: Path,
 ) -> None:

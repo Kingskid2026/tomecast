@@ -54,8 +54,8 @@ from tomecast.readers._decoding import decode_markup, needs_readable_text, reada
 from tomecast.readers.errors import InvalidEbookError
 
 # The most bytes read from a single-file book (HTML, FB2, TXT), so a huge file can't use all
-# memory. An HTML book's markup has the tighter limits below; its pictures, carried inside the
-# page, only this one.
+# memory. An HTML book's markup has the tighter limit on one file below; its pictures, carried
+# inside the page, only this one and the book's.
 MAX_FILE_BYTES = 64 * 1024 * 1024
 
 # Limits on the markup a book may have, checked before it's parsed (see MarkupBudget). A small
@@ -64,13 +64,16 @@ MAX_FILE_BYTES = 64 * 1024 * 1024
 # Complete Works of Shakespeare (Project Gutenberg's EPUB) has 7 MB of markup, 230,000 tags and
 # no file over 0.3 MB.
 MAX_DOCUMENT_BYTES = 16 * 1024 * 1024  # one markup file: an EPUB's XHTML, or an HTML book
-MAX_BOOK_MARKUP_BYTES = 64 * 1024 * 1024  # all the markup a book has, not counting pictures
+# All the bytes of a book's markup files, pictures inside them included (but not the pictures
+# that are files of their own). It's no less than MAX_FILE_BYTES, so an HTML book of that size,
+# its pictures inside it, is read.
+MAX_BOOK_MARKUP_BYTES = 64 * 1024 * 1024
 MAX_TAGS = 2_000_000  # all the tags in a book's markup, counted by their "<"
 
 # A picture (or other file) carried inside the markup as a base64 data: URI, as an HTML book
 # saved as one file has them (pandoc's --embed-resources, a browser's "save as one file"). Its
-# base64 isn't counted as markup (see MarkupBudget.take). The media type is kept short and has
-# no ":", so a file full of "data:" can't make the search slow.
+# base64 isn't counted toward the limit on one file (see MarkupBudget.take). The media type is
+# kept short and has no ":", so a file full of "data:" can't make the search slow.
 _EMBEDDED_FILE = re.compile(rb"data:[\w.+/;=-]{0,128};base64,([A-Za-z0-9+/]+={0,2})", re.IGNORECASE)
 # Each "/" in that base64 counts as this many bytes of markup. Out of place (in a tag, not in a
 # quoted value), a "/" starts a new attribute, as a space does. Ordinary markup needs at least
@@ -1675,9 +1678,10 @@ class MarkupBudget:
     and the readers keep a paragraph for every block, so memory grows with the number of tags
     more than with the bytes. Tags are counted by their "<", which every element needs, so the
     count is known before parsing. The bytes are limited too, for each file (which bounds the
-    tree of one file, attributes included) and for the whole book (which bounds the text kept).
-    Pictures carried inside the markup (base64 data: URIs) don't count: they're bytes, not
-    markup (see :meth:`take`). A reader that keeps every file's tree at once (python-docx does)
+    tree of one file, attributes included) and for the whole book (which bounds the text kept,
+    since any byte may be text). Pictures carried inside the markup (base64 data: URIs) don't
+    count toward the limit on one file: they're bytes, not markup (see :meth:`take`). They do
+    count toward the book's. A reader that keeps every file's tree at once (python-docx does)
     also limits the attributes, counted by their "=": each takes about 240 bytes once parsed,
     many times its own size. A file or book over a limit is refused with an error, so no text
     is ever dropped silently.
@@ -1706,38 +1710,51 @@ class MarkupBudget:
         """Refuse the markup file ``name`` of ``size`` bytes, before it's read, if it's too large
         or would take the book past its limit. Every byte counts here, pictures included, since
         they can't be told apart until the file is read."""
-        largest = (
-            MAX_DOCUMENT_BYTES if self._max_document_bytes is None else self._max_document_bytes
-        )
-        if size > largest:
-            raise InvalidEbookError(f"{name} is too large to read safely")
-        limit = MAX_BOOK_MARKUP_BYTES if self._max_bytes is None else self._max_bytes
-        if self._bytes + size > limit:
-            raise TooMuchTextError(f"{self._book} has more text than Tomecast can read safely")
+        self._check_file(name, size)
+        self._check_book(size)
 
     def take(self, name: str, data: bytes) -> None:
         """Count a markup file that's about to be parsed, refusing it as :meth:`check_size` does,
         or if it takes the book past its limit on tags (or attributes).
 
-        The base64 of a picture carried inside the markup (a data: URI) isn't counted, wherever
-        it is. It has no "<", space, quote or ">", so in a quoted value, in text or anywhere
-        else it's one value or text, with no tags. Only its "/" can make more: out of place, in
-        a tag, a "/" ends one attribute and starts another. So each "/" counts as markup, twice
-        as much as the smallest attribute (see ``_SLASH_BYTES``), and the tree a page can make
-        stays as bounded as one of ordinary markup.
+        The base64 of a picture carried inside the markup (a data: URI) doesn't count toward
+        the limit on one file, wherever it is. It has no "<", space, quote or ">", so in a
+        quoted value, in text or anywhere else it's one value or text, with no tags. Only its
+        "/" can make more: out of place, in a tag, a "/" ends one attribute and starts another.
+        So each "/" counts as markup, twice as much as the smallest attribute (see
+        ``_SLASH_BYTES``), and the tree a page can make stays as bounded as one of ordinary
+        markup.
+
+        Every byte counts toward the book's limit, base64 too. That limit bounds the text the
+        reader keeps, and base64 in text (not in an attribute) is text that's kept. A book
+        saved as one page is one file, which may be no larger than the book's limit, so its
+        pictures still let it be read; many files of base64 can't get past it.
         """
-        size = len(data)
+        markup = len(data)
         for picture in _EMBEDDED_FILE.finditer(data):
             base64 = picture.group(1)
-            size -= len(base64) - _SLASH_BYTES * base64.count(b"/")
-        self.check_size(name, size)
-        self._bytes += size
+            markup -= len(base64) - _SLASH_BYTES * base64.count(b"/")
+        self._check_file(name, markup)
+        self._check_book(len(data))
+        self._bytes += len(data)
         self._tags += data.count(b"<")
         if self._max_attributes is not None:
             self._attributes += data.count(b"=")
         if self._tags > MAX_TAGS or (
             self._max_attributes is not None and self._attributes > self._max_attributes
         ):
+            raise TooMuchTextError(f"{self._book} has more text than Tomecast can read safely")
+
+    def _check_file(self, name: str, size: int) -> None:
+        largest = (
+            MAX_DOCUMENT_BYTES if self._max_document_bytes is None else self._max_document_bytes
+        )
+        if size > largest:
+            raise InvalidEbookError(f"{name} is too large to read safely")
+
+    def _check_book(self, size: int) -> None:
+        limit = MAX_BOOK_MARKUP_BYTES if self._max_bytes is None else self._max_bytes
+        if self._bytes + size > limit:
             raise TooMuchTextError(f"{self._book} has more text than Tomecast can read safely")
 
 

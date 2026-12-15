@@ -1067,6 +1067,152 @@ def test_pictures_dont_count_toward_the_limits_on_markup(
     assert paragraphs_of(read_docx(path)) == [["Text."]]
 
 
+def test_base64_in_text_counts_toward_the_limit_on_markup_in_all(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Base64 that's text is text the reader keeps, so it counts toward the book's limit: a
+    482 KB DOCX of eight parts of it in <w:t> took 915 MB to read when it didn't."""
+    monkeypatch.setattr(docx, "MAX_MARKUP_BYTES", 900_000)  # the empty document's is 820 KB
+    text = "data:text/plain;base64," + "QUJD" * 25_000
+    path = _with_body(build_docx(tmp_path / "book.docx", []), _paragraph(text))
+
+    with pytest.raises(
+        InvalidEbookError, match=r"^book\.docx has more text than Tomecast can read safely$"
+    ):
+        read_docx(path)
+
+
+def _tags(path: Path, *, leave_out: str = "") -> int:
+    """The tags (their "<") in every part of a DOCX but its pictures and ``leave_out``."""
+    with zipfile.ZipFile(path) as archive:
+        return sum(
+            archive.read(info).count(b"<")
+            for info in archive.infolist()
+            if not info.filename.startswith("word/media/") and info.filename != leave_out
+        )
+
+
+@pytest.mark.parametrize("imports", [1, 2])
+def test_an_imported_file_counts_each_time_it_is_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, imports: int
+) -> None:
+    """Each w:altChunk that points to a file reads it again, so a file of 1 MB pointed to by a
+    thousand would be a gigabyte of text, counted as 1 MB. It counts each time it's read, and
+    only once when it's read once."""
+    html = "<html><body>" + "<p>a</p>" * 2_000 + "</body></html>"
+    document = Document()
+    part = Part(PackURI("/word/chunk.htm"), "text/html", html.encode(), document.part.package)
+    rid = document.part.relate_to(part, RT.A_F_CHUNK)
+    for _ in range(imports):
+        _add_to_body(document, f"<w:altChunk {nsdecls('w', 'r')} r:id='{rid}'/>")
+    path = tmp_path / "book.docx"
+    document.save(str(path))
+    monkeypatch.setattr(_markup, "MAX_TAGS", _tags(path) + html.count("<") // 2)
+
+    if imports == 1:
+        assert paragraphs_of(read_docx(path)) == [["a"] * 2_000]
+    else:
+        with pytest.raises(InvalidEbookError, match="has more text than Tomecast can read safely"):
+            read_docx(path)
+
+
+def _notes_typed_as_a_picture(path: Path) -> Path:
+    """Give a DOCX's footnotes part a picture's type in [Content_Types].xml."""
+    _rewrite_part(
+        path,
+        "[Content_Types].xml",
+        lambda xml: re.sub(
+            rb'(PartName="/word/footnotes.xml" ContentType=")[^"]*"', rb'\1image/png"', xml
+        ),
+    )
+    with zipfile.ZipFile(path) as archive:
+        types = archive.read("[Content_Types].xml")
+    assert b'/word/footnotes.xml" ContentType="image/png"' in types
+    return path
+
+
+def test_notes_in_a_part_whose_type_says_it_is_a_picture_still_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The notes are parsed whatever their part's type says, so they count toward the limits
+    even when it says they're a picture, and aren't counted before python-docx opens the book."""
+    path = _notes_typed_as_a_picture(_book_with_notes(tmp_path))
+    assert FOOTNOTE in str(read_docx(path).raw)  # they're read
+    notes = "".join(
+        f"<w:footnote w:id='{n}'><w:p><w:r><w:t>a</w:t></w:r></w:p></w:footnote>"
+        for n in range(10, 2_010)
+    )
+    _rewrite_part(
+        path,
+        "word/footnotes.xml",
+        lambda xml: xml.replace(b"</w:footnotes>", notes.encode() + b"</w:footnotes>"),
+    )
+    with zipfile.ZipFile(path) as archive:
+        footnotes = archive.read("word/footnotes.xml").count(b"<")
+    monkeypatch.setattr(
+        _markup, "MAX_TAGS", _tags(path, leave_out="word/footnotes.xml") + footnotes // 2
+    )
+
+    with pytest.raises(InvalidEbookError, match="has more text than Tomecast can read safely"):
+        read_docx(path)
+
+
+def test_entities_in_notes_whose_type_says_they_are_a_picture_are_refused(
+    tmp_path: Path,
+) -> None:
+    """The notes aren't checked for entities with the parts that hold text, since their type
+    says they're a picture, so they're checked when they're read: the text after "&hero;"
+    would be lost."""
+    path = _notes_typed_as_a_picture(_book_with_notes(tmp_path))
+    _rewrite_part(
+        path,
+        "word/footnotes.xml",
+        lambda xml: (
+            b'<!DOCTYPE w:footnotes [<!ENTITY hero "Sir Galahad">]>'
+            + xml[xml.index(b"<w:footnotes") :].replace(
+                FOOTNOTE.encode(), b"The &hero; rode out at dawn."
+            )
+        ),
+    )
+
+    with pytest.raises(
+        InvalidEbookError,
+        match=r"^notes\.docx defines XML entities in word/footnotes\.xml, which Tomecast",
+    ):
+        read_docx(path)
+
+
+def test_a_part_given_two_types_counts_if_either_is_markup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """python-docx takes the last type a crafted [Content_Types].xml gives a part. So the
+    document, typed first as a picture and then as Word's document, is markup, and dense
+    markup in it is still refused before python-docx opens the file."""
+    path = _with_body(
+        build_docx(tmp_path / "dense.docx", [("Normal", "Text.")]),
+        "<w:p><w:r><w:t>a</w:t></w:r></w:p>" * 350_000,
+    )
+    _rewrite_part(
+        path,
+        "[Content_Types].xml",
+        lambda xml: xml.replace(
+            b"<Override ",
+            b'<Override PartName="/word/document.xml" ContentType="image/png"/><Override ',
+            1,
+        ),
+    )
+
+    def open_document(source: object) -> None:
+        raise AssertionError("python-docx opened it")
+
+    monkeypatch.setattr(docx, "Document", open_document)
+
+    with pytest.raises(
+        InvalidEbookError, match=r"^dense\.docx has more text than Tomecast can read safely$"
+    ):
+        read_docx(path)
+
+
 def _word_paragraph(text: str, style: str = "", *, runs: int = 1) -> str:
     """A paragraph with the markup Word writes around it: IDs and revision marks, and the
     formatting of the paragraph and of each run (``text`` is split into ``runs`` runs)."""
