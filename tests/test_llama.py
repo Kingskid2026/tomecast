@@ -7,6 +7,7 @@ import sys
 import tempfile
 import textwrap
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -222,6 +223,45 @@ def test_stop_all_servers_stops_a_request_at_once(tmp_path: Path) -> None:
     assert pid is not None
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
+
+
+@pytest.mark.parametrize("when", ["before the process", "after the process"])
+def test_stop_all_servers_stops_a_server_that_is_starting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    """The review's finding: a stop that came between making the process and recording it as
+    running was missed, so the server loaded its model anyway. Now it's known as running
+    before it starts, and a stop at any point ends the start."""
+    import time
+
+    from tomecast import oslayer
+
+    start_tied = oslayer.start_tied
+    made: list[int] = []
+
+    def stopped_meanwhile(*args: Any, **kwargs: Any) -> Any:
+        if when == "before the process":
+            stop_all_servers()
+        process = start_tied(*args, **kwargs)
+        made.append(process.pid)
+        if when == "after the process":
+            stop_all_servers()
+        return process
+
+    monkeypatch.setattr(oslayer, "start_tied", stopped_meanwhile)
+    fake = _fake_server(tmp_path, "pass")
+    server = LlamaServer(fake, tmp_path / "m.gguf", threads=1, log=tmp_path / "log.txt")
+    began = time.monotonic()
+    with pytest.raises(LlamaError, match="was stopped while it was starting"):
+        server.start()
+    assert time.monotonic() - began < 10
+    assert server.pid is None
+    with pytest.raises(ProcessLookupError):
+        os.kill(made[0], 0)
+    # The next start isn't stopped by the last one's stop.
+    monkeypatch.setattr(oslayer, "start_tied", start_tied)
+    with server:
+        assert server.generate_json(CHAT, schema([1]), 10, timeout=10) == Reply("{}")
 
 
 def test_a_server_that_exits_at_once_is_reported(tmp_path: Path) -> None:

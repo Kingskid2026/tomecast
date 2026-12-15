@@ -9,6 +9,7 @@ import errno
 import hashlib
 import re
 import threading
+import time
 import urllib.error
 from collections import Counter
 from collections.abc import Callable, Iterator
@@ -33,6 +34,7 @@ from test_backend import (
 
 from tomecast import layout_pass, manifest
 from tomecast.ai import cleanup_pass, llama
+from tomecast.ai.judge import JudgedBook
 from tomecast.book import Book
 from tomecast.downloads import Asset, is_installed
 from tomecast.gui import backend as backend_module
@@ -566,16 +568,30 @@ def _judged_reading(backend: Backend) -> Book | None:
     return backend._judged.source
 
 
-def test_the_ai_cleanup_pass_runs_again_on_each_reading_of_the_pdf(
+def _slow_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make switching the reading take half a second on the GUI thread, as cleaning and
+    rebuilding the rows of a large book can: the worker gets on with what it was given
+    meanwhile, before the window can change its mind."""
+    use_reading = Backend._use_reading
+
+    def slow(self: Backend, book: Book | None, names: list[dict[str, Any]]) -> None:
+        time.sleep(0.5)
+        use_reading(self, book, names)
+
+    monkeypatch.setattr(Backend, "_use_reading", slow)
+
+
+def test_the_ai_cleanup_pass_runs_once_on_each_reading_of_the_pdf(
     qtbot: QtBot,
     make_ai_backend: MakeAiBackend,
     fake_pass: Pass,
     judged: list[Book],
     tmp_path: Path,
 ) -> None:
-    """Its labels are for the lines of one reading: when the layout pass changes the reading
-    (on, off, or on again from what it kept), the pass runs again on the one in use, so
-    nothing it judged on the other is applied to this one."""
+    """Its labels are for the lines of one reading: when the layout pass changes the reading,
+    the pass runs on the new one, so nothing it judged on the other is applied to it. Each
+    reading's pass is kept, so switching back (off, or on again from the reading the layout
+    pass kept) uses it at once, without the model."""
     model = AiModel()
     backend = make_ai_backend(model)
     _open(qtbot, backend, _magi(tmp_path))
@@ -583,6 +599,7 @@ def test_the_ai_cleanup_pass_runs_again_on_each_reading_of_the_pdf(
     _tidy_up(qtbot, backend)
     assert (backend.aiCleanup, backend.aiStep) == (True, "done")
     assert _judged_reading(backend) is rules
+    rules_rows, rules_texts = backend.aiLeftOut, _speakable_texts(backend)
 
     steps: list[str] = []
     backend.aiStepChanged.connect(lambda: steps.append(backend.aiStep))
@@ -593,20 +610,26 @@ def test_the_ai_cleanup_pass_runs_again_on_each_reading_of_the_pdf(
     assert steps == ["working", "done"]  # it judged the new reading
     assert (backend.aiCleanup, backend.aiStep) == (True, "done")
     assert _judged_reading(backend) is layout
+    layout_rows, layout_texts = backend.aiLeftOut, _speakable_texts(backend)
 
-    backend.setAiLayout(False)  # back to the rules' reading
-    qtbot.waitUntil(lambda: backend.aiStep == "done", timeout=PASS_TIMEOUT)
+    steps.clear()
+    backend.setAiLayout(False)  # back to the rules' reading, and its pass
+    assert (backend.aiCleanup, backend.aiStep) == (True, "done")
     assert _judged_reading(backend) is rules
-    backend.setAiLayout(True)  # the layout's reading, kept
-    qtbot.waitUntil(lambda: backend.aiStep == "done", timeout=PASS_TIMEOUT)
+    assert (backend.aiLeftOut, _speakable_texts(backend)) == (rules_rows, rules_texts)
+    backend.setAiLayout(True)  # the layout's reading, kept, and its pass
+    assert (backend.aiCleanup, backend.aiStep) == (True, "done")
     assert _judged_reading(backend) is layout
-    assert judged == [rules, layout, rules, layout]
+    assert (backend.aiLeftOut, _speakable_texts(backend)) == (layout_rows, layout_texts)
+    assert steps == []  # never working again
+    assert judged == [rules, layout]
+    assert model.started == 2
     assert backend.errorMessage == ""
     backend.goTo("voice")
     assert backend.screen == "voice"
 
 
-def test_a_pass_that_ran_but_is_off_is_forgotten_when_the_reading_changes(
+def test_a_pass_that_ran_but_is_off_is_kept_for_its_reading(
     qtbot: QtBot,
     make_ai_backend: MakeAiBackend,
     fake_pass: Pass,
@@ -615,16 +638,81 @@ def test_a_pass_that_ran_but_is_off_is_forgotten_when_the_reading_changes(
 ) -> None:
     backend = make_ai_backend(AiModel())
     _open(qtbot, backend, _magi(tmp_path))
+    rules = backend._raw_book
     _tidy_up(qtbot, backend)
     backend.setAiCleanup(False)
     _read_with_ai(qtbot, backend)
     assert (backend.aiCleanup, backend.aiStep) == (False, "off")
-    assert backend._judged is None and backend.aiLeftOut == []
+    assert backend._judged is None and backend.aiLeftOut == []  # none on this reading
     assert len(judged) == 1  # not run again while it's off
 
     _tidy_up(qtbot, backend)  # ticked again: it runs on the layout's reading
     assert _judged_reading(backend) is backend._layout_book
     assert len(judged) == 2
+
+    backend.setAiCleanup(False)
+    backend.setAiLayout(False)  # the rules' reading: its pass is there, still off
+    assert (backend.aiCleanup, backend.aiStep) == (False, "off")
+    assert _judged_reading(backend) is rules
+    backend.setAiCleanup(True)  # ticked again: that pass, at once
+    assert (backend.aiCleanup, backend.aiStep) == (True, "done")
+    assert len(judged) == 2
+
+
+def test_lines_put_back_stay_put_back_when_the_reading_changes_and_back(
+    qtbot: QtBot,
+    make_ai_backend: MakeAiBackend,
+    fake_pass: Pass,
+    judged: list[Book],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The review's nit: turning the layout switch off and on again ran the pass again and
+    left out again, without a word, the lines the user had put back. Each reading keeps its
+    lines put back, even one whose Restore was still being made when the switch changed."""
+    backend = make_ai_backend(AiModel())
+    _open(qtbot, backend, _magi(tmp_path))
+    backend.setSkipPageNumbers(False)  # the lines it leaves out here are page numbers
+    _read_with_ai(qtbot, backend)
+    by_layout = _spoken_words(backend)
+    _tidy_up(qtbot, backend)
+    assert len(backend.aiLeftOut) >= 3
+    backend.restoreAiLine(0)
+    backend.restoreAiLine(1)
+    qtbot.waitUntil(lambda: backend._ai_restore_job is None, timeout=PASS_TIMEOUT)
+    rows, label, both_back = backend.aiLeftOut, backend.aiLeftOutLabel, _speakable_texts(backend)
+    assert [row["back"] for row in rows[:3]] == [True, True, False]
+    backend.leaveOutAiLine(1)
+    qtbot.waitUntil(lambda: backend._ai_restore_job is None, timeout=PASS_TIMEOUT)
+    assert _speakable_texts(backend) != both_back
+    release = threading.Event()
+    restore = JudgedBook.restore
+
+    def slow_restore(self: JudgedBook, places: frozenset[tuple[int, int]]) -> JudgedBook:
+        release.wait(PASS_TIMEOUT / 1000)  # a big book on a slow computer
+        return restore(self, places)
+
+    monkeypatch.setattr(JudgedBook, "restore", slow_restore)
+    backend.restoreAiLine(1)  # still being made when the switch changes
+    assert (backend.aiLeftOut, backend.aiLeftOutLabel) == (rows, label)
+
+    backend.setAiLayout(False)  # the rules' reading: the pass runs on it
+    assert backend.aiStep == "working"
+    release.set()
+    qtbot.waitUntil(lambda: backend.aiStep == "done", timeout=PASS_TIMEOUT)
+    assert _judged_reading(backend) is backend._rules_book
+    backend.setAiLayout(True)  # the layout's reading, its pass, and the lines put back
+    assert (backend.aiStep, backend.aiLeftOut, backend.aiLeftOutLabel) == ("done", rows, label)
+    assert backend._ai_restore_job is not None  # the second one is made again
+    qtbot.waitUntil(lambda: backend._ai_restore_job is None, timeout=PASS_TIMEOUT)
+    assert (backend.aiLeftOut, backend.aiLeftOutLabel) == (rows, label)
+    assert _speakable_texts(backend) == both_back  # both are spoken, as before
+    assert judged == [backend._layout_book, backend._rules_book]  # not the layout's again
+
+    for row in range(len(backend.aiLeftOut)):  # everything put back: the layout's reading
+        backend.restoreAiLine(row)
+    qtbot.waitUntil(lambda: backend._ai_restore_job is None, timeout=PASS_TIMEOUT)
+    assert _spoken_words(backend) == by_layout
 
 
 def test_reading_the_layout_while_the_ai_pass_works_runs_it_again_after(
@@ -636,7 +724,12 @@ def test_reading_the_layout_while_the_ai_pass_works_runs_it_again_after(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The worker does one job at a time: the AI pass that's running stops (its server too),
-    the layout is read, and the AI pass runs on the new reading."""
+    the layout is read, and the AI pass runs on the new reading.
+
+    The review's finding: the AI pass was queued again on the worker behind the layout pass,
+    on the rules' reading, and stopped only once the window had the layout's reading. With
+    the window slow to get there (a large book), the worker had started a needless server on
+    the rules' reading: three servers, not two. Now the pass waits in the window."""
     model = AiModel(block=True)
     stopped: list[bool] = []
 
@@ -652,6 +745,7 @@ def test_reading_the_layout_while_the_ai_pass_works_runs_it_again_after(
     backend.acceptAiDownload()
     qtbot.waitUntil(model.asking.is_set)
 
+    _slow_window(monkeypatch)
     backend.setAiLayout(True)
     assert stopped == [True]
     assert (backend.aiLayoutBusy, backend.aiCleanup, backend.aiStep) == (True, True, "working")
@@ -662,9 +756,58 @@ def test_reading_the_layout_while_the_ai_pass_works_runs_it_again_after(
     assert (backend.aiCleanup, backend.aiStep, backend.errorMessage) == (True, "done", "")
     layout = backend._layout_book
     assert _judged_reading(backend) is layout
-    assert judged[0] is rules and judged[-1] is layout
+    assert judged == [rules, layout]  # never the rules' reading again
     assert model.started == 2  # the first pass, then the new reading's: no other server
     assert model.stopped == 2
+
+
+@pytest.mark.parametrize("then", ["read", "stop layout", "untick tidy up"])
+def test_tidy_up_ticked_while_the_layout_is_read_waits_for_it(
+    qtbot: QtBot,
+    make_ai_backend: MakeAiBackend,
+    fake_pass: Pass,
+    judged: list[Book],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    then: str,
+) -> None:
+    """Nothing is queued on the worker behind the layout pass: "Tidy up with AI" waits in the
+    window (working), and runs once, on the reading in use when the layout pass ends. Unticked
+    meanwhile, it doesn't run at all."""
+    held = Held()
+    fake_pass.detector = held
+    model = AiModel()
+    backend = make_ai_backend(model)
+    _open(qtbot, backend, _magi(tmp_path))
+    rules = backend._raw_book
+    _slow_window(monkeypatch)
+    backend.setAiLayout(True)
+    assert held.holding.wait(PASS_TIMEOUT / 1000)
+    backend.setAiCleanup(True)
+    backend.acceptAiDownload()
+    assert (backend.aiCleanup, backend.aiStep, backend._ai_job) == (True, "working", None)
+    backend.goTo("voice")
+    assert backend.screen == "chapters"  # it waits for both
+
+    if then == "stop layout":
+        backend.stopAiLayout()
+    elif then == "untick tidy up":
+        backend.stopAiCleanup()
+        assert (backend.aiCleanup, backend.aiStep) == (False, "off")
+    held.release.set()
+    qtbot.waitUntil(lambda: not backend.aiLayoutBusy, timeout=PASS_TIMEOUT)
+    qtbot.waitUntil(lambda: backend.aiStep != "working", timeout=PASS_TIMEOUT)
+    assert backend.errorMessage == ""
+    if then == "untick tidy up":
+        qtbot.waitUntil(lambda: backend.aiLayoutNote.startswith("LAYOUT READ BY AI"))
+        assert (backend.aiCleanup, backend.aiStep) == (False, "off")
+        assert judged == [] and model.started == 0
+        return
+    reading = backend._layout_book if then == "read" else rules
+    assert backend._raw_book is reading
+    assert (backend.aiCleanup, backend.aiStep) == (True, "done")
+    assert judged == [reading]
+    assert model.started == 1
 
 
 def test_stopping_the_layout_pass_lets_a_waiting_ai_pass_run_on_the_rules_reading(

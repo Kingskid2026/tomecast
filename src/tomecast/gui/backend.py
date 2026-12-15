@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -159,6 +160,16 @@ AI_EXPLANATION = (
 AI_MODEL_LINE = f"LFM3-1.7B BY LIQUID AI · {AI_DOWNLOAD}, DOWNLOADED ONCE · RUNS ON THIS COMPUTER"
 AI_LICENCE_LINE = f"LICENCE · {LFM3_LICENCE.name} · {LFM3_LICENCE.short}".upper()
 AI_STEPS = ("off", "consent", "working", "done")
+
+
+@dataclass(frozen=True, slots=True)
+class _KeptPass:
+    """The AI cleanup pass on a reading of a PDF that isn't in use (the rules' or the AI
+    layout pass's), kept for when the layout switch goes back to it."""
+
+    judged: JudgedBook
+    groups: list[LeftOut]  # its list's rows, as they were made when it ran
+    restored: frozenset[tuple[int, int]]  # the lines put back, as the list showed them
 
 
 def _ai_minutes_left(seconds: float) -> str:
@@ -706,6 +717,11 @@ class Backend(QObject):
         self._ai_restore_job: int | None = None
         self._ai_then_voice = False  # Choose a voice was pressed while lines were put back
         self._ai_consented = False  # the pass running may download its files
+        # Waiting for the AI layout pass to end, to run on the reading in use then (the worker
+        # does one job at a time: queued behind the layout pass, it would judge the reading
+        # the layout pass replaces).
+        self._ai_waiting = False
+        self._ai_kept: list[_KeptPass] = []  # the pass on the other reading of a PDF
         self._refresh_ai_note()
 
         hints = QGuiApplication.styleHints()
@@ -996,10 +1012,11 @@ class Backend(QObject):
         self._settings.setValue("lastBookFolder", str(path.parent))
         self._settings.sync()
         self._update("errorMessage", "")
+        if self._ai_job is not None or self._ai_waiting:
+            # The new book replaces the one the AI cleanup pass judges, and would wait for it.
+            self._reset_ai()
         if self._aiLayoutBusy:
-            self._stop_layout()  # the new book replaces the one it reads
-        if self._ai_job is not None:
-            self._reset_ai()  # so does the AI cleanup pass, which would hold up the reading
+            self._stop_layout()  # and the one the layout pass reads
         self._update("loading", True)
         self._read_job = next(self._jobs)
         self._read_path = path
@@ -1064,8 +1081,9 @@ class Backend(QObject):
         self._update("aiLayoutNote", LAYOUT_READING)
         self._update("aiLayoutBusy", True)
         threads = max(1, min(LAYOUT_THREADS, self._cpu_threads))
-        # The worker does one job at a time, so an AI cleanup pass that's running stops, and
-        # starts again after the layout pass: on its reading, or on this one if it's stopped.
+        # The worker does one job at a time, so an AI cleanup pass that's running stops (its
+        # server too) and waits for the layout pass (see _start_ai): then it runs on the
+        # layout's reading, or on the rules' if the layout pass is stopped or fails.
         cleaning = self._ai_job is not None
         if cleaning:
             self._stop_ai()
@@ -1073,7 +1091,7 @@ class Backend(QObject):
             LayoutJob(self._layout_job, self._book_path, self._layout_stop, threads)
         )
         if cleaning:
-            self._start_ai(consented=self._ai_consented)
+            self._start_ai(consented=self._ai_consented)  # it waits: the layout pass is busy
 
     @Slot()
     def stopAiLayout(self) -> None:
@@ -1545,6 +1563,7 @@ class Backend(QObject):
         self._update("aiLayoutPagesDone", result.pages)
         self._use_reading(self._layout_book, self._layout_names)
         self._update("aiLayoutNote", self._layout_done)
+        self._run_waiting_ai()  # nothing, once _rejudge has started it on the new reading
 
     @Slot(int, str)
     def _on_failed(self, job: int, message: str) -> None:
@@ -1665,6 +1684,7 @@ class Backend(QObject):
             self._update("aiLayout", False)
             self._use_reading(self._rules_book, self._rules_names)
             self._update("aiLayoutNote", self._layout_offer() if self._bookHasPages else "")
+        self._run_waiting_ai()  # on the rules' reading, which stays in use
 
     def _layout_offer(self) -> str:
         """The note under the switch while it's off: what it does, the download (until the
@@ -1688,12 +1708,15 @@ class Backend(QObject):
         self._update("aiNote", AI_NOTE if self._ai_installed() else AI_NOTE_DOWNLOAD)
 
     def _start_ai(self, *, consented: bool) -> None:
-        """Run the AI pass on the worker. Its progress shows under the switches."""
+        """Run the AI pass on the worker. Its progress shows under the switches.
+
+        While the AI layout pass is reading the book again, it waits (``aiStep`` "working"):
+        :meth:`_run_waiting_ai` starts it once the layout pass ends, on the reading in use
+        then. Queued on the worker now, behind the layout pass, it would start on the reading
+        the layout pass replaces, before the window could stop it."""
         if self._raw_book is None:
             return
         units = len(self._raw_book.raw) if self._raw_book.raw else len(self._raw_book.chapters)
-        self._ai_job = next(self._jobs)
-        self._ai_cancel = threading.Event()
         self._ai_started = None
         self._ai_consented = consented
         self._update("aiChaptersDone", 0)
@@ -1703,14 +1726,28 @@ class Backend(QObject):
         else:
             self._update("aiProgressLabel", f"AI PASS · CHAPTER 1 OF {units}")
         self._update("aiStep", "working")
+        if self._aiLayoutBusy:
+            self._ai_waiting = True
+            return
+        self._ai_waiting = False
+        self._ai_job = next(self._jobs)
+        self._ai_cancel = threading.Event()
         self._jobRequested.emit(
             AiCleanupJob(self._ai_job, self._raw_book, consented, self._ai_cancel)
         )
 
+    def _run_waiting_ai(self) -> None:
+        """The AI layout pass has ended (read, stopped or failed): start the AI cleanup pass
+        that waited for it, on the reading in use."""
+        if self._ai_waiting and not self._aiLayoutBusy:
+            self._start_ai(consented=self._ai_consented)
+
     def _stop_ai(self) -> None:
         """Stop a pass that's running, now: its llama-server is stopped, so a request
-        waiting on it ends at once. Its result, when the worker gets there, is dropped."""
+        waiting on it ends at once. Its result, when the worker gets there, is dropped. One
+        waiting for the layout pass doesn't start."""
         self._ai_job = None
+        self._ai_waiting = False
         if self._ai_cancel is not None:
             self._ai_cancel.set()
             self._ai_cancel = None
@@ -1723,6 +1760,7 @@ class Backend(QObject):
         """Forget the AI pass (a new book, or none): the switch goes off."""
         self._stop_ai()
         self._judged = None
+        self._ai_kept = []
         self._ai_groups = []
         self._ai_restored = frozenset()
         self._ai_restore_job = None
@@ -1737,21 +1775,38 @@ class Backend(QObject):
         self._refresh_ai_note()
 
     def _rejudge(self) -> None:
-        """The book is read another way now (the AI layout pass, on or off). What the AI
-        cleanup pass did, or is doing, was for the other reading, so it's forgotten, and if
-        "Tidy up with AI" is on, the pass runs again on this one (its files are here)."""
-        if self._judged is None and self._ai_job is None:
-            return  # it hasn't run (off, or still asking about the download)
+        """The book is read another way now (the AI layout pass, on or off), and the AI
+        cleanup pass's labels are for one reading's lines. What it did on the other reading
+        is kept for that reading, with the lines put back, and this reading's pass is used:
+        the one kept from before, or, if "Tidy up with AI" is on and has run or is running, a
+        new one (its files are here). A pass still running, or a Restore on its way, was for
+        the other reading, so it stops."""
+        rerun = self._aiCleanup and self._aiStep in ("working", "done")
+        if self._judged is not None:
+            source = self._judged.source
+            self._ai_kept = [kept for kept in self._ai_kept if kept.judged.source is not source]
+            self._ai_kept.append(_KeptPass(self._judged, self._ai_groups, self._ai_restored))
         self._stop_ai()
         self._judged = None
         self._ai_groups = []
         self._ai_restored = frozenset()
         self._ai_restore_job = None
         self._ai_then_voice = False
-        self._update("aiLeftOut", [])
-        self._update("aiLeftOutLabel", "")
+        here = [kept for kept in self._ai_kept if kept.judged.source is self._raw_book]
+        if not here:
+            self._update("aiLeftOut", [])
+            self._update("aiLeftOutLabel", "")
+            if rerun:
+                self._start_ai(consented=self._ai_consented)
+            return
+        kept = here[0]
+        self._judged, self._ai_groups = kept.judged, kept.groups
+        self._ai_restored = kept.judged.restored
+        self._refresh_ai_list()
         if self._aiCleanup:
-            self._start_ai(consented=self._ai_consented)
+            self._update("aiStep", "done")
+        # Lines put back (or left out again) while a Restore was on its way: made again.
+        self._set_restored(kept.restored)
 
     def _set_restored(self, places: set[tuple[int, int]] | frozenset[tuple[int, int]]) -> None:
         """Put back exactly these left-out lines: the list shows it now, and the book is made
