@@ -11,6 +11,7 @@ chapters (see :func:`~tomecast.readers._markup.chapter_level`). Other headings s
 
 from __future__ import annotations
 
+import html
 import re
 from pathlib import Path
 
@@ -18,6 +19,7 @@ from lxml import etree
 
 from tomecast.book import Book
 from tomecast.chunking import normalize_whitespace
+from tomecast.readers._decoding import readable_text
 from tomecast.readers._markup import (
     Block,
     ChapterStart,
@@ -49,6 +51,9 @@ _GUTENBERG_PREFIX = re.compile(
 )
 _GUTENBERG_BY = re.compile(r",\s+by\s+(\S.*)$", re.IGNORECASE)  # "…, by Lewis Carroll"
 _SITE_SUFFIX = re.compile(r"\s+[|\u2013\u2014-]\s+project\s+gutenberg$", re.IGNORECASE)
+# A character reference escaped twice, so it's still there after parsing: Project Gutenberg
+# writes a title's line break as "&amp;#10;" ("A Modest Proposal&amp;#10;For preventing…").
+_LEFT_OVER_REFERENCE = re.compile(r"&(?:#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|amp|lt|gt|quot|apos);")
 _PARENTHESES = re.compile(r"\s*\([^()]*\)")
 _NAME_SUFFIXES = frozenset({"jr", "sr", "ii", "iii", "iv"})
 # Titles a library puts after the given names: "Doyle, Arthur Conan, Sir, 1859-1930",
@@ -147,7 +152,7 @@ def _book_title(root: etree._Element) -> tuple[str, str]:
     found: dict[str, str] = {}
     for meta in descendants(root, "meta"):
         name = (meta.get("name") or meta.get("property") or "").strip().lower()
-        content = normalize_whitespace(meta.get("content") or "")
+        content = _meta_content(meta)
         if name in _TITLE_META_NAMES and content:
             found.setdefault(name, content)
     title = next((found[name] for name in _TITLE_META_NAMES if name in found), "")
@@ -155,6 +160,14 @@ def _book_title(root: etree._Element) -> tuple[str, str]:
         element = first(root, "title")
         title = element_text(element) if element is not None else ""
     return _without_gutenberg(title)
+
+
+def _meta_content(meta: etree._Element) -> str:
+    """A ``<meta>`` tag's content on one line, with character references that were escaped
+    twice read as what they stand for, and without the characters that are never read."""
+    content = meta.get("content") or ""
+    content = _LEFT_OVER_REFERENCE.sub(lambda match: html.unescape(match.group()), content)
+    return normalize_whitespace(readable_text(content))
 
 
 def _without_gutenberg(title: str) -> tuple[str, str]:
@@ -175,7 +188,7 @@ def _authors(root: etree._Element) -> tuple[str, ...]:
     authors: list[str] = []
     for meta in descendants(root, "meta"):
         name = (meta.get("name") or "").strip().lower()
-        content = normalize_whitespace(meta.get("content") or "")
+        content = _meta_content(meta)
         if name not in _AUTHOR_META_NAMES:
             continue
         # A semicolon separates people ("Defoe, Daniel; Swift, Jonathan"), never parts of a name.

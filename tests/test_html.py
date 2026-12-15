@@ -1065,6 +1065,20 @@ def test_the_dublin_core_title_wins_over_the_page_title(tmp_path: Path) -> None:
             "A Tale of Two Cities, by the fire",
             (),
         ),
+        # Project Gutenberg escapes a line break in its titles twice, so the parser leaves a
+        # "&#10;" behind; so are other references, and characters that are never read go.
+        (
+            '<meta name="dc.title" content="A Modest Proposal&amp;#10;For preventing the '
+            'children of poor people&amp;#0;">'
+            '<meta name="dc.creator" content="Swift, Jonathan&amp;#10;, 1667-1745">',
+            "A Modest Proposal For preventing the children of poor people",
+            ("Jonathan Swift",),
+        ),
+        (
+            '<meta name="dc.title" content="Tom &amp;amp; Jerry &amp;#x2014; a Tale">',
+            "Tom & Jerry — a Tale",
+            (),
+        ),
     ],
 )
 def test_project_gutenberg_additions_are_taken_off_the_title(
