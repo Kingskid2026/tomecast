@@ -28,7 +28,7 @@ from typing import Any
 import pypdfium2.raw as pdfium_c
 
 from tomecast import downloads
-from tomecast.readers.pdf_layout import MODEL_LABELS, HeronLayout, Label, Region
+from tomecast.readers.pdf_layout import _CONTAINERS, MODEL_LABELS, HeronLayout, Label, Region
 
 SIZE = 640  # the model's input is SIZE x SIZE pixels
 # Boxes less sure than this are ignored (their words still get read, as orphan text). Docling
@@ -251,9 +251,18 @@ def iou(a: Region, b: Region) -> float:
 
 
 def _without_duplicates(regions: list[Region], limit: float = 0.8) -> list[Region]:
-    """Drop a box that's nearly the same as a more confident one (any label)."""
+    """Drop a box that's nearly the same as a more confident box of the same kind.
+
+    Text-like boxes and container boxes (tables, pictures, indexes) never drop each other,
+    so a confident wrong table box can't push out the text box over the same paragraph.
+    The word-to-box step then picks the text-like box.
+    """
     kept: list[Region] = []
     for region in sorted(regions, key=lambda r: -r.score):
-        if all(iou(region, other) < limit for other in kept):
+        container = region.label in _CONTAINERS
+        if all(
+            iou(region, other) < limit or (other.label in _CONTAINERS) != container
+            for other in kept
+        ):
             kept.append(region)
     return kept

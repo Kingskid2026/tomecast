@@ -646,3 +646,16 @@ def test_heron_keeps_every_sentence_of_the_sample_book(tmp_path: Path) -> None:
                 found = text.find(sentence, position)
                 assert found >= 0, f"missing or out of order: {sentence!r}"
                 position = found + len(sentence)
+
+
+def test_a_confident_table_box_does_not_drop_the_text_box_under_it() -> None:
+    text = Region(Label.TEXT, 0.62, 10, 10, 100, 50)
+    table = Region(Label.TABLE, 0.71, 11, 10, 100, 50)
+    kept = heron._without_duplicates([text, table])
+    assert set(kept) == {text, table}
+
+
+def test_a_near_copy_of_the_same_kind_of_box_is_dropped() -> None:
+    first = Region(Label.TEXT, 0.9, 10, 10, 100, 50)
+    copy = Region(Label.LIST_ITEM, 0.5, 11, 10, 100, 50)
+    assert heron._without_duplicates([copy, first]) == [first]
