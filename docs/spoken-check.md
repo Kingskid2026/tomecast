@@ -1,6 +1,10 @@
 # Spoken-text check (listen-back)
 
-Status: researched and prototyped for [#11](https://github.com/Kingskid2026/tomecast/issues/11) (Ming). The decision logic is `src/tomecast/spoken_check.py`; it isn't wired into the conversion yet. This is point 5 of "Core guarantee" in [architecture.md](architecture.md).
+Status: built for voices that ask for it ([#65](https://github.com/Kingskid2026/tomecast/pull/65)): the premium voice (Ming, [#11](https://github.com/Kingskid2026/tomecast/issues/11)) plugs in with [#62](https://github.com/Kingskid2026/tomecast/pull/62). Kokoro doesn't ask for it. This is point 5 of "Core guarantee" in [architecture.md](architecture.md). The code:
+
+- `src/tomecast/spoken_check.py`: comparing the words, the skip rule, the retry plan.
+- `src/tomecast/listen_back.py`: the check during a conversion, the Kokoro fallback and the note.
+- `src/tomecast/engines/recogniser.py`: the speech recogniser, an audio.cpp server on the CPU.
 
 ## Why Ming needs it
 
@@ -10,7 +14,7 @@ Kokoro doesn't need this: it loses nothing beyond the recogniser's own noise.
 
 ## Which recogniser
 
-**Recommendation: Moonshine Streaming Tiny (Q8_0, 60 MB, MIT), run by the audio.cpp server Tomecast already ships.** It caught every skip the bigger models caught, runs at 30–40× real time on 4 CPU threads in 189 MB, and needs no new engine: only one more pinned model file. Moonshine Small and Parakeet are the fallbacks if Tiny's extra false alarms turn out to matter on more text (Small: 0 false alarms but 4× slower; Parakeet: 25 languages but 0.9 GB and 3 GB of memory).
+**Chosen: Moonshine Streaming Tiny (Q8_0, 60 MB, MIT), run by the audio.cpp server Tomecast already ships.** Pinned as `RECOGNISER` in `manifest.py`: `Moonshine-Streaming-GGUF/moonshine-streaming-tiny-q8_0.gguf` from [`audio-cpp/audio.cpp-gguf`](https://huggingface.co/audio-cpp/audio.cpp-gguf) at revision `d10b30545a7488e023baf7e34833c26a431734d7`, 60,409,088 bytes, SHA-256 `0f795f14924dbfe40d2ee0e220382c9b23cd9e89064c6ffb97e236d81f1d7020`. It caught every skip the bigger models caught, runs at 30–40× real time on 4 CPU threads in 189 MB, and needs no new engine: only one more pinned model file. Moonshine Small and Parakeet are the fallbacks if Tiny's extra false alarms turn out to matter on more text (Small: 0 false alarms but 4× slower; Parakeet: 25 languages but 0.9 GB and 3 GB of memory).
 
 All numbers measured on this laptop with **4 CPU threads, no graphics card**, on the same 43 minutes of Ming and Kokoro audio (see "How it was measured" for the load the machine was under). Speed is audio time ÷ wall time; "4 cores" is the same with four free cores.
 
@@ -103,14 +107,12 @@ Skips depend on the text, so a new seed rarely helps, while the same words cut i
 
 No seed is used twice for one chunk, and seeds stay in a signed 32-bit range. The pieces come back in reading order, for the existing join step to concatenate with its short gaps, and the chunk's file gets its final name only after all of it has passed, so resume keeps working.
 
-Seed first or split first is a maintainer's call. A reseed fixes 1 in 4 and keeps the chunk whole; going straight to 80 characters fixes 11 in 12 and saves about one synthesis per failing chunk (about 6% of Ming's time on a book where 10% of chunks fail). The default keeps the reseed; `RetryPlan(reseeds=0)` is the other choice.
+**Reseed first, then split** (decided 2026-12-14). A reseed fixes 1 in 4 and keeps the chunk whole; going straight to 80 characters fixes 11 in 12 and would save about one synthesis per failing chunk (about 6% of Ming's time on a book where 10% of chunks fail). Keeping the chunk whole when it can be wins. `RetryPlan(reseeds=0)` is the other choice.
 
-**When nothing fixes it** (`on_unfixable`, a decision pending with Ambrose):
+**When nothing fixes it** (`on_unfixable`, decided 2026-12-14): **Kokoro reads the chunk, and the user is told.**
 
-- **`stop`, the default:** raise the error and stop the conversion. That's what AGENTS.md asks for. `WordsSkippedError` is a `MissingAudioError`, so the command line and the window already handle it like any chunk without usable audio: the message, and "the audio made so far is kept".
-- **`UseOtherVoice(kokoro_synthesize, voice="Kokoro")`:** voice the whole chunk with Kokoro, so the voice changes only at a sentence boundary, and set `CheckedChunk.fallback` so the caller tells the user ("Kokoro read 2 sentences Ming kept skipping"). That matches the "carry on with Kokoro" choice already made for graphics-card failures. With `listener=...` Kokoro's audio is checked too, and the original error is raised if that also fails (for example a name the recogniser can never hear right).
-
-Switching is one line: the `on_unfixable=` argument where `speak_checked` is called.
+- **Kokoro, the default:** `UseOtherVoice(kokoro, voice="Kokoro (bm_george)")` voices the whole chunk again with Kokoro, so the voice changes only at a sentence boundary. The voice is the Kokoro voice closest to the premium one (the engine's `fallback_voice`), at the same voice speed, on the CPU of the same engine build, resampled to the premium voice's sample rate. Kokoro is started only when a chunk needs it. Kokoro's audio goes through the length check, not the listener: Kokoro doesn't skip words, and a name the recogniser can never hear right would otherwise fail again. When the book is done, the command line prints a note and the window lists it with the other notes on the done screen: *"Kokoro (bm_george) read 2 pieces of text that the premium voice kept leaving words out of."* This matches what already happens when the graphics card fails under the premium voice: Kokoro finishes the book.
+- **`stop`:** raise `WordsSkippedError` and stop the conversion. It's a `MissingAudioError`, so the command line and the window handle it like any chunk without usable audio: the message names the chunk and the missing words, and the audio made so far is kept. `listen_back.for_engine(..., on_unfixable="stop")` picks it.
 
 ## What it costs per book
 
@@ -132,19 +134,23 @@ For a 3-hour book (10,800 s of audio). "Wall" is what this loaded laptop gave; "
 
 **On a computer without a usable graphics card,** Ming itself is the bottleneck by far; Moonshine Tiny adds 4–6 minutes per 3-hour book and 189 MB of memory, against Parakeet's 30–45 minutes and 3 GB.
 
-## Wiring it in with Ming (#11)
+## How it's wired
 
-Not done in this pull request. What it takes:
+- **A voice asks for it** with `listen_back = True` (a property, so it can turn off mid-book: after the graphics card fails and Kokoro takes over, chunks are voiced once, unchecked). It also gives `seed` (read on every request, so a retry can change it), `fallback_voice` (its closest Kokoro voice), `sample_rate`, `voice_speed`, `threads`, `label`, and its engine build (`executable`, `builds`). Kokoro has no `listen_back`, so nothing below runs for it.
+- **`listen_back.for_engine(root, engine, prep=..., language=...)`**, called by the command line and the window once the voice has started, returns the check (`SpokenTextCheck`) or `None`. Before anything is voiced, `check.uncheckable(chunks)` refuses a book the recogniser can't hear: not English, or text in another script. Then the check starts the recogniser, and stops it (and Kokoro, if it was needed) when the book ends, fails or is cancelled.
+- **The recogniser** (`engines/recogniser.py`) is a second `audiocpp_server` from **the voice's own engine build**, on its CPU backend with every graphics device hidden, so the card stays the voice's. It loads one model file, `RECOGNISER` in `manifest.py`, pinned by URL and SHA-256 and marked `opt_in`: the voice that needs it adds `recogniser.required_assets()` to its own, so it's downloaded with the premium voice and never with Kokoro. `RecogniserServer.transcribe(wav)` posts `{"model": "asr", "audio": <path>, "language": "en"}` to `/v1/audio/transcriptions`; a crash is restarted once.
+- **`convert_book(..., checked=check)`** calls the check from the conversion loop for every chunk, not from inside the engine (where convert's own retry would run the whole plan again). The pieces of a split chunk are joined with 50 ms gaps, in a scratch folder next to the chunk, and the chunk's file gets its final name only when all of it has passed, so resume keeps working.
+- **Nothing the check decides counts against an engine update.** `WordsSkippedError` and `UncheckablePiece` are the voice's, not the build's (`spoken_check.not_the_builds_fault`), so they never roll back a new engine build. An engine that crashes under the check still does.
+- **A recogniser that hears nothing** (3 empty transcripts in a row before it has heard a word) stops the book with an error, instead of sending every chunk through the whole retry plan and then to Kokoro.
+- **The self-check.** `recogniser.hears(root, build, wav, text)` runs the recogniser from a new engine build on the voice's check sentence. It fails the build only when the recogniser doesn't run or hears next to nothing (fewer than 3 of the sentence's words): a few words missing are the premium voice's own skips, not the build's. The premium voice's self-check should call it, so a build that can't run the recogniser is caught before a book starts.
 
-- **Pin the model** in `manifest.py`: `Moonshine-Streaming-GGUF/moonshine-streaming-tiny-q8_0.gguf` from `audio-cpp/audio.cpp-gguf` at revision `73ce4162f6cce370dd533c6782b772135c1b2a8e`, 60,409,088 bytes, SHA-256 `0f795f14924dbfe40d2ee0e220382c9b23cd9e89064c6ffb97e236d81f1d7020`. Add it to `THIRD_PARTY.md` (MIT, Moonshine AI). Download it with Ming, not with Kokoro.
-- **No new engine.** Tomecast's own audio.cpp build doesn't narrow `AUDIOCPP_MODEL_SET`, whose default is `full`, so `moonshine_asr` (and `parakeet_tdt`) are already compiled in. Start a second `audiocpp_server` on the **CPU** backend with the ASR model (189 MB), and keep Ming's server on the graphics card. A small `AudioCppTranscriber` posts `{"model": "asr", "audio": "<path>", "language": "en"}` to `/v1/audio/transcriptions` and returns `text`; it satisfies `Transcriber`, so the engine can change without touching the rest.
-- **In the voice loop,** for voices that need it (Ming; Kokoro doesn't), call `speak_checked` with a `Listener(transcriber, prepare_heard=TextPrep.for_language(lang).body, respellings=<spoken sides of the book's lists>)`. Join split pieces with the existing join step. Transcribe chunk *n* while Ming voices chunk *n + 1*, so the check stays off the critical path.
-- **The self-check** (`VoiceCheck` for Ming) should also run the recogniser once, so a broken ASR model is caught before a book starts and not by a book that "skips" every chunk.
-- **Language.** Moonshine Streaming is English-only. Ming speaks English and Chinese; for other languages, Parakeet TDT 0.6B v3 (25 European languages, same server) is the fallback, at its larger size.
-- **Errors.** `WordsSkippedError` subclasses `convert.MissingAudioError`, so `cli.py` and `gui/worker.py` handle it today with no change: the message, and the audio so far is kept. Note that their `MissingAudioError` handling also rolls back a just-switched engine build; that's right if a new build starts skipping, but worth a look when wiring. Call it from the conversion loop, not inside an engine's `synthesize()`, or `_voice_chunk`'s own retry would swallow it and run the whole plan again. Check `uncheckable()` on the book's text before starting a Ming conversion, so a book in another script is refused at the start, not at its first chunk.
-- **Seeds per request.** `Synthesize` takes a seed per call, but today's engines fix the seed when they're built (and the work folder's key includes it). Reseeding needs a per-request seed in the engine interface.
-- **The other places text is voiced** only use `audio_problem`: the window's preview and the Names step's listen button, the command line's equivalent, and the engine's own split-and-join for over-long chunks. Decide whether Ming previews are checked too; otherwise a preview can play a skip the conversion would have regenerated.
-- **Cancel** is checked between chunks, so it waits for one chunk's whole retry plan (at most a few syntheses). Fine on a graphics card; consider checking it between attempts.
+Not done yet:
+
+- **Listening beside the voice.** Chunk *n* is checked before chunk *n + 1* is voiced. Listening to chunk *n* while the voice makes chunk *n + 1* would take it off the critical path; as it is, listening adds its own time to the book: about 6 minutes per 3-hour book at 4 threads on the November measurements below.
+- **Previews** (the voice screen, the Names step's listen button, the command line's preview) aren't checked, so a preview can play a skip the conversion would have fixed.
+- **The note after a resume.** A book stopped and started again reuses the chunks Kokoro read, but the second run doesn't know about them, so its note leaves them out.
+- **Other languages.** The recogniser is English-only; a book in another language is refused for a voice that needs the check. Ming speaks English and Chinese.
+- **Cancel** is checked between chunks, so it waits for one chunk's retry plan (at most a few syntheses).
 
 ## How it was measured
 
