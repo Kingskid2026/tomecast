@@ -184,11 +184,14 @@ _PHONEME_LIMIT_MESSAGE = "exceeds 510"
 # full), so it has to be about what lives in the card's memory: a buffer, memory, tensors,
 # weights or a compute graph. (The binary's other Kokoro replies are all "failed to allocate
 # Kokoro ... tensors" or "... graph".) The log written during the request is the surer sign.
+# 0.9.8 logs ggml's lines the same way, but its Kokoro PL-BERT and generator reply "Kokoro
+# PL-BERT scheduled allocation failed" (or "generator"), which only the log tells apart.
 #
 # The word must be a word of its own (not part of a path such as .../memory/...), and come
 # within eight words of "failed to allocate", so one far along the line can't make it count.
-# Of the binary's 466 "failed to allocate" messages (tests/data/audiocpp-allocation-failures.txt),
-# the furthest is five words on ("failed to allocate Kokoro tail shared LSTM block tensors").
+# Of the 479 "failed to allocate" strings in the 0.9.4 and 0.9.8 binaries
+# (tests/data/audiocpp-allocation-failures.txt), the furthest is five words on ("failed to
+# allocate Kokoro tail shared LSTM block tensors").
 _OUT_OF_MEMORY = re.compile(
     r"ErrorOutOfDeviceMemory|VK_ERROR_OUT_OF_DEVICE_MEMORY"
     r"|device memory allocation of size \d+ failed"
@@ -831,8 +834,8 @@ class KokoroServer:
 
     def loaded_device(self) -> int | None:
         """The device the server says the voice model is loaded on, or ``None`` if it doesn't
-        say. ``/health`` only names the backend. Checked against audio.cpp 0.9.4 on this
-        project's machines: ``GET /v1/models`` returns ``{"object": "list", "data": [{"id":
+        say. ``/health`` only names the backend. Checked against audio.cpp 0.9.4 and 0.9.8 on
+        this project's machines: ``GET /v1/models`` returns ``{"object": "list", "data": [{"id":
         "kokoro", "object": "model", "owned_by": "engine", "family": "kokoro_tts", "task":
         "tts", "mode": "offline", "device": 1, "loaded": true, "configured": true, "path":
         "..."}]}``, where ``device`` is the ``device`` index from the config (1 for the AMD
