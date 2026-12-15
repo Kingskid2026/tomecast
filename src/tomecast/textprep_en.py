@@ -14,6 +14,7 @@ import re
 import unicodedata
 from collections.abc import Callable
 from fractions import Fraction
+from functools import cache
 from itertools import pairwise
 from math import gcd
 from typing import NamedTuple
@@ -239,6 +240,15 @@ _DAY_LIST_ITEM = re.compile(r"(\d{1,2}(?:st|nd|rd|th)?)")
 _FIRST_LISTED_DAY = re.compile(r"\d{1,2}(?:st|nd|rd|th)?\D*")  # the day and its separator
 # A month right before a list of days: in "April 2 - 3 May" the 2 is April's.
 _MONTH_BEFORE = re.compile(rf"\b(?:{_MONTH_FULL}|(?:{_MONTH_SHORT})\b\.?)\s+$")
+# A short month with its full stop and no day or year, after a word that says a month follows:
+# "It snowed in Dec. The snow lay deep." Without such a word it may be something else ("Dec.
+# Brutus" is Decimus, "John Smith, Jun." a junior), so it stays as written.
+_BARE_MONTH = re.compile(
+    r"\b(?P<lead>(?i:in|of|since|until|till|by|during|from|to|through|throughout|before|after"
+    rf"|early|late|mid|last|next|this|each|every)(?:\s+|-))(?P<month>{_MONTH_SHORT})\.(?!\w)"
+)
+# The word after a short month's full stop, past closing quotes, spaces and opening quotes.
+_NEXT_TOKEN = re.compile(rf"[{re.escape(_CLOSERS)}]*(?:$|\s+[{re.escape(_OPENERS)}]*(?P<word>\S*))")
 _DASHES = ("-", "\u2013")
 # Words that already give "21 May" its article, so it gets no "the" of its own: "a 4th of July
 # picnic" is "a fourth of July picnic". After any other word it still gets one, as before:
@@ -267,6 +277,45 @@ def _has_determiner(text: str, start: int) -> bool:
         word_start = found.start("word")
         return _SENTENCE_START_BEFORE.search(text, max(0, word_start - 40), word_start) is not None
     return not (word == "last" and previous in {"at", "long"})
+
+
+def ordinary_words() -> frozenset[str]:
+    """The name finder's list of ordinary English words, in lowercase
+    (:func:`tomecast.names.common_words`)."""
+    from tomecast.names import common_words  # the name finder imports these rules
+
+    return common_words()
+
+
+@cache
+def _number_words() -> frozenset[str]:
+    return frozenset(_ONES) | frozenset(_TENS) | {"hundred", "thousand"}
+
+
+def _bare_month_ends_sentence(match: re.Match[str]) -> bool:
+    """True if the full stop of a short month on its own (:data:`_BARE_MONTH`) clearly ends a
+    sentence too: the paragraph ends there, or an ordinary word with a capital follows ("in
+    Dec. The snow", "in Dec. Nobody came"), and the month doesn't open the sentence.
+
+    Anything else may go on with the sentence, so the month is left as written: a name or a
+    year after it ("the twentieth day of Nov. Anni Domino 1861", "in Dec. A.D. 1861", "in
+    Dec. Eighteen hundred"), a small letter ("in Jan. we left"), or a month that opens the
+    sentence ("In Dec. Smith left for London")."""
+    text, start = match.string, match.start()
+    if _SENTENCE_START_BEFORE.search(text, max(0, start - 40), start) is not None:
+        return False
+    following = _NEXT_TOKEN.match(text, match.end())
+    if following is None:
+        return False  # more marks, as in "Dec.," or "Dec..."
+    if following["word"] is None:
+        return True  # the end of the paragraph
+    word = following["word"].rstrip(_CLOSERS + ",;:.!?")
+    return (
+        word[:1].isupper()
+        and word.isalpha()
+        and word.lower() in ordinary_words()
+        and word.lower() not in _number_words()
+    )
 
 
 def _spoken_day_list(days: str, last: int, last_suffixed: bool) -> str | None:
@@ -354,9 +403,18 @@ def _dates(text: str) -> str:
             return kept + spoken + _sentence_end_period(match.string, match.end())
         return kept + spoken
 
+    def bare_month(match: re.Match[str]) -> str:
+        # Only where its full stop also ends the sentence, and it keeps it, so the chunker
+        # still ends the sentence there: eSpeak reads "Dec." as "dek", and the chunker takes it
+        # for an abbreviation that ends no sentence.
+        if not _bare_month_ends_sentence(match):
+            return match.group(0)
+        return f"{match['lead']}{MONTHS[_month_number(match['month']) - 1]}."
+
     text = _DAY_FIRST.sub(day_first, text)
     text = _MONTH_FIRST.sub(month_first, text)
-    return _MONTH_YEAR.sub(month_year, text)
+    text = _MONTH_YEAR.sub(month_year, text)
+    return _BARE_MONTH.sub(bare_month, text)
 
 
 # A number after a currency sign is money, and after a minus sign it is below zero, so it is
@@ -2868,6 +2926,32 @@ BARE_ABBREVIATIONS = frozenset(
     {a.lower() for a in _MONTH_ABBREVIATIONS}
     | {keyword for keyword in _KEYWORD_EXPANSIONS if keyword.isalpha()}
     | {"vs"}
+)
+
+
+# Words a full stop after is no clear sentence end (tomecast.textprep._mark_sentence_starts),
+# though they may be on the common-word list: lowercase abbreviations a number may follow,
+# besides chunking.ABBREVIATIONS and the ones these rules say in full (CONSUMED_WORDS). Some are
+# on the list because books write them in lowercase often ("sect", "chaps", "mos"), and some
+# are words too ("art", "long", "per", "apt").
+NOT_SENTENCE_ENDS = frozenset(
+    (
+        # parts of a book and references: "art. 5", "lib. 33", "frag. 18", "chaps. 3"
+        "art arts sec secs sect sects para paras par pars cap caps chaps ver vers ref refs fol "
+        "fols lib tom div lect serm hom epist schol prop lem cor def obs exp app appx suppl "
+        "supp illus tab cols lin frag fragm inscr ibid cit loc seq ser trans transl repr orig "
+        "comp vid conf init hist "
+        # time, and life dates: "3 yrs. 6 mos.", "bef. 1880", "aet. 40"
+        "yrs mos mins bef abt circ aet aetat bap bapt bur dau res "
+        # measures and amounts: "pop. 5,000", "max. 300", "alt. 3,000 ft.", "per cent. 20"
+        "deg degs lat long lon alt elev max min avg aver pop gals fath cent cents per dol dols "
+        # addresses, firms and the army: "apt. 5", "ext. 245", "regt. 3"
+        "apt ext tel govt assn bros univ coll soc inst hosp natl regt batt inf cav lieut secr "
+        # dictionaries and prescriptions: "adj. 2", "obs. 3", "Vinegar, camp. 381"
+        "adj adv pron conj prep fem masc neut plur esp incl misc abbr camp "
+        # words that don't end a sentence, so a full stop after one is a slip: "from. 1 to 2"
+        "the and nor than from"
+    ).split()
 )
 
 
