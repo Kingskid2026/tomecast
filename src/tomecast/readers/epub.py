@@ -45,6 +45,7 @@ from tomecast.readers._markup import (
     looks_like_markup,
     parse_document,
     parse_xml,
+    picture_caption,
     tokens,
 )
 from tomecast.readers.errors import InvalidEbookError
@@ -83,13 +84,18 @@ _FONT_OBFUSCATION = frozenset(
     {"http://www.idpf.org/2008/embedding", "http://ns.adobe.com/pdf/enc#RC"}
 )
 
+# A table of contents misses most of the book when one of its chapters would run over at
+# least this many files and hold more than half the book's words.
+_SPARSE_TOC_FILES = 3
+
 
 def read_epub(path: Path) -> Book:
     """Read an EPUB 2 or EPUB 3 file into a :class:`~tomecast.book.Book`.
 
     Chapters follow the book's reading order (its spine) and take their titles from its table
     of contents. When there's no table of contents, or none of it points into the reading
-    order, each file in the reading order becomes a chapter titled by its first heading.
+    order, each file in the reading order becomes a chapter titled by its first heading. So
+    does each file a table of contents leaves out, when it leaves out most of the book.
 
     Raises:
         InvalidEbookError: if the file isn't a zip, has no ``META-INF/container.xml`` or no
@@ -299,7 +305,10 @@ def _read_cover(
         item = manifest.get(_epub2_cover_id(package) or "")
     if item is None or archive.find(item.path) is None:
         return None
-    data = archive.read(item.path)
+    try:
+        data = archive.read(item.path)
+    except InvalidEbookError:
+        return None  # the cover is optional: a damaged one leaves the book without a cover
     media_type = image_type(data)
     return Cover(data, media_type) if media_type else None
 
@@ -341,6 +350,7 @@ class _TocEntry:
     label: str
     path: str  # the file's name inside the zip
     fragment: str  # the id of the element the chapter starts at, or "" for the top of the file
+    level: int = 1  # 1 for a top-level entry, 2 for one nested in it, and so on
 
 
 def _read_toc(
@@ -359,7 +369,11 @@ def _read_toc(
 
 
 def _read_nav(archive: _Archive, nav_path: str) -> list[_TocEntry]:
-    """Read the ``<nav epub:type="toc">`` list. Nested lists are flattened in reading order."""
+    """Read the ``<nav epub:type="toc">`` list. Nested lists are flattened in reading order.
+
+    Every level is kept: Standard Ebooks nest chapters three or four levels deep (book, part,
+    chapter), so cutting the table at two levels would merge whole parts into one chapter.
+    """
     root = parse_document(archive.read(nav_path), nav_path)
     toc = next((nav for nav in descendants(root, "nav") if "toc" in epub_types(nav)), None)
     if toc is None:
@@ -369,7 +383,8 @@ def _read_nav(archive: _Archive, nav_path: str) -> list[_TocEntry]:
         href = link.get("href")
         if href and not urlsplit(href).scheme:  # skip links to the web
             path, fragment = _resolve_href(nav_path, href)
-            entries.append(_TocEntry(element_text(link), archive.canonical(path), fragment))
+            level = max(1, _depth(link, toc, "li"))
+            entries.append(_TocEntry(element_text(link), archive.canonical(path), fragment, level))
     return entries
 
 
@@ -396,8 +411,33 @@ def _read_ncx(archive: _Archive, ncx_path: str) -> list[_TocEntry]:
         if src and not urlsplit(src).scheme:
             path, fragment = _resolve_href(ncx_path, src)
             title = element_text(label) if label is not None else ""
-            entries.append(_TocEntry(title, archive.canonical(path), fragment))
+            level = _depth(point, nav_map, "navpoint") + 1
+            entries.append(_TocEntry(title, archive.canonical(path), fragment, level))
     return entries
+
+
+def _depth(element: etree._Element, top: etree._Element, name: str) -> int:
+    """Count the ancestors of ``element`` with this local name, up to ``top``."""
+    depth = 0
+    for ancestor in element.iterancestors():
+        if ancestor is top:
+            break
+        if local_name(ancestor) == name:
+            depth += 1
+    return depth
+
+
+def _toc_parents(toc: Sequence[_TocEntry]) -> list[int | None]:
+    """Return the position of each entry's parent in the table: the closest entry before it
+    at a lower level, or None for a top-level entry."""
+    parents: list[int | None] = []
+    open_entries: list[int] = []  # the entry at each level above the current one
+    for index, entry in enumerate(toc):
+        while open_entries and toc[open_entries[-1]].level >= entry.level:
+            open_entries.pop()
+        parents.append(open_entries[-1] if open_entries else None)
+        open_entries.append(index)
+    return parents
 
 
 # --- Content documents ---------------------------------------------------------------------
@@ -406,26 +446,60 @@ def _read_ncx(archive: _Archive, ncx_path: str) -> list[_TocEntry]:
 def _read_chapters(
     archive: _Archive, spine: Sequence[_Item], toc: Sequence[_TocEntry]
 ) -> list[Chapter]:
-    """Read every document in the spine and split the text into chapters."""
-    spine_paths = {item.path for item in spine}
-    toc_by_path: dict[str, list[_TocEntry]] = {}
-    for entry in toc:
-        if entry.path in spine_paths:
-            toc_by_path.setdefault(entry.path, []).append(entry)
+    """Read every document in the spine and split the text into chapters.
 
+    Chapters start where the table of contents points. Without a usable one, or with one that
+    misses most of the book (see :func:`_toc_misses_most_of_the_book`), each file with text
+    also starts a chapter of its own, unless the table starts one at its top.
+    """
+    spine_paths = {item.path for item in spine}
+    toc_by_path: dict[str, list[tuple[_TocEntry, int | None]]] = {}
+    for entry, parent in zip(toc, _toc_parents(toc), strict=True):
+        if entry.path in spine_paths:
+            toc_by_path.setdefault(entry.path, []).append((entry, parent))
+
+    documents = [
+        _read_document(_read_spine_item(archive, item), toc_by_path.get(item.path, ()))
+        for item in spine
+    ]
+    by_file = not toc_by_path or _toc_misses_most_of_the_book(documents)
     events: list[Event] = []
-    for item in spine:
-        root = _read_spine_item(archive, item)
-        document_events = _read_document(root, toc_by_path.get(item.path, ()))
-        if not toc_by_path:
-            # No usable table of contents: each file is a chapter. A file that opens with a
-            # heading is titled by it; a heading further in stays where it is, so nothing is
-            # spoken out of order.
-            opening = next((e for e in document_events if isinstance(e, Block)), None)
-            title = opening.text if opening is not None and opening.is_heading else ""
-            document_events.insert(0, ChapterStart(title))
+    for document_events in documents:
+        opening = document_events[0] if document_events else None
+        if by_file and isinstance(opening, Block):
+            # A file that opens with a heading is titled by it; a heading further in stays
+            # where it is, so nothing is spoken out of order.
+            document_events.insert(0, ChapterStart(opening.text if opening.is_heading else ""))
         events.extend(document_events)
     return assemble_chapters(events)
+
+
+def _toc_misses_most_of_the_book(documents: Sequence[Sequence[Event]]) -> bool:
+    """Return whether one chapter the table of contents makes holds most of the book's words
+    and runs over several files.
+
+    Some tables of contents list only the front and back matter: Project Gutenberg's
+    illustrated *Alice* (#28885) lists its list of plates but no chapters, which would put the
+    whole story in one chapter titled "List of the Plates". A long chapter in one file is
+    normal, and so is a chapter split over a file or two to keep the files small.
+    """
+    total = 0
+    stretches: list[tuple[int, int]] = []  # (files, words) from each chapter start to the next
+    files = words = 0
+    for events in documents:
+        counted = False  # whether this file is counted in the current stretch yet
+        for event in events:
+            if isinstance(event, ChapterStart):
+                stretches.append((files, words))
+                files, words, counted = 0, 0, False
+                continue
+            count = len(event.text.split())
+            total += count
+            words += count
+            if not counted:
+                files, counted = files + 1, True
+    stretches.append((files, words))
+    return any(files >= _SPARSE_TOC_FILES and 2 * words > total for files, words in stretches)
 
 
 def _read_spine_item(archive: _Archive, item: _Item) -> etree._Element:
@@ -439,19 +513,45 @@ def _read_spine_item(archive: _Archive, item: _Item) -> etree._Element:
     return parse_document(data, item.path)
 
 
-def _read_document(root: etree._Element, entries: Sequence[_TocEntry]) -> list[Event]:
+def _read_document(
+    root: etree._Element, entries: Sequence[tuple[_TocEntry, int | None]]
+) -> list[Event]:
     """Turn one document into paragraphs, with chapter starts where the TOC entries point.
 
+    ``entries`` are the TOC entries pointing into this document, in table order, each with
+    the position of its parent entry (see :func:`_toc_parents`).
+
     An entry for the whole file, or for an id the file doesn't have, starts its chapter at the
-    top of the file. An entry pointing inside skipped markup (such as Project Gutenberg's
-    license section) starts no chapter, because nothing there is read.
+    top of the file. A nested entry for a picture's caption starts no chapter: Project
+    Gutenberg lists illustrations under their chapter, and they'd split it partway through.
+    That's an entry for a ``<figcaption>`` or a paragraph naming the picture above it, or for a
+    heading naming the picture above it when an entry listed before it under the same parent
+    starts an ordinary chapter in this file: the picture is in that chapter. When none does,
+    the parent's entries are chapters whose headings each sit under a picture of their title.
+    An entry pointing inside skipped markup starts its chapter there if the markup is a mark
+    in the text, like a page number, and starts none inside a skipped section (such as
+    Project Gutenberg's license), because nothing there is read. An entry pointing inside a
+    heading starts the chapter with the whole heading.
     """
-    ids = {name for element in root.iter() for name in anchor_names(element)}
-    events: list[Event] = [ChapterStart(e.label) for e in entries if e.fragment not in ids]
+    elements: dict[str, etree._Element] = {}
+    for element in root.iter():
+        for name in anchor_names(element):
+            elements.setdefault(name, element)
+    events: list[Event] = []
     targets: dict[str, list[str]] = {}
-    for entry in entries:
-        if entry.fragment in ids:
-            targets.setdefault(entry.fragment, []).append(entry.label)
+    started: set[int | None] = set()  # parents of the ordinary chapters started in this file
+    for entry, parent in entries:
+        target = elements.get(entry.fragment)
+        if target is None:
+            events.append(ChapterStart(entry.label))
+            started.add(parent)
+            continue
+        caption = picture_caption(target) if entry.level > 1 else None
+        if caption is None:
+            started.add(parent)
+        elif caption == "caption" or parent in started:
+            continue  # it names a picture in a chapter that's already started
+        targets.setdefault(entry.fragment, []).append(entry.label)
     events.extend(DocumentWalker(targets).walk(root))
     return events
 

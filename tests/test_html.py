@@ -87,6 +87,66 @@ def test_scripts_styles_and_markup_noise_are_not_read(tmp_path: Path) -> None:
     assert "never read" not in str(book) and "neverRead" not in str(book)
 
 
+def test_headings_drawn_as_pictures_start_chapters(tmp_path: Path) -> None:
+    rabbits = "Once upon a time there were four little Rabbits, and their names were Peter."
+    garden = "Now, my dears, said old Mrs. Rabbit one morning, you may go into the fields."
+    body = (
+        f'<h2><img src="ch1.png" alt="CHAPTER I. THE BURROW"></h2><p>{rabbits}</p>'
+        f'<h2><img src="ch2.png" alt="CHAPTER II. THE GARDEN"></h2><p>{garden}</p>'
+    )
+
+    book = read_html(_write(tmp_path, _page(body, head="<title>Peter Rabbit</title>")))
+
+    assert titles_of(book) == ["CHAPTER I. THE BURROW", "CHAPTER II. THE GARDEN"]
+    assert paragraphs_of(book) == [[rabbits], [garden]]
+
+
+def test_words_in_another_script_drawn_in_a_sentence_are_read(tmp_path: Path) -> None:
+    """Old books drew Greek words as pictures. Their alt text is read in their place, but alt
+    text in the sentence's own script describes a picture, and isn't."""
+    body = (
+        '<h1>Chapter 1</h1><p>The motto over the door was <img src="greek.png" alt="γνῶθι '
+        'σεαυτόν"> and he read it aloud every morning.</p>'
+        '<p>The word<img src="logos.png" alt="λόγος">means a word.</p>'
+        '<p>The sign <img src="leaf.png" alt="Fleuron"> marked the end.</p>'
+        '<p><img src="greek.png" alt="γνῶθι σεαυτόν"></p>'
+        # With no words of its own, a paragraph's script can't be told: alt text isn't read.
+        '<p><img src="map.png" alt="Map of the island"> 1843.</p>'
+        '<p>“<img src="motto.png" alt="Εικόνα">” 1843.</p>'
+    )
+
+    book = read_html(_write(tmp_path, _page(body)))
+
+    assert paragraphs_of(book) == [
+        [
+            "The motto over the door was γνῶθι σεαυτόν and he read it aloud every morning.",
+            "The word λόγος means a word.",
+            "The sign marked the end.",
+            "1843.",
+            "“” 1843.",
+        ]
+    ]
+
+
+def test_latin_alt_text_in_a_book_in_another_script_describes_a_picture(tmp_path: Path) -> None:
+    """Transcribers describe pictures in English, so Latin-script alt text in a Russian
+    sentence isn't words that were drawn, and isn't read."""
+    body = '<h1>Глава 1</h1><p>Он открыл дверь <img src="door.png" alt="Illustration"> и вошёл.</p>'
+
+    book = read_html(_write(tmp_path, _page(body, lang="ru")))
+
+    assert paragraphs_of(book) == [["Он открыл дверь и вошёл."]]
+
+
+def test_a_drop_cap_in_a_heading_of_its_own_starts_the_next_paragraph(tmp_path: Path) -> None:
+    body = '<h2><img src="t.png" alt="T"></h2><p>he quick fox.</p>'
+
+    book = read_html(_write(tmp_path, _page(body)))
+
+    assert titles_of(book) == ["Alice"]
+    assert paragraphs_of(book) == [["The quick fox."]]
+
+
 def test_metadata_comes_from_the_head(tmp_path: Path) -> None:
     head = (
         "<title>Through the Looking-Glass</title>"
