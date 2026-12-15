@@ -16,7 +16,7 @@ The rules (see "Cleanup" in docs/architecture.md):
 ``footnotes``
     Footnote text: dropped (the default), read at the end of its chapter, or kept where
     it was printed. A chapter that is nothing but notes (an "Endnotes" section) is dropped
-    whole, title and all, when its notes are.
+    whole, title and all, when its notes are, unless its title refers to a note.
 ``links``
     Web addresses and email addresses.
 ``captions``
@@ -161,18 +161,22 @@ def clean(book: Book, options: CleanupOptions | None = None) -> CleanupResult:
     # Only printed lines split words, and the book's words are only needed if a line does.
     words = book_words(raw) if book.raw and _splits_words(raw) else frozenset[str]()
     chapters: list[Chapter] = []
+    # Each chapter's own text and lines, without its footnotes: what front and back matter
+    # are judged on, so a note ("Boswell, Life of Johnson, vol. ii, p. 41") can't make a
+    # chapter look like a contents page or an index, whatever the footnote switch says.
+    own_texts: list[Chapter] = []
     chapter_lines: list[list[str]] = []
     index_lines: list[list[str]] = []
     removed: list[Removal] = []
     for raw_index, raw_chapter in enumerate(raw):
         log: list[tuple[str, str, int | None]] = []
-        chapter, lines, listed = _clean_chapter(
-            raw_chapter, raw_index, furniture, options, log, words
-        )
-        index = len(chapters) if chapter is not None else None
+        cleaned_chapter = _clean_chapter(raw_chapter, raw_index, furniture, options, log, words)
+        index = len(chapters) if cleaned_chapter is not None else None
         removed.extend(Removal(rule, text, index, page) for rule, text, page in log)
-        if chapter is not None:
+        if cleaned_chapter is not None:
+            chapter, own_text, lines, listed = cleaned_chapter
             chapters.append(chapter)
+            own_texts.append(own_text)
             chapter_lines.append(lines)
             index_lines.append(listed)
 
@@ -185,7 +189,7 @@ def clean(book: Book, options: CleanupOptions | None = None) -> CleanupResult:
         raw=book.raw,
         warnings=book.warnings,
     )
-    matter = _find_matter(chapters, book.title, chapter_lines, index_lines, authors=book.authors)
+    matter = _find_matter(own_texts, book.title, chapter_lines, index_lines, authors=book.authors)
     skipped = frozenset(i for i, kind in enumerate(matter) if kind in options.skip)
     for index in sorted(skipped):
         kind = matter[index]
@@ -201,6 +205,10 @@ def find_matter(book: Book) -> tuple[Matter | None, ...]:
 
 
 _Log = list[tuple[str, str, int | None]]  # (rule, text, page)
+# A cleaned chapter, the same chapter without its footnotes, its lines as printed without
+# its footnotes (or its page furniture, when that's removed), and those of the lines that a
+# layout model marked as a contents list or index.
+_Cleaned = tuple[Chapter, Chapter, list[str], list[str]]
 
 
 def _clean_chapter(
@@ -210,10 +218,9 @@ def _clean_chapter(
     options: CleanupOptions,
     log: _Log,
     words: Container[str] = frozenset(),
-) -> tuple[Chapter | None, list[str], list[str]]:
-    """Clean one chapter. Returns it (None if nothing is left), its lines as printed, and
-    the lines of those that a layout model marked as a contents list or index. ``words`` is
-    the book's vocabulary, for rejoining split words (see :func:`join_lines`)."""
+) -> _Cleaned | None:
+    """Clean one chapter. Returns None if nothing of it is left (see :data:`_Cleaned`).
+    ``words`` is the book's vocabulary, for rejoining split words (see :func:`join_lines`)."""
     flow: list[Block] = []
     notes: list[Block] = []
     lines: list[str] = []
@@ -223,9 +230,10 @@ def _clean_chapter(
         if (raw_index, block_index) in furniture and options.page_numbers:
             log.append(("page-numbers", _plain(text), block.page))
             continue
-        lines.extend(block.lines)
-        if block.document_index:
-            listed.extend(block.lines)
+        if block.role is not Role.FOOTNOTE:
+            lines.extend(block.lines)
+            if block.document_index:
+                listed.extend(block.lines)
         if block.role is Role.TABLE and options.tables:
             log.append(("tables", _plain(" / ".join(block.lines)), block.page))
             continue
@@ -241,12 +249,15 @@ def _clean_chapter(
         flow.append(block)
 
     paragraphs: list[str] = []
+    own_text: list[str] = []  # the paragraphs that aren't footnotes
     for block in _join_fragments(flow):
         rows = block.lines if block.role is Role.TABLE else (join_lines(block.lines, words),)
         for row in rows:
             paragraph = _finish(row, options, log, block.page)
             if paragraph:
                 paragraphs.append(paragraph)
+                if block.role is not Role.FOOTNOTE:
+                    own_text.append(paragraph)
     for note in _join_fragments(notes):
         text = join_lines(note.lines, words)
         if options.footnote_markers:
@@ -263,15 +274,23 @@ def _clean_chapter(
         # A section of nothing but notes (an "Endnotes" chapter) goes with its notes, so its
         # title isn't read on its own.
         log.append(("footnotes", _plain(title), None))
-        return None, lines, listed
+        return None
     if not title and not paragraphs:
-        return None, lines, listed
-    return Chapter(title, tuple(paragraphs)), lines, listed
+        return None
+    return Chapter(title, tuple(paragraphs)), Chapter(title, tuple(own_text)), lines, listed
 
 
 def _only_notes(raw: RawChapter) -> bool:
-    """Return whether a chapter has text and all of it is footnotes."""
-    return bool(raw.blocks) and all(block.role is Role.FOOTNOTE for block in raw.blocks)
+    """Return whether a chapter is a section of notes: it has text, all of it footnotes.
+
+    A title with a note reference in it ("Part One¹") isn't a notes section's title: it heads
+    a chapter with no text of its own, followed only by the note on the title.
+    """
+    return (
+        bool(raw.blocks)
+        and all(block.role is Role.FOOTNOTE for block in raw.blocks)
+        and MARKER_START not in raw.title
+    )
 
 
 # --- Page furniture ----------------------------------------------------------------------------
@@ -484,7 +503,7 @@ def _join_fragments(blocks: Sequence[Block]) -> list[Block]:
             and block.role in (Role.BODY, Role.FOOTNOTE)
             and previous.band is None
             and block.band is None
-            and _carries_on(previous.lines, block.lines)
+            and carries_on(previous.lines, block.lines)
         ):
             result[-1] = Block(
                 (*previous.lines, *block.lines),
@@ -498,7 +517,10 @@ def _join_fragments(blocks: Sequence[Block]) -> list[Block]:
     return result
 
 
-def _carries_on(before: Sequence[str], after: Sequence[str]) -> bool:
+def carries_on(before: Sequence[str], after: Sequence[str]) -> bool:
+    """Whether the lines ``after`` may carry on the text of the lines ``before``: its last
+    line ends in a hyphen or a dash, or doesn't end a sentence, or ``after`` starts in
+    lowercase."""
     last = _plain(before[-1]).rstrip() if before else ""
     first = after[0].lstrip() if after else ""
     if not last or not first:
@@ -517,16 +539,31 @@ _NOTE_LABEL = re.compile(
     rf"^\s*(?:{MARKER_START}[^{MARKER_END}]*{MARKER_END}|\d{{1,3}}[.)]?|[*\u2020\u2021\u00a7\u00b6#]+)\s*"
 )
 _TLD = r"(?:com|org|net|edu|gov|int|mil|info|biz|io|co|uk|us|ca|au|de|fr|eu)"
+# The rest of an address. It ends at a space, a quote, a dash ("www.census.gov—and", or
+# "www.census.gov--and" where a plain-text book types its dashes), an ellipsis ("…" or
+# "...") or a closing bracket it didn't open. A bracketed part ("a(1)") stays in it, unless a
+# letter comes straight after the bracket ("a(1)and"). The "xn--" of a punycode domain name
+# isn't a dash. The dashes are the em and en dashes, the horizontal bar some translations
+# use, the figure dash and the minus sign.
+_URL_DASHES = r"\u2014\u2013\u2015\u2012\u2212"
+_URL_CHARACTER = (
+    rf"[^\s<>\"\u201c\u201d()\[\]{{}}{_URL_DASHES}\u2026.-]|\.(?!\.\.)|-(?!-)|(?<=\bxn)--"
+)
+_URL_INSIDE = rf"[^\s<>\"\u201c\u201d()\[\]{{}}{_URL_DASHES}\u2026]*"
+_URL_BRACKETS = rf"\({_URL_INSIDE}\)|\[{_URL_INSIDE}\]|\{{{_URL_INSIDE}\}}"
+_URL_TAIL = rf"(?:{_URL_CHARACTER}|(?:{_URL_BRACKETS})(?![^\W\d_]))*(?:{_URL_BRACKETS})?"
 # A query that a line break split from its address after "?" or "&" ("title=...").
-_QUERY_WRAP = r"(?:(?<=[?&])\s+[\w.~%+-]+=[^\s<>\"\u201c\u201d]*)*"
+_QUERY_WRAP = rf"(?:(?<=[?&])\s+[\w.~%+-]+={_URL_TAIL})*"
 _URL = re.compile(
-    rf"(?:\b(?:https?|ftp)://|\bwww\.)[^\s<>\"\u201c\u201d]+{_QUERY_WRAP}"
-    rf"|\b(?:[a-z0-9-]+\.)+{_TLD}/[^\s<>\"\u201c\u201d]*{_QUERY_WRAP}"
-    r"|\bmailto:[^\s<>\"]+"
+    rf"(?:\b(?:https?|ftp)://|\bwww\.)(?={_URL_CHARACTER}|[(\[{{]){_URL_TAIL}{_QUERY_WRAP}"
+    rf"|\b(?:[a-z0-9-]+\.)+{_TLD}/{_URL_TAIL}{_QUERY_WRAP}"
+    rf"|\bmailto:(?={_URL_CHARACTER}){_URL_TAIL}"
     r"|\b[\w.+-]+@(?:[a-z0-9-]+\.)+[a-z]{2,}\b",
     re.IGNORECASE,
 )
-_URL_TRAILING = ".,;:!?)]}'\"\u2019\u201d"
+# Punctuation after an address, which stays in the text. A closing bracket in the address is
+# always one it opened (".../Python_(language)"), so it stays in the address.
+_URL_TRAILING = ".,;:!?'\"\u2019\u201d"
 _EMPTY_BRACKETS = re.compile(r"\(\s*\)|\[\s*\]|<\s*>|\{\s*\}")
 _SPACE_BEFORE_PUNCTUATION = re.compile(r"\s+([,.;:!?\u2026)\]])")
 _CAPTION = re.compile(
@@ -569,7 +606,8 @@ def _finish(
 
     def marker(match: re.Match[str]) -> str:
         if options.footnote_markers:
-            log.append(("footnote-markers", match.group(1), page))
+            if match.group(1):  # an empty one (a note with no label) removes nothing
+                log.append(("footnote-markers", match.group(1), page))
             return ""
         return match.group(1)
 
@@ -600,9 +638,18 @@ _NUMBER_WORD = (
     "fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|"
     "eighty|ninety|hundred"
 )
-_ROMAN = r"(?=[ivxlcdm])m{0,4}(?:cm|cd|d?c{0,3})(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})"
-NUMBER_PATTERN = rf"(?:\d+|{_ROMAN}|(?:{_NUMBER_WORD})(?:[- ](?:{_NUMBER_WORD}))?)"
-"""A chapter number: "12", "XII" or "Twelve" (matched case-insensitively)."""
+_ORDINAL_WORD = (
+    "first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|eleventh|twelfth|"
+    "thirteenth|fourteenth|fifteenth|sixteenth|seventeenth|eighteenth|nineteenth|twentieth|"
+    "thirtieth|fortieth|fiftieth|sixtieth|seventieth|eightieth|ninetieth|hundredth"
+)
+# "First", "the Second", "the Twenty-First", and "the Last" (Dickens's last chapters).
+_ORDINAL = rf"(?:the\s+)?(?:(?:{_NUMBER_WORD})[- ])?(?:{_ORDINAL_WORD})|the\s+last"
+# A Roman numeral of one letter or more (the look-behind stops an empty match before "Love").
+_ROMAN = r"(?=[ivxlcdm])m{0,4}(?:cm|cd|d?c{0,3})(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})(?<=[ivxlcdm])"
+NUMBER_PATTERN = rf"(?:\d+|{_ROMAN}|{_ORDINAL}|(?:{_NUMBER_WORD})(?:[- ](?:{_NUMBER_WORD}))?)"
+"""A chapter number: "12", "XII", "Twelve", "First" or "the Twelfth" (matched
+case-insensitively)."""
 
 # "Chapter 3", "PART IV", "Book Two", "Stave I"…
 _NUMBERED_HEADING = re.compile(
@@ -675,9 +722,10 @@ FRONT_MATTER_WORDS = 100
 SHORT_SECTION_WORDS = 400
 # A copyright page that says it is one ("All rights reserved", an ISBN) fits on two pages.
 COPYRIGHT_PAGE_WORDS = 1000
-# Prose is paragraphs longer than ENTRY_WORDS that end a sentence and aren't full of numbers
-# (see _is_prose). A list is mostly not prose, and never has PROSE_RUN paragraphs of prose of
-# PROSE_WORDS or more in a row.
+# A list's entries are short: under ENTRY_WORDS words. Prose is paragraphs longer than
+# ENTRY_WORDS that end a sentence and aren't full of numbers (see _is_prose). A list is mostly
+# not prose, and never has PROSE_RUN paragraphs of prose of PROSE_WORDS or more in a row. A
+# paragraph of PROSE_WORDS or more that ends a sentence is prose to _has_prose.
 ENTRY_WORDS = 15
 PROSE_WORDS = 40
 PROSE_RUN = 3
@@ -693,7 +741,12 @@ RUN_TOGETHER_ENTRIES = 3
 CONTENTS_SHARE = 0.1
 
 _TITLES: dict[Matter, re.Pattern[str]] = {
-    Matter.CONTENTS: re.compile(r"^\W*(?:table\s+of\s+)?contents\W*$", re.IGNORECASE),
+    Matter.CONTENTS: re.compile(  # "Contents", "DETAILED CONTENTS", "Contents of Volume I."
+        r"^\W*(?:(?:detailed|analytical|general|full|complete|synoptical)\s+)?"
+        r"(?:table\s+of\s+)?contents"
+        r"(?:\s+of\s+(?:the\s+)?(?:\w+\s+)?(?:volume|vol\.|book|part)(?:\s+\w+)?)?\W*$",
+        re.IGNORECASE,
+    ),
     Matter.COPYRIGHT: re.compile(r"\b(?:(?:un)?copyright|imprint|legal\s+notice)\b", re.I),
     Matter.INDEX: re.compile(r"^\W*(?:general\s+|subject\s+)?index\b", re.IGNORECASE),
     Matter.ALSO_BY: re.compile(
@@ -710,11 +763,14 @@ _TITLES: dict[Matter, re.Pattern[str]] = {
         r"\b(?:title\s*page|half[\s-]*title|dedication|frontispiece)\b", re.IGNORECASE
     ),
 }
+# A list of the book's pictures, which is read no more than its contents (when it reads as a
+# list: see _reads_as_list).
+_PICTURE_LIST = re.compile(r"^\W*(?:list\s+of\s+(?:the\s+)?)?(?:illustrations|plates)\W*$", re.I)
 # Titles of front matter that is under FRONT_MATTER_WORDS: a long section called "Preface to
 # the Second Edition" is a preface.
 _SHORT_FRONT_TITLE = re.compile(
     r"\b(?:editions?|epigraphs?|transcriber[\u2019']?s\s+notes?|(?:front|main|back)\s+matter)\b|"
-    r"^\W*(?:list\s+of\s+(?:the\s+)?)?(?:illustrations|plates)\W*$",
+    + _PICTURE_LIST.pattern,
     re.IGNORECASE,
 )
 # A title page's credit line: "BY MARK TWAIN", "Translated by Isabel F. Hapgood".
@@ -731,11 +787,28 @@ _PRODUCER_NOTE = re.compile(
 _EDGE_PUNCTUATION = re.compile(r"^[\W_]+|[\W_]+$")
 # A chapter's entry in a list of chapters: "CHAPTER 1.", "CHAPTER II", "Chap. IV".
 _CHAPTER_ENTRY = re.compile(r"\bchap(?:ter|\.)\s+(?:\d+|[ivxlcdm]+)\b", re.IGNORECASE)
-_COPYRIGHT_TEXT = re.compile(
+# What a copyright page says. A notice ("All rights reserved", "Copyright © 1998") or an ISBN
+# makes one. Where it was printed ("Printed in the United States of America") and the Library
+# of Congress's data are signs of one, but a note or an afterword can mention them too ("first
+# printed in England in 1891"; "her letters are in the Library of Congress"): see
+# _says_copyright.
+_COPYRIGHT_NOTICE = re.compile(
     r"\ball\s+rights\s+reserved\b|\bcopyright\s*(?:\u00a9|\(c\))?\s*\d{4}|\u00a9\s*\d{4}|"
-    r"\bISBN\b|\bprinted\s+in\s+the\b|\blibrary\s+of\s+congress\b",
+    r"\bISBN\b",
     re.IGNORECASE,
 )
+_PRINTED_IN = re.compile(
+    r"\bprinted\s+in\s+(?:the\s+)?(?:united\s+states(?:\s+of\s+america)?|u\.\s?s\.(?:\s?a\.)?|usa|"
+    r"united\s+kingdom|u\.\s?k\.|uk|great\s+britain|britain|england|scotland|wales|ireland|"
+    r"canada|australia|new\s+zealand|india|hong\s+kong|singapore|china|japan|germany|"
+    r"france|italy|spain|netherlands|holland|belgium|mexico|south\s+africa)(?!\w)",
+    re.IGNORECASE,
+)
+_LIBRARY_OF_CONGRESS = re.compile(r"\blibrary\s+of\s+congress\b", re.IGNORECASE)
+# A printer's line on its own page at the back: "PRINTED IN THE UNITED STATES OF AMERICA",
+# "Printed in Great Britain by R. Clay and Sons" (under PRINTER_LINE_WORDS words in all).
+_PRINTER_LINE = re.compile(rf"^\W*(?:{_PRINTED_IN.pattern})", re.IGNORECASE)
+PRINTER_LINE_WORDS = 15
 _ALSO_BY_TEXT = re.compile(
     r"^\W*(?:also\s+by|other\s+books\s+by|books\s+by|by\s+the\s+same\s+author)\b", re.IGNORECASE
 )
@@ -903,8 +976,9 @@ def _looks_like(kind: Matter, chapter: Chapter, book_words: int) -> bool:
     if kind is Matter.COPYRIGHT:
         if words >= COPYRIGHT_PAGE_WORDS:
             return False
-        notice = _COPYRIGHT_TEXT.search(" ".join(chapter.paragraphs))
-        return words < SHORT_SECTION_WORDS or notice is not None
+        # A longer one's text must say so too (see _says_copyright), and its title is as good
+        # a sign as being at the front: one sign is enough without a paragraph of prose.
+        return words < SHORT_SECTION_WORDS or _says_copyright(chapter, front=True)
     if kind is Matter.CONTENTS:
         if words < FRONT_MATTER_WORDS:
             return True
@@ -924,10 +998,32 @@ def _comparable(text: str) -> str:
     return "".join(character for character in text.casefold() if character.isalnum())
 
 
+def _has_prose(chapter: Chapter) -> bool:
+    """Whether a section has a paragraph of prose: PROSE_WORDS words or more, ending a
+    sentence."""
+    return any(
+        len(paragraph.split()) >= PROSE_WORDS and _ENDS_SENTENCE.search(paragraph)
+        for paragraph in chapter.paragraphs
+    )
+
+
+def _reads_as_list(chapter: Chapter) -> bool:
+    """Whether a section reads as a list: three entries or more, most of its words in short
+    entries ("Aunt Polly Beguiled"), and no paragraph of prose. A preface that talks about
+    the pictures isn't a list of them."""
+    entries = [p for p in chapter.paragraphs if len(p.split()) < ENTRY_WORDS]
+    listed = sum(len(p.split()) for p in entries)
+    return len(entries) >= 3 and listed * 2 >= _words(chapter) and not _has_prose(chapter)
+
+
 def _kind_by_title(chapter: Chapter, book_title: str, book_words: int) -> Matter | None:
     """The kind of matter a section's title says it is, in a book of ``book_words`` words,
     if its text agrees (see :func:`_looks_like`). A title that says one thing and text that
-    says another is no guide: the text is checked next."""
+    says another is no guide: the text is checked next. A list of illustrations is read no
+    more than the contents, however long, if it reads as a list (see :func:`_reads_as_list`).
+    """
+    if _PICTURE_LIST.search(chapter.title) and _reads_as_list(chapter):
+        return Matter.CONTENTS  # a list of illustrations, however long
     words = _words(chapter)
     for kind, pattern in _TITLES.items():
         if kind is not Matter.PREVIEW and pattern.search(chapter.title):
@@ -1035,6 +1131,22 @@ def _front_by_look(chapter: Chapter, book_title: str, authors: Sequence[str]) ->
     return None
 
 
+def _says_copyright(chapter: Chapter, *, front: bool) -> bool:
+    """Whether a short section's text says it's a copyright page. A notice or an ISBN does.
+    Where it was printed and the Library of Congress's data are only signs, which a note or
+    an afterword can mention too: they count in a section without a paragraph of prose, and
+    after the story it takes both, or a printer's line that is all the section says."""
+    text = " ".join(chapter.paragraphs)
+    if _COPYRIGHT_NOTICE.search(text):
+        return True
+    if _has_prose(chapter):
+        return False
+    signs = sum(1 for sign in (_PRINTED_IN, _LIBRARY_OF_CONGRESS) if sign.search(text))
+    if front or signs >= 2:
+        return signs >= 1
+    return bool(_PRINTER_LINE.match(text)) and len(text.split()) < PRINTER_LINE_WORDS
+
+
 def _kind_by_text(
     chapter: Chapter, lines: Sequence[str], *, front: bool, listed: Sequence[str] = ()
 ) -> Matter | None:
@@ -1042,7 +1154,7 @@ def _kind_by_text(
     short = _words(chapter) < SHORT_SECTION_WORDS
     if short and _ALSO_BY_TEXT.match(opening):
         return Matter.ALSO_BY
-    if short and _COPYRIGHT_TEXT.search(" ".join(chapter.paragraphs)):
+    if short and _says_copyright(chapter, front=front):
         return Matter.COPYRIGHT
     if _has_prose_run(chapter):
         return None  # a contents list or an index has no paragraphs of prose
@@ -1201,7 +1313,7 @@ def _chapter_number(title: str) -> int | None:
     match = _CHAPTER_NUMBER.match(title)
     if match is None or not is_numbered_chapter(title):
         return None
-    number = match.group(1).casefold()
+    number = re.sub(r"^the\s+", "", match.group(1).casefold())  # "the first": "first"
     if number.isdigit():
         return int(number)
     return _SMALL_NUMBERS.get(number, 99)

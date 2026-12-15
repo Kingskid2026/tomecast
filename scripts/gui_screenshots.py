@@ -1,13 +1,16 @@
 """Render every screen of the desktop window, in both themes, to PNG files, headless.
 
     uv run python scripts/gui_screenshots.py [--out local/screenshots] [--cover IMAGE]
-                                             [--width 1200 520]
+                                             [--width 1200 520] [--height 780]
+                                             [--screens chapters ...]
 
 Uses the demo backend in ``tests/gui/demo_backend.py`` (Alice in Wonderland's real numbers),
 the bundled fonts, the real ``DotGrid`` and the ``dots`` image provider when they exist, and
 stand-ins when they don't. Each screen is drawn at each width (default 1200 and 520; any width
 from 400 up) at its own height (the taller of the mockup's height and what the content needs) to
-``<out>/<screen>-<theme>-<width>.png``.
+``<out>/<screen>-<theme>-<width>.png``, or at a fixed height with ``--height`` (what a window of
+that size shows, from the top). Some screens are also drawn in other states (``VARIANTS``):
+``<out>/<screen>-<variant>-<theme>-<width>.png``.
 Any QML warning or error fails the run, after every screen has been tried.
 """
 
@@ -52,6 +55,14 @@ DEFAULT_OUT = ROOT / "local" / "screenshots"
 SCREENS = ("drop", "chapters", "voice", "names", "converting", "done")
 THEMES = ("dark", "light")
 WIDTHS = (1200, 520)
+# Other states of a screen worth a picture: (variant, demo backend method, its argument).
+VARIANTS: dict[str, tuple[tuple[str, str, str], ...]] = {
+    # The AI layout pass (design 3A): the switch off is the plain chapters screen.
+    "chapters": (
+        ("layout-reading", "set_ai_layout", "reading"),
+        ("layout-done", "set_ai_layout", "done"),
+    ),
+}
 MIN_WIDTH = 400
 
 # Platform chatter that isn't about our QML.
@@ -155,19 +166,28 @@ def render(
     out: Path,
     problems: Problems,
     width: int,
+    screens: tuple[str, ...] = SCREENS,
+    fixed_height: int | None = None,
 ) -> list[Path]:
     show = getattr(backend, "show")  # noqa: B009  (the demo module is loaded dynamically)
     written: list[Path] = []
+    shots = [
+        (screen, variant) for screen in screens for variant in (None, *VARIANTS.get(screen, ()))
+    ]
     for theme in THEMES:
-        for screen in SCREENS:
+        for screen, variant in shots:
+            backend.reset()  # type: ignore[attr-defined]
+            backend.set_reduce_motion(True)  # type: ignore[attr-defined]
             show(screen, theme)
-            window.resize(width, window.height())
+            if variant is not None:
+                getattr(backend, variant[1])(variant[2])
+            window.resize(width, fixed_height or window.height())
             settle(app)
             page = find_screen(window, screen)
             # Lay out at the mockup's height first, then grow until the content fits.
-            floor = int(page.property("designHeight"))
+            floor = fixed_height or int(page.property("designHeight"))
             height = floor
-            for _ in range(6):
+            for _ in range(1 if fixed_height else 6):
                 window.resize(width, height)
                 settle(app, 0.25)  # lists lay out their rows over a few frames
                 wait_for_images(app, window)
@@ -175,12 +195,13 @@ def render(
                 window.grabWindow()  # a rendered frame runs the layout polish that's still due
                 settle(app, 0.05)
                 needed = max(floor, int(page.property("naturalHeight")))
-                if needed == height:
+                if needed == height or fixed_height:
                     break
                 height = needed
             scale = os.environ["QT_SCALE_FACTOR"]
             suffix = "" if float(scale) == 1 else f"@{scale}x"
-            path = out / f"{screen}-{theme}-{width}{suffix}.png"
+            name = f"{screen}-{variant[0]}" if variant is not None else screen
+            path = out / f"{name}-{theme}-{width}{suffix}.png"
             image = window.grabWindow()
             if image.isNull() or not image.save(str(path)):
                 problems.add(f"couldn't save {path}")
@@ -208,6 +229,18 @@ def main(argv: list[str] | None = None) -> int:
         nargs="+",
         default=list(WIDTHS),
         help=f"window width(s) (default {' '.join(map(str, WIDTHS))}); file names end in -<width>",
+    )
+    parser.add_argument(
+        "--height",
+        type=int,
+        help="draw every screen at this window height (default: as tall as its content needs)",
+    )
+    parser.add_argument(
+        "--screens",
+        nargs="+",
+        choices=SCREENS,
+        default=list(SCREENS),
+        help="which screens to draw (default: all)",
     )
     parser.add_argument(
         "--scale",
@@ -254,7 +287,9 @@ def main(argv: list[str] | None = None) -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     written: list[Path] = []
     for width in args.width:
-        written += render(app, window, backend, args.out, problems, width)
+        written += render(
+            app, window, backend, args.out, problems, width, tuple(args.screens), args.height
+        )
     window.close()
     return report(problems, written)
 

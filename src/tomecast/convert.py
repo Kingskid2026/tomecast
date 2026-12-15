@@ -14,15 +14,18 @@ from __future__ import annotations
 
 import hashlib
 import itertools
+import logging
 import shutil
 import tempfile
 import threading
 import wave
+from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol
 
+from tomecast import language
 from tomecast.audio import concatenate_wavs, read_wav, wav_info, write_silence
 from tomecast.book import Book
 from tomecast.chunking import Boundary, Chunk, chunk_paragraphs
@@ -30,11 +33,11 @@ from tomecast.packaging import (
     AudiobookInfo,
     ChapterAudio,
     PackagedChapter,
-    cover_is_usable,
+    cover_problem,
     write_m4b,
     write_mp3s,
 )
-from tomecast.textprep import TextPrep, titled_by_letter
+from tomecast.textprep import TextPrep, titled_by_letter, titled_by_number
 
 # Seconds of silence after each kind of chunk.
 GAP_AFTER = {Boundary.PART: 0.1, Boundary.SENTENCE: 0.3, Boundary.PARAGRAPH: 0.6}
@@ -85,6 +88,13 @@ PIECE_GAP_SECONDS = 0.05
 
 class MissingAudioError(RuntimeError):
     """Raised when a chunk still has no usable audio after retrying."""
+
+
+class UnreadableTextError(MissingAudioError):
+    """Raised by :func:`plan_chunks`, before anything is downloaded or voiced, for text the
+    voice can't say: a piece whose letters it has no sound for at all, or a book mostly in a
+    script the voice can't read. Without this the engine would fail on that piece hours into
+    the book, or read the whole book as letter names."""
 
 
 class ConversionCancelled(Exception):
@@ -206,6 +216,8 @@ def plan_chunks(
     max_chars: int,
     chapters: Sequence[int] | None = None,
     prep: TextPrep | None = None,
+    voice: str | None = None,
+    warn: Callable[[str], None] | None = None,
 ) -> list[list[Chunk]]:
     """Chunk the chapters of ``book`` (title first), one list per chapter.
 
@@ -216,13 +228,132 @@ def plan_chunks(
     This is the one place text prep happens: every paragraph goes through ``prep`` (numbers,
     abbreviations, pronunciation fixes) just before chunking. Without a ``prep``, the book's
     own language rules are used and no pronunciation lists.
+
+    The text is then checked against the voice (:func:`check_voice`): a piece the voice has
+    no sound for, or with ``voice`` given, a book mostly in a script it can't read, raises
+    :class:`UnreadableTextError`. Stretches of such a script in a book it can read are kept,
+    and each chapter that has them gets a warning, passed to ``warn`` (by default, logged).
     """
     prep = prep or TextPrep.for_language(book.language)
     by_letter = titled_by_letter(book.chapters)
-    return [
-        chunk_paragraphs(index, prep.chapter(book.chapters[index], by_letter=by_letter), max_chars)
-        for index in select_chapters(book, chapters)
+    by_number = titled_by_number(book.chapters)
+    selected = select_chapters(book, chapters)
+    plan = [
+        chunk_paragraphs(
+            index,
+            prep.chapter(book.chapters[index], by_letter=by_letter, by_number=by_number),
+            max_chars,
+        )
+        for index in selected
     ]
+    for warning in check_voice(book, selected, plan, voice):
+        (warn or _log_warning)(warning)
+    return plan
+
+
+_log = logging.getLogger(__name__)
+# Warnings about text a voice can't read, after this many chapters, are summed up in one.
+MAX_SCRIPT_WARNINGS = 10
+
+
+def _log_warning(message: str) -> None:
+    _log.warning("%s", message)
+
+
+def check_voice(
+    book: Book, selected: Sequence[int], plan: Sequence[Sequence[Chunk]], voice: str | None
+) -> list[str]:
+    """Check the planned text against the voice that will read it, before anything is voiced,
+    and return warnings for the user. ``voice`` is the voice the book is read in once it's
+    routed (:func:`tomecast.voices.route`), not always the one chosen: a premium voice gives
+    a book in another language to a Kokoro voice. ``selected`` are the chapters of ``plan``,
+    by index into ``book.chapters``.
+
+    Every piece must have something the voice can say: a piece whose letters are all ones
+    eSpeak NG has no sound for (Cherokee, a circled number in a book without English rules)
+    raises :class:`UnreadableTextError`, naming the piece, rather than stopping the book
+    there hours in. Without a ``voice`` only the letters no voice has a sound for count.
+
+    With a ``voice``, a book mostly in a script the voice can't read (Chinese characters for
+    an English voice) is refused too: it would come out as letter names or noise. In a book it
+    can read, every word is still kept, and a warning names each chapter with stretches of
+    such a script (a Greek quotation in an English book), and the script.
+    """
+    reading = language.voice_language(voice) if voice is not None else None
+    for chunks in plan:
+        for chunk in chunks:
+            if chunk.speakable and language.has_no_sound(chunk.text, reading):
+                raise UnreadableTextError(
+                    f"the voice has nothing to say for {chunk.id} ({chunk.text[:80]!r}): it "
+                    "has no sound for any of its letters. Add a pronunciation fix for it (see "
+                    "the README), or take it out of the book"
+                )
+    if voice is None or reading is None:
+        return []
+
+    counts = language.script_counts(" ".join(c.text for chunks in plan for c in chunks))
+    unreadable = Counter({s: n for s, n in counts.items() if not language.reads(reading, s)})
+    if unreadable and unreadable.total() * 2 > counts.total():
+        raise UnreadableTextError(_unreadable_book(book, voice, unreadable.most_common(1)[0][0]))
+
+    warnings: list[tuple[int, str]] = []  # (chapter, warning)
+    for index, chunks in zip(selected, plan, strict=True):
+        runs = language.unreadable_runs(" ".join(chunk.text for chunk in chunks), reading)
+        by_script: dict[str, list[str]] = {}
+        for run in runs:
+            by_script.setdefault(run.script, []).append(run.text)
+        for script, texts in by_script.items():
+            warning = _unreadable_runs(book, index, voice, script, texts, reading)
+            warnings.append((index, warning))
+    said = [warning for _, warning in warnings[:MAX_SCRIPT_WARNINGS]]
+    if rest := {index for index, _ in warnings[MAX_SCRIPT_WARNINGS:]}:
+        chapters = f"{len(rest)} more {'chapter has' if len(rest) == 1 else 'chapters have'}"
+        said.append(f"{chapters} text the voice {voice} can't read too.")
+    return said
+
+
+def _unreadable_book(book: Book, voice: str, script: str) -> str:
+    """Why a book mostly in ``script`` can't be read by ``voice``."""
+    code = language.normalize_language(book.language)
+    said = f" ({language.language_name(code)}, {code})" if code else ""
+    readers = [other for other in language.LANGUAGE_NAMES if language.reads(other, script)]
+    if code is not None and script in language.written_in(code):
+        readers = [code]  # the book's own language's voices, if there are any
+    if voices := language.voices_for(*readers):
+        others = f"{voices[0].upper()}{voices[1:]} read it (see `tomecast voices`)."
+    elif code is not None and readers == [code]:
+        others = f"No voice reads {language.language_name(code)} yet."
+    else:
+        others = f"No voice reads {language.script_text(script)} yet."
+    return (
+        f"this book{said} is mostly {language.script_text(script)}, but the voice {voice} "
+        f"reads {language.voice_reads(voice)}, so it can't read the words: they'd come out "
+        f"as letter names or noise. {others}"
+    )
+
+
+def _unreadable_runs(
+    book: Book, index: int, voice: str, script: str, texts: list[str], reading: str
+) -> str:
+    """The warning for a chapter with stretches of ``script`` that ``voice`` can't read."""
+    title = book.chapters[index].title
+    if not title:
+        chapter = f"Chapter {index + 1}"
+    elif title.casefold().startswith("chapter"):  # not "Chapter 1, “Chapter 1”,"
+        chapter = f"“{title}”"
+    else:
+        chapter = f"Chapter {index + 1}, “{title}”,"
+    first = texts[0] if len(texts[0]) <= 60 else texts[0][:59].rstrip() + "…"
+    more = len(texts) - 1
+    places = f", and {more} more {'place' if more == 1 else 'places'}" if more else ""
+    if all(language.has_no_sound(text, reading) for text in texts):
+        problem = "has no sound for, so it will be left out"
+    else:
+        problem = "can't read, so it will come out as letter names or noise"
+    return (
+        f"{chapter} has {language.script_text(script)} that the voice {voice} {problem}: "
+        f"“{first}”{places}."
+    )
 
 
 def convert_book(
@@ -269,8 +400,9 @@ def convert_book(
     """
     warnings = list(book.warnings)  # what the reader couldn't read: a damaged page, say
     cover = book.cover
-    if cover is not None and not cover_is_usable(cover):
-        warnings.append("The book's cover image is damaged, so the audiobook has no cover.")
+    problem = cover_problem(cover) if cover is not None else None
+    if problem is not None:  # "damaged", or "too large (12000 by 12000 pixels)"
+        warnings.append(f"The book's cover image is {problem}, so the audiobook has no cover.")
         cover = None
 
     voice_speed = getattr(engine, "voice_speed", 1.0)  # test fakes may not have one

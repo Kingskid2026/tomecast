@@ -275,7 +275,7 @@ def test_an_italian_book_with_a_premium_voice_goes_to_the_closest_kokoro_voice(
     assert cli.main(["convert", str(book), "--voice", "UK_George"]) == 0
     (engine,) = FakeKokoro.made
     assert not isinstance(engine, FakeMing)
-    assert engine.label == "Fake (bm_george)"  # not if_sara: that file isn't pinned yet
+    assert engine.label == "Fake (bm_george)"  # not if_sara: no routing to it yet
     assert "hasn't been checked for Italian books" in capsys.readouterr().out
 
 
@@ -507,9 +507,18 @@ def test_a_book_the_check_cant_read_is_refused_before_anything_is_voiced(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     _never_rolled_back(monkeypatch)
+    # Mostly English, so the voice check only warns about the Greek; but the listen-back check
+    # can't read the piece that's all Greek.
     book = build_epub(
         tmp_path / "greek.epub",
-        [Page("c1.xhtml", "<p>Ἐν ἀρχῇ ἦν ὁ λόγος, καὶ ὁ λόγος ἦν πρὸς τὸν θεόν.</p>")],
+        [
+            Page(
+                "c1.xhtml",
+                "<p>In the beginning was the Word, and the Word was with God, and the Word was "
+                "God. The same was in the beginning with God.</p>"
+                "<p>Ἐν ἀρχῇ ἦν ὁ λόγος, καὶ ὁ λόγος ἦν πρὸς τὸν θεόν.</p>",
+            )
+        ],
         toc=[NavPoint("Chapter 1", "c1.xhtml")],
         title="Greek",
     )
@@ -517,6 +526,84 @@ def test_a_book_the_check_cant_read_is_refused_before_anything_is_voiced(
     assert "this book can't be checked for skipped words" in capsys.readouterr().err
     assert FakeKokoro.texts == []  # nothing voiced
     assert not any(ears.started for ears in FakeRecogniserServer.made)
+
+
+_ANALECTS = "學而時習之，不亦說乎？有朋自遠方來，不亦樂乎？人不知而不慍，不亦君子乎？"
+
+
+def _premium_download(monkeypatch: pytest.MonkeyPatch) -> None:
+    model = Asset(
+        name="Ming-3.0-tts premium voice model",
+        url="https://example.invalid/ming.gguf",
+        sha256="0" * 64,
+        size=1_742_280_896,
+        path="models/ming.gguf",
+        opt_in=True,
+    )
+    monkeypatch.setattr(ming, "required_assets", lambda use_gpu: (model,))
+
+
+def test_a_book_the_premium_voice_cant_read_is_refused_before_its_download(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The premium voice reads English: a book in Chinese characters that doesn't say its
+    language stays with it, and is refused before 1.8 GB is downloaded for it."""
+    _premium_download(monkeypatch)
+    book = build_epub(
+        tmp_path / "lunyu.epub",
+        [Page("c1.xhtml", f"<h1>學而</h1><p>{_ANALECTS}</p>")],
+        toc=[NavPoint("學而", "c1.xhtml")],
+        language=None,
+    )
+    assert cli.main(["convert", str(book), "--voice", "UK_George", "--yes"]) == 1
+    captured = capsys.readouterr()
+    assert (
+        "tomecast: error: this book is mostly Chinese characters (Han), but the voice UK_George "
+        "reads British English, so it can't read the words"
+    ) in captured.err
+    assert "premium voice" not in captured.out  # no download asked for, or made
+    assert FakeKokoro.made == []
+
+
+def test_a_book_routed_from_the_premium_voice_is_checked_against_the_kokoro_voice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A Chinese book with UK_George goes to Kokoro's George (bm_george), which can't read
+    it: the check names the voice that would read it, not the one chosen."""
+    _premium_download(monkeypatch)
+    book = build_epub(
+        tmp_path / "lunyu.epub",
+        [Page("c1.xhtml", f"<h1>學而</h1><p>{_ANALECTS}</p>")],
+        toc=[NavPoint("學而", "c1.xhtml")],
+        language="zh",
+    )
+    assert cli.main(["convert", str(book), "--voice", "UK_George", "--yes"]) == 1
+    captured = capsys.readouterr()
+    assert (
+        "tomecast: error: this book (Chinese, zh) is mostly Chinese characters (Han), but the "
+        "voice bm_george reads British English, so it can't read the words: they'd come out as "
+        "letter names or noise. The Mandarin Chinese voices read it (see `tomecast voices`).\n"
+    ) in captured.err
+    assert "hasn't been checked for" not in captured.out  # the reason, said once
+    assert FakeKokoro.made == []
+
+    # An Italian book is read by bm_george, and its Greek is checked against bm_george.
+    book = build_epub(
+        tmp_path / "dante.epub",
+        [Page("c1.xhtml", "<h1>Canto</h1><p>Nel mezzo del cammin, disse: ἐπὶ οἴνοπα πόντον.</p>")],
+        toc=[NavPoint("Canto", "c1.xhtml")],
+        language="it",
+    )
+    assert cli.main(["convert", str(book), "--voice", "UK_George", "--yes"]) == 0
+    captured = capsys.readouterr()
+    (engine,) = FakeKokoro.made
+    assert engine.label == "Fake (bm_george)"
+    assert (
+        "Note: The premium voice hasn't been checked for Italian books yet, so this one uses "
+        "Kokoro's George (similar British voice), read with English rules. See `tomecast "
+        "voices` for the Italian voices; use --language if the book's language is wrong.\n"
+    ) in captured.out
+    assert "has Greek text that the voice bm_george can't read" in captured.err
 
 
 # --- Starting a book again after Kokoro took over ------------------------------------------

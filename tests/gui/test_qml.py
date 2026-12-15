@@ -35,6 +35,8 @@ from PySide6.QtQuick import QQuickItem, QQuickWindow
 from PySide6.QtTest import QTest
 from pytestqt.qtbot import QtBot
 
+from tomecast.manifest import AUDIOCPP_VERSION
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # for epub_factory
 from epub_factory import NavPoint, Page, build_epub
 
@@ -262,6 +264,13 @@ def test_drop_screen_texts(app_window: Window, messages: Messages) -> None:
     assert app_window.find("artCredit") is None  # no art credit under the Cantoria
     assert app_window.text("chooseBookButton") == "Choose a book"
     assert app_window.text("noBookLabel") == "NO BOOK YET"
+    # The footer names the pinned engine through Backend.engineLabel (GUI-18).
+    assert app_window.text("engineLabel") == (
+        f"KOKORO 82M · AUDIO.CPP {AUDIOCPP_VERSION} · EVERYTHING STAYS ON THIS COMPUTER"
+    )
+    assert app_window.text("engineLabel") == app_window.backend.property("engineLabel")
+    drop_qml = (GUI_DIR / "qml" / "screens" / "DropScreen.qml").read_text(encoding="utf-8")
+    assert AUDIOCPP_VERSION not in drop_qml  # never typed in by hand again
     assert app_window.get("artImage").property("source") == QUrl("image://dots/cantoria/dark")
     assert not app_window.get("errorBanner").isVisible()
     assert_clean(messages)
@@ -374,7 +383,12 @@ def test_voice_and_speed_controls(app_window: Window, messages: Messages) -> Non
     app_window.click(preview)
     assert app_window.backend.property("previewPlaying") is True
     assert preview.property("glyph") == "pause"
-    assert preview.property("text") == "Pause preview"
+    # It stops (the next press starts again), so it says so, like the other players (GUI-15).
+    assert preview.property("text") == "Stop preview"
+    QAccessible.setActive(True)
+    interface = QAccessible.queryAccessibleInterface(preview)
+    assert interface is not None
+    assert interface.text(QAccessible.Text.Name) == "Stop preview"
 
     # Alice has names to check, so Next leads to them, and Start converting is there.
     assert not app_window.get("startConvertingButton").isVisible()
@@ -662,6 +676,7 @@ def test_backend_property_list_matches_the_contract(backend: DemoBackend) -> Non
 
 
         "bookHasPages", "skipPageNumbers",
+        "aiLayout", "aiLayoutNote", "aiLayoutBusy", "aiLayoutPages", "aiLayoutPagesDone",
         "footnotesAtEnd", "previewAvailable", "downloadNote", "premiumNote", "stage",
         "downloadLabel",
         "chunksDone", "chunksTotal",
@@ -672,7 +687,8 @@ def test_backend_property_list_matches_the_contract(backend: DemoBackend) -> Non
     meta = backend.metaObject()
     names = {meta.property(i).name() for i in range(meta.propertyCount())}
     assert contract <= names
-    assert {"minSpeed", "maxSpeed", "speedStep"} <= names  # constants: no notify signal
+    constants = {"minSpeed", "maxSpeed", "speedStep", "engineLabel"}  # no notify signal
+    assert constants <= names
     for name in contract:
         assert meta.property(meta.indexOfProperty(name)).hasNotifySignal(), name
     slots = {
@@ -681,7 +697,7 @@ def test_backend_property_list_matches_the_contract(backend: DemoBackend) -> Non
         "setUseGpu",
 
 
-        "setSkipPageNumbers", "setFootnotesAtEnd",
+        "setSkipPageNumbers", "setFootnotesAtEnd", "setAiLayout", "stopAiLayout",
         "togglePreview",
         "startConversion", "pauseConversion", "resumeConversion", "cancelConversion",
         "openOutputFolder", "convertAnother",
@@ -1204,6 +1220,104 @@ def test_skip_switches_wrap_as_in_the_mockup(
     assert_clean(messages)
 
 
+# -- "Read complex layouts with AI" (design 3A) -----------------------------------------------
+
+
+def test_the_ai_layout_switch_joins_the_skip_switches_for_pdfs(
+    app_window: Window, messages: Messages
+) -> None:
+    app_window.show("chapters")
+
+    assert app_window.text("aiLayoutSwitch") == "Read complex layouts with AI"
+    assert app_window.get("aiLayoutSwitch").property("checked") is False
+    assert _qml_type(app_window.get("aiLayoutSwitch")) == _qml_type(
+        app_window.get("footnotesAtEndSwitch")
+    )
+    assert app_window.get("aiLayoutSwitch").parentItem().objectName() == "skipSwitches"
+    # Its note names the model, its size and its licence: ticking it is the consent.
+    assert app_window.text("aiLayoutNote") == demo_backend.LAYOUT_NOTES["off"]
+    assert app_window.get("aiLayoutNote").property("color") == QColor("#7E7E7E")  # Theme.muted
+    assert not app_window.get("aiLayoutProgress").isVisible()
+
+    app_window.backend.set_book_has_pages(False)
+    app_window.settle()
+    assert not app_window.get("aiLayoutSwitch").isVisible()
+    assert not app_window.get("aiLayoutStatus").isVisible()
+    assert_clean(messages)
+
+
+def test_ticking_it_shows_the_pages_being_read_and_stop_ends_it(
+    app_window: Window, messages: Messages
+) -> None:
+    app_window.show("chapters")
+
+    app_window.click("aiLayoutSwitch")
+
+    assert ("setAiLayout", (True,)) in app_window.backend.calls
+    assert app_window.get("aiLayoutSwitch").property("checked") is True
+    assert app_window.text("aiLayoutNote") == (
+        "READING THE LAYOUT · PAGE 37 OF 192 · ABOUT 2 MIN LEFT"
+    )
+    assert app_window.get("aiLayoutNote").property("color") == QColor("#F2F2F2")  # Theme.text
+    dots = app_window.get("aiLayoutDots")
+    assert (dots.property("total"), dots.property("done")) == (192, 36)
+    assert (dots.property("dotSize"), dots.property("gap")) == (5, 3)
+    assert dots.property("columns") == 70
+    assert app_window.text("aiLayoutStop") == "Stop"
+    assert app_window.get("chooseVoiceButton").property("enabled") is False
+
+    app_window.click("aiLayoutStop")
+
+    assert ("stopAiLayout", ()) in app_window.backend.calls
+    assert app_window.get("aiLayoutSwitch").property("checked") is False
+    assert not app_window.get("aiLayoutProgress").isVisible()
+    assert app_window.text("aiLayoutNote") == demo_backend.LAYOUT_NOTES["off"]
+    assert app_window.get("chooseVoiceButton").property("enabled") is True
+    assert_clean(messages)
+
+
+def test_the_note_says_what_the_pass_found(app_window: Window, messages: Messages) -> None:
+    app_window.show("chapters")
+    app_window.backend.set_ai_layout("done")
+    app_window.settle()
+
+    assert app_window.get("aiLayoutSwitch").property("checked") is True
+    assert app_window.text("aiLayoutNote") == demo_backend.LAYOUT_NOTES["done"]
+    assert not app_window.get("aiLayoutProgress").isVisible()
+    assert app_window.get("chooseVoiceButton").property("enabled") is True
+
+    app_window.click("aiLayoutSwitch")
+    assert ("setAiLayout", (False,)) in app_window.backend.calls
+    assert app_window.text("aiLayoutNote") == demo_backend.LAYOUT_NOTES["off"]
+    assert_clean(messages)
+
+
+@pytest.mark.parametrize("state", ["off", "downloading", "reading", "done"])
+@pytest.mark.parametrize("width", [1200, 520, 400])
+def test_the_ai_layout_note_sits_under_the_switches_at_every_width(
+    app_window: Window, messages: Messages, width: int, state: str
+) -> None:
+    app_window.window.resize(width, 780)
+    page = app_window.show("chapters")
+    app_window.backend.set_ai_layout(state)
+    app_window.settle()
+
+    switches = _box(app_window, "skipSwitches")
+    note = _box(app_window, "aiLayoutNote")
+    assert note[0] == switches[0]
+    assert note[1] - (switches[1] + switches[3]) == 6  # the mockup's margin-top: -14px
+    assert _box(app_window, "chapterList")[1] > note[1] + note[3]
+    if state in ("downloading", "reading"):
+        dots, stop = _box(app_window, "aiLayoutDots"), _box(app_window, "aiLayoutStop")
+        assert dots[0] == switches[0]
+        assert dots[2] <= 560  # as wide as the mockup's, at most
+        assert stop[0] - (dots[0] + dots[2]) >= 16
+        assert app_window.get("aiLayoutDots").property("columns") == min(70, int(dots[2] // 8))
+    assert page.property("contentWidth") == width  # nothing scrolls sideways
+    assert sticks_out(page, width) == []
+    assert_clean(messages)
+
+
 # -- the Names step ------------------------------------------------------------------------------
 
 
@@ -1418,6 +1532,45 @@ def test_try_any_word(app_window: Window, messages: Messages) -> None:
     QTest.keyClick(app_window.window, Qt.Key.Key_Return)
     app_window.settle()
     assert app_window.backend.property("tryPlaying") is True
+    assert_clean(messages)
+
+
+def test_try_any_word_stop_stops_after_an_edit(app_window: Window, messages: Messages) -> None:
+    # PR #123 review: with the field edited while it played, the button that reads "Stop"
+    # started the new text instead of stopping. Enter is what plays the edited text.
+    backend = app_window.backend
+    app_window.show("names")
+    button = app_window.get("tryButton")
+    app_window.click("tryField")
+    _type(app_window, "Della")
+    QTest.keyClick(app_window.window, Qt.Key.Key_Return)
+    app_window.settle()
+    assert backend.property("tryPlaying") is True
+    assert button.property("text") == "Stop"
+
+    QTest.keyClick(app_window.window, Qt.Key.Key_End)
+    _type(app_window, " Young")
+    assert button.property("text") == "Stop"  # still playing "Della"
+    backend.calls.clear()
+    app_window.click(button)
+    assert backend.calls == [("playText", ("",))]  # stop, and nothing new to voice
+    assert backend.property("tryPlaying") is False
+    assert (button.property("glyph"), button.property("text")) == ("play", "Hear it")
+
+    # Enter plays the edited text, and Enter after another edit plays that.
+    app_window.click("tryField")
+    QTest.keyClick(app_window.window, Qt.Key.Key_End)
+    QTest.keyClick(app_window.window, Qt.Key.Key_Return)
+    app_window.settle()
+    QTest.keyClick(app_window.window, Qt.Key.Key_End)
+    _type(app_window, "s")
+    QTest.keyClick(app_window.window, Qt.Key.Key_Return)
+    app_window.settle()
+    assert backend.calls[1:] == [("playText", ("Della Young",)), ("playText", ("Della Youngs",))]
+    assert backend.property("tryPlaying") is True
+    app_window.click(button)  # and the button stops it
+    assert backend.calls[-1] == ("playText", ("",))
+    assert backend.property("tryPlaying") is False
     assert_clean(messages)
 
 

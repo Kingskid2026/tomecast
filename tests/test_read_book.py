@@ -1,5 +1,6 @@
 """Tests for ``read_book``, the one entry point that picks the reader for a file."""
 
+import time
 import zipfile
 from pathlib import Path
 
@@ -85,6 +86,80 @@ def test_a_fb2_with_a_long_preamble_is_still_recognized(tmp_path: Path) -> None:
     path.write_bytes(padded)
 
     assert titles_of(read_book(path)) == ["One"]
+
+
+def test_a_text_file_that_mentions_the_fb2_tag_is_read_as_text(tmp_path: Path) -> None:
+    text = (
+        "A Short Guide to Ebook Formats\n\n"
+        "An FB2 file starts with <FictionBook> as its root element.\n\n"
+        "CHAPTER I.\n\nAlice was beginning to get very tired.\n"
+    )
+    path = tmp_path / "guide.txt"
+    path.write_text(text)
+
+    book = read_book(path)
+
+    assert titles_of(book) == ["", "CHAPTER I."]
+    assert [c.paragraphs for c in book.chapters] == [
+        (
+            "A Short Guide to Ebook Formats",
+            "An FB2 file starts with <FictionBook> as its root element.",
+        ),
+        ("Alice was beginning to get very tired.",),
+    ]
+
+
+@pytest.mark.parametrize(
+    "prolog",
+    [
+        b"",
+        b"\xef\xbb\xbf",
+        b'\xef\xbb\xbf<?xml version="1.0" encoding="utf-8"?>\r\n',
+        b"<?xml version='1.0'?>\n<!-- a comment -->\n<?xml-stylesheet href='a.css'?>\n",
+        b"<!DOCTYPE FictionBook>\n  \t",
+    ],
+)
+def test_a_fb2_root_after_any_prolog_is_recognized(tmp_path: Path, prolog: bytes) -> None:
+    body = fb2_document(fb2_sections([("One", ["Text."])]))
+    data = prolog + body[body.index(b"<FictionBook") :]
+    path = tmp_path / "book.txt"
+    path.write_bytes(data)
+
+    assert titles_of(read_book(path)) == ["One"]
+
+
+def test_a_fb2_root_with_a_namespace_prefix_is_recognized(tmp_path: Path) -> None:
+    path = tmp_path / "book.txt"
+    path.write_bytes(
+        b'<?xml version="1.0"?><fb:FictionBook xmlns:fb="http://www.gribuser.ru/xml/fictionbook/2.0">'
+        b"<fb:body><fb:section><fb:title><fb:p>One</fb:p></fb:title><fb:p>Text.</fb:p>"
+        b"</fb:section></fb:body></fb:FictionBook>"
+    )
+
+    assert titles_of(read_book(path)) == ["One"]
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"<html><body><p>&lt;FictionBook&gt;</p><!-- <FictionBook> --></body></html>",
+        b"<FictionBookish><p>Not one.</p></FictionBookish>",
+        b"Notes: <FictionBook xmlns='x'> starts an FB2 file.",
+    ],
+)
+def test_a_file_whose_root_is_not_fictionbook_is_not_fb2(tmp_path: Path, data: bytes) -> None:
+    path = tmp_path / "page.html"
+    path.write_bytes(data)
+
+    assert readers._sniff(path, data) is None
+
+
+def test_sniffing_a_file_full_of_comments_is_quick(tmp_path: Path) -> None:
+    head = (b"<!--a-->" * 600 + b"<p>Not FB2.</p>")[:4096]
+    started = time.monotonic()
+
+    assert readers._sniff(tmp_path / "page.html", head) is None
+    assert time.monotonic() - started < 1
 
 
 def test_content_that_is_not_recognizable_falls_back_to_the_suffix(tmp_path: Path) -> None:

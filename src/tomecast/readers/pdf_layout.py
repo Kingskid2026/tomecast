@@ -41,8 +41,11 @@ from typing import Any, Protocol
 from tomecast.book import MARKER_END, MARKER_START, Band, Role
 from tomecast.cleanup import is_page_number
 from tomecast.readers.pdf import (
+    _MAYBE_END,
+    _MAYBE_START,
     _NOTE_START,
     BAND_SHARE,
+    FRACTION_SLASH,
     _Char,
     _first_letter_is_lowercase,
     _gap,
@@ -158,7 +161,8 @@ class _Word:
 def page_words(chars: Sequence[_Char]) -> list[_Word]:
     """The page's words, cut exactly where :func:`tomecast.readers.pdf._line_text` puts a
     space: at a segment break, a space character, or a gap between words (see
-    :func:`tomecast.readers.pdf._gap`; a gap inside a monospaced glyph's cell isn't one)."""
+    :func:`tomecast.readers.pdf._gap`; a gap inside a monospaced glyph's cell isn't one). A
+    stacked fraction is the exception: see :func:`check_words`."""
     words: list[_Word] = []
     for segment in _segments(chars):
         previous: _Char | None = None
@@ -171,9 +175,18 @@ def page_words(chars: Sequence[_Char]) -> list[_Word]:
     return words
 
 
+# What the line builder adds to a line's text: the brackets around a footnote marker and
+# around a raised number not yet settled as a marker or an exponent, an exponent's "^"
+# ("10⁶" reads "10^6") and a stacked fraction's slash ("8⁄9", see FRACTION_SLASH).
+_ADDED = str.maketrans(
+    "", "", f"{MARKER_START}{MARKER_END}{_MAYBE_START}{_MAYBE_END}^{FRACTION_SLASH}"
+)
+
+
 def _tokens(text: str) -> list[str]:
-    """The words of a built line, with footnote-marker brackets taken out."""
-    return text.replace(MARKER_START, "").replace(MARKER_END, "").split()
+    """The words of a built line, or of the page's words, without what the line builder
+    adds (see ``_ADDED``), so the two can be compared."""
+    return text.translate(_ADDED).split()
 
 
 # --- Words into boxes ------------------------------------------------------------------------
@@ -520,6 +533,11 @@ def check_words(words: Sequence[_Word], result: PageLayoutResult) -> None:
     """Check that the blocks hold every word of the page that isn't a header or footer,
     exactly once, and that the header and footer words plus those make up the whole page.
 
+    The line builder writes some raised numbers its own way ("10⁶" as "10^6", a stacked 8
+    over 9 as "8⁄9", "3 1⁄2" with a space before the fraction), so the words are compared
+    without those marks, and words with a digit in them may be cut differently ("8" and
+    "9," on the page, "8⁄9," in the line) as long as they hold the same characters.
+
     Raises:
         LayoutMismatch: naming a few of the words that are missing or doubled.
     """
@@ -534,9 +552,15 @@ def check_words(words: Sequence[_Word], result: PageLayoutResult) -> None:
         for line in block.lines
         for token in _tokens(line.text)
     )
-    expected = Counter(result.body_words)
-    if spoken != expected:
+    expected = Counter(token for word in result.body_words for token in _tokens(word))
+    missing, extra = expected - spoken, spoken - expected
+    numbers = all(any(char.isdigit() for char in token) for token in missing + extra)
+    if (missing or extra) and not (numbers and _characters(missing) == _characters(extra)):
         raise LayoutMismatch(_difference(expected, spoken))
+
+
+def _characters(words: Counter[str]) -> Counter[str]:
+    return Counter(char for word in words.elements() for char in word)
 
 
 def _difference(expected: Counter[str], got: Counter[str]) -> str:

@@ -102,13 +102,13 @@ def three_chapters(folder: Path) -> list[ChapterAudio]:
 THREE_CHAPTERS_EXPECTED = [("Prologue", 0.0, 1.6), ("The Road", 1.6, 2.9), ("Home", 2.9, 5.15)]
 
 
+def png_chunk(kind: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(kind + data)
+    return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", crc)
+
+
 def tiny_png() -> bytes:
     """A valid 2x2 red PNG, built by hand."""
-
-    def png_chunk(kind: bytes, data: bytes) -> bytes:
-        crc = zlib.crc32(kind + data)
-        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", crc)
-
     width = height = 2
     header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)  # 8-bit RGB
     rows = b"".join(b"\x00" + b"\xff\x00\x00" * width for _ in range(height))
@@ -120,10 +120,24 @@ def tiny_png() -> bytes:
     )
 
 
-def tiny_jpeg(folder: Path) -> bytes:
-    """A valid 16x16 red JPEG, made by the bundled ffmpeg."""
-    path = folder / "cover.jpg"
-    run_ffmpeg("-f", "lavfi", "-i", "color=red:s=16x16", "-frames:v", "1", str(path))
+def black_png(width: int, height: int) -> bytes:
+    """A valid black PNG (8-bit grey), built by hand. Its rows of zeros compress to almost
+    nothing, however big it is: 12000 x 12000 is 140 KB, and decodes to 144 MB."""
+    compressor = zlib.compressobj(9)
+    row = bytes(1 + width)  # each row's filter type (none), then its pixels
+    pixels = b"".join(compressor.compress(row) for _ in range(height)) + compressor.flush()
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + png_chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0))
+        + png_chunk(b"IDAT", pixels)
+        + png_chunk(b"IEND", b"")
+    )
+
+
+def tiny_jpeg(folder: Path, size: str = "16x16") -> bytes:
+    """A valid red JPEG, 16x16 unless ``size`` says otherwise, made by the bundled ffmpeg."""
+    path = folder / f"cover-{size}.jpg"
+    run_ffmpeg("-f", "lavfi", "-i", f"color=red:s={size}", "-frames:v", "1", str(path))
     return path.read_bytes()
 
 
@@ -535,8 +549,58 @@ def test_special_characters_in_titles_survive(tmp_path: Path) -> None:
     run = package(tmp_path, chapters, info)
 
     metadata = read_metadata(run.output)
-    assert [title for title, _, _ in metadata.chapters] == titles
+    # A tag is one line: a line break in a title is a space there.
+    expected = ["Odds = evens; #1 \\ two", "Line one Line two", "Namárië"]
+    assert [title for title, _, _ in metadata.chapters] == expected
     assert metadata.tags["title"] == "Q = A; #1 \\ Namárië"
+
+
+def test_control_characters_are_taken_out_of_the_tags(tmp_path: Path) -> None:
+    """A NUL in a title cut its tag short ("Chapter 1. The "), as ffmpeg reads the tags as C
+    strings. Control characters, lone surrogates and U+FFFD are taken out of every tag."""
+    info = replace(
+        INFO,
+        title="The \x00Test\x7f Book\ufffd",
+        authors=("Ada\x00 Writer", "\x00", "Bo\x9b Coauthor\ud800"),
+        narrator="Kokoro\x1b (af_heart)",
+    )
+    titles = ["Chapter 1. The \x00Door opens", "\x00\x07"]
+    chapters = [
+        ChapterAudio(title, (write_tone(tmp_path / f"{n}.wav", 0.3),), (0.1,))
+        for n, title in enumerate(titles)
+    ]
+
+    run = package(tmp_path, chapters, info)
+
+    metadata = read_metadata(run.output)
+    assert [title for title, _, _ in metadata.chapters] == [
+        "Chapter 1. The Door opens",
+        "Chapter 2",
+    ]
+    assert metadata.tags["title"] == metadata.tags["album"] == "The Test Book"
+    assert metadata.tags["artist"] == metadata.tags["album_artist"] == "Ada Writer, Bo Coauthor"
+    assert metadata.tags["composer"] == "Kokoro (af_heart)"
+
+
+def test_a_huge_title_is_capped_in_the_tags(tmp_path: Path) -> None:
+    """An unclosed <h1> made a 159 KB chapter title. Its tag ends in "…" at a word, within
+    500 characters (1,000 for the book's title). Only the tags are capped: the audio of the
+    title, voiced before packaging, is all there."""
+    huge = "It was the best of times, it was the worst of times, " * 4000  # 212 KB
+    info = replace(INFO, title=huge)
+
+    run = package(
+        tmp_path, [ChapterAudio(huge, (write_tone(tmp_path / "a.wav", 0.3),), (0.1,))], info
+    )
+
+    metadata = read_metadata(run.output)
+    ((title, _, _),) = metadata.chapters
+    for tag, limit in ((title, 500), (metadata.tags["title"], 1000)):
+        assert len(tag) <= limit
+        assert tag.endswith("…")
+        assert huge.startswith(tag.removesuffix("…"))
+        assert huge[len(tag) - 1] == " "  # cut between two words
+    assert run.chapters[0].title == huge
 
 
 # --- Bad input ----------------------------------------------------------------------------
@@ -716,6 +780,139 @@ def test_cover_is_usable_accepts_real_images_and_rejects_damaged_ones(tmp_path: 
     assert cover_is_usable(Cover(tiny_jpeg(tmp_path), "image/jpeg"))
     assert not cover_is_usable(Cover(tiny_png()[:30], "image/png"))  # cut off mid-file
     assert not cover_is_usable(Cover(b"\xff\xd8\xff" + b"\x00" * 40, "image/jpeg"))
+
+
+@pytest.mark.parametrize("size", [(600, 900), (2, 2)])
+def test_a_normal_cover_is_usable(tmp_path: Path, size: tuple[int, int]) -> None:
+    width, height = size
+    png = black_png(width, height)
+    jpeg = tiny_jpeg(tmp_path, f"{width}x{height}")
+
+    for data, media_type in ((png, "image/png"), (jpeg, "image/jpeg")):
+        assert packaging._image_size(data) == size
+        assert packaging.cover_problem(Cover(data, media_type)) is None
+
+
+def test_a_huge_cover_is_refused_from_its_header_without_decoding_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 140 KB PNG of 12000 x 12000 pixels decodes to 144 MB (1.1 GB at 16-bit RGBA), and
+    every player would decode it again. Its size is read from the header, and ffmpeg never
+    runs."""
+    jpeg = bytearray(tiny_jpeg(tmp_path, "600x900"))
+    frame = jpeg.index(b"\xff\xc0")  # the baseline frame header: length, precision, size
+    assert jpeg[frame + 5 : frame + 9] == struct.pack(">HH", 900, 600)
+    jpeg[frame + 5 : frame + 9] = struct.pack(">HH", 12000, 12000)
+
+    def ffmpeg_runs(*args: object, **kwargs: object) -> None:
+        raise AssertionError("ffmpeg ran")
+
+    monkeypatch.setattr(subprocess, "run", ffmpeg_runs)
+    for data, media_type in ((black_png(12000, 12000), "image/png"), (bytes(jpeg), "image/jpeg")):
+        cover = Cover(data, media_type)
+        assert packaging.cover_problem(cover) == "too large (12000 by 12000 pixels)"
+        assert not cover_is_usable(cover)
+
+
+def test_ffmpeg_refuses_a_huge_cover_the_header_check_missed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(packaging, "_image_size", lambda data: None)
+    assert packaging.cover_problem(Cover(black_png(12000, 12000), "image/png")) == "too large"
+
+
+@pytest.mark.parametrize(
+    ("width", "height", "too_large"),
+    [
+        (4096, 4096, False),  # 16.8 megapixels
+        (3000, 4500, False),  # a big real cover
+        (4097, 4096, True),
+        (8192, 100, False),
+        (8193, 100, True),  # no side over 8192
+        (12000, 12000, True),
+    ],
+)
+def test_the_cover_size_limit(width: int, height: int, too_large: bool) -> None:
+    assert packaging._too_large(width, height) is too_large
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"",
+        b"GIF89a",
+        b"\x89PNG\r\n\x1a\n",  # cut off before its header
+        b"\xff\xd8\xff\xda" + b"\x00" * 20,  # image data before any frame header
+        b"\xff\xd8\xff\xe0\x00\x10" + b"\x00" * 14,  # cut off before its frame header
+        b"\xff\xd8\x00" * 10,  # not a marker where one should be
+    ],
+    ids=["empty", "gif", "png-cut-short", "jpeg-data-first", "jpeg-cut-short", "jpeg-no-marker"],
+)
+def test_an_unreadable_header_has_no_size(data: bytes) -> None:
+    """ffmpeg then decides, with the pixel limit."""
+    assert packaging._image_size(data) is None
+
+
+# --- Tag text -----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("Chapter 1. The \x00Door opens", "Chapter 1. The Door opens"),
+        ("  Line one\r\nline\ttwo\x85three  ", "Line one line two three"),
+        ("Bad\ufffd \x1bbytes\x9b and \ud800DEL\x7f", "Bad bytes and DEL"),
+        ("\x00 \x01", ""),
+        ("Namárië 中文", "Namárië 中文"),
+    ],
+)
+def test_tag_text_takes_out_control_characters(value: str, expected: str) -> None:
+    assert packaging._tag_text(value, 100) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "limit", "expected"),
+    [
+        ("aaaa bbbb cccc", 14, "aaaa bbbb cccc"),  # fits
+        ("aaaa bbbb cccc", 12, "aaaa bbbb…"),  # cut at the last space
+        ("aaaa bbbb cccc", 10, "aaaa bbbb…"),  # the cut falls on a space
+        ("x" * 20, 10, "x" * 9 + "…"),  # no space: cut at the limit
+        ("ab " + "x" * 20, 10, "ab xxxxxx…"),  # the only space is too early
+        ("一二三四五六七八九十", 5, "一二三四…"),
+    ],
+)
+def test_tag_text_is_capped_at_a_word(value: str, limit: int, expected: str) -> None:
+    assert packaging._tag_text(value, limit) == expected
+    assert len(packaging._tag_text(value, limit)) <= limit
+
+
+@pytest.mark.parametrize(
+    ("language", "expected"),
+    [
+        ("en", "eng"),
+        (" en", "eng"),
+        ("en-GB", "eng"),
+        ("EN_us", "eng"),
+        ("fr", "fre"),
+        ("de", "ger"),
+        ("zh-Hans", "chi"),
+        ("ja", "jpn"),
+        ("ko", "kor"),
+        ("hi", "hin"),
+        ("es", "spa"),
+        ("it", "ita"),
+        ("pt-BR", "por"),
+        ("eng", "eng"),  # already ISO 639-2
+        ("fra", "fra"),
+        ("xx", ""),  # not one we know: no tag
+        ("english", "eng"),  # an English name, read as text prep and routing read it
+        ("French", "fre"),
+        ("", ""),
+        (None, ""),
+    ],
+)
+def test_language_tag_is_iso_639_2(language: str | None, expected: str) -> None:
+    assert packaging._language_tag(language) == expected
 
 
 # --- Mixed sample rates: the premium voice, then Kokoro ------------------------------------------

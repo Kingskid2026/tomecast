@@ -31,6 +31,13 @@ from tomecast.downloads import (
 from tomecast.engines import audiocpp, ming
 from tomecast.engines.audiocpp import EXECUTABLE, AutoKokoro
 from tomecast.hardware import list_devices, pick_device, vulkan_possible
+from tomecast.language import (
+    language_name,
+    normalize_language,
+    reads_writing_of,
+    voice_language,
+    voice_reads,
+)
 from tomecast.machine import Recommendation, recommend, scan_machine
 from tomecast.manifest import AUDIOCPP_VULKAN, ESPEAK_NG, KOKORO_Q8, MING_Q8, RECOGNISER
 from tomecast.textprep import TextPrep
@@ -39,17 +46,10 @@ Engine = Literal["kokoro", "ming"]
 
 ALL_VOICES: tuple[str, ...] = audiocpp.VOICES + ming.VOICES
 
-# Primary language subtags Kokoro speaks (with its multilingual file for all but English).
+# Primary language subtags Kokoro speaks. All but Japanese work with the pinned model file
+# (manifest.KOKORO_Q8): Spanish, French, Italian, Portuguese and Hindi go through eSpeak, and
+# Chinese uses the tables in the file. Japanese also needs the UniDic dictionary, which isn't.
 KOKORO_LANGUAGES = frozenset({"en", "es", "fr", "it", "pt", "hi", "ja", "zh"})
-LANGUAGE_NAMES = {
-    "en": "English", "es": "Spanish", "fr": "French", "it": "Italian", "pt": "Portuguese",
-    "hi": "Hindi", "ja": "Japanese", "zh": "Chinese", "de": "German", "ko": "Korean",
-}  # fmt: skip
-# ISO 639-2 and 639-3 codes (some EPUBs use them) for the languages above.
-_THREE_LETTER = {
-    "eng": "en", "spa": "es", "fra": "fr", "fre": "fr", "ita": "it", "por": "pt", "hin": "hi",
-    "jpn": "ja", "zho": "zh", "chi": "zh", "cmn": "zh", "deu": "de", "ger": "de", "kor": "ko",
-}  # fmt: skip
 
 PREMIUM_NOTE = "The premium voice is about {size} to download and needs a graphics card."
 NEEDS_GPU = (
@@ -64,18 +64,17 @@ def engine_of(voice: str) -> Engine:
 
 
 def language_code(language: str | None) -> str:
-    """A book's language as a two-letter primary subtag: ``"en-GB"`` and ``"eng"`` become
-    ``"en"``, ``"deu"`` and ``"ger"`` become ``"de"``. Unknown: ``en``."""
-    if not language:
-        return "en"
-    code = language.replace("_", "-").split("-")[0].strip().lower() or "en"
-    return _THREE_LETTER.get(code, code)
+    """A book's language as a two-letter code, however the book writes it
+    (:func:`tomecast.language.normalize_language`): ``"en-GB"``, ``"eng"`` and ``"English"``
+    are ``"en"``, ``"deu"`` and ``"ger"`` are ``"de"``. A book that doesn't say (no language,
+    or ``"und"``) is English, as text prep treats it."""
+    return normalize_language(language) or "en"
 
 
 @dataclass(frozen=True, slots=True)
 class Route:
     """The voice a book is read in, and a sentence for the user if it isn't the chosen one
-    (or if no voice speaks the book's language)."""
+    (or if the voice doesn't speak the book's language)."""
 
     voice: str
     language: str  # the primary subtag the voice is told to speak
@@ -96,16 +95,14 @@ def route(
       the premium voice is already installed (routing never downloads it), and the card in
       use has room for it (:func:`premium_can_take`). With English the only language checked
       so far, that never happens yet.
-    * Kokoro's other languages (Spanish, French, Italian, Portuguese, Hindi, Japanese,
-      Chinese) need its larger multilingual voice file, which isn't pinned yet, so the book
-      stays with the chosen voice and the note says it's read by an English voice. (Routing
-      Italian, Portuguese and Hindi to if_sara, pf_dora and hf_alpha waits for that file.)
-      Japanese needs a dictionary too (UniDic and MeCab), so its voices aren't offered at all
-      (:data:`tomecast.engines.audiocpp.VOICES`), and its note says so.
-    * Anything else stays with the chosen voice, read with English rules, and says so.
+    * Otherwise a Kokoro book stays with the chosen voice: Tomecast doesn't pick a voice in
+      the book's language yet. If the book says it's in another language than the voice's,
+      the note says the voice reads it with its own sounds (:func:`_kokoro_note`). A book that
+      doesn't say is read as English, with no note.
     """
-    code = language_code(language)
-    name = LANGUAGE_NAMES.get(code, code)
+    said = normalize_language(language)
+    code = said or "en"
+    name = language_name(code)
     if engine_of(voice) == "ming":
         if code in ming.CHECKED_LANGUAGES:
             return Route(voice, code)
@@ -116,8 +113,6 @@ def route(
             f"The premium voice hasn't been checked for {name} books yet, so this one uses "
             f"Kokoro's {kokoro_name} (similar {accent} voice), read with English rules.",
         )
-    if code == "en":
-        return Route(voice, code)
     if code in ming.CHECKED_LANGUAGES and code not in KOKORO_LANGUAGES and premium_ok():
         return Route(
             ming.DEFAULT_VOICE,
@@ -125,18 +120,47 @@ def route(
             f"Kokoro doesn't speak {name}, so Tomecast used the premium voice "
             f"({ming.DEFAULT_VOICE}).",
         )
-    if code in KOKORO_LANGUAGES:
-        # Japanese also needs UniDic and MeCab, which the engine doesn't bundle (audiocpp.VOICES).
-        needs = "a larger voice file and a dictionary" if code == "ja" else "a larger voice file"
-        return Route(
-            voice,
-            "en",
-            f"Kokoro's {name} voices need {needs} that Tomecast doesn't download yet, so this "
-            "book is read by an English voice.",
+    return Route(voice, "en", None if said is None else _kokoro_note(voice, said))
+
+
+def _kokoro_note(voice: str, language: str) -> str | None:
+    """The note for a book in ``language`` (a two-letter code) read by the Kokoro voice
+    ``voice``, or ``None`` if that's the voice's own language. It reads the words with its own
+    language's sounds ("This book's language is French (fr), but the voice af_heart reads
+    American English, so it will read the French words with English sounds, and number and
+    date rules are English only."). The voices of Kokoro's other languages work with the
+    pinned model file, but a book isn't sent to them on its own yet: the command line points
+    to them (``tomecast voices``)."""
+    reads = voice_language(voice) or "en"
+    if language == reads:
+        return None
+    name, sounds = language_name(language), language_name(reads)
+    rules = "" if language == "en" else ", and number and date rules are English only"
+    if language in KOKORO_LANGUAGES:
+        if not reads_writing_of(reads, language):  # a Chinese book with an English voice
+            # Japanese also needs UniDic and MeCab, which the engine doesn't bundle, so its
+            # voices aren't offered (audiocpp.VOICES).
+            japanese = (
+                " Kokoro's Japanese voices need a larger voice file and a dictionary that "
+                "Tomecast doesn't download yet."
+                if language == "ja"
+                else ""
+            )
+            return (
+                f"This book's language is {name} ({language}), but the voice {voice} reads "
+                f"{voice_reads(voice)}, so it can't read the {name} words: they'd come out as "
+                f"letter names or noise.{japanese}"
+            )
+        return (
+            f"This book's language is {name} ({language}), but the voice {voice} reads "
+            f"{voice_reads(voice)}, so it will read the {name} words with {sounds} "
+            f"sounds{rules}."
         )
-    if code in ming.LANGUAGES:
-        return Route(voice, "en", f"Kokoro doesn't speak {name}, so it's read with English rules.")
-    return Route(voice, "en", f"No voice speaks {name} yet, so it's read with English rules.")
+    if language in ming.LANGUAGES:
+        why = f"Kokoro doesn't speak {name}"
+    else:
+        why = f"No voice speaks {name} yet"
+    return f"{why}, so the voice {voice} will read it with {sounds} sounds{rules}."
 
 
 def premium_can_take(root: Path, use_gpu: bool) -> bool:

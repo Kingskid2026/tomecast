@@ -225,7 +225,7 @@ def test_a_short_section_titled_as_front_matter_is_still_front_matter() -> None:
 
 def test_the_authors_short_preface_is_kept_and_the_title_page_is_not() -> None:
     """A Christmas Carol (Project Gutenberg): the title page comes in pieces, then Dickens's
-    own short preface, the contents and a list of illustrations."""
+    own short preface, the contents and a list of illustrations, which is contents too."""
     book = _book(
         ("A CHRISTMAS CAROL", ()),
         ("IN PROSE", ("BEING",)),
@@ -243,7 +243,7 @@ def test_the_authors_short_preface_is_kept_and_the_title_page_is_not() -> None:
 
     result = clean(book)
 
-    assert result.matter[:9] == (Matter.FRONT,) * 5 + (None, Matter.CONTENTS, Matter.FRONT, None)
+    assert result.matter[:9] == (Matter.FRONT,) * 5 + (None, Matter.CONTENTS, Matter.CONTENTS, None)
     _assert_voiced(result, *CAROL_PREFACE)
 
 
@@ -472,10 +472,20 @@ def test_stories_under_an_html_h1_with_the_books_title_are_voiced(tmp_path: Path
     path = tmp_path / "holmes.html"
     path.write_text(page, encoding="utf-8")
 
-    result = clean(read_html(path))
+    book = read_html(path)
+    result = clean(book)
 
     assert FRONT_MATTER_WORDS < _words((SCANDAL, RED_HEADED)) < 400
-    assert result.skipped == frozenset()
+    # The <h3> stories are chapters of their own under the <h1> title (see chapter_level in
+    # readers/_markup.py), so the <h1> is a title page with no text, and only it is skipped.
+    assert [chapter.title for chapter in book.chapters] == [
+        "The Adventures of Sherlock Holmes",
+        "I. A Scandal in Bohemia",
+        "II. The Red-Headed League",
+        "Afterword",
+    ]
+    assert book.chapters[0].paragraphs == ()
+    assert result.skipped == frozenset({0})
     _assert_voiced(result, SCANDAL, RED_HEADED, AFTERWORD)
 
 

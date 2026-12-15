@@ -7,6 +7,7 @@ format can be recognized from its bytes).
 
 from __future__ import annotations
 
+import re
 import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -47,6 +48,18 @@ SUFFIXES: tuple[str, ...] = tuple(suffix for format_ in _TABLE for suffix in for
 _BY_NAME = {format_.name: format_ for format_ in _TABLE}
 _BY_SUFFIX = {suffix: format_ for format_ in _TABLE for suffix in format_.suffixes}
 _SNIFF_BYTES = 4096
+# An FB2 file: its root element is FictionBook (with or without a namespace prefix), after
+# what may come before it: a byte-order mark, an XML declaration and other processing
+# instructions, comments, a document type and whitespace. A file that only mentions the tag
+# further in isn't one. Each part can match only one way (one whitespace character at a time,
+# a comment only up to its first "-->"), so a match that fails never backtracks
+# exponentially, whatever the file holds.
+_FB2_ROOT = re.compile(
+    rb"(?:\xef\xbb\xbf)?"
+    rb"(?:\s|<!--(?:[^-]|-(?!->))*-->|<\?(?:[^?]|\?(?!>))*\?>|<!DOCTYPE[^\[>]*(?:\[[^\]]*\])?\s*>)*"
+    rb"<(?:[A-Za-z_][\w.-]*:)?FictionBook[\s/>]",
+    re.IGNORECASE,
+)
 
 
 def read_book(path: Path) -> Book:
@@ -61,12 +74,27 @@ def read_book(path: Path) -> Book:
             format (see the individual readers).
         OSError: if the file itself can't be opened.
     """
-    with path.open("rb") as stream:
-        head = stream.read(_SNIFF_BYTES)
-    format_ = _sniff(path, head) or _BY_SUFFIX.get(path.suffix.lower())
+    format_ = _format(path)
     if format_ is None:
         raise InvalidEbookError(_unsupported_message(path))
     return format_.read(path)
+
+
+def format_of(path: Path) -> str | None:
+    """The name of the format :func:`read_book` would read ``path`` as ("PDF", "EPUB"…), or
+    None if it can't read it. It looks at the file's first bytes, as :func:`read_book` does.
+
+    Raises:
+        OSError: if the file itself can't be opened.
+    """
+    format_ = _format(path)
+    return format_.name if format_ is not None else None
+
+
+def _format(path: Path) -> Format | None:
+    with path.open("rb") as stream:
+        head = stream.read(_SNIFF_BYTES)
+    return _sniff(path, head) or _BY_SUFFIX.get(path.suffix.lower())
 
 
 def _sniff(path: Path, head: bytes) -> Format | None:
@@ -82,7 +110,7 @@ def _sniff(path: Path, head: bytes) -> Format | None:
         if "word/document.xml" in names:
             return _BY_NAME["DOCX"]
         return None
-    if b"<FictionBook" in head:
+    if _FB2_ROOT.match(head):
         return _BY_NAME["FB2"]
     if head.startswith(b"%PDF-"):
         return _BY_NAME["PDF"]
@@ -105,6 +133,7 @@ __all__ = [
     "SUFFIXES",
     "Format",
     "InvalidEbookError",
+    "format_of",
     "read_book",
     "read_docx",
     "read_epub",

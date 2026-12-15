@@ -33,6 +33,7 @@ import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 import uuid
@@ -45,6 +46,7 @@ from typing import IO
 import imageio_ffmpeg  # type: ignore[import-untyped]
 
 from tomecast.book import Cover
+from tomecast.language import normalize_language
 
 _SAMPLE_WIDTH = 2  # bytes per sample: 16-bit PCM
 _BLOCK_FRAMES = 32_768  # frames copied per step: 64 KiB of mono 16-bit audio
@@ -56,8 +58,31 @@ _STDERR_TAIL_LINES = 20
 _MP3_BITRATE = "64k"
 _MP3_TITLE_BYTES = 100  # the chapter-title part of an MP3 file name, in UTF-8 bytes
 _COVER_SUFFIXES = {"image/jpeg": ".jpg", "image/png": ".png"}
+# The biggest cover that's embedded: 16.8 megapixels (4096 x 4096) and 8192 px on a side.
+# Every player decodes the cover, and a picture's file can be tiny and still decode to
+# gigabytes (a 1.1 MB PNG of 12000 x 12000 pixels). Real covers are 1400 x 2100 to about
+# 3000 x 4500, well inside it.
+_COVER_MAX_PIXELS = 4096 * 4096
+_COVER_MAX_SIDE = 8192
+# JPEG's start-of-frame markers (SOF0 to SOF15, but not DHT, JPG and DAC), whose segment
+# holds the picture's size.
+_JPEG_FRAME_MARKERS = frozenset(range(0xC0, 0xD0)) - {0xC4, 0xC8, 0xCC}
 # Characters the FFmetadata format needs escaped with a backslash.
 _FFMETADATA_SPECIAL = re.compile(r"[=;#\\\n]")
+# What a tag never holds: C0 and C1 control characters, DEL, lone surrogates (they can't be
+# written as UTF-8) and U+FFFD (a character the reader couldn't decode).
+_TAG_JUNK = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff\ufffd]")
+# The most characters a tag holds. Only the tags are capped: the spoken audio has the whole
+# title. A heading that swallowed its chapter (an unclosed <h1>) can be 150 KB long.
+_TAG_CHARS = 1_000  # title, album, artist, album artist, composer
+_CHAPTER_TAG_CHARS = 500  # a chapter's title
+# ISO 639-1 to ISO 639-2 for the language tag, which ID3v2.3 (TLAN) defines as ISO 639-2: the
+# languages Kokoro and Ming voice. These are the B ("bibliographic") codes, the ones ISO 639-2
+# lists first; the T codes differ only for French (fra), German (deu) and Chinese (zho).
+_ISO_639_2 = {
+    "en": "eng", "fr": "fre", "es": "spa", "it": "ita", "pt": "por",
+    "hi": "hin", "ja": "jpn", "zh": "chi", "de": "ger", "ko": "kor",
+}  # fmt: skip
 
 
 class PackagingError(RuntimeError):
@@ -297,10 +322,13 @@ def write_mp3s(
                 cover = scratch_dir / f"cover{cover_suffix}"
                 cover.write_bytes(info.cover.data)
             for number, (chapter, name) in enumerate(zip(planned, names, strict=True), start=1):
+                tags = scratch_dir / f"tags-{number}.ffmetadata"
+                lines = _ffmetadata_tags(_id3_tags(info, chapter.title, number, len(planned)))
+                tags.write_text("\n".join(lines) + "\n", encoding="utf-8")
                 command = _mp3_command(
                     executable,
                     sample_rate=sample_rate,
-                    tags=_id3_tags(info, chapter.title, number, len(planned)),
+                    metadata=tags,
                     cover=cover,
                     tempo=tempo,
                     output=partial / name,
@@ -358,30 +386,70 @@ def mp3_file_name(number: int, count: int, title: str) -> str:
 
 
 def _id3_tags(info: AudiobookInfo, title: str, number: int, count: int) -> dict[str, str]:
-    authors = ", ".join(info.authors)
+    """One MP3 file's tags, cleaned and capped (see :func:`_tag_text`); empty ones left out."""
+    authors = _authors(info)
     tags = {
-        "title": title,
-        "album": info.title,
+        "title": _tag_text(title, _CHAPTER_TAG_CHARS) or f"Chapter {number}",
+        "album": _tag_text(info.title, _TAG_CHARS),
         "artist": authors,
         "album_artist": authors,
-        "composer": info.narrator,
+        "composer": _tag_text(info.narrator, _TAG_CHARS),
         "genre": "Audiobook",
         "track": f"{number}/{count}",
-        "language": info.language or "",
+        "language": _language_tag(info.language),
     }
     return {key: value for key, value in tags.items() if value}
+
+
+def _authors(info: AudiobookInfo) -> str:
+    """The authors as one tag, "Ada Writer, Bo Coauthor", cleaned and capped."""
+    names = (_tag_text(author, _TAG_CHARS) for author in info.authors)
+    return _tag_text(", ".join(name for name in names if name), _TAG_CHARS)
+
+
+def _tag_text(value: str, limit: int) -> str:
+    """``value`` as a tag: control characters (C0, C1 and DEL), lone surrogates and U+FFFD
+    taken out, whitespace (newlines and tabs too) made single spaces, and at most ``limit``
+    characters. A longer one is cut at the last space before the limit (or at the limit,
+    if that space is in the first half) and ends in "…"."""
+    text = _TAG_JUNK.sub(lambda match: " " if match.group().isspace() else "", value)
+    text = " ".join(text.split())
+    if len(text) <= limit:
+        return text
+    cut = text[: limit - 1]  # room for the "…"
+    space = cut.rfind(" ")
+    if not text[limit - 1].isspace() and space > limit // 2:
+        cut = cut[:space]
+    return cut.rstrip() + "…"
+
+
+def _language_tag(language: str | None) -> str:
+    """The book's language as an ISO 639-2 code ("en", " en", "en-GB" and "English" are
+    "eng"), or "" for none or one not in the table. A three-letter code already is ISO 639-2,
+    so it's kept. Anything else is read by :func:`tomecast.language.normalize_language`, the
+    one reader of language tags that text prep and routing use too."""
+    primary = (language or "").strip().lower().replace("_", "-").split("-")[0]
+    if len(primary) == 3 and primary.isascii() and primary.isalpha():
+        return primary
+    code = normalize_language(language)
+    return "" if code is None else _ISO_639_2.get(code, "")
 
 
 def _mp3_command(
     executable: str,
     *,
     sample_rate: int,
-    tags: dict[str, str],
+    metadata: Path,
     cover: Path | None,
     output: Path,
     tempo: float = 1.0,
 ) -> list[str]:
-    """The ffmpeg command that encodes one chapter's PCM from stdin into an MP3 file."""
+    """The ffmpeg command that encodes one chapter's PCM from stdin into an MP3 file, with the
+    tags in the FFmetadata file ``metadata``.
+
+    The tags never go on the command line: an argument can't hold a NUL, and the command
+    line has a size limit.
+    """
     command = [
         executable,
         "-hide_banner",
@@ -391,15 +459,14 @@ def _mp3_command(
         "-f", "s16le", "-ar", str(sample_rate), "-ch_layout", "mono", "-i", "pipe:0",
     ]  # fmt: skip
     if cover is not None:
-        command += ["-i", _ffmpeg_path(cover)]
-    command += ["-map", "0:a", "-map_metadata", "-1"]
+        command += ["-i", _ffmpeg_path(cover)]  # input 1: the cover image
+    command += ["-f", "ffmetadata", "-i", _ffmpeg_path(metadata)]  # the next input: the tags
+    command += ["-map", "0:a", "-map_metadata", "2" if cover is not None else "1"]
     if cover is not None:
         command += [
             "-map", "1:v", "-c:v", "copy", "-disposition:v", "attached_pic",
             "-metadata:s:v", "title=Cover", "-metadata:s:v", "comment=Cover (front)",
         ]  # fmt: skip
-    for key, value in tags.items():
-        command += ["-metadata", f"{key}={value}"]
     if tempo != 1.0:
         assert 0.5 <= tempo <= 2.0
         command += ["-af", f"atempo={tempo:.6f}"]
@@ -629,30 +696,37 @@ def _cover_suffix(cover: Cover | None) -> str:
 def _ffmetadata(
     info: AudiobookInfo, chapters: Sequence[_PlannedChapter], sample_rate: int, tempo: float = 1.0
 ) -> str:
-    """Build the FFmetadata file that carries the tags and chapter markers into ffmpeg."""
-    authors = ", ".join(info.authors)
+    """Build the FFmetadata file that carries the tags and chapter markers into ffmpeg. The
+    tags and chapter titles are cleaned and capped (see :func:`_tag_text`)."""
+    title = _tag_text(info.title, _TAG_CHARS)
+    authors = _authors(info)
     tags = {
-        "title": info.title,
-        "album": info.title,
+        "title": title,
+        "album": title,
         "artist": authors,
         "album_artist": authors,
-        "composer": info.narrator,
+        "composer": _tag_text(info.narrator, _TAG_CHARS),
         "genre": "Audiobook",
         # MP4 has no book-wide language tag (only a per-track ISO 639-2 code), so ffmpeg's
         # MP4 muxer drops this one. It's kept for other output formats.
-        "language": info.language or "",
+        "language": _language_tag(info.language),
     }
-    lines = [";FFMETADATA1"]
-    lines += [f"{key}={_escape(value)}" for key, value in tags.items() if value]
-    for chapter in chapters:
+    lines = _ffmetadata_tags(tags)
+    for number, chapter in enumerate(chapters, start=1):
+        chapter_title = _tag_text(chapter.title, _CHAPTER_TAG_CHARS) or f"Chapter {number}"
         lines += [
             "[CHAPTER]",
             "TIMEBASE=1/1000",
             f"START={_frames_to_ms(chapter.start_frame, sample_rate, tempo)}",
             f"END={_frames_to_ms(chapter.end_frame, sample_rate, tempo)}",
-            f"title={_escape(chapter.title)}",
+            f"title={_escape(chapter_title)}",
         ]
     return "\n".join(lines) + "\n"
+
+
+def _ffmetadata_tags(tags: dict[str, str]) -> list[str]:
+    """The lines that start an FFmetadata file: its header, then the tags that have a value."""
+    return [";FFMETADATA1", *(f"{key}={_escape(value)}" for key, value in tags.items() if value)]
 
 
 def _escape(value: str) -> str:
@@ -772,18 +846,69 @@ def cover_is_usable(cover: Cover, ffmpeg: str | None = None) -> bool:
 
     Checked before a book is voiced, so a damaged cover can't fail packaging at the very end.
     """
+    return cover_problem(cover, ffmpeg) is None
+
+
+def cover_problem(cover: Cover, ffmpeg: str | None = None) -> str | None:
+    """Why ``cover`` can't be embedded, in words that finish "The book's cover image is…":
+    "damaged", or "too large (12000 by 12000 pixels)". ``None`` if it's fine.
+
+    A cover over 16.8 megapixels or 8192 px on a side is too large. Its size is read from the
+    PNG or JPEG header first, so a huge one is refused without decoding it, and ffmpeg then
+    decodes the rest with that pixel limit, for a header this misses.
+    """
+    size = _image_size(cover.data)
+    if size is not None and _too_large(*size):
+        return f"too large ({size[0]} by {size[1]} pixels)"
     try:
         result = subprocess.run(
             [ffmpeg or _bundled_ffmpeg(), "-hide_banner", "-v", "error",
-             "-i", "pipe:0", "-f", "null", "-"],
+             "-max_pixels", str(_COVER_MAX_PIXELS), "-i", "pipe:0", "-f", "null", "-"],
             input=cover.data,
             capture_output=True,
             check=False,
             timeout=60,
         )  # fmt: skip
     except (OSError, subprocess.TimeoutExpired):
-        return False
-    return result.returncode == 0 and not result.stderr.strip()
+        return "damaged"
+    if b"exceeds specified max pixel count" in result.stderr:
+        return "too large"
+    if result.returncode != 0 or result.stderr.strip():
+        return "damaged"
+    return None
+
+
+def _too_large(width: int, height: int) -> bool:
+    return width * height > _COVER_MAX_PIXELS or max(width, height) > _COVER_MAX_SIDE
+
+
+def _image_size(data: bytes) -> tuple[int, int] | None:
+    """(width, height) from a PNG's IHDR or a JPEG's frame header, or ``None`` if ``data`` is
+    neither, or the header isn't where it should be (ffmpeg then decides)."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        if len(data) < 24 or data[12:16] != b"IHDR":
+            return None
+        width, height = struct.unpack(">II", data[16:24])
+        return width, height
+    if not data.startswith(b"\xff\xd8"):
+        return None
+    position = 2  # after the start-of-image marker, walk the segments to the frame header
+    while position + 9 <= len(data):
+        if data[position] != 0xFF:
+            return None
+        marker = data[position + 1]
+        if marker == 0xFF:  # a fill byte before a marker
+            position += 1
+        elif marker == 0x01 or 0xD0 <= marker <= 0xD7:  # markers with no segment
+            position += 2
+        elif marker in _JPEG_FRAME_MARKERS:  # length, precision, height, width
+            height, width = struct.unpack(">HH", data[position + 5 : position + 9])
+            return width, height
+        elif marker in (0xD9, 0xDA):  # the end of the image, or its data, came first
+            return None
+        else:
+            position += 2 + int.from_bytes(data[position + 2 : position + 4], "big")
+    return None
 
 
 def _encode(command: list[str], chapters: Sequence[_PlannedChapter], *, log_path: Path) -> None:

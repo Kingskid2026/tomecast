@@ -34,7 +34,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from html.entities import html5
 from itertools import takewhile
 from pathlib import Path
@@ -46,7 +46,7 @@ from lxml import etree
 from tomecast.book import MARKER_END, MARKER_START, Chapter, RawChapter, Role
 from tomecast.book import Block as RawBlock
 from tomecast.chunking import normalize_whitespace
-from tomecast.cleanup import CAPTION_MAX_WORDS
+from tomecast.cleanup import CAPTION_MAX_WORDS, FRONT_MATTER_WORDS, is_numbered_chapter
 from tomecast.readers._decoding import decode_markup, needs_readable_text, readable_text
 from tomecast.readers.errors import InvalidEbookError
 
@@ -139,6 +139,22 @@ _NUMBER_WORDS = {
 }  # fmt: skip
 _ROMAN_NUMERAL = re.compile(r"m{0,4}(cm|cd|d?c{0,3})(xc|xl|l?x{0,3})(ix|iv|v?i{0,3})")
 _ROMAN_VALUES = {"i": 1, "v": 5, "x": 10, "l": 50, "c": 100, "d": 500, "m": 1000}
+_ORDINAL_WORDS = frozenset(
+    {
+        "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth",
+        "tenth", "eleventh", "twelfth", "last",
+    }
+)  # fmt: skip
+
+# Telling chapters from the sections of chapters (see _holds_chapters).
+_CHAPTERS_PER_PART = 4  # a book's parts hold at least this many chapters each, on average
+_INTRODUCTION_WORDS = 20  # a paragraph this long before a chapter's sections introduces them
+_SECTION_NUMBER = re.compile(r"\s*\d+\.\d")  # "2.1 Background", "3.4.2 Results"
+_PART_WORDS = frozenset({"part", "book", "volume", "vol", "act"})  # "Part One", "Book the First"
+# Words that name a chapter when a number follows them: "Chapter 3", "Scene II", "Stave One".
+_CHAPTER_WORDS = frozenset({"chapter", "chap", "scene", "stave", "letter", "canto"})
+_NUMBER_LABELS = _PART_WORDS | _CHAPTER_WORDS
+_CONTENTS_TITLES = (["contents"], ["table", "of", "contents"])
 
 # Drop caps: an opening quotation mark a drop cap's picture may draw before its letter, the
 # capitals that are words of their own, and the whitespace that shows no gap in HTML (any other
@@ -743,6 +759,253 @@ def _is_text(text: str | None) -> bool:
 # --- Chapters ------------------------------------------------------------------------------
 
 
+def chapter_level(outline: Sequence[tuple[int | None, str]], top: int) -> int:
+    """Pick the deepest heading level that starts chapters, from the document's outline.
+
+    ``outline`` is the document in reading order: ``(level, title)`` for each heading (1 is
+    the top level) and ``(None, text)`` for each paragraph. Every level down to ``top`` starts
+    chapters. Below that, each level that has headings is checked in turn, and starts chapters
+    too if it holds the book's chapters rather than the sections of chapters (see
+    :func:`_holds_chapters`). So the levels above become the book's title, parts and front
+    matter. The first level that doesn't qualify stops the search.
+    """
+    deepest = top
+    for level in sorted(
+        {heading for heading, _ in outline if heading is not None and heading > top}
+    ):
+        if not _holds_chapters(outline, level, deepest):
+            break
+        deepest = level
+    return deepest
+
+
+@dataclass(slots=True)
+class _Section:
+    """A heading below the chapter level, and the words of the text under it."""
+
+    title: str
+    words: int = 0
+
+
+@dataclass(slots=True)
+class _Container:
+    """A chapter (a heading down to the chapter level), and the deeper headings in it."""
+
+    title: str
+    level: int | None = None  # its heading level (None for the text before the first heading)
+    own_words: int = 0  # the words of its own text, before the first deeper heading
+    introduced: bool = False  # whether that text has a paragraph of _INTRODUCTION_WORDS or more
+    sections: list[_Section] = field(default_factory=list)
+
+    def has_sections(self) -> bool:
+        """Whether any of its deeper headings has text under it."""
+        return any(section.words for section in self.sections)
+
+
+def _holds_chapters(outline: Sequence[tuple[int | None, str]], level: int, deepest: int) -> bool:
+    """Whether the headings of ``level`` hold the book's chapters, inside the chapters that
+    headings down to ``deepest`` start (the containers here). They do if
+
+    - at least two of them have text under them, with most of the book's text,
+    - making them chapters doesn't put a short one where cleanup looks for front matter
+      (see :func:`_leaves_short_text_in_front`), unless they're under a "Contents" heading,
+      where they'd be skipped with it, and
+    - they're many to a container that isn't a chapter itself. Either they're all in one
+      container that is above the book's chapters (see :func:`_is_above_chapters`; the text
+      before the first heading doesn't count as one), or they're spread over several
+      containers that look like a book's parts. Then there are at least
+      :data:`_CHAPTERS_PER_PART` to a part on average; the parts are titled as parts ("Part
+      One", "Book the First", "Act II") or most of the headings in them are titled as chapters
+      ("Chapter 3", "Scene 2", "Letter IV"); and the parts come one after another: fewer
+      containers between the first part and the last have text but none of these headings (an
+      interlude) than there are parts,
+
+    unless they look like the sections of the chapters they're in:
+
+    - at least half the containers open with a paragraph of their own (of at least
+      :data:`_INTRODUCTION_WORDS` words) before them, and the containers' own text comes to at
+      least 1% of the text under them, as in a report whose chapters sum up their sections
+      first (a part's subtitle, a contents list or an epigraph doesn't count),
+    - at least half of them have a name that comes up again in another container
+      ("Background", "Details") or a section number ("2.1"), where only a number ("IV",
+      "Chapter 3") isn't a name, or
+    - most containers are titled as chapters ("Chapter 3", "Chapter 3. Variation", "IV").
+
+    So named sections in named chapters ("The Early Years": "Birth", "School"), numbered
+    sections in named chapters ("Background": "1. Scope"), the numbered parts of one story
+    ("The Gold-Bug": "I", "II", "III") and the numbered parts of a few poems in a collection
+    stay in their chapters, with their titles read, and so do short poems or recipes at the
+    start of a book. A wrong split would turn a chapter's title, or a short piece, into a
+    chapter of its own, which cleanup may skip as front matter. The cost: a book whose parts
+    are only named ("The Old World") and whose chapters are only named or numbered ("The
+    Voyage", "I") reads each part as one chapter, because its outline looks the same.
+    """
+    containers = [_Container("")]  # text before the first chapter heading
+    section: _Section | None = None
+    total = 0
+    for heading, text in outline:
+        if heading is None:
+            words = len(text.split())
+            total += words
+            if section is not None:
+                section.words += words
+            else:
+                containers[-1].own_words += words
+                containers[-1].introduced |= words >= _INTRODUCTION_WORDS
+        elif heading <= deepest:
+            containers.append(_Container(text, heading))
+            section = None
+        elif heading == level:
+            section = _Section(text)
+            containers[-1].sections.append(section)
+
+    holding = [i for i, container in enumerate(containers) if container.has_sections()]
+    parents = [containers[i] for i in holding]
+    sections = [(i, s) for i, parent in enumerate(parents) for s in parent.sections if s.words]
+    words = sum(section.words for _, section in sections)
+    if len(sections) < 2 or 2 * words <= total:
+        return False
+    headed = [index for index in holding if index > 0]  # not the text before any heading
+    under_contents = len(headed) == 1 and _is_contents_title(containers[headed[0]].title)
+    if not under_contents and _leaves_short_text_in_front(containers):
+        return False
+    titled_as_chapters = sum(_is_labelled_chapter(section.title) for _, section in sections)
+    if len(headed) <= 1:
+        titled = 2 * titled_as_chapters > len(sections)
+        if headed and not _is_above_chapters(containers, headed[0], titled):
+            return False
+    else:
+        if len(sections) < _CHAPTERS_PER_PART * len(parents):
+            return False
+        part_titles = sum(_is_part_title(parent.title) for parent in parents)
+        if 2 * titled_as_chapters <= len(sections) and 2 * part_titles <= len(parents):
+            return False
+        between = containers[holding[0] : holding[-1] + 1]
+        interludes = sum(bool(c.own_words) and not c.has_sections() for c in between)
+        if interludes >= len(parents):
+            return False
+
+    introduced = sum(parent.introduced for parent in parents)
+    if 2 * introduced >= len(parents) and 100 * sum(p.own_words for p in parents) >= words:
+        return False
+    names = [_section_name(section.title) for _, section in sections]
+    containers_by_name: dict[str, set[int]] = {}
+    for name, (index, _) in zip(names, sections, strict=True):
+        if name:
+            containers_by_name.setdefault(name, set()).add(index)
+    like_sections = sum(
+        bool(_SECTION_NUMBER.match(section.title)) or len(containers_by_name.get(name, ())) > 1
+        for name, (_, section) in zip(names, sections, strict=True)
+    )
+    if 2 * like_sections >= len(sections):
+        return False
+    return 2 * sum(_is_chapter_title(parent.title) for parent in parents) <= len(parents)
+
+
+def _leaves_short_text_in_front(containers: Sequence[_Container]) -> bool:
+    """Whether making the deeper headings chapters would leave a new chapter with a little
+    text (under :data:`~tomecast.cleanup.FRONT_MATTER_WORDS` words) where cleanup takes short
+    sections for front matter: before the book's first numbered chapter ("Chapter 1", "IV."),
+    or, in a book without numbered chapters, before the first new chapter that is longer.
+
+    Then the deeper headings stay paragraphs, so a short poem or recipe near the start is
+    read as part of its chapter, as it was before, rather than skipped by default. A new
+    "Contents" chapter doesn't count: it's meant to be skipped. Nor does the text under a
+    heading above the chapters (a part's subtitle, a title page's byline). The text before
+    the first heading does, when deeper headings follow it before any chapter heading: it was
+    part of a chapter with them.
+    """
+    chapters: list[tuple[str, int, bool]] = []  # (title, words, whether it would be new)
+    for index, container in enumerate(containers):
+        new = index == 0 and container.has_sections()
+        chapters.append((container.title, container.own_words, new))
+        chapters.extend(
+            (section.title, section.words, not _is_contents_title(section.title))
+            for section in container.sections
+        )
+    numbered = any(is_numbered_chapter(title) for title, _, _ in chapters)
+    for title, words, new in chapters:
+        if is_numbered_chapter(title) or (new and not numbered and words >= FRONT_MATTER_WORDS):
+            return False
+        if new and 0 < words < FRONT_MATTER_WORDS:
+            return True
+    return False
+
+
+def _is_above_chapters(containers: Sequence[_Container], index: int, titled: bool) -> bool:
+    """Whether ``containers[index]`` (not the text before the first heading), the only
+    heading with deeper headings in it, is above the book's chapters rather than a chapter
+    with sections. It is when
+
+    - it's the document's first heading and no other heading is at its level: the book's
+      title, as in an ``<h1>`` title over ``<h3>`` chapters,
+    - it's titled "Contents" (old Project Gutenberg HTML puts the stories under it) or as a
+      part ("Part One", "Act I"), or
+    - the deeper headings are mostly titled as chapters (``titled``): "Chapter 3".
+
+    So a chapter among other chapters, with its own sections ("Introduction": "Aims",
+    "Scope"), stays one chapter. Deeper headings before any chapter heading need none of
+    this: nothing above them is a chapter.
+    """
+    container = containers[index]
+    if index == 1 and all(other.level != container.level for other in containers[2:]):
+        return True
+    return _is_contents_title(container.title) or _is_part_title(container.title) or titled
+
+
+def _is_contents_title(title: str) -> bool:
+    """Whether a heading is "Contents" or "Table of Contents"."""
+    return _comparable_words(title) in _CONTENTS_TITLES
+
+
+def _section_name(title: str) -> str:
+    """A heading's name without its numbers, to compare across chapters: "2.1 Background" is
+    "background". A heading that is only a number, or a word and a number ("IV", "Chapter
+    3", "Scene 2"), has no name ("")."""
+    words = _comparable_words(title)
+    if len(words) <= 2 and words and words[-1].isdigit():
+        return ""
+    return " ".join(word for word in words if not word.isdigit())
+
+
+def _is_chapter_title(title: str) -> bool:
+    """Whether a heading names a chapter by its number: "Chapter 3", "CHAP. IV. The Mail", or
+    a number alone ("IV.", "12")."""
+    words = _comparable_words(title)
+    if len(words) == 1:
+        return words[0].isdigit()
+    return len(words) > 1 and words[0] in {"chapter", "chap"} and words[1].isdigit()
+
+
+def _is_numbered(title: str) -> bool:
+    """Whether a heading starts with its number ("IV", "I. The Period", "12"), or with a
+    label and its number ("Chapter 3", "Scene II", "Part One", "Book the First", "BOOK
+    FIRST.—A JUST MAN"). An ordinal without a label ("The First Snow") isn't a number."""
+    words = _comparable_words(title)
+    if words and words[0] in _NUMBER_LABELS:
+        words = words[2:] if words[1:2] == ["the"] else words[1:]
+        return bool(words) and (words[0].isdigit() or words[0] in _ORDINAL_WORDS)
+    return bool(words) and words[0].isdigit()
+
+
+def _is_labelled_chapter(title: str) -> bool:
+    """Whether a heading names a chapter, scene or the like by its number: "Chapter 3",
+    "Scene II", "Stave One", "LETTER IV". A bare number ("IV", "1. Scope") isn't one, as the
+    sections of a chapter are often numbered too."""
+    words = _comparable_words(title)
+    return bool(words) and words[0] in _CHAPTER_WORDS and _is_numbered(title)
+
+
+def _is_part_title(title: str) -> bool:
+    """Whether a heading names a part of a book by its number: "Part One", "Book the First",
+    "Volume II", "Act III", "The First Part"."""
+    words = _comparable_words(title)
+    if words and words[0] in _PART_WORDS:
+        return _is_numbered(title)
+    ordinal = words[1:] if words[:1] == ["the"] else words
+    return len(ordinal) > 1 and ordinal[0] in _ORDINAL_WORDS and ordinal[1] in _PART_WORDS
+
+
 def assemble_chapters(events: Iterable[Event]) -> list[Chapter]:
     """Group paragraphs into chapters. Text before the first chapter start gets title ``""``.
 
@@ -956,17 +1219,20 @@ _HTML_ENTITIES = frozenset(entity.removesuffix(";") for entity in html5)
 _SNIFF_BYTES = 4096
 
 
-def xml_parser(*, encoding: str | None = None) -> etree.XMLParser:
+def xml_parser(*, encoding: str | None = None, huge_tree: bool = False) -> etree.XMLParser:
     """A parser that's safe for untrusted XML: no entity expansion, DTDs or network access.
 
-    ``encoding`` overrides the encoding the document declares.
+    ``encoding`` overrides the encoding the document declares. ``huge_tree`` lifts libxml2's
+    limits on the size of one text (normally about 10 MB) and on nesting (256 levels, 2048
+    with it), for a format that stores pictures as base64 text (FB2). A caller that sets it
+    must cap the file's size and check the nesting depth itself.
     """
     return etree.XMLParser(
         encoding=encoding,
         resolve_entities=False,
         no_network=True,
         load_dtd=False,
-        huge_tree=False,
+        huge_tree=huge_tree,
         remove_comments=True,
         remove_pis=True,
     )

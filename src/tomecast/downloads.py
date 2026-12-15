@@ -33,6 +33,7 @@ import contextlib
 import errno
 import hashlib
 import http.client
+import importlib.util
 import json
 import os
 import re
@@ -145,6 +146,37 @@ class Asset:
     def slot(self) -> str:
         """The name of this asset's record in ``installed.json``."""
         return self.id or self.path
+
+
+@dataclass(frozen=True, slots=True)
+class AddOn:
+    """An optional AI add-on (0.3.0): off by default, and its files are downloaded only once
+    the user turns it on and agrees. None of them is in ``manifest.ASSETS``, so a normal run
+    never fetches them; ``tomecast doctor`` lists them apart (``manifest.ADDONS``)."""
+
+    name: str  # what it does, as `tomecast doctor` says it
+    switch: str  # the command line's switch that turns it on
+    assets: tuple[Asset, ...]  # what it downloads
+    licence: str  # its model's licence, shown before the download
+    # The Python extra it needs (``tomecast[layout]``), or "" if the base install has it all,
+    # and the modules that extra brings, to tell whether it's installed without importing them.
+    extra: str = ""
+    modules: tuple[str, ...] = ()
+
+    @property
+    def size(self) -> int:
+        """Bytes to download for all of its files."""
+        return sum(asset.size for asset in self.assets)
+
+    @property
+    def install_extra(self) -> str:
+        """The command that adds its extra to an installed Tomecast ("" if it needs none)."""
+        return f"uv tool install 'tomecast[{self.extra}]'" if self.extra else ""
+
+    def extra_installed(self) -> bool:
+        """Whether the Python modules its extra brings can be imported (without importing
+        them: ONNX Runtime takes a moment to load)."""
+        return all(importlib.util.find_spec(module) is not None for module in self.modules)
 
 
 @dataclass(frozen=True, slots=True)

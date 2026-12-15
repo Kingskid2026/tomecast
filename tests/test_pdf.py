@@ -10,15 +10,17 @@ import logging
 import struct
 import unicodedata
 import zlib
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import pypdfium2 as pdfium
 import pytest
 from pdf_factory import (
+    BODY_SIZE,
     LEADING,
     MARGIN,
     PAGE_HEIGHT,
+    PAGE_WIDTH,
     SAMPLE_AUTHOR,
     SAMPLE_CHAPTERS,
     SAMPLE_TITLE,
@@ -32,6 +34,8 @@ from pdf_factory import (
     build_sample_book,
     plain,
     spans,
+    tex_spans,
+    typeset_width,
     wrap,
 )
 
@@ -46,10 +50,12 @@ from tomecast.readers.pdf import (
     _gap,
     _Line,
     _page_chars,
+    _page_list,
     _PageBlock,
     _without_gutenberg_boilerplate,
     read_pdf,
 )
+from tomecast.textprep import rules_for
 
 # --- The known pages ---------------------------------------------------------------------------
 
@@ -888,24 +894,36 @@ def test_a_page_without_entries_ends_the_contents(tmp_path: Path) -> None:
     assert all(line in spoken_text for couplet in TYGER for line in couplet)
 
 
+@pytest.mark.parametrize("layout", ["one-page", "smaller-part-heading", "heading-again"])
 def test_a_page_that_opens_with_a_heading_as_large_as_the_contents_heading_ends_them(
-    tmp_path: Path,
+    tmp_path: Path, layout: str
 ) -> None:
     """A page that opens with a heading as large as the contents heading starts a section of
     its own, though it holds no prose and half its lines end in a number as entries do (an
-    epigraph and its date)."""
+    epigraph and its date). A part's heading among the entries doesn't change that when it's
+    smaller than the page's heading, and nor does the contents heading again at the top of
+    their second page."""
     preface_text = SAMPLE_CHAPTERS[0][1]
     introduction_text = SAMPLE_CHAPTERS[1][1]
     chapter_text = SAMPLE_CHAPTERS[2][1]
     preface = _story_page("PREFACE.", [wrap(plain(p)) for p in preface_text])
-    contents = _contents_page(FOUR_MILLION, first=1, heading="CONTENTS.")
+    contents = PageBuilder().heading("CONTENTS.", size=16)
+    more_contents = PageBuilder().heading("CONTENTS.", size=16)
+    split = 9 if layout == "heading-again" else len(FOUR_MILLION)
+    if layout == "smaller-part-heading":
+        contents.heading("PART I.", size=14)
+    for number, entry in enumerate(FOUR_MILLION):
+        page = contents if number < split else more_contents
+        page.line(f"{entry} . . . . . . . . {1 + 7 * number}")
     epigraph = PageBuilder().heading("INTRODUCTION", size=16).gap(40)
     epigraph.line("Lost time is never found again.", x=150).gap(12)
     epigraph.line("Poor Richard's Almanack, 1748", x=200)
     introduction = _story_page(None, [wrap(p) for p in introduction_text])
     chapter = _story_page("CHAPTER I.", [wrap(p) for p in chapter_text])
-    pages = [preface, contents, epigraph.page, introduction, chapter]
-    outline = [Bookmark("Preface", 0), Bookmark("Chapter I", 4)]
+    pages = [preface, contents.page, epigraph.page, introduction, chapter]
+    if layout == "heading-again":
+        pages.insert(2, more_contents.page)
+    outline = [Bookmark("Preface", 0), Bookmark("Chapter I", len(pages) - 1)]
     path = build_pdf(tmp_path / "contents.pdf", pages, outline=outline)
 
     result = clean(read_pdf(path))
@@ -945,6 +963,52 @@ def test_a_large_heading_inside_the_contents_does_not_end_them(tmp_path: Path) -
     contents_text = " ".join(result.book.chapters[1].paragraphs)
     assert "PART II." in contents_text and FOUR_MILLION[-1] in contents_text
     _assert_all_spoken(result, [*preface_text, *chapter_text])
+
+
+@pytest.mark.parametrize("foot", ["entry", "chapter-entry"])
+def test_a_contents_page_that_opens_with_a_part_heading_goes_on_with_them(
+    tmp_path: Path, foot: str
+) -> None:
+    """As in Ball's "History of Mathematics": a later page of the contents opens with a part's
+    heading ("SECOND PERIOD."), larger than the contents heading, once its running head (in
+    pieces) is banded. A part's heading that size already came among the entries on the
+    first page ("FIRST PERIOD."), so this one is theirs too, and the contents go on, whether
+    the page before ends in an entry or in a chapter's line of the contents. So does the
+    last entry, whose dot leaders run over to a line of their own ("Index . . ." over ". . .
+    61"). Nothing of the contents is read, and the first chapter keeps its heading."""
+    preface_text = SAMPLE_CHAPTERS[0][1]
+    chapter_text = SAMPLE_CHAPTERS[1][1]
+    last_text = SAMPLE_CHAPTERS[2][1]
+    preface = _story_page("PREFACE.", [wrap(plain(p)) for p in preface_text])
+    contents = PageBuilder().heading("CONTENTS.", size=14).heading("FIRST PERIOD.", size=16)
+    for number, entry in enumerate(FOUR_MILLION[:9]):
+        contents.line(f"{entry} . . . . . . . . {1 + 7 * number}")
+    if foot == "chapter-entry":  # its entries come on the next page
+        contents.gap(12).heading("CHAPTER III. The Byzantine School.", size=12)
+    more_contents = PageBuilder().running_head(6, "TABLE OF CONTENTS")
+    more_contents.heading("SECOND PERIOD.", size=16)
+    for number, entry in enumerate(FOUR_MILLION[9:]):
+        more_contents.line(f"{entry} . . . . . . . . {64 + 7 * number}")
+    more_contents.gap(12).line("Index . . . . . . . . .").gap(12).line(". . . . . . . . 61")
+    chapter = _story_page("CHAPTER I.", [wrap(plain(p)) for p in chapter_text], size=14)
+    last = _story_page("CHAPTER II.", [wrap(plain(p)) for p in last_text])
+    pages = [preface, contents.page, more_contents.page, chapter, last]
+    outline = [Bookmark("Preface", 0), Bookmark("Chapter II", 4)]
+    path = build_pdf(tmp_path / "contents.pdf", pages, outline=outline)
+
+    result = clean(read_pdf(path))
+
+    assert [c.title for c in result.book.chapters] == [
+        "Preface", "CONTENTS.", "CHAPTER I.", "Chapter II",
+    ]  # fmt: skip
+    assert result.matter == (None, Matter.CONTENTS, None, None)
+    contents_text = " ".join(result.book.chapters[1].paragraphs)
+    assert "SECOND PERIOD." in contents_text and FOUR_MILLION[-1] in contents_text
+    assert "Index" in contents_text and "61" in contents_text
+    spoken_text = _spoken_text(result)
+    assert "PERIOD" not in spoken_text and "Index" not in spoken_text
+    assert not any(entry in spoken_text for entry in FOUR_MILLION)
+    _assert_all_spoken(result, [*preface_text, *chapter_text, *last_text])
 
 
 def test_a_contents_heading_over_prose_leaves_its_section_whole(tmp_path: Path) -> None:
@@ -1266,12 +1330,17 @@ def test_a_table_is_skipped_or_read_row_by_row(tmp_path: Path) -> None:
     )
 
 
-def test_every_sentence_of_the_body_survives_cleanup(tmp_path: Path) -> None:
+@pytest.mark.parametrize("running_head", [False, True], ids=["footer-numbers", "running-heads"])
+def test_every_sentence_of_the_body_survives_cleanup(tmp_path: Path, running_head: bool) -> None:
     """The coverage check: the sample book on short pages (paragraphs, sentences and words
     split by page breaks, a column break and hyphens), with headers, page numbers, a
     footnote, a figure caption and front matter. Every sentence of the story is spoken, in
-    order, and nothing else of the story is lost."""
-    book = read_pdf(build_sample_book(tmp_path / "sample.pdf", short_pages=True))
+    order, and nothing else of the story is lost: with a centred header and the page number
+    in the footer, and with a running head across the page in pieces (the page number at the
+    outer margin, the title at the other)."""
+    book = read_pdf(
+        build_sample_book(tmp_path / "sample.pdf", short_pages=True, running_head=running_head)
+    )
     result = clean(book)
 
     text = " ".join(
@@ -1292,6 +1361,1314 @@ def test_every_sentence_of_the_body_survives_cleanup(tmp_path: Path) -> None:
         "page-numbers", "footnote-markers", "footnotes", "captions", Matter.FRONT,
         Matter.CONTENTS,
     }  # fmt: skip
+
+
+# --- Running heads, section numbers, turned and damaged pages ----------------------------------
+
+# A paragraph over three pages, a word hyphenated across the first page break, then a new one.
+RUN_ON_PAGES = (
+    [
+        "One dollar and eighty-seven cents. That was all. And sixty",
+        "cents of it was in pennies. Pennies saved one and two at a",
+        "time by bulldozing the grocer and the vegetable man and the",
+        "butcher until one’s cheeks burned with the silent impu-",
+    ],
+    [
+        "tation of parsimony that such close dealing implied. Three",
+        "times Della counted it. One dollar and eighty-seven cents.",
+        "And the next day would be Christmas. There was clearly",
+        "nothing to do but flop down on the shabby little couch and",
+        "howl. So Della did it.",
+    ],
+    [
+        "Which instigates the moral reflection that life is made up",
+        "of sobs, sniffles, and smiles, with sniffles predominating.",
+    ],
+)
+RUN_ON_TEXT = (
+    "One dollar and eighty-seven cents. That was all. And sixty cents of it was in pennies. "
+    "Pennies saved one and two at a time by bulldozing the grocer and the vegetable man and the "
+    "butcher until one’s cheeks burned with the silent imputation of parsimony that such close "
+    "dealing implied. Three times Della counted it. One dollar and eighty-seven cents. And the "
+    "next day would be Christmas. There was clearly nothing to do but flop down on the shabby "
+    "little couch and howl. So Della did it.",
+    "Which instigates the moral reflection that life is made up of sobs, sniffles, and smiles, "
+    "with sniffles predominating.",
+)
+HEAD_Y = PAGE_HEIGHT - 32
+HEAD_TITLE = "THE GIFT OF THE MAGI"
+TEXT_RIGHT = PAGE_WIDTH - MARGIN
+
+
+def _running_head_page(number: int, lines: list[str], layout: str) -> PdfPage:
+    """A page whose running head spans the page in two pieces: the page number at the outer
+    margin and the title across from it ("edges"), or a wide title centred with the number
+    at the outer margin ("centred", wider than most of the text, as in many old books)."""
+    page = PageBuilder()
+    if layout == "edges":
+        page.running_head(number, HEAD_TITLE)
+    else:  # a title about 72% of the text's width
+        page.line(str(number), size=9, y=HEAD_Y, x=MARGIN if number % 2 == 0 else TEXT_RIGHT - 10)
+        page.line(f"{HEAD_TITLE} AND OTHER STORIES", size=9, y=HEAD_Y, x=MARGIN + 40)
+    page.paragraph(lines, indent=0 if number == 13 else 18)
+    return page.page
+
+
+@pytest.mark.parametrize("layout", ["edges", "centred"])
+def test_a_running_head_in_pieces_across_the_page_is_removed(tmp_path: Path, layout: str) -> None:
+    """A running head with the page number at one margin and the title at the other (or
+    centred) is as wide as the text, but its pieces have a wide gap between them, so it's a
+    header: removed on every page with its page number ignored, and the word hyphenated
+    across the page break ("impu-" + "tation") is put back together."""
+    pages = [
+        _running_head_page(number, lines, layout)
+        for number, lines in zip((12, 13, 14), RUN_ON_PAGES, strict=True)
+    ]
+    book = read_pdf(build_pdf(tmp_path / "heads.pdf", pages))
+    result = clean(book)
+
+    blocks = [block for chapter in book.raw for block in chapter.blocks]
+    assert [(b.page, b.band) for b in blocks if b.band is not None] == [
+        (0, Band.TOP), (1, Band.TOP), (2, Band.TOP),
+    ]  # fmt: skip
+    assert result.book.chapters[0].paragraphs == RUN_ON_TEXT
+    title = HEAD_TITLE + (" AND OTHER STORIES" if layout == "centred" else "")
+    assert [(r.rule, r.text, r.page) for r in result.removed] == [
+        ("page-numbers", f"12 {title}", 0),
+        ("page-numbers", f"{title} 13", 1),
+        ("page-numbers", f"14 {title}", 2),
+    ]
+
+
+def test_a_line_of_text_alone_at_the_top_of_a_page_is_not_a_header(tmp_path: Path) -> None:
+    """A full line of running text at the top of a page, with space after it (a paragraph's
+    end before a section break), is one piece: it stays text and joins its paragraph."""
+    first = PageBuilder()
+    first.paragraph(RUN_ON_PAGES[0])
+    second = PageBuilder()
+    second.line("tation of parsimony that such close dealing implied. Three")
+    second.gap(30)
+    second.paragraph(
+        [
+            *RUN_ON_PAGES[2],
+            "While the mistress of the home is gradually subsiding from",
+            "the first stage to the second, take a look at the home.",
+        ]
+    )
+    book = read_pdf(build_pdf(tmp_path / "text.pdf", [first.page, second.page]))
+
+    assert all(block.band is None for chapter in book.raw for block in chapter.blocks)
+    assert (
+        book.chapters[0]
+        .paragraphs[0]
+        .endswith("silent imputation of parsimony that such close dealing implied. Three")
+    )
+
+
+SECTIONS = (
+    ["One dollar and eighty-seven cents. That was all. And sixty",
+     "cents of it was in pennies."],
+    ["There was clearly nothing to do but flop down on the shabby",
+     "little couch and howl. So Della did it."],
+    ["While the mistress of the home is gradually subsiding from the",
+     "first stage to the second, take a look at the home."],
+)  # fmt: skip
+
+
+def _section_number(page: PageBuilder, numeral: str, *, size: float = 11) -> None:
+    """A bare roman numeral centred in body type over a section, as stories number theirs."""
+    page.line(numeral, x=PAGE_WIDTH / 2 - 4, size=size)
+    page.gap(2 * LEADING)
+
+
+def _numbered_section_pages(
+    *, size: float = 11, footer: bool = True, numerals: Sequence[str] = ("I", "II", "III")
+) -> list[PdfPage]:
+    """Three pages, each opening with a bare roman numeral centred in body type ("I", "II",
+    "III"), as story collections number their sections."""
+    pages = []
+    for number, (numeral, lines) in enumerate(zip(numerals, SECTIONS, strict=True), start=1):
+        page = PageBuilder()
+        _section_number(page, numeral, size=size)
+        page.paragraph(lines)
+        if footer:
+            page.footer(str(number))
+        pages.append(page.page)
+    return pages
+
+
+@pytest.mark.parametrize(
+    "numerals", [("I", "II", "III"), ("I.", "II.", "III.")], ids=["bare", "full-stop"]
+)
+def test_a_roman_numeral_over_a_section_is_its_heading_not_a_page_number(
+    tmp_path: Path, numerals: tuple[str, str, str]
+) -> None:
+    """A bare "II" (or "II.") at the top of a page that has its number in the footer, in body
+    type with new text after it, numbers the section when it counts on from the numeral
+    before it ("I" starts the count): it's read as a heading in the chapter instead of being
+    removed as a page number, so the sections don't run together. It doesn't start a
+    chapter: a story's sections aren't the book's chapters."""
+    pages = _numbered_section_pages(numerals=numerals)
+    book = read_pdf(build_pdf(tmp_path / "sections.pdf", pages))
+
+    result = clean(book)
+
+    first, second, third = numerals
+    assert [(c.title, c.paragraphs) for c in result.book.chapters] == [
+        ("", (first, " ".join(SECTIONS[0]), second, " ".join(SECTIONS[1]),
+              third, " ".join(SECTIONS[2]))),
+    ]  # fmt: skip
+    headings = [b for chapter in book.raw for b in chapter.blocks if b.role is Role.HEADING]
+    assert [(b.lines, b.band) for b in headings] == [
+        ((first,), None), ((second,), None), ((third,), None),
+    ]  # fmt: skip
+    assert [(r.rule, r.text) for r in result.removed] == [
+        ("page-numbers", "1"), ("page-numbers", "2"), ("page-numbers", "3"),
+    ]  # fmt: skip
+
+
+def test_section_numbers_are_read_alike_wherever_they_are_on_the_page(tmp_path: Path) -> None:
+    """A story's sections start wherever they fall: "I", "II" and "IV" partway down a page,
+    "III" and "V" at the top of one. All of them are read where they are, in the story's one
+    chapter, so the chapter list doesn't depend on where the pages happen to break."""
+    first = PageBuilder()
+    first.heading("The Gift of the Magi", size=16)
+    _section_number(first, "I")
+    first.paragraph(SECTIONS[0])
+    first.gap(2 * LEADING)
+    _section_number(first, "II")
+    first.paragraph(SECTIONS[1]).footer("1")
+    second = PageBuilder()
+    _section_number(second, "III")
+    second.paragraph(SECTIONS[2])
+    second.gap(2 * LEADING)
+    _section_number(second, "IV")
+    second.paragraph(SECTIONS[0]).footer("2")
+    third = PageBuilder()
+    _section_number(third, "V")
+    third.paragraph(SECTIONS[1]).footer("3")
+    pages = [first.page, second.page, third.page]
+
+    result = clean(read_pdf(build_pdf(tmp_path / "story.pdf", pages)))
+
+    sections = [" ".join(SECTIONS[n % 3]) for n in range(5)]
+    assert [(c.title, c.paragraphs) for c in result.book.chapters] == [
+        ("The Gift of the Magi", ("I", sections[0], "II", sections[1], "III", sections[2],
+                                  "IV", sections[3], "V", sections[4])),
+    ]  # fmt: skip
+    assert {r.text for r in result.removed} == {"1", "2", "3"}
+
+
+_TITLES = ("THE GIFT", "THE COMB", "THE CHAIN")
+
+
+def _numbered_chapter_pages(layout: str, numerals: Sequence[str]) -> list[PdfPage]:
+    """Three chapters, each with its number in body type on a line of its own over its larger
+    title, with the page numbers in the footer: each chapter opening its own page ("top"),
+    or starting partway down the page the chapter before ends on ("partway")."""
+    pages: list[PdfPage] = []
+    page = PageBuilder()
+    for number, (numeral, title) in enumerate(zip(numerals, _TITLES, strict=True)):
+        if number and layout == "top":
+            pages.append(page.footer(str(len(pages) + 1)).page)
+            page = PageBuilder()
+        elif number:
+            page.gap(2 * LEADING)
+        _section_number(page, numeral)
+        page.heading(title, size=16)
+        page.paragraph(SECTIONS[number])
+        if layout == "top":
+            pages.append(page.footer(str(len(pages) + 1)).page)
+            page = PageBuilder()
+        page.paragraph(SECTIONS[(number + 1) % 3])
+    pages.append(page.footer(str(len(pages) + 1)).page)
+    return pages
+
+
+@pytest.mark.parametrize("layout", ["top", "partway"])
+@pytest.mark.parametrize(
+    "numerals", [("I", "II", "III"), ("I.", "II.", "III.")], ids=["bare", "full-stop"]
+)
+def test_a_chapter_s_number_over_its_title_opens_the_title(
+    tmp_path: Path, layout: str, numerals: tuple[str, ...]
+) -> None:
+    """A chapter's number set in body type on a line of its own over its larger title ("II",
+    then "THE COMB") is part of the title, whether the chapter opens a page or starts partway
+    down one: the chapter starts at the number, so it isn't read at the end of the chapter
+    before, or removed as a page number."""
+    pages = _numbered_chapter_pages(layout, numerals)
+
+    result = clean(read_pdf(build_pdf(tmp_path / "chapters.pdf", pages)))
+
+    titles = [
+        f"{numeral.rstrip('.')}. {title}" for numeral, title in zip(numerals, _TITLES, strict=True)
+    ]
+    text = [" ".join(lines) for lines in SECTIONS]
+    assert [(c.title, c.paragraphs) for c in result.book.chapters] == [
+        (titles[0], (text[0], text[1])),
+        (titles[1], (text[1], text[2])),
+        (titles[2], (text[2], text[0])),
+    ]
+    assert result.skipped == set()
+    assert {r.rule for r in result.removed} == {"page-numbers"}
+    assert not set(numerals) & {r.text for r in result.removed}
+
+
+def _title_marks(pages: Sequence[PdfPage], names: Sequence[str]) -> list[Bookmark]:
+    """Bookmarks named ``names`` that point at the chapter titles on ``pages`` (the 16 pt
+    lines), just over each title but under the number set over it."""
+    marks: list[Bookmark] = []
+    for number, page in enumerate(pages):
+        for line in page.lines:
+            if line.spans[0].size == 16:
+                marks.append(Bookmark(names[len(marks)], number, top=line.y + 16))
+    return marks
+
+
+@pytest.mark.parametrize(
+    ("layout", "point"),
+    [("top", "page"), ("top", "title"), ("partway", "title")],
+    ids=["at-page-top", "at-title", "partway-at-title"],
+)
+@pytest.mark.parametrize("naming", ["title-only", "roman", "arabic"])
+def test_a_bookmarked_chapter_s_number_over_its_title_is_read_once(
+    tmp_path: Path, naming: str, layout: str, point: str
+) -> None:
+    """With bookmarks, the bookmark's title is read first, so the chapter's title on its page
+    isn't read again, and nor is the number set over it ("II", then "THE COMB"), whether it
+    points at the top of the page or at the title under the number. A bookmark that gives
+    the number ("II. The Comb", "Chapter 2: The Comb") is read as it is. One that doesn't
+    ("The Comb") gets the number in front ("II. The Comb"), as without bookmarks, so the
+    number is still read. It's never read at the end of the chapter before, or as a section
+    of its own before the first."""
+    pages = _numbered_chapter_pages(layout, ("I", "II", "III"))
+    numerals = ("I", "II", "III")
+    names = {
+        "title-only": [title.title() for title in _TITLES],
+        "roman": [f"{n}. {t.title()}" for n, t in zip(numerals, _TITLES, strict=True)],
+        "arabic": [f"Chapter {n}: {t.title()}" for n, t in enumerate(_TITLES, start=1)],
+    }[naming]
+    if point == "page":
+        outline = [Bookmark(name, 2 * number) for number, name in enumerate(names)]
+    else:
+        outline = _title_marks(pages, names)
+
+    result = clean(read_pdf(build_pdf(tmp_path / "bookmarked.pdf", pages, outline=outline)))
+
+    titles = names
+    if naming == "title-only":
+        titles = [f"{n}. {name}" for n, name in zip(numerals, names, strict=True)]
+    text = [" ".join(lines) for lines in SECTIONS]
+    assert [(c.title, c.paragraphs) for c in result.book.chapters] == [
+        (titles[0], (text[0], text[1])),
+        (titles[1], (text[1], text[2])),
+        (titles[2], (text[2], text[0])),
+    ]
+
+
+_STORY = [
+    "One dollar and eighty-seven cents. That was all. And sixty",
+    "cents of it was in pennies. Pennies saved one and two at a",
+    "time by bulldozing the grocer and the vegetable man and the",
+    "butcher until one's cheeks burned with the silent imputation.",
+]
+
+
+def _index_pages(layout: str) -> list[PdfPage]:
+    """A chapter of three pages, then an index whose letters are headings a little larger than
+    the text in the middle of its page ("bold-letters"), or in body type opening its pages,
+    each with the page number in the footer ("letters-open-pages")."""
+    pages = []
+    for number in range(1, 4):
+        page = PageBuilder()
+        if number == 1:
+            page.heading("Chapter One", size=16)
+        for _ in range(4):
+            page.paragraph(_STORY)
+        pages.append(page.footer(str(number)).page)
+    entries = {
+        "A": ["Arabian Nights, 12", "ash-heap, 9"],
+        "B": ["bulldozing, 1"],
+        "C": ["Christmas, 3, 7", "couch, 4"],
+        "D": ["Della, 1, 2, 5"],
+        "M": ["Magi, 9", "Madame Sofronie, 4"],
+    }
+    index = PageBuilder().heading("Index", size=16)
+    if layout == "bold-letters":
+        for letter, lines in entries.items():
+            index.gap(6).line(letter, size=13, font="bold").gap(4)
+            for line in lines:
+                index.line(line)
+        return [*pages, index.footer("4").page]
+    for letter in "AB":
+        index.line(letter, x=PAGE_WIDTH / 2 - 4)
+        for line in entries[letter]:
+            index.line(line)
+    pages.append(index.footer("4").page)
+    for number, letter in enumerate("CDM", start=5):
+        page = PageBuilder()
+        _section_number(page, letter)
+        for line in entries[letter]:
+            page.line(line)
+        pages.append(page.footer(str(number)).page)
+    return pages
+
+
+@pytest.mark.parametrize("layout", ["bold-letters", "letters-open-pages"])
+def test_an_index_s_letters_are_not_sections(tmp_path: Path, layout: str) -> None:
+    """An index's letters are headings, or bare letters at the top of its pages, and "C", "D",
+    "M" are roman numerals too. They don't count on from one another, so they're no section
+    numbers and start no chapters: the index stays one section, found and skipped."""
+    result = clean(read_pdf(build_pdf(tmp_path / "index.pdf", _index_pages(layout))))
+
+    titles = [chapter.title for chapter in result.book.chapters]
+    assert titles == ["Chapter One", "Index. A" if layout == "bold-letters" else "Index"]
+    assert result.matter == (None, Matter.INDEX)
+    assert result.skipped == {1}
+
+
+@pytest.mark.parametrize("numerals", [("I", "II"), ("XI", "XII")])
+def test_a_running_head_of_the_chapter_s_numeral_is_not_a_section(
+    tmp_path: Path, numerals: tuple[str, str]
+) -> None:
+    """Some books head each page with the chapter's numeral alone ("I", then "II"), and put
+    the page number in the footer. Those numerals don't count on: they come again, or follow
+    one that didn't count ("XI" doesn't start a count). So they're page furniture: removed,
+    not read on every page."""
+    one, two = numerals
+    pages = []
+    for number, (head, lines) in enumerate(
+        [(f"Chapter {one}", SECTIONS[0]), (one, SECTIONS[1]), (one, SECTIONS[2]),
+         (f"Chapter {two}", SECTIONS[0]), (two, SECTIONS[1])],
+        start=1,
+    ):  # fmt: skip
+        page = PageBuilder()
+        if head.startswith("Chapter"):
+            page.heading(head, size=16)
+        else:
+            _section_number(page, head)
+        pages.append(page.paragraph(lines).footer(str(number)).page)
+
+    result = clean(read_pdf(build_pdf(tmp_path / "heads.pdf", pages)))
+
+    sections = [" ".join(SECTIONS[n % 3]) for n in range(5)]
+    assert [(c.title, c.paragraphs) for c in result.book.chapters] == [
+        (f"Chapter {one}", tuple(sections[:3])),
+        (f"Chapter {two}", tuple(sections[3:])),
+    ]
+    assert [r.text for r in result.removed] == ["1", one, "2", one, "3", "4", two, "5"]
+
+
+@pytest.mark.parametrize(
+    "chapters", ["headings", "full-stop-headings", "body-type-headings", "bookmarks"]
+)
+def test_a_chapter_s_numeral_heading_one_page_of_it_is_not_a_section(
+    tmp_path: Path, chapters: str
+) -> None:
+    """Short chapters may give their numeral as the running head of one page each ("I" in the
+    first, "II" in the second, "III" in the third), with the page number in the footer.
+    Across the book those count on, but a chapter's section numbers count afresh from its
+    start (its heading, or where its bookmark points), so "II" in the second chapter doesn't
+    count, and a lone "I" is no count either. They're removed as page numbers, not read in
+    the middle of each chapter, splitting its paragraph at the page turn. A chapter starts
+    at the same headings for both: "CHAPTER I." with a full stop, in type too small to start
+    one by its size, and in body type at the top of its page, where it's a header line."""
+    pages = []
+    names = []
+    for number, numeral in enumerate(("I", "II", "III")):
+        opening = PageBuilder()
+        if chapters == "headings":
+            opening.heading(f"Chapter {numeral}", size=16)
+        elif chapters == "full-stop-headings":
+            opening.heading(f"CHAPTER {numeral}.", size=13)
+        elif chapters == "body-type-headings":
+            opening.heading(f"CHAPTER {numeral}.", size=11)
+        else:  # a title in body type: only the bookmark says where the chapter starts
+            opening.line(_TITLES[number].title(), x=PAGE_WIDTH / 2 - 30).gap(2 * LEADING)
+        opening.paragraph([*SECTIONS[0], "Della counted it three times, and"])
+        pages.append(opening.footer(str(2 * number + 1)).page)
+        head = PageBuilder()
+        _section_number(head, numeral)
+        head.paragraph(SECTIONS[1], indent=0)
+        pages.append(head.footer(str(2 * number + 2)).page)
+        names.append(f"{numeral}. {_TITLES[number].title()}")
+    outline = [Bookmark(name, 2 * n) for n, name in enumerate(names)]
+
+    book = read_pdf(
+        build_pdf(tmp_path / "heads.pdf", pages, outline=outline if chapters == "bookmarks" else ())
+    )
+    result = clean(book)
+
+    paragraph = " ".join([*SECTIONS[0], "Della counted it three times, and", *SECTIONS[1]])
+    for chapter in result.book.chapters:
+        assert chapter.paragraphs[-1] == paragraph
+    assert len(result.book.chapters) == 3
+    assert [r.text for r in result.removed] == [
+        "1", "I", "2", "3", "II", "4", "5", "III", "6",
+    ]  # fmt: skip
+    numerals = [b for c in book.raw for b in c.blocks if b.lines[0] in ("I", "II", "III")]
+    assert [(b.band, b.role) for b in numerals] == [(Band.TOP, Role.BODY)] * 3
+
+
+def test_a_chapter_s_number_counts_with_the_chapters_not_its_sections(tmp_path: Path) -> None:
+    """A chapter's number at the top of its page, over its title ("II" over "THE COMB"),
+    counts on from the chapter before's number ("I"), not from the section numbers in that
+    chapter: after a story's sections "I" and "II", the next chapter's "II" isn't "the same
+    numeral again". So it still opens the title, and the sections in each chapter are read
+    as headings."""
+    pages = []
+    for number, (numeral, title) in enumerate(zip(("I", "II"), _TITLES[:2], strict=True)):
+        opening = PageBuilder()
+        _section_number(opening, numeral)
+        opening.heading(title, size=16)
+        opening.paragraph(SECTIONS[2])
+        pages.append(opening.footer(str(3 * number + 1)).page)
+        for section, section_numeral in enumerate(("I", "II")):
+            page = PageBuilder()
+            _section_number(page, section_numeral)
+            page.paragraph(SECTIONS[section])
+            pages.append(page.footer(str(3 * number + section + 2)).page)
+
+    result = clean(read_pdf(build_pdf(tmp_path / "chapters.pdf", pages)))
+
+    text = [" ".join(lines) for lines in SECTIONS]
+    assert [(c.title, c.paragraphs) for c in result.book.chapters] == [
+        ("I. THE GIFT", (text[2], "I", text[0], "II", text[1])),
+        ("II. THE COMB", (text[2], "I", text[0], "II", text[1])),
+    ]
+    assert {r.text for r in result.removed} == {str(n) for n in range(1, 7)}
+
+
+@pytest.mark.parametrize("case", ["no-footer", "small-type"])
+def test_a_bare_numeral_at_the_top_is_still_a_page_number(tmp_path: Path, case: str) -> None:
+    """Without a page number in the footer, or set smaller than the text, a numeral at the
+    top of the page is the page's number."""
+    pages = _numbered_section_pages(size=8 if case == "small-type" else 11,
+                                    footer=case != "no-footer")  # fmt: skip
+    result = clean(read_pdf(build_pdf(tmp_path / "numbers.pdf", pages)))
+
+    removed = [r.text for r in result.removed if r.rule == "page-numbers"]
+    assert {"I", "II", "III"} <= set(removed)
+    assert [chapter.title for chapter in result.book.chapters] == [""]
+    assert result.book.chapters[0].paragraphs == tuple(" ".join(lines) for lines in SECTIONS)
+
+
+def _turned_page(
+    lines: Sequence[str], rotate: int, *, angle: int = 0, font: str = "regular"
+) -> PdfPage:
+    """A page shown turned ``rotate`` degrees (its /Rotate), landscape for a quarter turn,
+    with ``lines`` drawn so that they're turned ``angle`` degrees as shown."""
+    landscape = rotate in (90, 270)
+    width, height = (PAGE_HEIGHT, PAGE_WIDTH) if landscape else (PAGE_WIDTH, PAGE_HEIGHT)
+    builder = PageBuilder(width=width - 2 * MARGIN, top=height - MARGIN)
+    builder.page.width, builder.page.height, builder.page.rotate = width, height, rotate
+    builder.paragraph(lines, font=font)
+    if angle:
+        builder.page.lines = [
+            Line(line.x, line.y, line.spans, angle=angle) for line in builder.page.lines
+        ]
+    return builder.page
+
+
+@pytest.mark.parametrize("rotate", [90, 180, 270])
+def test_a_page_turned_by_its_rotate_is_read_upright(tmp_path: Path, rotate: int) -> None:
+    """A landscape page made the pdflscape way: /Rotate turns the page and its text is drawn
+    turned back, so it reads upright on screen and in print. PDFium gives the characters'
+    angles as drawn, so the page's turn is taken into account: the page is read, upright."""
+    first = PageBuilder()
+    first.paragraph(SECTIONS[0])
+    pages = [first.page, _turned_page(SECTIONS[1], rotate)]
+
+    book = read_pdf(build_pdf(tmp_path / "landscape.pdf", pages))
+
+    assert book.chapters[0].paragraphs == tuple(" ".join(lines) for lines in SECTIONS[:2])
+    assert book.warnings == ()
+
+
+class _RecordingLayout:
+    """A stand-in for the AI layout pass that notes the pages it's given and leaves them all
+    to the rules."""
+
+    def __init__(self) -> None:
+        self.pages: list[int] = []
+
+    def page_blocks(
+        self, page: object, index: int, chars: object, width: float, height: float
+    ) -> None:
+        self.pages.append(index)
+        return None
+
+
+def test_a_page_read_turned_is_left_to_the_rules_by_the_layout_pass(tmp_path: Path) -> None:
+    """The AI layout pass gives its boxes as the page is drawn, but a pdflscape page's
+    characters are turned to read it upright, so the two wouldn't line up: such a page is
+    read by the rules. A page turned only in a viewer is read as drawn, so the pass gets it,
+    and every page's text is read either way."""
+    plain = PageBuilder()
+    plain.paragraph(SECTIONS[0])
+    viewer = PageBuilder()
+    viewer.paragraph(SECTIONS[2])
+    pages = [plain.page, _turned_page(SECTIONS[1], 90), viewer.page.turned_in_viewer(90)]
+    layout = _RecordingLayout()
+
+    book = read_pdf(build_pdf(tmp_path / "turned.pdf", pages), layout=layout)
+
+    assert layout.pages == [0, 2]
+    assert book.chapters[0].paragraphs == tuple(" ".join(lines) for lines in SECTIONS)
+    assert book.warnings == ()
+
+
+@pytest.mark.parametrize("rotate", [90, 180, 270])
+def test_a_bookmark_partway_down_a_turned_page_starts_its_chapter_there(
+    tmp_path: Path, rotate: int
+) -> None:
+    """A bookmark points at a place in the page's own space, as drawn (as hyperref writes it),
+    so on a turned page the place is turned too: the chapter starts at its heading partway
+    down the page as shown, and the end of the chapter before stays in that chapter."""
+    one = _story_page("Chapter One", [["One dollar and eighty-seven cents."]])
+    landscape = rotate in (90, 270)
+    width, height = (PAGE_HEIGHT, PAGE_WIDTH) if landscape else (PAGE_WIDTH, PAGE_HEIGHT)
+    turned = PageBuilder(width=width - 2 * MARGIN, top=height - MARGIN)
+    turned.page.width, turned.page.height, turned.page.rotate = width, height, rotate
+    turned.paragraph(["That was all of chapter one."], indent=0)
+    turned.gap(60)
+    left, top = turned.page.drawn(MARGIN, turned.y + 11)  # the heading's top left corner
+    turned.heading("Chapter Two", size=16)
+    turned.paragraph(["There was clearly nothing to do but flop down."])
+    last = PageBuilder()
+    last.paragraph(["So Della did it."], indent=0)
+    outline = [Bookmark("Chapter One", 0), Bookmark("Chapter Two", 1, top=top, left=left)]
+
+    book = read_pdf(
+        build_pdf(tmp_path / "turned.pdf", [one, turned.page, last.page], outline=outline)
+    )
+
+    assert [(c.title, c.paragraphs) for c in book.chapters] == [
+        ("Chapter One", ("One dollar and eighty-seven cents.", "That was all of chapter one.")),
+        ("Chapter Two", ("There was clearly nothing to do but flop down.", "So Della did it.")),
+    ]
+
+
+@pytest.mark.parametrize("rotate", [90, 180, 270])
+def test_a_page_turned_in_a_viewer_is_read_as_drawn(tmp_path: Path, rotate: int) -> None:
+    """A page turned in a viewer and saved has only its /Rotate changed: its text is drawn
+    upright as before, so it's sideways (or upside down) as shown. It stands upright as drawn,
+    so it's read that way, as one turned page or as a whole book of them: nothing is left
+    out, and the book isn't refused."""
+    plain_pages = []
+    for lines in SECTIONS:
+        page = PageBuilder()
+        page.paragraph(lines)
+        plain_pages.append(page.page)
+    turned = [page.turned_in_viewer(rotate) for page in plain_pages]
+    text = tuple(" ".join(lines) for lines in SECTIONS)
+
+    one = read_pdf(build_pdf(tmp_path / "one.pdf", [plain_pages[0], turned[1], plain_pages[2]]))
+    every = read_pdf(build_pdf(tmp_path / "every.pdf", turned))
+
+    assert (one.chapters[0].paragraphs, one.warnings) == (text, ())
+    assert (every.chapters[0].paragraphs, every.warnings) == (text, ())
+
+
+@pytest.mark.parametrize("layout", ["landscape", "turned-in-viewer"])
+def test_a_turned_page_is_read_the_way_most_of_its_text_stands_upright(
+    tmp_path: Path, layout: str
+) -> None:
+    """A page with text set two ways is read the way most of it stands upright, and the rest
+    is left out as sideways: a pdflscape page with a stamp drawn upright in the portrait
+    margin (sideways as shown), or a page turned in a viewer with a stamp added upright as
+    it's shown (sideways as drawn)."""
+    first = PageBuilder()
+    first.paragraph(SECTIONS[0])
+    if layout == "landscape":
+        page = _turned_page(SECTIONS[1], 90)
+        stamp = Line(24, 200, spans("Project Gutenberg EBook #7256", 8), angle=270)
+    else:
+        plain_page = PageBuilder()
+        plain_page.paragraph(SECTIONS[1])
+        page = plain_page.page.turned_in_viewer(90)
+        stamp = Line(MARGIN, 24, spans("Project Gutenberg EBook #7256", 8))
+    page.lines.append(stamp)
+
+    book = read_pdf(build_pdf(tmp_path / "mixed.pdf", [first.page, page]))
+
+    assert book.chapters[0].paragraphs == tuple(" ".join(lines) for lines in SECTIONS[:2])
+    assert book.warnings == (
+        "Text set sideways on page 2 is left out: Tomecast can't read sideways text yet.",
+    )
+
+
+@pytest.mark.parametrize(
+    ("rotate", "angle"), [(0, 90), (90, 90)], ids=["drawn-sideways", "sideways-either-way"]
+)
+def test_text_set_sideways_is_left_out_and_its_page_named(
+    tmp_path: Path, rotate: int, angle: int
+) -> None:
+    """Text that is sideways however the page is turned (a page of text turned to fit, upright
+    neither as drawn nor as shown) can't be read yet. It's left out and the warning names its
+    page, but one sideways page doesn't make the rest of the book unreadable. A stamp up the
+    margin of the other pages, the same on each, is page furniture: it isn't named."""
+    first = PageBuilder()
+    first.paragraph(SECTIONS[0])
+    sideways = _turned_page(SECTIONS[1], rotate, angle=angle)
+    last = PageBuilder()
+    last.paragraph(SECTIONS[2])
+    for page, number in ((first, 1), (last, 3)):  # a stamp up the margin
+        stamp = spans(f"Project Gutenberg EBook #7256, page {number}", 8)
+        page.page.lines.append(Line(24, 200, stamp, angle=90))
+
+    book = read_pdf(build_pdf(tmp_path / "sideways.pdf", [first.page, sideways, last.page]))
+
+    assert clean(book).book.chapters[0].paragraphs == (
+        " ".join(SECTIONS[0]), " ".join(SECTIONS[2]),
+    )  # fmt: skip
+    assert book.warnings == (
+        "Text set sideways on page 2 is left out: Tomecast can't read sideways text yet.",
+    )
+    two_pages = read_pdf(build_pdf(tmp_path / "two.pdf", [first.page, sideways]))
+    assert two_pages.chapters[0].paragraphs == (" ".join(SECTIONS[0]),)
+
+
+def test_sideways_labels_and_stamps_are_left_out_without_a_word(tmp_path: Path) -> None:
+    """Sideways text is named only where it's a real part of its page. A few labels up a
+    figure's side on a page of text aren't (as in a fact sheet's graph), and nor is a stamp
+    up the margin of every page, even a page with little else on it (as NIST's and the Federal
+    Register's PDFs have): the same letters on two pages or more are page furniture, like a
+    running head. Neither was ever read, and the book's text is read in full."""
+    chapters = [lines for _, paragraphs in SAMPLE_CHAPTERS for lines in paragraphs]
+    pages = []
+    for number, lines in enumerate(chapters[:3], start=1):
+        page = PageBuilder()
+        page.paragraph(wrap(plain(lines)))
+        stamp = spans(f"This publication is available free of charge, page {number}", 8)
+        page.page.lines.append(Line(24, 200, stamp, angle=90))
+        pages.append(page)
+    pages[0].page.lines.append(Line(80, 300, spans("Horizontal intensity, in nT", 8), angle=90))
+    short = PageBuilder()  # little on it but the stamp
+    short.paragraph(["The End."], indent=0)
+    short.page.lines.append(
+        Line(24, 200, spans("This publication is available free of charge, page 4", 8), angle=90)
+    )
+    pages.append(short)
+
+    book = read_pdf(build_pdf(tmp_path / "stamped.pdf", [page.page for page in pages]))
+
+    assert book.warnings == ()
+    assert clean(book).book.chapters[0].paragraphs == (
+        *(plain(lines) for lines in chapters[:3]), "The End.",
+    )  # fmt: skip
+
+
+def test_a_pdf_set_mostly_sideways_is_refused(tmp_path: Path) -> None:
+    first = PageBuilder()
+    first.paragraph(SECTIONS[0])
+    pages = [first.page, *(_turned_page(lines, 0, angle=90) for lines in SECTIONS[1:])]
+    with pytest.raises(InvalidEbookError, match=r"sideways\.pdf has text set sideways"):
+        read_pdf(build_pdf(tmp_path / "sideways.pdf", pages))
+    with pytest.raises(InvalidEbookError, match=r"one\.pdf has text set sideways"):
+        read_pdf(build_pdf(tmp_path / "one.pdf", pages[1:2]))
+
+
+def test_a_damaged_page_is_named_and_the_paragraph_is_not_joined_across_it(
+    tmp_path: Path,
+) -> None:
+    """A page whose content stream can't be decoded is an empty page to PDFium. With a
+    paragraph running on across it, that's no blank page: the warning names it, and the
+    text on either side isn't joined into one sentence."""
+    first = PageBuilder()
+    first.paragraph(RUN_ON_PAGES[0][:3])
+    damaged = PageBuilder()
+    damaged.paragraph(["butcher until one’s cheeks burned with the silent imputation."], indent=0)
+    damaged.page.damaged = True
+    last = PageBuilder()
+    last.paragraph(["of parsimony that such close dealing implied. Three times Della",
+                    "counted it."], indent=0)  # fmt: skip
+
+    book = read_pdf(build_pdf(tmp_path / "damaged.pdf", [first.page, damaged.page, last.page]))
+    result = clean(book)
+
+    warning = (
+        "Page 2 of the PDF can't be read (the file seems to be damaged there), so its text is "
+        "missing."
+    )
+    assert book.warnings == (warning,)
+    assert result.book.warnings == (warning,)  # cleanup keeps them for the conversion
+    assert result.book.chapters[0].paragraphs == (
+        " ".join(RUN_ON_PAGES[0][:3]),
+        "of parsimony that such close dealing implied. Three times Della counted it.",
+    )
+
+
+def test_a_blank_page_before_a_chapter_is_just_blank(tmp_path: Path) -> None:
+    pages = [
+        _story_page("Chapter One", [["One dollar and eighty-seven cents."]]),
+        PdfPage(),
+        _story_page("Chapter Two", [["There was clearly nothing to do."]]),
+    ]
+    book = read_pdf(build_pdf(tmp_path / "blank.pdf", pages))
+
+    assert book.warnings == ()
+    assert [(c.title, c.paragraphs) for c in book.chapters] == [
+        ("Chapter One", ("One dollar and eighty-seven cents.",)),
+        ("Chapter Two", ("There was clearly nothing to do.",)),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("indices", "said"),
+    [
+        ([2], "page 3"),
+        ([2, 4], "pages 3 and 5"),
+        ([2, 3], "pages 3 and 4"),
+        ([4, 5, 6], "pages 5–7"),
+        ([11, 2, 4, 5, 6, 7], "pages 3, 5–8 and 12"),
+    ],
+)
+def test_pages_are_named_as_people_number_them(indices: list[int], said: str) -> None:
+    assert _page_list(indices) == said
+
+
+# --- Footnotes, markers and exponents ------------------------------------------------------------
+
+# Exercises from Casey's edition of Euclid's Elements (1885, public domain), which sets them in
+# smaller type than the propositions, on whichever part of the page they fall, and a worked
+# example of our own that starts with a bare number.
+PROOF = [
+    "Any two angles of a triangle are together less than two right",
+    "angles. Produce the base; then the exterior angle is greater",
+    "than either interior and opposite angle, and to each we add",
+    "the angle at the base, and we have the sum required.",
+]
+EXERCISES = (
+    "1. Prove this Proposition by a direct demonstration.",
+    "2. The smallest median of a triangle corresponds to the greatest side.",
+    "3. Inscribe a square in a triangle having its base on a side of the triangle.",
+    "27. Inscribe in a given triangle a parallelogram whose diagonals",
+    "shall intersect in a given point.",
+    "200 feet is the base of a triangle whose sides are 150 and 130 feet;",
+    "find its area.",
+)
+NOTE_PAGE = [
+    "One dollar and eighty-seven cents. That was all. And sixty",
+    "cents of it was in pennies. Pennies saved one and two at a",
+    "time by bulldozing the grocer and the vegetable man and the",
+    "butcher until one's cheeks burned with the silent imputation",
+    "of parsimony that such close dealing implied. Three times",
+    "Della^1^ counted it.",
+]
+NOTE_PAGE_TEXT = (
+    "One dollar and eighty-seven cents. That was all. And sixty cents of it was in pennies. "
+    "Pennies saved one and two at a time by bulldozing the grocer and the vegetable man and "
+    "the butcher until one's cheeks burned with the silent imputation of parsimony that such "
+    "close dealing implied. Three times Della counted it."
+)
+# PageBuilder.footnotes sets a single note's baseline at MARGIN + 6; a rule goes over it.
+NOTE_RULE_Y = MARGIN + 6 + 8.5 + 6
+
+
+def _exercises_page(page: PageBuilder, exercises: Sequence[str] = EXERCISES) -> PageBuilder:
+    """Exercises in 9-point type in the lower half of the page, under an "Exercises" line."""
+    page.y = 300
+    page.line("Exercises.")
+    for text in exercises:
+        page.line(text, size=9, indent=0 if text[0].isdigit() else 12)
+    return page
+
+
+def _assert_every_sentence(text: str, lines: Sequence[str]) -> None:
+    """Every sentence of ``lines`` (one paragraph's lines) is in ``text``, in order."""
+    position = 0
+    for sentence in split_sentences(" ".join(lines)):
+        found = text.find(sentence, position)
+        assert found >= 0, f"missing or out of order: {sentence!r}"
+        position = found + len(sentence)
+
+
+def test_numbered_exercises_in_small_type_are_spoken(tmp_path: Path) -> None:
+    """Numbered exercises set small in the lower half of a page look like footnotes ("1. ",
+    "200 "), but nothing on the page says they are: no raised marker with their number, no
+    rule over them. So they are read where they are, with the default footnotes="drop"."""
+    story = [plain(line) for line in NOTE_PAGE]
+    first = PageBuilder()
+    first.paragraph(PROOF).paragraph(story)
+    _exercises_page(first, EXERCISES[:3]).footer("47")
+    second = PageBuilder()
+    second.paragraph(story)
+    _exercises_page(second, EXERCISES[3:]).footer("48")
+    book = read_pdf(build_pdf(tmp_path / "euclid.pdf", [first.page, second.page]))
+    result = clean(book, CleanupOptions(footnotes="drop"))
+
+    assert not [b for c in book.raw for b in c.blocks if b.role is Role.FOOTNOTE]
+    assert not any(r.rule == "footnotes" for r in result.removed)
+    text = _spoken_text(result)
+    _assert_every_sentence(
+        text, [*PROOF, *story, "Exercises.", *EXERCISES[:3], *story, "Exercises.", *EXERCISES[3:]]
+    )
+
+
+@pytest.mark.parametrize("evidence", ["marker", "rule", "none"])
+def test_a_plain_numbered_note_needs_a_raised_marker_or_a_rule(
+    tmp_path: Path, evidence: str
+) -> None:
+    """A note labelled with a plain "1." is a note when a raised "1" in the text points at
+    it, or a rule is drawn over it. With neither, it might be body text, so it is read."""
+    page = PageBuilder()
+    page.paragraph(NOTE_PAGE if evidence == "marker" else [plain(line) for line in NOTE_PAGE])
+    if evidence == "rule":
+        page.rule(NOTE_RULE_Y)
+    page.footnotes(["1. Della is the wife of James Dillingham Young."]).footer("3")
+    result = clean(read_pdf(build_pdf(tmp_path / "note.pdf", [page.page])))
+
+    removed = [(r.rule, r.text) for r in result.removed if r.rule != "page-numbers"]
+    if evidence == "none":
+        assert spoken(result) == [
+            ("", (NOTE_PAGE_TEXT, "1. Della is the wife of James Dillingham Young."))
+        ]
+        assert removed == []
+    else:
+        assert spoken(result) == [("", (NOTE_PAGE_TEXT,))]
+        assert ("footnotes", "Della is the wife of James Dillingham Young.") in removed
+
+
+@pytest.mark.parametrize("rotate", [90, 180, 270])
+def test_a_rule_over_a_note_on_a_page_read_turned_is_found(tmp_path: Path, rotate: int) -> None:
+    """On a page made the pdflscape way, PDFium gives a rule's bounds as the page is drawn,
+    turned from how it's read. They're turned with the text, so the rule over a plain "1."
+    note still sits over it, across the page, and makes it a note."""
+    landscape = rotate in (90, 270)
+    width, height = (PAGE_HEIGHT, PAGE_WIDTH) if landscape else (PAGE_WIDTH, PAGE_HEIGHT)
+    page = PageBuilder(width=width - 2 * MARGIN, top=height - MARGIN)
+    page.page.width, page.page.height, page.page.rotate = width, height, rotate
+    page.paragraph([plain(line) for line in NOTE_PAGE])
+    page.rule(NOTE_RULE_Y)
+    page.footnotes(["1. Della is the wife of James Dillingham Young."]).footer("3")
+    result = clean(read_pdf(build_pdf(tmp_path / "turned-note.pdf", [page.page])))
+
+    assert spoken(result) == [("", (NOTE_PAGE_TEXT,))]
+    removed = [(r.rule, r.text) for r in result.removed]
+    assert ("footnotes", "Della is the wife of James Dillingham Young.") in removed
+
+
+@pytest.mark.parametrize(
+    ("rule_under", "a_note"),
+    [
+        ("header", False),  # the rule under a running head, far above
+        ("nothing", True),  # a rule right over the note
+    ],
+)
+def test_with_no_text_over_small_type_only_a_rule_close_above_makes_it_notes(
+    tmp_path: Path, rule_under: str, a_note: bool
+) -> None:
+    """Small numbered exercises that are all a page holds have no line above them, so any
+    rule over them could be the footnote rule. Only one close above them is: the rule under
+    the running head, high above them, doesn't make them notes."""
+    first = PageBuilder()
+    first.paragraph([plain(line) for line in NOTE_PAGE]).footer("1")
+    second = PageBuilder()
+    second.header("EUCLID'S ELEMENTS")
+    if rule_under == "header":
+        second.rule(PAGE_HEIGHT - 38, width=PAGE_WIDTH - 2 * MARGIN)
+        second.y = 200
+        for text in EXERCISES[:3]:
+            second.line(text, size=9)
+    else:
+        second.rule(NOTE_RULE_Y)
+        second.footnotes(["1. Della is the wife of James Dillingham Young."])
+    second.footer("2")
+    book = read_pdf(build_pdf(tmp_path / "ruled.pdf", [first.page, second.page]))
+    result = clean(book, CleanupOptions(footnotes="drop"))
+
+    notes = [r.text for r in result.removed if r.rule == "footnotes"]
+    if a_note:
+        assert notes == ["Della is the wife of James Dillingham Young."]
+    else:
+        assert notes == []
+        _assert_every_sentence(_spoken_text(result), [NOTE_PAGE_TEXT, *EXERCISES[:3]])
+
+
+def test_a_number_without_words_is_not_a_note_label(tmp_path: Path) -> None:
+    """A display formula in small type leaves a row of its exponents on a line of their own
+    ("1 1 1") when its letters aren't in the PDF's text. It starts with a number, and the
+    page's text has a raised "1", but a note's label comes before words."""
+    page = PageBuilder()
+    page.paragraph(NOTE_PAGE)
+    page.y = 300
+    page.line("1 1 1", size=9, indent=60)
+    page.line("Prob. 88. Find the modulus and amplitude of the sum.", size=9)
+    page.footer("3")
+    result = clean(read_pdf(build_pdf(tmp_path / "formula.pdf", [page.page])))
+
+    assert spoken(result) == [
+        ("", (NOTE_PAGE_TEXT, "1 1 1 Prob. 88. Find the modulus and amplitude of the sum."))
+    ]
+
+
+def test_a_real_footnote_under_exercises_is_still_dropped(tmp_path: Path) -> None:
+    """A raised marker in the text and a raised label under a rule make a footnote, as
+    always. The exercises above it in the same small type stay, even the one numbered 1:
+    the text's raised "1" points at the note that carries a raised "1" itself."""
+    page = PageBuilder()
+    page.paragraph(NOTE_PAGE)
+    page.y = 300
+    for text in EXERCISES[:3]:
+        page.line(text, size=9)
+    page.rule(NOTE_RULE_Y)
+    page.footnotes(["^1^ Della is the wife of James Dillingham Young."]).footer("3")
+    book = read_pdf(build_pdf(tmp_path / "both.pdf", [page.page]))
+    result = clean(book)
+
+    notes = [b.lines for c in book.raw for b in c.blocks if b.role is Role.FOOTNOTE]
+    assert notes == [(f"{MARKER_START}1{MARKER_END} Della is the wife of James Dillingham Young.",)]
+    text = _spoken_text(result)
+    assert text.startswith(NOTE_PAGE_TEXT)
+    _assert_every_sentence(text, EXERCISES[:3])
+    assert "Della is the wife" not in text
+    assert {(r.rule, r.text) for r in result.removed if r.rule != "page-numbers"} == {
+        ("footnote-markers", "1"),
+        ("footnotes", "Della is the wife of James Dillingham Young."),
+    }
+
+
+@pytest.mark.parametrize(
+    ("next_page", "carried_on"),
+    [
+        ("lowercase", True),  # it carries on mid-sentence
+        ("ruled", True),  # a rule sets it apart as a note
+        ("exercises", False),  # small type, but nothing says it's the note
+    ],
+)
+def test_a_note_carries_on_to_the_next_page_only_when_that_page_shows_it(
+    tmp_path: Path, next_page: str, carried_on: bool
+) -> None:
+    """A note that doesn't end at the foot of its page carries on at the foot of the next,
+    but only into a block that shows it: one that starts mid-sentence, or has a rule over it.
+    Small numbered exercises there are read, not swallowed into the note."""
+    first = PageBuilder()
+    first.paragraph(NOTE_PAGE)
+    first.footnotes(["^1^ Della is the wife of"]).footer("1")  # the note doesn't end here
+    second = PageBuilder()
+    second.paragraph(["There was clearly nothing to do but flop down on the shabby",
+                      "little couch and howl. So Della did it."])  # fmt: skip
+    rest = {
+        "lowercase": "her Jim, Mr. James Dillingham Young.",
+        "ruled": "Mr. James Dillingham Young, her Jim.",
+    }
+    if next_page == "exercises":
+        second.y = 300
+        second.line("Exercises.", size=9)
+        for text in EXERCISES[:2]:
+            second.line(text, size=9)
+    else:
+        if next_page == "ruled":
+            second.rule(NOTE_RULE_Y)
+        second.footnotes([rest[next_page]])
+    second.footer("2")
+    result = clean(read_pdf(build_pdf(tmp_path / "run-on.pdf", [first.page, second.page])))
+
+    text = _spoken_text(result)
+    notes = [r.text for r in result.removed if r.rule == "footnotes"]
+    if carried_on:
+        assert notes == [f"Della is the wife of {rest[next_page]}"]
+        assert text.endswith("So Della did it.")
+    else:
+        assert notes == ["Della is the wife of"]
+        _assert_every_sentence(text, ["Exercises.", *EXERCISES[:2]])
+
+
+def test_exponents_and_fractions_are_kept(tmp_path: Path) -> None:
+    """Small raised digits after a number, a letter in a formula or a closing bracket are
+    exponents, not footnote markers, and the top of a stacked fraction is its numerator: all
+    are read, and nothing is logged as a removed marker."""
+    page = PageBuilder()
+    page.paragraph(
+        [
+            "The flat measured 10^6^ square inches, or so Della reckoned,",
+            "and if y = x^2^ then the rent grew as the square of the floor.",
+            "A furnished flat at $8 per week was dear at a price of 3^4^ cents.",
+            "On the hypotenuse AB^2^ = AC^2^ + BC^2^, and (a + b)^2^ is more.",
+        ]
+    )
+    page.fraction("The first is expressed by", "8", "9", ", the second", y=page.y - 2 * LEADING)
+    result = clean(read_pdf(build_pdf(tmp_path / "powers.pdf", [page.page])))
+
+    assert spoken(result) == [
+        ("", (
+            "The flat measured 10^6 square inches, or so Della reckoned, and if y = x^2 then "
+            "the rent grew as the square of the floor. A furnished flat at $8 per week was "
+            "dear at a price of 3^4 cents. On the hypotenuse AB^2 = AC^2 + BC^2, and "
+            "(a + b)^2 is more.",
+            "The first is expressed by 8\u20449, the second",
+        )),
+    ]  # fmt: skip
+    assert result.removed == ()
+
+
+def test_exponents_and_stacked_fractions_are_said_as_they_are_written(tmp_path: Path) -> None:
+    """Through text prep, a stacked fraction is a fraction whatever its numbers: an improper
+    one, or one over more than 10, is not a month and a day ("x is 3/2" was "x is March
+    second"). An exponent's "^" (silent in eSpeak) is left as it is, and its numbers read as
+    numbers: nothing turns into a date or goes missing."""
+    page = PageBuilder()
+    page.paragraph(["The flat measured 10^6^ square inches, and if y = x^2^ then the rent",
+                    "grew as the square of the floor, while AB^2^ = AC^2^ + BC^2^."])  # fmt: skip
+    page.fraction("so that x is", "3", "2", ", and", y=page.y - LEADING)
+    page.fraction("while y is", "11", "16", ", of the whole length,", y=page.y - 2 * LEADING)
+    page.fraction("and z is", "7", "3", ", and", y=page.y - 3 * LEADING)
+    page.fraction("the rent rose by 3", "1", "2", " dollars.", y=page.y - 4 * LEADING)
+    result = clean(read_pdf(build_pdf(tmp_path / "said.pdf", [page.page])))
+
+    rules = rules_for("en")
+    said = [rules.body(paragraph) for _, paragraphs in spoken(result) for paragraph in paragraphs]
+    assert said == [
+        "The flat measured ten^six square inches, and if y = x^two then the rent grew as the "
+        "square of the floor, while AB^two = AC^two + BC^two. so that x is three halves, and "
+        "while y is eleven sixteenths, of the whole length, and z is seven thirds, and the rent "
+        "rose by three and a half dollars."
+    ]
+    assert result.removed == ()
+
+
+def test_a_raised_number_after_a_formula_is_a_marker_if_its_note_is_on_the_page(
+    tmp_path: Path,
+) -> None:
+    """A raised number after a formula ("1885¹ and") could be an exponent or a marker. It's
+    a marker when a note on the page has its number and no other marker points at that note.
+    "x² was" and "z²," aren't markers: note 2 has its marker already, "home.²"."""
+    page = PageBuilder()
+    page.paragraph(
+        [
+            "Della was born in 1885^1^ and married in 1905, when x^2^ was",
+            "still a mystery to her. Jim came home.^2^ She counted z^2^, then",
+            "sat down.",
+        ]
+    )
+    page.footnotes(["^1^ Some say 1886.", "^2^ At seven o'clock."]).footer("3")
+    result = clean(read_pdf(build_pdf(tmp_path / "which.pdf", [page.page])))
+
+    assert spoken(result) == [
+        ("", (
+            "Della was born in 1885 and married in 1905, when x^2 was still a mystery to her. "
+            "Jim came home. She counted z^2, then sat down.",
+        )),
+    ]  # fmt: skip
+    assert [(r.rule, r.text) for r in result.removed if r.rule != "page-numbers"] == [
+        ("footnote-markers", "1"),
+        ("footnote-markers", "2"),
+        ("footnotes", "Some say 1886."),
+        ("footnotes", "At seven o'clock."),
+    ]
+
+
+@pytest.mark.parametrize("before", ["1905", "Bern"])
+def test_a_raised_number_after_a_formula_confirms_its_plain_numbered_note(
+    tmp_path: Path, before: str
+) -> None:
+    """A raised "1" after a year ("1905¹ and") is a marker only if a note on the page has
+    its number, and a note with a plain "1" and no rule over it is a note only if a raised
+    "1" in the text points at it. Each is the evidence for the other, so the note is dropped
+    and the marker removed, as after a word ("Bern¹ and")."""
+    page = PageBuilder()
+    page.paragraph([f"Einstein published it in {before}^1^ and Bohr replied soon after that."])
+    page.footnotes(["1 Annalen der Physik, vol. 17."]).footer("3")
+    result = clean(read_pdf(build_pdf(tmp_path / "plain-label.pdf", [page.page])))
+
+    assert spoken(result) == [
+        ("", (f"Einstein published it in {before} and Bohr replied soon after that.",))
+    ]
+    assert [(r.rule, r.text) for r in result.removed if r.rule != "page-numbers"] == [
+        ("footnote-markers", "1"),
+        ("footnotes", "Annalen der Physik, vol. 17."),
+    ]
+
+
+def test_exercises_under_an_exponent_with_their_number_stay_text(tmp_path: Path) -> None:
+    """A raised number after a formula is weaker evidence than a marker: "AB² is" may be an
+    exponent. It confirms a plain-numbered note only if every label from there to the foot's
+    end has a raised number in the text too. Exercises "1.", "2.", "3." under "AB² is" (from
+    Casey's Euclid) don't: they are read, and the 2s stay exponents."""
+    page = PageBuilder()
+    page.paragraph(PROOF)
+    page.paragraph(["Therefore AB^2^ is greater than BC^2^ + CA^2^ by 2BC . CD."])
+    page.y = 300
+    page.line("Exercises.")
+    for text in EXERCISES[:3]:  # each on its own, indented: a block of its own
+        page.line(text, size=9, indent=12)
+    page.footer("72")
+    book = read_pdf(build_pdf(tmp_path / "exercises.pdf", [page.page]))
+    result = clean(book)
+
+    # Each exercise is a block of its own, so "2." could start the notes.
+    numbered = [b.lines for c in book.raw for b in c.blocks if b.lines[0][0] in "123"]
+    assert numbered == [(text,) for text in EXERCISES[:3]]
+    assert not any(r.rule in ("footnotes", "footnote-markers") for r in result.removed)
+    text = _spoken_text(result)
+    assert "Therefore AB^2 is greater than BC^2 + CA^2 by 2BC . CD." in text
+    _assert_every_sentence(text, [*PROOF, "Exercises.", *EXERCISES[:3]])
+
+
+def test_a_raised_number_after_the_word_i_is_a_marker(tmp_path: Path) -> None:
+    """The word "I" isn't a formula's letter, so a raised number after it is a marker, even
+    on a page with no notes (a book with its notes at the end). "x² then" stays an exponent."""
+    page = PageBuilder()
+    page.paragraph(["Bohr replied in kind, and I^4^ watched while x^2^ then grew."])
+    page.footer("3")
+    result = clean(read_pdf(build_pdf(tmp_path / "pronoun.pdf", [page.page])))
+
+    assert spoken(result) == [("", ("Bohr replied in kind, and I watched while x^2 then grew.",))]
+    assert [(r.rule, r.text) for r in result.removed if r.rule != "page-numbers"] == [
+        ("footnote-markers", "4")
+    ]
+
+
+def test_raised_markers_in_brackets_are_markers(tmp_path: Path) -> None:
+    """Browsers print Wikisource and Wikipedia's footnote references as raised "[1]"."""
+    page = PageBuilder()
+    page.paragraph(
+        [
+            "Three times Della^[1]^ counted it. One dollar and eighty-seven",
+            "cents. And the next day would be Christmas.^[2]^",
+        ]
+    )
+    result = clean(read_pdf(build_pdf(tmp_path / "brackets.pdf", [page.page])))
+
+    assert spoken(result) == [
+        ("", (
+            "Three times Della counted it. One dollar and eighty-seven cents. And the next day "
+            "would be Christmas.",
+        )),
+    ]  # fmt: skip
+    assert [(r.rule, r.text) for r in result.removed] == [
+        ("footnote-markers", "[1]"),
+        ("footnote-markers", "[2]"),
+    ]
+
+
+def test_raised_labels_in_round_brackets_are_text(tmp_path: Path) -> None:
+    """A raised "(k)", "(n)" or "(13)" labels a formula: the kth derivative f⁽ᵏ⁾(x), the
+    terms a⁽ⁿ⁾ of a series. Only square brackets make a marker, so these are read."""
+    page = PageBuilder()
+    page.paragraph(
+        [
+            "The kth derivative f^(k)^(x) is found by differentiating k times,",
+            "and the values a^(n)^, A^(n)^ are tabulated; we find a^(13)^ = 0.3183099;",
+            "A^(13)^ = 0.3183099, as Della^[1]^ said.",
+        ]
+    )
+    result = clean(read_pdf(build_pdf(tmp_path / "labels.pdf", [page.page])))
+
+    assert spoken(result) == [
+        ("", (
+            "The kth derivative f(k)(x) is found by differentiating k times, and the values "
+            "a(n), A(n) are tabulated; we find a(13) = 0.3183099; A(13) = 0.3183099, as Della "
+            "said.",
+        )),
+    ]  # fmt: skip
+    assert [(r.rule, r.text) for r in result.removed] == [("footnote-markers", "[1]")]
+
+
+@pytest.mark.parametrize("mapped", [False, True], ids=["no-map", "mapped"])
+def test_tex_primes_read_as_primes(tmp_path: Path, mapped: bool) -> None:
+    """TeX's symbol font has its prime at the code of "0", and with no Unicode map the PDF's
+    text reads "f0(x)", the 0 raised like an exponent. A "0" in that font is a prime, not
+    "f zero x" or a marker. A raised 0 in a text font is still an exponent ("x⁰ = 1"). Two
+    primes side by side are one double prime, and three a triple prime, whether the font
+    has a map or not."""
+    lines = [
+        "We call f\u2032(x) the (first) derivative of f, and f\u2032\u2032(x) the",
+        "second. The line passes from AB to A\u2032B\u2032, and (uv)\u2032 = u\u2032v + uv\u2032,",
+        "while x^0^ = 10^0^ = 1, and f\u2032\u2032\u2032(x) is the third.",
+    ]
+    page = PageBuilder()
+    for number, text in enumerate(lines):
+        line = tex_spans(text, mapped=mapped)
+        page.page.lines.append(Line(MARGIN + (18 if number == 0 else 0), page.y, line))
+        page.y -= LEADING
+    result = clean(read_pdf(build_pdf(tmp_path / "primes.pdf", [page.page])))
+
+    assert spoken(result) == [
+        ("", (
+            "We call f\u2032(x) the (first) derivative of f, and f\u2033(x) the second. "
+            "The line passes from AB to A\u2032B\u2032, and (uv)\u2032 = u\u2032v + uv\u2032, "
+            "while x^0 = 10^0 = 1, and f\u2034(x) is the third.",
+        )),
+    ]  # fmt: skip
+    assert result.removed == ()
+
+
+@pytest.mark.parametrize("mapped", [False, True], ids=["no-map", "mapped"])
+def test_tex_degrees_and_seconds_are_said_as_an_angle(tmp_path: Path, mapped: bool) -> None:
+    """TeX sets an angle as "23^\\circ 51' 20''": a circle raised from its symbol font, which
+    reads as a white bullet (or a ring operator, with a map), and seconds as two primes side
+    by side. Text prep says a prime after a number as feet unless a degree sign comes before,
+    so "23\u25e651\u203220\u2032\u2032" was said "twenty-three\u25e6fifty-one feet twenty
+    feet\u2032". The reader writes a raised circle right after a number as a degree sign and
+    two primes as a double prime. A circle anywhere else (a bullet, a raised one after a
+    space or a letter, one on the line after a number) stays as it is."""
+    lines = [
+        "Ptolemy gave the obliquity as 23\u25e651\u203220\u2032\u2032, and a right",
+        "angle is 90\u2218; the 3 \u25e6 row and f\u2218 g are as they were, and",
+    ]
+    page = PageBuilder()
+    for text in lines:
+        page.page.lines.append(Line(MARGIN, page.y, tex_spans(text, mapped=mapped)))
+        page.y -= LEADING
+    circle = Span("\u2218", font="tex-symbols")  # in the line, not raised
+    line = (*spans("the bullet"), circle, *spans(" and 3"), circle, *spans("4."))
+    page.page.lines.append(Line(MARGIN, page.y, line))
+    result = clean(read_pdf(build_pdf(tmp_path / "angle.pdf", [page.page])))
+
+    assert spoken(result) == [
+        ("", (
+            "Ptolemy gave the obliquity as 23\u00b051\u203220\u2033, and a right angle is "
+            "90\u00b0; the 3 \u25e6 row and f\u2218 g are as they were, and the "
+            "bullet\u2218 and 3\u22184.",
+        )),
+    ]  # fmt: skip
+    said = rules_for("en").body(spoken(result)[0][1][0])
+    assert "twenty-three\u00b0fifty-one minutes twenty seconds," in said
+    assert "ninety\u00b0;" in said
+    assert "feet" not in said
+
+
+def test_a_marker_before_a_spaced_number_is_a_marker(tmp_path: Path) -> None:
+    """A number after a marker, with a space between, doesn't make it an exponent: after a
+    word ("Paris¹ 30 years") it's a marker. After a formula ("1885² 12 more") the page
+    decides, as for a word after it: a marker if a note has its number, else an exponent. A
+    subscript stacked under an exponent ("rx₁²") isn't spaced from it, though: it starts back
+    under the exponent, so the exponent stays."""
+    page = PageBuilder()
+    page.paragraph(
+        [
+            "He died in Paris^1^ 30 years later, and in 1885^2^ 12 more were",
+            "born; a table of 10^6^ 10^7^ entries was kept.",
+        ]
+    )
+    small = round(BODY_SIZE * 0.62, 1)
+    before, after = "Then the sum rx", " + sx = 0 holds."
+    x = MARGIN + typeset_width(before, BODY_SIZE) + 0.5
+    y = page.y - LEADING
+    page.page.lines += [
+        Line(MARGIN, y, (Span(before, font="typeset"),)),
+        Line(x, y, (Span("2", size=small, font="typeset", rise=BODY_SIZE * 0.4),)),
+        Line(x - 0.3, y, (Span("1", size=small, font="typeset", rise=-BODY_SIZE * 0.25),)),
+        Line(x + typeset_width("2", small) + 0.5, y, (Span(after, font="typeset"),)),
+    ]
+    page.footnotes(["^1^ Some say Lyon.", "^2^ Or 13."]).footer("3")
+    result = clean(read_pdf(build_pdf(tmp_path / "spaced.pdf", [page.page])))
+
+    assert spoken(result) == [
+        ("", (
+            "He died in Paris 30 years later, and in 1885 12 more were born; a table of 10^6 "
+            "10^7 entries was kept.",
+            "Then the sum rx^2 1 + sx = 0 holds.",
+        )),
+    ]  # fmt: skip
+    assert [(r.rule, r.text) for r in result.removed if r.rule != "page-numbers"] == [
+        ("footnote-markers", "1"),
+        ("footnote-markers", "2"),
+        ("footnotes", "Some say Lyon."),
+        ("footnotes", "Or 13."),
+    ]
 
 
 # --- Ligatures ---------------------------------------------------------------------------------
@@ -1628,6 +3005,21 @@ def test_monospaced_text_gets_no_spaces_inside_words(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.parametrize("rotate", [90, 180, 270])
+def test_monospaced_text_on_a_turned_page_gets_no_spaces_inside_words(
+    tmp_path: Path, rotate: int
+) -> None:
+    """Where a glyph's width takes the pen is given as the page is drawn, like its ink, so on
+    a page read turned (a pdflscape landscape page) it's turned with the ink: monospaced text
+    there reads as it does on an upright page, with no spaces inside its words."""
+    pages = [_turned_page(MONOSPACED_LINES, rotate, font="mono")]
+
+    book = read_pdf(build_pdf(tmp_path / "mono.pdf", pages))
+
+    assert book.chapters[0].paragraphs == (" ".join(MONOSPACED_LINES),)
+    assert book.warnings == ()
+
+
 def test_a_web_address_broken_after_its_question_mark_is_removed_whole(tmp_path: Path) -> None:
     page = PageBuilder()
     page.paragraph(
@@ -1730,6 +3122,433 @@ def test_a_scan_is_refused_with_a_word_about_ocr(tmp_path: Path) -> None:
 def test_a_pdf_without_text_is_refused(tmp_path: Path) -> None:
     path = build_pdf(tmp_path / "blank.pdf", [PdfPage(), PdfPage()])
     with pytest.raises(InvalidEbookError, match=r"blank\.pdf has no readable text"):
+        read_pdf(path)
+
+
+# --- Scans with a text stamp, picture pages, and limits ---------------------------------------
+
+STAMP = (
+    "Generated on 2026-12-14 15:32 GMT / Public Domain, Google-digitized",
+    "http://www.hathitrust.org/access_use#pd-google",
+)
+CAPTIONS = (
+    "Della counted it three times.",
+    "Jim stopped inside the door.",
+    "The magi were wise men.",
+    "Here they are at the end.",
+)
+SCAN_ERROR = r"is a scan: its pages are pictures, with no text layer to read"
+
+
+def _picture_page(lines: Sequence[str] = (), *, top: bool = False, size: float = 7) -> PdfPage:
+    """A page picture over all but a strip at the top or bottom, with ``lines`` of real text
+    in that strip, as HathiTrust and Google put their stamp on each page of a scan."""
+    page = PageBuilder()
+    if top:
+        page.picture(0, 0, 432, 608)
+        y = 638.0
+    else:
+        page.picture(0, 40, 432, 608)
+        y = 20 + (len(lines) - 1) * 8.0
+    for text in lines:
+        page.line(text, size=size, y=y, x=MARGIN)
+        y -= 8
+    return page.page
+
+
+@pytest.mark.parametrize(
+    "stamp",
+    [
+        lambda number: _picture_page(STAMP),
+        lambda number: _picture_page(STAMP, top=True),
+        # The time it was made changes from page to page.
+        lambda number: _picture_page([STAMP[0].replace("15:32", f"15:{32 + number}"), STAMP[1]]),
+        lambda number: _picture_page([STAMP[0]], size=8),
+    ],
+    ids=["footer", "header", "times-differ", "one-line"],
+)
+def test_scanned_pages_with_a_text_stamp_are_a_scan(
+    tmp_path: Path, stamp: Callable[[int], PdfPage]
+) -> None:
+    """HathiTrust and Google-digitised scans have a little real text, in small print, on each
+    page picture. It's a stamp, not the book: the PDF is still a scan, not an audiobook of the
+    stamp. Numbers in its dates and times are set aside, so a stamp whose time changes from
+    page to page is still the same stamp."""
+    path = build_pdf(tmp_path / "stamped.pdf", [stamp(number) for number in range(4)])
+
+    with pytest.raises(InvalidEbookError, match=rf"stamped\.pdf {SCAN_ERROR}"):
+        read_pdf(path)
+
+
+def test_stamped_pages_in_a_book_of_text_are_named_and_their_text_read(tmp_path: Path) -> None:
+    """Picture pages in a book of text whose only text is a stamp are named in the warnings
+    like any picture page. The stamp is still read, as nothing that might be text is dropped.
+    The warning doesn't say it was read, as cleanup may yet take it for a running head."""
+    pages = [
+        _picture_page([STAMP[0]]) if number in (1, 3) else _story_page(None, [list(CAPTIONS)])
+        for number in range(5)
+    ]
+    book = read_pdf(build_pdf(tmp_path / "mixed.pdf", pages))
+
+    assert book.warnings == (
+        "Pages 2 and 4 are pictures with only a few lines of text at the edge. They may need OCR.",
+    )
+    assert [p for chapter in book.chapters for p in chapter.paragraphs] == [
+        " ".join(CAPTIONS),
+        STAMP[0],
+        " ".join(CAPTIONS),
+        STAMP[0],
+        " ".join(CAPTIONS),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("front", "refused"),
+    [
+        # A scan with a page of notes in front (where it came from, how it may be used).
+        ([["This book was scanned from a library copy, and is in the public domain."]], True),
+        # A book of text with more than half its pages scanned in, but more text than stamps.
+        ([wrap(plain(text)) for text in SAMPLE_CHAPTERS[0][1]], False),
+    ],
+    ids=["notes-and-stamps", "story-and-stamps"],
+)
+def test_stamped_pages_make_a_scan_only_when_the_stamps_are_most_of_the_text(
+    tmp_path: Path, front: list[list[str]], refused: bool
+) -> None:
+    """A scan from HathiTrust or Google can have a page of real text in front. Its stamps are
+    still most of its text, so it's a scan. When a book's own text outweighs the stamps, the
+    stamped pages are named but don't make the book a scan, so a running head that repeats
+    on an illustrated book's plates can't either."""
+    pages = [_story_page(None, [lines]) for lines in front]
+    pages += [_picture_page(STAMP) for _ in range(len(pages) + 2)]
+    path = build_pdf(tmp_path / "stamped.pdf", pages)
+
+    if refused:
+        with pytest.raises(InvalidEbookError, match=SCAN_ERROR):
+            read_pdf(path)
+        return
+    book = read_pdf(path)
+    read = [p for chapter in book.chapters for p in chapter.paragraphs]
+    assert read[: len(front)] == [" ".join(lines) for lines in front]
+    assert " ".join(read[len(front) :]) == " ".join(STAMP * (len(pages) - len(front)))
+    assert book.warnings == (
+        "Pages 4–8 are pictures with only a few lines of text at the edge. They may need OCR.",
+    )
+
+
+STORY = tuple(plain(text) for text in (*SAMPLE_CHAPTERS[0][1][1:], SAMPLE_CHAPTERS[2][1][1]))
+PLATE_TEXT: dict[str, Callable[[int], list[str]]] = {
+    "page-numbers": lambda number: [str(number + 1)],
+    "running-head": lambda number: ["THE GIFT OF THE MAGI", str(number + 1)],
+    "small-running-head": lambda number: ["THE GIFT OF THE MAGI"],
+    "figure-numbers": lambda number: [f"Fig. {number + 1}."],
+}
+
+
+def _plate(number: int, kind: str) -> PdfPage:
+    """A plate of an illustrated book: a picture over two thirds of the page, with only its
+    page number, a running head and its page number, a running head in small print, or a
+    figure number on it."""
+    page = PageBuilder().picture(36, 100, 360, 504)
+    if kind == "figure-numbers":
+        page.line(f"Fig. {number + 1}.", y=60, x=MARGIN, size=10)
+        return page.page
+    if kind == "small-running-head":
+        return page.header("THE GIFT OF THE MAGI", size=7).page
+    if kind == "running-head":
+        page.header("THE GIFT OF THE MAGI")
+    return page.footer(str(number + 1)).page
+
+
+@pytest.mark.parametrize("kind", PLATE_TEXT)
+def test_an_illustrated_book_whose_plates_are_most_of_it_is_read(tmp_path: Path, kind: str) -> None:
+    """Plates are most of this book's pages, and each has a little text on it: a page number,
+    a running head, or a figure number. That isn't a scan's stamp. A page number or "Fig. 3."
+    has too few words to be one, and differs from plate to plate. A running head with a page
+    number differs too, and one in small print alone is a sliver of the book's text, so it
+    only gets the plates named. Every line of the book is read."""
+    pages = [PageBuilder().picture(36, 100, 360, 504).page]  # a frontispiece, the cover
+    for number in range(1, 7):
+        if number % 2:
+            text = PageBuilder().paragraph(wrap(STORY[number // 2])).footer(str(number + 1))
+            pages.append(text.page)
+        else:
+            pages.append(_plate(number, kind))
+
+    book = read_pdf(build_pdf(tmp_path / "illustrated.pdf", pages))
+
+    expected: list[str] = []
+    for number in range(1, 7):
+        if number % 2:
+            expected += [STORY[number // 2], str(number + 1)]
+        else:
+            expected += PLATE_TEXT[kind](number)
+    assert [p for chapter in book.chapters for p in chapter.paragraphs] == expected
+    spoken = [p for chapter in clean(book).book.chapters for p in chapter.paragraphs]
+    assert [p for p in spoken if p in STORY] == list(STORY)
+    assert book.cover is not None
+    assert book.warnings == (
+        ()
+        if kind != "small-running-head"
+        else (
+            "Pages 3, 5 and 7 are pictures with only a few lines of text at the edge. They may "
+            "need OCR.",
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("page", "expected"),
+    [
+        # A picture book: each page a picture, with its caption in the bottom strip.
+        (lambda number: _picture_page([CAPTIONS[number]], size=11), CAPTIONS),
+        # Two lines of a caption, in small type.
+        (
+            lambda number: _picture_page([CAPTIONS[number], CAPTIONS[3 - number]], size=8),
+            [f"{CAPTIONS[number]} {CAPTIONS[3 - number]}" for number in range(4)],
+        ),
+        # A full-page plate with a paragraph printed over it.
+        (
+            lambda number: (
+                PageBuilder(top=400).picture(0, 0, 432, 648).paragraph([CAPTIONS[number]]).page
+            ),
+            CAPTIONS,
+        ),
+    ],
+    ids=["captions", "two-line-captions", "plate-and-paragraph"],
+)
+def test_picture_pages_with_their_own_text_are_read(
+    tmp_path: Path, page: Callable[[int], PdfPage], expected: Sequence[str]
+) -> None:
+    """Text on a picture page that isn't the same from page to page is the book's own: a
+    picture book's captions, or a paragraph on a plate. Every line of it is read."""
+    book = read_pdf(build_pdf(tmp_path / "pictures.pdf", [page(number) for number in range(4)]))
+
+    assert [p for chapter in book.chapters for p in chapter.paragraphs] == list(expected)
+    assert not book.warnings
+
+
+RHYME = [
+    [f"{n} little kittens sat down by the door;", f"One ran off, and then there were {n - 1}."]
+    for n in range(10, 0, -1)
+]
+REFRAIN = ["Run, run, as fast as you can!"] * 6 + [
+    "The fox was waiting by the river.",
+    "And that was the end of him.",
+]
+# Picture books whose lines at the foot of each picture are the same from page to page, or
+# the same but for their numbers: (title page, the lines on each picture page, type size).
+PICTURE_BOOKS: dict[str, tuple[list[str], list[list[str]], float]] = {
+    "counting": (["TEN LITTLE KITTENS", "A counting rhyme"], RHYME, 12),
+    "small-counting": (["TEN LITTLE KITTENS", "A counting rhyme"], RHYME, 8),
+    "refrain": (["THE GINGERBREAD MAN"], [[line] for line in REFRAIN], 12),
+    "plates": (
+        ["BIRDS OF THE MEADOW"],
+        [[f"Plate {n}. Drawn by the author."] for n in range(1, 9)],
+        8,
+    ),
+}
+
+
+@pytest.mark.parametrize("kind", PICTURE_BOOKS)
+def test_a_picture_book_whose_lines_repeat_is_read(tmp_path: Path, kind: str) -> None:
+    """A counting book's rhyme, a refrain, or plates captioned "Plate 3. Drawn by the author."
+    repeat from page to page, or do but for their numbers. They aren't a scan's stamp: a
+    stamp is in small print, and its numbers are set aside only in dates, times and links, so
+    a count or a plate number still makes each page's text its own. The book isn't refused,
+    and every line of it is read."""
+    title, lines, size = PICTURE_BOOKS[kind]
+    title_page = PageBuilder(top=500).heading(title[0], size=24)
+    for line in title[1:]:
+        title_page.line(line)
+    pages = [title_page.page]
+    for page_lines in lines:  # a picture over two thirds of the page, the lines at its foot
+        page = PageBuilder().picture(36, 180, 360, 432)
+        y = 40 + (len(page_lines) - 1) * size * 1.3
+        for line in page_lines:
+            page.line(line, size=size, y=y, x=MARGIN)
+            y -= size * 1.3
+        pages.append(page.page)
+
+    book = read_pdf(build_pdf(tmp_path / f"{kind}.pdf", pages))
+
+    assert not book.warnings
+    # Cleanup leaves out captions such as "Plate 3. Drawn by the author.", as it did before.
+    for read in [book] if kind == "plates" else [book, clean(book).book]:
+        text, position = " ".join(p for c in read.chapters for p in c.spoken_paragraphs()), 0
+        for line in [*title, *(line for page_lines in lines for line in page_lines)]:
+            found = text.find(line, position)
+            assert found >= 0, f"not read: {line!r}"
+            position = found + len(line)
+
+
+@pytest.mark.parametrize(
+    ("pictures", "warning"),
+    [
+        (
+            {1, 3},
+            "Pages 2 and 4 are pictures with no text, so they weren't read. They may need OCR.",
+        ),
+        ({2}, "Page 3 is a picture with no text, so it wasn't read. It may need OCR."),
+    ],
+    ids=["two", "one"],
+)
+def test_picture_pages_in_a_book_of_text_are_named_in_the_warnings(
+    tmp_path: Path, pictures: set[int], warning: str
+) -> None:
+    """Pages that are only pictures (scanned pages of text, perhaps) in a book that isn't a
+    scan are left out, but never silently: the warnings name them."""
+    pages = []
+    for number in range(5):
+        page = PageBuilder()
+        if number in pictures:
+            page.picture(0, 0, 432, 648)
+        else:
+            page.paragraph([f"{CAPTIONS[number % 4]} Page {number + 1} of the story."])
+        pages.append(page.page)
+
+    book = read_pdf(build_pdf(tmp_path / "some-scanned.pdf", pages))
+
+    assert book.warnings == (warning,)
+    assert [p for chapter in book.chapters for p in chapter.paragraphs] == [
+        f"{CAPTIONS[number % 4]} Page {number + 1} of the story."
+        for number in range(5)
+        if number not in pictures
+    ]
+
+
+def test_many_picture_pages_are_named_in_one_line(tmp_path: Path) -> None:
+    """The warning names the first few picture pages (or runs of them) and counts the rest."""
+    pictures = {1, 3, 5, 6, 7, 8, 11, 14, 17, 20}
+    pages = [
+        _picture_page() if number in pictures else _story_page(None, [[CAPTIONS[0]]])
+        for number in range(40)
+    ]
+    book = read_pdf(build_pdf(tmp_path / "plates.pdf", pages))
+
+    assert book.warnings == (
+        "Pages 2, 4, 6–9, 12, 15 and 2 more are pictures with no text, so they weren't "
+        "read. They may need OCR.",
+    )
+
+
+def test_a_picture_cover_is_not_named_in_the_warnings(tmp_path: Path) -> None:
+    """A first page that is a picture is the book's cover, not a page left out."""
+    cover = PageBuilder().picture(0, 0, 432, 648).page
+    pages = [cover, _story_page(None, [[CAPTIONS[0]]]), _picture_page()]
+    pages += [_story_page(None, [[CAPTIONS[0]]]) for _ in range(3)]
+
+    book = read_pdf(build_pdf(tmp_path / "cover.pdf", pages))
+
+    assert book.cover is not None
+    assert book.warnings == (
+        "Page 3 is a picture with no text, so it wasn't read. It may need OCR.",
+    )
+
+
+def _no_big_bitmaps(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail the test, instead of using gigabytes of memory, if a page is drawn with a side
+    over 2,400 pixels."""
+    render = pdfium.PdfPage.render
+
+    def checked(self: pdfium.PdfPage, *args: object, scale: float = 1, **kwargs: object) -> object:
+        assert max(self.get_size()) * scale <= 2400.5, "a page drawn far too big"
+        return render(self, *args, scale=scale, **kwargs)
+
+    monkeypatch.setattr(pdfium.PdfPage, "render", checked)
+
+
+@pytest.mark.parametrize("size", [(3, 4000), (4000, 3), (100, 401)], ids=["tall", "wide", "1:4+"])
+def test_a_sliver_of_a_first_page_gives_no_cover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, size: tuple[int, int]
+) -> None:
+    """A first page thinner than 1:4 isn't drawn as the cover: 600 pixels wide, a page 3
+    points wide and 4,000 tall would be a bitmap of over a gigabyte, copied twice."""
+    _no_big_bitmaps(monkeypatch)
+    sliver = PageBuilder().picture(0, 0, *size).page
+    sliver.width, sliver.height = size
+    story = _story_page("Chapter One", [["One dollar and eighty-seven cents."]])
+
+    book = read_pdf(build_pdf(tmp_path / "sliver.pdf", [sliver, story]))
+
+    assert book.cover is None
+    assert book.chapters[-1].paragraphs == ("One dollar and eighty-seven cents.",)
+
+
+@pytest.mark.parametrize(
+    ("size", "pixels"),
+    [((100, 400), (600, 2400)), ((400, 100), (600, 150)), ((4320, 6480), (600, 900))],
+    ids=["tall", "wide", "huge"],
+)
+def test_a_cover_is_600_pixels_wide_and_never_too_big(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, size: tuple[int, int], pixels: tuple[int, int]
+) -> None:
+    _no_big_bitmaps(monkeypatch)
+    page = PageBuilder().picture(0, 0, *size).page
+    page.width, page.height = size
+    story = _story_page("Chapter One", [["One dollar and eighty-seven cents."]])
+
+    book = read_pdf(build_pdf(tmp_path / "cover.pdf", [page, story]))
+
+    assert book.cover is not None
+    assert _png_size(book.cover.data) == pixels
+
+
+def test_a_page_tree_of_a_million_pages_is_refused_before_any_is_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A page tree can list one page again and again: 13 KB that open as a million pages,
+    which would take a quarter of an hour and gigabytes to read. It's refused at once."""
+    from pdf_factory import build_repeated_page
+
+    def read_page(*args: object) -> None:
+        raise AssertionError("a page was read")
+
+    monkeypatch.setattr("tomecast.readers.pdf._read_page", read_page)
+    path = build_repeated_page(tmp_path / "repeated.pdf", 1000)
+    assert path.stat().st_size < 20_000
+
+    with pytest.raises(
+        InvalidEbookError,
+        match=r"^repeated\.pdf has 1,000,000 pages, more than Tomecast can read \(up to 20,000\)$",
+    ):
+        read_pdf(path)
+
+
+@pytest.mark.parametrize("limit", [99, 100])
+def test_a_pdf_with_more_pages_than_the_limit_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: int
+) -> None:
+    from pdf_factory import build_repeated_page
+
+    monkeypatch.setattr("tomecast.readers.pdf.MAX_PAGES", limit)
+    path = build_repeated_page(tmp_path / "repeated.pdf", 10)  # 100 pages
+
+    if limit < 100:
+        with pytest.raises(
+            InvalidEbookError, match=r"has 100 pages, more than Tomecast can read \(up to 99\)"
+        ):
+            read_pdf(path)
+    else:
+        book = read_pdf(path)
+        spoken = " ".join(" ".join(chapter.paragraphs) for chapter in book.chapters)
+        assert spoken.count("Della counted it.") == 100
+
+
+def test_a_pdf_with_more_characters_than_the_limit_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pdf_factory import build_repeated_page
+
+    path = build_repeated_page(tmp_path / "repeated.pdf", 2)  # 4 pages of "Della counted it."
+    book = read_pdf(path)
+    assert " ".join(book.chapters[0].paragraphs).count("Della counted it.") == 4
+
+    monkeypatch.setattr("tomecast.readers.pdf.MAX_CHARS", 40)
+    with pytest.raises(
+        InvalidEbookError,
+        match=r"^repeated\.pdf has more text than Tomecast can read \(up to 40 characters\)$",
+    ):
         read_pdf(path)
 
 

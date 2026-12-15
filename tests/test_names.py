@@ -1,9 +1,14 @@
 import re
+from pathlib import Path
 
 import pytest
+from pdf_factory import SAMPLE_CHAPTERS, PageBuilder, build_pdf, plain, wrap
 
+from tomecast import names
 from tomecast.book import Book, Chapter
+from tomecast.cleanup import CleanupOptions, clean
 from tomecast.names import Name, common_words, find_book_names, find_names
+from tomecast.readers.pdf import read_pdf
 from tomecast.textprep import TextPrep
 from tomecast.textprep_en import EXPANDED_ABBREVIATIONS
 
@@ -169,6 +174,49 @@ def test_find_book_names_reads_titles_and_paragraphs_of_every_chapter() -> None:
     )
     assert find_book_names(book, min_count=3) == [Name("Zorp", 3)]
     assert find_book_names(book, min_count=3, skip=["zorp"]) == []
+
+
+def test_find_book_names_lists_only_what_a_conversion_says(tmp_path: Path) -> None:
+    """CLI-10: a PDF's running header ("Mortimer Blackwood" on every page) is removed by
+    cleanup and never spoken, so it isn't listed. A name in the text still is."""
+    pages = []
+    for number, (heading, paragraphs) in enumerate(SAMPLE_CHAPTERS * 2, start=1):
+        page = PageBuilder().header("Mortimer Blackwood")
+        page.heading(heading)
+        for paragraph in paragraphs:
+            page.paragraph(wrap(plain(paragraph)))
+        pages.append(page.footer(str(number)).page)
+    book = read_pdf(build_pdf(tmp_path / "headers.pdf", pages))
+
+    found = {name.word: name.count for name in find_book_names(book)}
+
+    assert "Blackwood" not in found
+    assert "Mortimer" not in found
+    assert found["Dillingham"] >= 3
+
+
+def test_find_book_names_uses_the_book_the_window_cleaned(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The window cleans the book with its own switches as it reads it (front and back matter
+    flagged, not skipped) and passes that on: the book isn't cleaned again, and the matter it
+    flagged still isn't listed."""
+    book = Book(
+        title="T",
+        authors=(),
+        language="en",
+        chapters=(
+            Chapter("Contents", ("Then Zorp. 1", "Then Zorp again. 5", "Then Zorp at last. 9")),
+            Chapter("Chapter 1", ("Then Quillon came. Then Quillon left. Then Quillon slept.",)),
+        ),
+    )
+    cleaned = clean(book, CleanupOptions(skip=frozenset()))
+    assert cleaned.kept == [0, 1]  # the window keeps the contents row, unticked
+
+    def clean_again(*args: object, **kwargs: object) -> None:
+        raise AssertionError("the book was cleaned twice")
+
+    monkeypatch.setattr(names, "clean", clean_again)
+
+    assert find_book_names(book, cleaned=cleaned) == [Name("Quillon", 3)]
 
 
 def test_contractions_are_not_names() -> None:

@@ -78,6 +78,9 @@ select = [
     "SIM", # simplifications
     "RUF", # ruff-specific checks
 ]
+# The fraction slash (U+2044) is how the PDF reader writes a stacked fraction ("3⁄2"), and
+# text prep reads it, so their docs name it.
+allowed-confusables = ["⁄"]
 
 [tool.ruff.lint.per-file-ignores]
 # Tests use real Chinese/Japanese text, whose fullwidth punctuation looks like ASCII.

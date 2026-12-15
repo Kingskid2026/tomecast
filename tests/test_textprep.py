@@ -12,7 +12,15 @@ from tomecast.convert import plan_chunks
 from tomecast.pronunciations import Pronunciation, Pronunciations
 from tomecast.readers import read_book
 from tomecast.spoken_check import check
-from tomecast.textprep import PassthroughRules, TextPrep, rules_for, titled_by_letter, words_lost
+from tomecast.textprep import (
+    PassthroughRules,
+    TextPrep,
+    _sentences,
+    rules_for,
+    titled_by_letter,
+    titled_by_number,
+    words_lost,
+)
 from tomecast.textprep_en import (
     EnglishRules,
     cardinal,
@@ -158,6 +166,94 @@ def test_ordinal_numbers(written: str, spoken: str) -> None:
 @pytest.mark.parametrize(
     ("written", "spoken"),
     [
+        # The finding's repro (TP-20): old American ordinals.
+        (
+            "The 2d Regiment and the 3d Division joined the 22d Corps.",
+            "The second Regiment and the third Division joined the twenty-second Corps.",
+        ),
+        ("the 22d and 23d Corps", "the twenty-second and twenty-third Corps"),
+        ("He came 2d in the race.", "He came second in the race."),
+        ("by the 43d of Elizabeth", "by the forty-third of Elizabeth"),
+        ("June 22d, and Dec. 3d. He left.", "June twenty-second, and Dec. third. He left."),
+        ("on the 3d. He left.", "on the third. He left."),
+        # A numbered list: "1st. ... 2d. ...".
+        ("1st. Against the Moors. 2d. Against the Britons.",
+         "first. Against the Moors. second. Against the Britons."),
+        # Only 2 and 3 were written that way: 12d and 13d are pence, and 4d isn't an ordinal.
+        ("the 4d and the 12d", "the four d and the twelve d"),
+        # A label stays as written, and so does three-dimensional.
+        ("See Section 2d.", "See Section two d."),
+        ("See Section 2d of the act.", "See Section two d of the act."),
+        ("No. 3d and Article 2d", "number three d and Article two d"),
+        ("a 3d model of the 2d plane", "a three d model of the two d plane"),
+        ("in 3D", "in three D"),
+    ],
+)  # fmt: skip
+def test_old_american_ordinals(written: str, spoken: str) -> None:
+    assert say(written) == spoken
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        # The review's repros: lowercase 2d and 3d are also two- and three-dimensional, so
+        # they stay as written unless something says they are ordinals (or pence).
+        ("a 2d plot and a 3d mesh, in 3d space.",
+         "a two d plot and a three d mesh, in three d space."),
+        ("We built it in 3d. Both 2d and 3d games.",
+         "We built it in three d. Both two d and three d games."),
+        ("the 3d world and the 2d sprites", "the three d world and the two d sprites"),
+        ("the 2d and 3d games", "the two d and three d games"),
+        ("The 3d Model is here.", "The three d Model is here."),
+        ("a 3d mesh.", "a three d mesh."),
+        # A placing (TP-20's "He came 2d", now with its full stop too).
+        ("He came 2d.", "He came second."),
+        ("He finished 3d.", "He finished third."),
+        ("She placed 3d in the race.", "She placed third in the race."),
+        # "the" with "of", a capitalised word, a word like "day", or the end of a clause.
+        ("the 2d of June", "the second of June"),
+        ("the 3d day of May", "the third day of May"),
+        ("the 2d edition", "the second edition"),
+        ("your letter of the 3d inst.", "your letter of the third inst."),
+        ("on the 2d, he left.", "on the second, he left."),
+        ("his 2d wife", "his second wife"),
+        # A list of them is read together.
+        ("the 2d and 3d Corps", "the second and third Corps"),
+        ("the 2d, 3d and 4th Divisions", "the second, third and fourth Divisions"),
+        ("June 2d and 3d were hot.", "June second and third were hot."),
+        # A word nothing three-dimensional is, a capitalised word, or a word that shows it
+        # stands alone, as a date does (Grant's memoirs, Gibbon's notes).
+        ("the 2d corps and the 3d infantry", "the second corps and the third infantry"),
+        ("On the 2d the expedition started.", "On the second the expedition started."),
+        ("the 2d and fifth corps", "the second and fifth corps"),
+        ("Colonel William McCandless, 2d Pennsylvania Reserves",
+         "Colonel William McCandless, second Pennsylvania Reserves"),
+        ("M. Guizot; 2d edition", "M. Guizot; second edition"),
+        ("Hebraica. 3d part", "Hebraica. third part"),
+        ("Aug. 3d", "Aug. third"),
+        ("a 3d part for the printer", "a three d part for the printer"),
+        ("It was a 3d print, and it cost 3d.", "It was a three d print, and it cost threepence."),
+        # 22d, 23d and 43d are only ever ordinals.
+        ("the 23d and 33d.", "the twenty-third and thirty-third."),
+        # Pence, with a price word or other old money nearby, but not before a word it
+        # describes, and not a decade before them.
+        ("It cost him 3d.", "It cost him threepence."),
+        ("He paid 3d for it, and 2d a pound.", "He paid threepence for it, and twopence a pound."),
+        ("It cost 3d, then 2d.", "It cost threepence, then twopence."),
+        ("They paid 3d artists well.", "They paid three d artists well."),
+        ("In the 90s 3d movies were popular.", "In the nineties three d movies were popular."),
+        ("in his 20s 2d art paid.", "in his twenties two d art paid."),
+        ("It cost 1s. and 2d. more.", "It cost one shilling and twopence more."),
+        ("He paid 6d. and came 2d.", "He paid sixpence and came second."),
+    ],
+)  # fmt: skip
+def test_lowercase_2d_and_3d_need_a_sign_they_are_ordinals(written: str, spoken: str) -> None:
+    assert say(written) == spoken
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
         ("1/2 cup", "one half cup"),
         ("3/4 mile", "three quarters mile"),
         ("2/3 full", "two thirds full"),
@@ -277,6 +373,66 @@ def test_without_that_context_a_bigger_denominator_reads_as_before(
     ],
 )
 def test_mixed_fractions_written_with_a_hyphen(written: str, spoken: str) -> None:
+    assert say(written) == spoken
+
+
+# The PDF reader writes a stacked fraction with the fraction slash (U+2044). Written "3/2" or
+# "11/16", an improper fraction or one over more than 10 read as a date: "x is March second".
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        ("so that x is 3\u20442, and y is 11\u204416,", "so that x is three halves, and y is "
+         "eleven sixteenths,"),
+        ("y = x\u2212 3\u20442 and \u03b8\u2212 5\u20443, \u03b8\u2212 6\u20445",
+         "y = x\u2212 three halves and \u03b8\u2212 five thirds, \u03b8\u2212 six fifths"),
+        ("= 7\u20443 and I = 4\u20443", "= seven thirds and I = four thirds"),
+        ("on 3\u204416 and 12\u204425", "on three sixteenths and twelve twenty-fifths"),
+        ("the 1\u204430 th of a right angle", "the one thirtieth of a right angle"),
+        ("the 1\u204430th part, 2\u20445ths", "the one thirtieth part, two fifths"),
+        ("1\u2044100 of a second, 1\u20441000", "one one hundredth of a second, one one "
+         "thousandth"),
+        # "over" reads better for a big denominator, 0 or 1, and a big improper fraction.
+        ("355\u2044113, 5\u20441 and 0\u20440", "three hundred fifty-five over one hundred "
+         "thirteen, five over one and zero over zero"),
+        ("200\u20444 = 50\u20441, 24\u20447", "two hundred over four = fifty over one, "
+         "twenty-four over seven"),
+        # A whole number and a space before it: a mixed fraction.
+        ("3 1\u20442 feet and 3 10\u204471", "three and a half feet and three and ten "
+         "seventy-firsts"),
+        ("2 125\u2044128", "two and one hundred twenty-five over one hundred twenty-eight"),
+        ("3 7\u20443", "three seven thirds"),
+        # ...but not an inverse cosine, an exponent, money, a number grouped with spaces, or
+        # before a letter the fraction is stuck to.
+        ("cos\u22121 11\u204416", "cos\u2212one eleven sixteenths"),
+        ("sinh^2 1\u20442u", "sinh^two one half u"),
+        ("$3 1\u20442", "three dollars one half"),
+        ("10 000 1\u20442", "ten thousand one half"),
+        ("dx 27 1\u20442x^3 + 1\u20444x^6.", "dx twenty-seven one half x^three + one quarter "
+         "x^six."),
+        ("1\u20442n(n+1) and 4\u20443\u03c0r", "one half n(n+one) and four thirds \u03c0r"),
+    ],
+)  # fmt: skip
+def test_a_fraction_with_the_fraction_slash_is_never_a_date(written: str, spoken: str) -> None:
+    assert say(written) == spoken
+    assert "\u2044" not in say(written)
+
+
+# The PDF reader writes an exponent with "^" ("10⁶" as "10^6", "p³/27" as "p^3/27"). eSpeak
+# doesn't say "^", and the numbers read as numbers. One right after "^" starts no date or
+# fraction: "p^3/27" was "p^March twenty-seventh".
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        ("The flat measured 10^6 square inches", "The flat measured ten^six square inches"),
+        ("if y = x^2 then", "if y = x^two then"),
+        ("AB^2 = AC^2 + BC^2, and (a + b)^2 is", "AB^two = AC^two + BC^two, and (a + b)^two is"),
+        ("d^2y and 3^4 cents", "d^two y and three^four cents"),
+        ("R = p^3/27 + q^2/4 is", "R = p^three slash twenty-seven + q^two slash four is"),
+        ("the sum is \u03c0^2/6", "the sum is \u03c0^two slash six"),
+        ("x^2 1/2 and x^1/2", "x^two one half and x^one slash two"),
+    ],
+)
+def test_an_exponent_written_with_a_caret_reads_its_numbers(written: str, spoken: str) -> None:
     assert say(written) == spoken
 
 
@@ -408,6 +564,56 @@ def test_numbers_that_only_look_grouped_stay_apart(written: str, spoken: str) ->
     assert say(written) == spoken
 
 
+def _prepared_whole(written: str) -> str:
+    """The text prep of ``written``, checked to lose no word: the safety net didn't have to
+    step in, and every word of ``written`` is still there."""
+    prepared = TextPrep.for_language("en").body(written)
+    assert prepared == say(written)  # the safety net left the rules' result alone
+    assert words_lost(written, prepared, english.consumed_words) == []
+    return prepared
+
+
+# Numbers that were half read, leaving digits and marks for the voice (F15).
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        # Midnight at the end of the day.
+        ("It was 24:00 exactly.", "It was twenty-four hundred exactly."),
+        # Numbers joined by full stops: a version or a section number...
+        ("Version 2.3.4 is out.", "Version two point three point four is out."),
+        ("See section 4.2.1 above.", "See section four point two point one above."),
+        ("Version 2.3.4. Next.", "Version two point three point four. Next."),
+        ("He saw 3.14.15 there.", "He saw three point fourteen point fifteen there."),
+        ("1.10.2", "one point ten point two"),
+        ("2.0.0", "two point zero point zero"),
+        # ...or thousands, grouped the European way.
+        ("1.000.000 people", "one million people"),
+        ("12.345.678",
+         "twelve million three hundred forty-five thousand six hundred seventy-eight"),
+        ("1.000.000.000", "one billion"),
+        # Four numbers up to 255 are a network address, not thousands.
+        ("at 192.168.100.200 today",
+         "at one hundred ninety-two point one hundred sixty-eight point one hundred point "
+         "two hundred today"),
+        ("10.0.0.1", "ten point zero point zero point one"),
+        # Two numbers are still a decimal.
+        ("3.14", "three point one four"),
+        # Three numbers or more joined by hyphens are no range.
+        ("He saw 1-2-3 there.", "He saw one-two-three there."),
+        ("1 - 2 - 3", "one - two - three"),
+        ("1–2–3", "one–two–three"),
+        ("12-25-2020", "twelve-twenty-five-two thousand twenty"),
+        # Two are, as before.
+        ("5-7 men", "five to seven men"),
+        ("pp. 12-15", "pages twelve to fifteen"),
+    ],
+)  # fmt: skip
+def test_chains_of_numbers_are_said_whole(written: str, spoken: str) -> None:
+    prepared = _prepared_whole(written)
+    assert prepared == spoken
+    assert not re.search(r"\d", prepared)
+
+
 # F2: characters eSpeak has no reading for, so the voice skipped them without a sound.
 @pytest.mark.parametrize(
     ("written", "spoken"),
@@ -426,7 +632,7 @@ def test_numbers_that_only_look_grouped_stay_apart(written: str, spoken: str) ->
         ("2 ⅚ miles", "two and five sixths miles"),
         ("1,000½", "one thousand and a half"),
         ("R2½", "R2 one half"),
-        ("4½d.", "four and a half d."),
+        ("4½d.", "four and a half pence."),  # old money: pence with a fraction always are
         # An ordinal ending after it is dropped, as after 2/3rds: The Wealth of Nations (#3300).
         ("four s. ⅘ths of our present money", "four s. four fifths of our present money"),
         ("⅓rd of it", "one third of it"),
@@ -535,6 +741,97 @@ def test_years(written: str, spoken: str) -> None:
     assert say(written) == spoken
 
 
+# Years in clear year places that were read as plain numbers (the 0.3.0 bug sweep, TP-16 and
+# EPUB-19).
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        # A month, a comma and a year, as older books write it.
+        ("In July, 1776, the colonies declared independence.",
+         "In July, seventeen seventy-six, the colonies declared independence."),
+        ("Dated London, March, 1850.", "Dated London, March, eighteen fifty."),
+        ("Sept., 1862", "September, eighteen sixty-two"),
+        # Every year of a list, not only the first.
+        ("It was published in 1859 and revised in 1860, 1861, and 1872.",
+         "It was published in eighteen fifty-nine and revised in eighteen sixty, "
+         "eighteen sixty-one, and eighteen seventy-two."),
+        ("in 1860, 1861 and 1862", "in eighteen sixty, eighteen sixty-one and eighteen sixty-two"),
+        # "... of 1860" after an election, a census, an edition and the like.
+        ("The election of 1860 was decisive.", "The election of eighteen sixty was decisive."),
+        ("The census of 1850 counted them.", "The census of eighteen fifty counted them."),
+        ("The editions of 1859 and 1860 differ.",
+         "The editions of eighteen fifty-nine and eighteen sixty differ."),
+        ("the Great Exhibition of 1851", "the Great Exhibition of eighteen fifty-one"),
+        # A year that names the thing after it.
+        ("The 1860 election.", "The eighteen sixty election."),
+        ("In the 1914 war.", "In the nineteen fourteen war."),
+        ("the 1850 census", "the eighteen fifty census"),
+        # AD before the year, and an era said as letters after it.
+        ("A.D. 1066", "eh dee ten sixty-six"),
+        ("AD 1066", "AD ten sixty-six"),
+        ("In AD 1066 they came.", "In AD ten sixty-six they came."),
+        ("Anno Domini 1066", "Anno Domini ten sixty-six"),
+        ("1066 A.D.", "ten sixty-six eh dee."),
+        ("1500 B.C.", "fifteen hundred bee see."),
+        # A title page's year.
+        ("[Copyright 1894 by George Allen.]", "[Copyright eighteen ninety-four by George Allen.]"),
+        ("Copyright, 1894, by Harper & Brothers.",
+         "Copyright, eighteen ninety-four, by Harper and Brothers."),
+        ("COPYRIGHT 1894", "COPYRIGHT eighteen ninety-four"),
+        ("© 1894 Harper", "© eighteen ninety-four Harper"),
+        ("Published 1894.", "Published eighteen ninety-four."),
+        ("A letter dated 1850.", "A letter dated eighteen fifty."),
+        # A dateline closing a letter or a preface.
+        ("London, 1888", "London, eighteen eighty-eight"),
+        ("London, 1888.", "London, eighteen eighty-eight."),
+        ("New York, N.Y., 1888.", "New York, N.Y., eighteen eighty-eight."),
+        # Still counts, not years.
+        ("In May 1500 men marched.", "In May one thousand five hundred men marched."),
+        ("In May, 1500 men marched.", "In May, one thousand five hundred men marched."),
+        ("in 1860, 1500 horses died",
+         "in eighteen sixty, one thousand five hundred horses died"),
+        ("in 1860, 1870 men enlisted",
+         "in eighteen sixty, one thousand eight hundred seventy men enlisted"),
+        ("the 1500 horses", "the one thousand five hundred horses"),
+        ("the 1500 men", "the one thousand five hundred men"),
+        ("the 1500 who stayed", "the one thousand five hundred who stayed"),
+        ("the 1500 or so", "the one thousand five hundred or so"),
+        ("Of the 1500, few lived.", "Of the one thousand five hundred, few lived."),
+        ("He published 1236 articles.",
+         "He published one thousand two hundred thirty-six articles."),
+        ("He counted the men, 1888.",
+         "He counted the men, one thousand eight hundred eighty-eight."),
+        ("The census of 1500 people.", "The census of one thousand five hundred people."),
+        # An index: page numbers after "the" and at the end of a run of them.
+        ("Almond, the 1219 Bitter 1220 Cake 1752",
+         "Almond, the one thousand two hundred nineteen Bitter one thousand two hundred twenty "
+         "Cake one thousand seven hundred fifty-two"),
+        ("Yeast 1220, Zest, 1234",
+         "Yeast one thousand two hundred twenty, Zest, one thousand two hundred thirty-four"),
+        # A year that runs into a decimal is no year.
+        ("February, 1637.8", "February, one thousand six hundred thirty-seven point eight"),
+        # The words linking two years still link them before a count word.
+        ("Between 1914 and 1918 men died.",
+         "Between nineteen fourteen and nineteen eighteen men died."),
+        # A word for more than one thing without an "s" follows a count too.
+        ("the 1234 sheep grazed.", "the one thousand two hundred thirty-four sheep grazed."),
+        ("the 1860 sheep", "the one thousand eight hundred sixty sheep"),
+        ("the 1500 cattle", "the one thousand five hundred cattle"),
+        ("In 1850, 1900 sheep died.",
+         "In eighteen fifty, one thousand nine hundred sheep died."),
+        ("In 1850, 1900 horses died.",
+         "In eighteen fifty, one thousand nine hundred horses died."),
+        # A word that ends in "s" but is no plural doesn't make a count.
+        ("Copyright 1894 was renewed.", "Copyright eighteen ninety-four was renewed."),
+        ("Published 1894 as a serial.", "Published eighteen ninety-four as a serial."),
+        ("In 1860, 1861 was a hard year.",
+         "In eighteen sixty, eighteen sixty-one was a hard year."),
+    ],
+)  # fmt: skip
+def test_a_year_in_a_clear_year_place_is_a_year(written: str, spoken: str) -> None:
+    assert _prepared_whole(written) == spoken
+
+
 @pytest.mark.parametrize(
     ("written", "spoken"),
     [
@@ -549,13 +846,73 @@ def test_years(written: str, spoken: str) -> None:
         ("May 2005", "May two thousand five"),
         ("March 1999", "March nineteen ninety-nine"),
         ("2024-03-05", "March fifth, twenty twenty-four"),
-        ("2024-13-05", "two thousand twenty-four-thirteen-zero five"),
+        ("2024-13-05", "two thousand twenty-four, thirteen, zero five"),
         ("It was May 32 then", "It was May thirty-two then"),
         ("I may 5 times", "I may five times"),
     ],
 )
 def test_dates(written: str, spoken: str) -> None:
     assert say(written) == spoken
+
+
+# A day before a short month with its full stop, at the end of a sentence: the full stop ended
+# the sentence too, and once it went, the chunker ran the next sentence on (TP-17).
+@pytest.mark.parametrize(
+    ("written", "sentences"),
+    [
+        ("He arrived on 3 Jan. The next day he left.",
+         ["He arrived on the third of January.", "The next day he left."]),
+        ("The letter was dated 14th Feb. It said little.",
+         ["The letter was dated the fourteenth of February.", "It said little."]),
+        ("It was signed on 5 Sept. Nobody came.",
+         ["It was signed on the fifth of September.", "Nobody came."]),
+        ('He came on 5 Sept." He left.', ['He came on the fifth of September."', "He left."]),
+        ("It was 3 Jan.", ["It was the third of January."]),
+        # Before a lowercase word it ended no sentence, so nothing is added.
+        ("He arrived on 3 Jan. the next day.",
+         ["He arrived on the third of January the next day."]),
+        ("on 5 Sept.) and then", ["on the fifth of September) and then"]),
+        # The month after the day, as before.
+        ("We sailed on Oct. 5. The sea was rough.",
+         ["We sailed on October fifth.", "The sea was rough."]),
+    ],
+)  # fmt: skip
+def test_a_short_months_full_stop_still_ends_its_sentence(
+    written: str, sentences: list[str]
+) -> None:
+    prepared = _prepared_whole(written)
+    assert split_sentences(prepared) == sentences
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        # A short month without its full stop is a date's when a year follows.
+        ("On 1 Jan 1900 the century began.",
+         "On the first of January, nineteen hundred the century began."),
+        ("3 Jan, 1900", "the third of January, nineteen hundred"),
+        ("5 Sept 1862", "the fifth of September, eighteen sixty-two"),
+        # Without a year it may be a word, and stays as written.
+        ("On 1 Jan he came.", "On one Jan he came."),
+        ("I saw 3 Mar the paint.", "I saw three Mar the paint."),
+    ],
+)  # fmt: skip
+def test_a_day_and_a_short_month_without_its_full_stop(written: str, spoken: str) -> None:
+    assert _prepared_whole(written) == spoken
+
+
+# An ISO-shaped token that is no date is said as plain numbers, never as a range (F16).
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        ("He saw 2020-13-45 there.", "He saw two thousand twenty, thirteen, forty-five there."),
+        ("2020-00-07", "two thousand twenty, zero zero, zero seven"),
+    ],
+)
+def test_an_iso_shaped_token_that_is_no_date_is_plain_numbers(written: str, spoken: str) -> None:
+    prepared = _prepared_whole(written)
+    assert prepared == spoken
+    assert " to " not in prepared
 
 
 def _no_word_doubled_or_lost(written: str, prepared: str) -> None:
@@ -696,7 +1053,8 @@ def test_a_capital_a_starting_a_sentence_is_the_dates_article(written: str, spok
         ("From June 30 and 1 July.", "From June thirtieth and the first of July."),
         ("Apr. 2 - 3 May", "April second - the third of May"),
         ("Apr 2-3 May", "April second-the third of May"),
-        ("Sept. 30th\u20131st Oct.", "September thirtieth\u2013the first of October"),
+        # The month's full stop ends the paragraph too, so it stays.
+        ("Sept. 30th\u20131st Oct.", "September thirtieth\u2013the first of October."),
         ("April 30, 1 and 2 May", "April thirtieth, the first and second of May"),
         ("Sept. 30, 1 and 2 Oct. 1815",
          "September thirtieth, the first and second of October, eighteen fifteen"),
@@ -791,11 +1149,24 @@ def test_every_word_around_a_date_is_said_once() -> None:
         ("See vol. iii. p. 45, Book ii. chap. iv. " * 2_000),
         "Groups: " + " ".join("123" for _ in range(10_000)),
         "Sizes: " + ", ".join(f"{n % 12 + 1}/{n % 50 + 13}" for n in range(10_000)),
+        "Stacked: " + " ".join(f"{n % 9} {n % 12 + 1}\u2044{n % 50 + 13}" for n in range(10_000)),
         "Ranges: " + " and ".join(f"{n % 900 + 100}-3456" for n in range(10_000)),
         "Primes: " + ",".join(str(n % 30 + 1) for n in range(10_000)) + "\u2032",
         "Lakhs: " + ",".join("11" for _ in range(10_000)) + ",111",
         "Spaced: " + " ".join(f"{n % 90 + 10} 000-{n % 900 + 100} 000" for n in range(10_000)),
         "Notes: " + " ".join(f"June {n % 89 + 10} {n % 89 + 10}1 -" for n in range(10_000)),
+        "Accounts: "
+        + "; ".join(
+            f"cost £{n} {n % 20}s. {n % 12}d. or {n % 20}s, the 2d, ${n}-{n + 5}m, .5, 2/6"
+            for n in range(3_000)
+        ),
+        # The review's repros: each "20s" looked back through every decade listed before it.
+        "Ages: " + ", ".join(f"{(n % 9 + 1) * 10}s" for n in range(10_000)),
+        "Ages: " + " - ".join(f"{(n % 9 + 1) * 10}s" for n in range(10_000)),
+        "Ages: " + " and ".join(f"{(n % 9 + 1) * 10}s" for n in range(10_000)),
+        "Years: " + " ".join(f"the {n % 1000 + 1000} election of" for n in range(10_000)),
+        "Pages: " + " ".join(f"Copyright, {n % 1000 + 1000} Zest," for n in range(10_000)),
+        "Versions: " + " ".join(f"{n % 9}.{n % 7}.{n % 5}" for n in range(10_000)),
     ],
     ids=[
         "commas",
@@ -807,11 +1178,19 @@ def test_every_word_around_a_date_is_said_once() -> None:
         "lowercase",
         "groups",
         "fractions",
+        "fraction slashes",
         "ranges",
         "primes",
         "lakhs",
         "spaced ranges",
         "footnote marks",
+        "money",
+        "decades",
+        "decade ranges",
+        "decade ands",
+        "years",
+        "title-page years",
+        "dotted numbers",
     ],
 )
 def test_a_long_paragraph_is_prepared_in_time_that_grows_with_its_length(paragraph: str) -> None:
@@ -948,6 +1327,11 @@ def test_dotted_british_times(written: str, spoken: str) -> None:
          "at two point two five to two point five zero inches of rain"),
         ("Trains leave at 8.45 and 9.30 daily.",
          "Trains leave at eight point four five and nine point three zero daily."),
+        # A number after it, even a fraction, makes it an amount. (The money step's own
+        # pattern for a number after "6d." once had this one's name and replaced it.)
+        ("Prices were at 2.45 3/4 and rising.",
+         "Prices were at two point four five three quarters and rising."),
+        ("It stood at 8.45 1/2 by noon.", "It stood at eight point four five one half by noon."),
         # Or one of its numbers can't be a time.
         ("Look at 3.14 and 2.71, the constants.",
          "Look at three point one four and two point seven one, the constants."),
@@ -1047,10 +1431,477 @@ def test_money_and_negative_numbers_are_not_dotted_times(written: str, spoken: s
         ("3.5%", "three point five percent"),
         ("100 %", "one hundred percent"),
         ("1,000%", "one thousand percent"),
+        (".5%", "point five percent"),
     ],
 )
 def test_money_and_percent(written: str, spoken: str) -> None:
     assert say(written) == spoken
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        # The finding's repro (TP-02): the scale is part of the amount.
+        (
+            "The deal was worth $5m, then $3.5M, then $10k, and it cost $1½.",
+            "The deal was worth five million dollars, then three point five million dollars, "
+            "then ten thousand dollars, and it cost one and a half dollars.",
+        ),
+        ("$5M", "five million dollars"),
+        ("$10K", "ten thousand dollars"),
+        ("£2bn", "two billion pounds"),
+        ("$1.5bn.", "one point five billion dollars."),
+        ("€3 bn", "three billion euros"),
+        ("$5B", "five billion dollars"),
+        ("$4mn", "four million dollars"),
+        ("$2tn", "two trillion dollars"),
+        ("A $5bn deal.", "A five billion dollar deal."),
+        ("a $10k bonus", "a ten thousand dollar bonus"),
+        # A glued vulgar fraction.
+        ("$1½", "one and a half dollars"),
+        ("£2¼", "two and a quarter pounds"),
+        ("£3¾", "three and three quarters pounds"),
+        ("$1½m", "one and a half million dollars"),
+        # A letter that isn't a scale isn't glued on.
+        ("$5apiece", "five dollars apiece"),
+        ("$5 M&Ms", "five dollars M&Ms"),
+        ("$5 m.p.h.", "five dollars m.p.h."),
+        # The review's repros: finance's "mm" is a million, and a single letter after a space
+        # is a scale too.
+        ("a $5mm loan", "a five million dollar loan"),
+        ("$5MM", "five million dollars"),
+        ("$5 m", "five million dollars"),
+        ("$2.5 M.", "two point five million dollars."),
+        ("$10 k", "ten thousand dollars"),
+    ],
+)
+def test_money_with_a_scale_or_a_fraction(written: str, spoken: str) -> None:
+    assert say(written) == spoken
+
+
+def test_a_scale_no_longer_leaves_the_whole_paragraph_unprepared() -> None:
+    """The finding: "bn" was lost, so the safety net spoke the paragraph as written."""
+    prepared = TextPrep.for_language("en").body(
+        "Tickets cost $5.50 and the firm lost £2bn last year."
+    )
+    assert prepared == (
+        "Tickets cost five dollars and fifty cents and the firm lost two billion pounds last year."
+    )
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        # The finding's repro (TP-22).
+        (
+            "It cost $5-10 a day, or $5-$10.",
+            "It cost five to ten dollars a day, or five to ten dollars.",
+        ),
+        ("$5–10 a day.", "five to ten dollars a day."),
+        ("£5 - £10", "five to ten pounds"),
+        ("$20-30,000", "twenty to thirty thousand dollars"),
+        ("$5m-$10m", "five to ten million dollars"),
+        ("$2-3bn", "two to three billion dollars"),
+        ("$500k-$1m", "five hundred thousand to one million dollars"),
+        ("A $5-10 fee.", "A five to ten dollar fee."),
+        # Cents: each amount in full.
+        ("$5.50-$7.25", "five dollars and fifty cents to seven dollars and twenty-five cents"),
+        # Not a range if the second amount isn't bigger: both amounts, as written.
+        ("$10-$5", "ten dollars-five dollars"),
+        ("$10-5", "ten dollars-five"),
+        ("Prices from $5 to $10.", "Prices from five dollars to ten dollars."),
+        # The review's repro: a percentage after it isn't a range of dollars.
+        ("$5-10% more", "five dollars-ten percent more"),
+        ("$5-10 % more", "five dollars-ten percent more"),
+    ],
+)
+def test_money_ranges(written: str, spoken: str) -> None:
+    assert say(written) == spoken
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        # The finding's repro (TP-18).
+        (
+            "About .5 of them were lost; it was $.50.",
+            "About point five of them were lost; it was fifty cents.",
+        ),
+        ("About 0.5 of them; .5 of them; 0.25.",
+         "About zero point five of them; point five of them; zero point two five."),
+        ("£.5", "fifty pence"),
+        ("$.999", "point nine nine nine dollars"),
+        ("Wait...5 men came.", "Wait...five men came."),
+        # The ".3" of a dotted chain is no leading decimal: the chain is read whole.
+        ("It was 1.2.3 then.", "It was one point two point three then."),
+        # A caliber or a batting average is said as a whole number.
+        ("a .22 rifle", "a twenty-two rifle"),
+        ("He drew a .38.", "He drew a thirty-eight."),
+        (".45 caliber", "forty-five caliber"),
+        ("a .357 Magnum", "a three fifty-seven Magnum"),
+        ("He hit .300 that year.", "He hit three hundred that year."),
+        ("a .303 rifle", "a three oh three rifle"),
+    ],
+)  # fmt: skip
+def test_a_number_with_a_leading_decimal_point(written: str, spoken: str) -> None:
+    assert say(written) == spoken
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        # The finding's repros (TP-07).
+        ("It cost £3 10s. 6d.", "It cost three pounds ten shillings and sixpence."),
+        ("He earned 20s a week.", "He earned twenty shillings a week."),
+        ("The book cost 2/6.", "The book cost two and six."),
+        ("Average cost per quart, 1½d.", "Average cost per quart, one and a half pence."),
+        ("Average cost, 1s. 3d.", "Average cost, one shilling and threepence."),
+        # Pounds, shillings and pence as books write them.
+        ("£3 10s. 6d. was the price.", "three pounds ten shillings and sixpence was the price."),
+        ("He had £1 1s.", "He had one pound one shilling."),
+        ("He paid 2s. 6d. for it.", "He paid two shillings and sixpence for it."),
+        ("The bill was 30s.", "The bill was thirty shillings."),
+        ("3l. 10s. 6d. a year", "three pounds ten shillings and sixpence a year"),
+        ("except £3, 10s. were", "except three pounds ten shillings were"),
+        ("Average cost, 1s, 6d.", "Average cost, one shilling and sixpence."),
+        ("instead of 3s:6d. and", "instead of three shillings and sixpence and"),
+        ("£2 0s. 6d.", "two pounds and sixpence."),
+        ("16s: 0d.", "sixteen shillings."),
+        ("£1 1s. 1d. each", "one pound one shilling and one penny each"),
+        ("It cost 11d. or 12d.", "It cost elevenpence or twelve pence."),
+        ("½d. and ¼d. and ¾d.", "a halfpenny and a farthing and three farthings."),
+        ("4s. 7 1/3d., the price", "four shillings and seven and one third pence, the price"),
+        ("It cost 1s. 3d. He left.", "It cost one shilling and threepence. He left."),
+        # Colons, as The Wealth of Nations writes them.
+        ("worth £ 3:17:10½ in silver", "worth three pounds seventeen shillings and ten and a half "
+         "pence in silver"),
+        ("was £ 1:18:3½d. the quarter", "was one pound eighteen shillings and three and a half "
+         "pence the quarter"),
+        ("£ 66:13: 4d. would", "sixty-six pounds thirteen shillings and fourpence would"),
+        ("above £2:10s. (the", "above two pounds ten shillings (the"),
+        ("£4:2:5 8/20ths. When",
+             "four pounds two shillings and fivepence eight twentieths. When"),
+        # Shillings and pence on their own, where a word says they are a price.
+        ("the bounty of 5s. upon it", "the bounty of five shillings upon it"),
+        ("at 4s. the bushel", "at four shillings the bushel"),
+        ("It cost 3d. Sufficient for 4.", "It cost threepence. Sufficient for four."),
+        ("Average cost, 1d. each; 2d. when scarce.",
+         "Average cost, one penny each; twopence when scarce."),
+        ("6d. the pound", "sixpence the pound"),
+        ("He paid 5s for it.", "He paid five shillings for it."),
+        ("worth 9d", "worth ninepence"),
+        # "2/6" with a price word or other money nearby; "2/-" is shillings.
+        ("He paid 2/- for it and 10/6 for the hat.",
+         "He paid two shillings for it and ten and six for the hat."),
+        ("It cost 2/6 a yard.", "It cost two and six a yard."),
+        ("It cost £1 and 10/6 more.", "It cost one pound and ten and six more."),
+    ],
+)  # fmt: skip
+def test_pounds_shillings_and_pence(written: str, spoken: str) -> None:
+    assert say(written) == spoken
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        # Decades and ages stay decades.
+        ("the 1920s", "the nineteen twenties"),
+        ("in the 20s", "in the twenties"),
+        ("In the 20s.", "In the twenties."),
+        ("The 30's were hard.", "The thirties were hard."),
+        ("in the '30s.", "in the thirties."),
+        ("He was in his 40s.", "He was in his forties."),
+        ("in her early 30s.", "in her early thirties."),
+        ("in his mid-40s.", "in his mid-forties."),
+        ("Temperatures in the 90s.", "Temperatures in the nineties."),
+        ("In the 50s and 60s he was famous.", "In the fifties and sixties he was famous."),
+        ("He was famous in the 50s and 60s.", "He was famous in the fifties and sixties."),
+        ("in their 20s, 30s and 40s.", "in their twenties, thirties and forties."),
+        ("The 1920s and 30s.", "The nineteen twenties and thirties."),
+        # No price word: as before.
+        ("a string of 1s and 0s", "a string of one s and zero s"),
+        ("in 2s and 3s", "in two s and three s"),
+        ("they fired B-52s.", "they fired B-fifty-two s."),
+        # Fractions and dates without a price word, and measures.
+        ("It took 1/2 hour for 1/2 of them.", "It took one half hour for one half of them."),
+        ("It cost 1/2 of his savings.", "It cost one half of his savings."),
+        ("simmer for 23/4 hours", "simmer for twenty-three slash four hours"),
+        ("on 10/6", "on October sixth"),
+        ("The book is 2/6 done.", "The book is two sixths done."),
+    ],
+)
+def test_what_is_not_old_money(written: str, spoken: str) -> None:
+    assert say(written) == spoken
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        # The review's repros: a full stop alone doesn't make "30s." shillings. Read as on main.
+        ("It was all 1s and 0s.", "It was all one s and zero s."),
+        ("Temperatures reached 90s.", "Temperatures reached nineties."),
+        ("A fleet of 747s.", "A fleet of seven hundred forty-seven s."),
+        ("He rolled two 6s.", "He rolled two six s."),
+        ("By the 100s.", "By the one hundred s."),
+        # "for" and "at" aren't price words on their own.
+        ("Hold the pose for 30s", "Hold the pose for thirties"),
+        ("Hold the pose for 30s.", "Hold the pose for thirties."),
+        # With other old money in the paragraph, the guards still hold: "0s", three digits,
+        # and a number counting them.
+        ("It cost 1s. 3d. and was all 1s and 0s.",
+         "It cost one shilling and threepence and was all one s and zero s."),
+        ("It cost 1s. 3d. for two 6s.", "It cost one shilling and threepence for two six s."),
+        ("It cost 1s. 3d. for 747s.",
+         "It cost one shilling and threepence for seven hundred forty-seven s."),
+        # A money signal: a price word right before it or one word further back, a rate
+        # after it, other old money in the paragraph, or a pound amount joined to it.
+        ("It cost him 5s.", "It cost him five shillings."),
+        ("He was paid only 5s.", "He was paid only five shillings."),
+        ("The sum was 30s.", "The sum was thirty shillings."),
+        ("He earned 5s. each week and 6s a day.",
+         "He earned five shillings each week and six shillings a day."),
+        ("He paid 6d. for bread and 30s. for rent.",
+         "He paid sixpence for bread and thirty shillings for rent."),
+        ("He left £50 and 30s. to her.", "He left fifty pounds and thirty shillings to her."),
+        # With its full stop, a price word anywhere earlier in the sentence counts (Mrs
+        # Beeton, The Wealth of Nations), and so do more ways of giving a rate.
+        ("Average cost for this quantity, 2s.", "Average cost for this quantity, two shillings."),
+        ("Average cost, from 4s. to 8s.", "Average cost, from four shillings to eight shillings."),
+        ("Average cost.—Foreign pines, 1s. to 3s. each.",
+         "Average cost.—Foreign pines, one shilling to three shillings each."),
+        ("timber at the rate of 12s. For the second",
+         "timber at the rate of twelve shillings. For the second"),
+        ("Thus 5s. a-week are said to be the wages.",
+         "Thus five shillings a-week are said to be the wages."),
+        ("the additional 2s. in the pound land-tax",
+         "the additional two shillings in the pound land-tax"),
+        ("about 28s. for the quarter of wheat",
+         "about twenty-eight shillings for the quarter of wheat"),
+        ("from £3. 10s. and £3. 18s. respectively",
+         "from three pounds ten shillings and three pounds eighteen shillings respectively"),
+        # But not after a sentence break, and "fine" is usually the weather.
+        ("It cost a lot. Temperatures reached 90s.",
+         "It cost a lot. Temperatures reached nineties."),
+        ("The weather was fine and we reached 90s.",
+         "The weather was fine and we reached nineties."),
+    ],
+)  # fmt: skip
+def test_shillings_on_their_own_need_a_money_signal(written: str, spoken: str) -> None:
+    assert say(written) == spoken
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        # The review's repros: a £ anywhere in the paragraph, "at" or "for" don't make a
+        # slash money.
+        ("He paid £5 and we met on 10/6.", "He paid five pounds and we met on October sixth."),
+        ("Open 24/7 for £5.", "Open twenty-four slash seven for five pounds."),
+        # A date stays a date even with old money in the paragraph.
+        ("He paid 1s. 3d. and we met on 10/6.",
+         "He paid one shilling and threepence and we met on October sixth."),
+        # Still money: a price word, a rate, other old money, or a pound amount joined to it.
+        ("It cost 2/6.", "It cost two and six."),
+        ("Cloth at 2/6 a yard.", "Cloth at two and six a yard."),
+        ("It cost 2/- and 3/6 more.", "It cost two shillings and three and six more."),
+        ("It cost £1 and 10/6 more.", "It cost one pound and ten and six more."),
+        # A range of them is still money: only a measure after it makes it something else.
+        ("It cost 1s. Wages were 10/6 to 12/6 a week.",
+         "It cost one shilling. Wages were ten and six to twelve and six a week."),
+    ],
+)  # fmt: skip
+def test_a_slash_is_money_only_with_a_money_signal(written: str, spoken: str) -> None:
+    assert say(written) == spoken
+
+
+def test_betting_odds_are_not_old_money() -> None:
+    """The review's repro: "at" isn't a price word, so odds aren't shillings and pence."""
+    assert "seven and two" not in say("He backed it at 7/2.")
+    assert "seven and two" not in TextPrep.for_language("en").body("He backed it at 7/2.")
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        # The review's repro: the full stop of "6d." is kept before a digit, so the chunker
+        # still ends the sentence there.
+        ("The fare was 6d. 20 men paid it.", "The fare was sixpence. twenty men paid it."),
+        ("It cost 1s. 3d. 20 men paid it.",
+         "It cost one shilling and threepence. twenty men paid it."),
+        ("It cost 2s. “20 men paid it.”", "It cost two shillings. “twenty men paid it.”"),
+        ("It cost 2s. 20s. was dear.", "It cost two shillings. twenty shillings was dear."),
+        # A fraction goes on with the amount.
+        ("It cost 6d. 1/2 of them paid.", "It cost sixpence one half of them paid."),
+    ],
+)  # fmt: skip
+def test_the_full_stop_of_old_money_is_kept_before_a_number(written: str, spoken: str) -> None:
+    assert say(written) == spoken
+
+
+def test_the_review_paragraphs_are_said_as_on_main() -> None:
+    """The review compared whole paragraphs through ``TextPrep.body``, which also runs the
+    per-sentence safety net."""
+    body = TextPrep.for_language("en").body
+    assert body("It was all 1s and 0s.") == "It was all one s and zero s."
+    assert body("Temperatures reached 90s.") == "Temperatures reached nineties."
+    assert body("We built it in 3d. Both 2d and 3d games.") == (
+        "We built it in three d. Both two d and three d games."
+    )
+    assert body("He paid £5 and we met on 10/6.") == (
+        "He paid five pounds and we met on October sixth."
+    )
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        # The second review's repros: "d" is also a dimension or days, so "4d." on its own isn't
+        # pence, and it doesn't make "30s." shillings later in the paragraph. Read as on main.
+        ("Spacetime is 4d.", "Spacetime is four d."),
+        ("The data are 1d. Each row is a sample.", "The data are one d. Each row is a sample."),
+        ("Use a 4d. hypercube.", "Use a four d. hypercube."),
+        ("In 1d. the wave equation is simple.", "In one d. the wave equation is simple."),
+        ("String theory needs 10d. It took 30s.", "String theory needs ten d. It took thirties."),
+        ("The trial lasts 30d.", "The trial lasts thirty d."),
+        # A list of prices with no word to say so stays as written too.
+        ("Bread, 6d.; cheese, 8d.", "Bread, six d.; cheese, eight d."),
+        # Still pence: a price word right before or earlier in the sentence, a rate after, a
+        # fraction, or other old money. Pence with a signal of their own count as old money
+        # for the rest of the paragraph.
+        ("Eggs 1d. each.", "Eggs one penny each."),
+        ("It cost 4d.", "It cost fourpence."),
+        ("The fare was 10d.", "The fare was tenpence."),
+        ("Bread, 1½d.; cheese, 8d.", "Bread, one and a half pence; cheese, eightpence."),
+        ("Bread cost 6d. The rent was 30s.", "Bread cost sixpence. The rent was thirty shillings."),
+        ("It cost 1s. 3d. and the rest 4d.",
+         "It cost one shilling and threepence and the rest fourpence."),
+    ],
+)  # fmt: skip
+def test_pence_on_their_own_need_a_money_signal(written: str, spoken: str) -> None:
+    assert TextPrep.for_language("en").body(written) == spoken
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        # The second review's repros: a word that is often about something else ("worth
+        # noting", "heart rate") doesn't make "90s." shillings, and nor does a rate after a
+        # bare "6s" on its own. Read as on main.
+        ("It's worth noting that highs reached 90s.",
+         "It's worth noting that highs reached nineties."),
+        ("His heart rate dropped to 50s.", "His heart rate dropped to fifties."),
+        ("His heart rate of 50s.", "His heart rate of fifties."),
+        ("He rolled 6s each time.", "He rolled six s each time."),
+        ("Highs hit 70s each day.", "Highs hit seventies each day."),
+        ("The charge held for 30s.", "The charge held for thirties."),
+        ("Its value peaked at 30s.", "Its value peaked at thirties."),
+        ("Tickets sold out in 30s.", "Tickets sold out in thirties."),
+        ("She spent 30s on it.", "She spent thirties on it."),
+        ("Bill ran it in 30s.", "Bill ran it in thirties."),
+        # Still shillings: a price word right before, a money word earlier in the sentence
+        # (also as its first word), "the rate of", or a rate and a money word together.
+        ("It was worth 5s.", "It was worth five shillings."),
+        ("Wages were 20s a week.", "Wages were twenty shillings a week."),
+        ("at a rate of 5s. a week", "at a rate of five shillings a week"),
+        ("The rate of 12s. was high.", "The rate of twelve shillings was high."),
+        ("Coal was 6s. per ton.", "Coal was six shillings per ton."),
+        ("The fee was 20s a day.", "The fee was twenty shillings a day."),
+        ("It cost 1s. 3d. and 2s a day.",
+         "It cost one shilling and threepence and two shillings a day."),
+    ],
+)  # fmt: skip
+def test_only_a_money_word_makes_shillings_on_their_own(written: str, spoken: str) -> None:
+    assert TextPrep.for_language("en").body(written) == spoken
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        # The second review's smaller repros, read as on main or better.
+        ("a 3d Blender model", "a three d Blender model"),
+        ("Valid for 32d only.", "Valid for thirty-two d only."),
+        ("within 22d of the order", "within twenty-two d of the order"),
+        ("I'd give it a .75.", "I'd give it a point seven five."),
+        ("He gave $5 M. Poirot the bill.", "He gave five dollars M. Poirot the bill."),
+        # Still ordinals, calibers and scales.
+        ("a 2d Lieutenant", "a second Lieutenant"),
+        ("for the 22d time", "for the twenty-second time"),
+        ("after 22d June", "after twenty-second June"),
+        ("the 32d Congress", "the thirty-second Congress"),
+        ("He drew a .45.", "He drew a forty-five."),
+        ("It was $2.5 M.", "It was two point five million dollars."),
+        ("It was $5 m. Then", "It was five million dollars. Then"),
+    ],
+)
+def test_smaller_misreadings_in_modern_text(written: str, spoken: str) -> None:
+    assert TextPrep.for_language("en").body(written) == spoken
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        # "d" for days after a number: "ago" keeps "32d" as written, as on main.
+        ("Updated 32d ago.", "Updated thirty-two d ago."),
+        ("It was 2d ago.", "It was two d ago."),
+        # A three-digit average before "hitter" or "season" is said as on main, not "point three
+        # zero zero".
+        ("He was a .300 hitter.", "He was a three hundred hitter."),
+        ("They had a .500 season.", "They had a five hundred season."),
+        # Still ordinals and decimals.
+        ("the 22d Regiment", "the twenty-second Regiment"),
+        ("a .5 season", "a point five season"),
+        ("a .25 hitter", "a point two five hitter"),
+    ],
+)
+def test_days_ago_and_batting_averages_read_as_on_main(written: str, spoken: str) -> None:
+    assert TextPrep.for_language("en").body(written) == spoken
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        # The third review's repros: after "a", or with a "#" glued to it, "32d" needs the same
+        # sign as "2d" to be an ordinal, so these read as on main (where the symbols step makes
+        # the "#" a "number").
+        ("The color was #22d", "The color was number twenty-two d"),
+        ("Use a 32d embedding", "Use a thirty-two d embedding"),
+        # Still ordinals: a sign after "a", or no "a" at all.
+        ("a 22d Regiment", "a twenty-second Regiment"),
+        ("a 22d time", "a twenty-second time"),
+        ("an 83d birthday", "an eighty-third birthday"),
+        ("the 33d Illinois", "the thirty-third Illinois"),
+        ("He was in the 42d. It was hard.", "He was in the forty-second. It was hard."),
+    ],
+)
+def test_22d_after_a_or_a_hash_needs_a_sign_it_is_an_ordinal(written: str, spoken: str) -> None:
+    assert TextPrep.for_language("en").body(written) == spoken
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        # The third review's repros (Mrs Beeton): a broken "1 1/2" before the other end of a
+        # range and a measure is a measure, not money, even with old money in the paragraph.
+        "Bake it from 11/2 to 2 hours.",
+        "Bake it from 13/4 to 2 hours.",
+        "Boil it 11/2-2 hours.",
+        "Stew it 11/2 or 2½ hours.",
+    ],
+)
+def test_a_slash_before_a_range_of_a_measure_is_not_money(written: str) -> None:
+    prep = TextPrep.for_language("en")
+    assert prep.body(f"It cost 2s. {written}") == f"It cost two shillings. {prep.body(written)}"
+    assert "and two" not in prep.body(f"It cost 2s. {written}")
+
+
+def test_a_long_list_of_decades_stays_decades() -> None:
+    """A decade looks back through at most six listed before it, for speed; a longer list is
+    still decades, even with old money in the paragraph."""
+    written = "It cost 1s. 3d. for men in their 10s, 20s, 30s, 40s, 50s, 60s, 70s, 80s and 90s."
+    assert TextPrep.for_language("en").body(written) == (
+        "It cost one shilling and threepence for men in their tens, twenties, thirties, "
+        "forties, fifties, sixties, seventies, eighties and nineties."
+    )
 
 
 # --- abbreviations ----------------------------------------------------------------------------
@@ -1792,8 +2643,58 @@ def test_a_numeral_title_in_a_numbered_book_is_a_number() -> None:
     ]  # fmt: skip
 
 
-def test_a_heading_year_has_no_context_so_it_is_a_number() -> None:
-    assert english.heading("1865") == "one thousand eight hundred sixty-five"
+def test_a_heading_that_is_only_a_year_is_a_year() -> None:
+    assert english.heading("1865") == "eighteen sixty-five"
+    assert english.heading(" 1914 ") == " nineteen fourteen "
+    # Anything else in the title is read by the usual rules.
+    assert english.heading("1865 men") == "one thousand eight hundred sixty-five men"
+    assert english.heading("999") == "nine hundred ninety-nine"
+    assert english.heading("2100") == "two thousand one hundred"
+    # In running text a year on its own is still a number.
+    assert say("1865") == "one thousand eight hundred sixty-five"
+    # The sweep's year headings (TP-16), through the whole text prep.
+    prep = TextPrep.for_language("en")
+    assert prep.heading("1914") == "nineteen fourteen"
+    assert prep.heading("1914-1918") == "nineteen fourteen to nineteen eighteen"
+    assert prep.heading("London, 1888") == "London, eighteen eighty-eight"
+    assert prep.heading("AD 1066") == "AD ten sixty-six"
+    assert prep.heading("Paris, May 1871") == "Paris, May eighteen seventy-one"
+
+
+# Dickinson's poems in Johnson's numbering, or a hymnal: sections numbered past 1000.
+COUNTED_TITLES = ("Poems", "998", "999", "1000", "1001.", "1263")
+# A diary or a history with a section for each year.
+YEAR_TITLES = ("Preface", "1914", "1915", "1916", "1917", "1918")
+
+
+def test_a_book_titled_by_number_is_recognised() -> None:
+    assert titled_by_number(_titled(*COUNTED_TITLES))
+    assert titled_by_number(_titled("1", "2.", "3"))
+    assert not titled_by_number(_titled(*YEAR_TITLES))
+    assert not titled_by_number(_titled(*NUMBERED_TITLES))  # Roman numerals
+    assert not titled_by_number(_titled("Preface", "1", "1914"))  # one number title
+    assert not titled_by_number(_titled("Chapter 1", "Chapter 2", "1914"))
+    assert not titled_by_number(())
+
+
+def test_a_number_title_in_a_book_titled_by_number_is_a_number() -> None:
+    prep = TextPrep.for_language("en")
+    chapters = _titled(*COUNTED_TITLES)
+    titles = [prep.chapter(chapter, by_number=True)[0] for chapter in chapters]
+    assert titles == [
+        "Poems", "nine hundred ninety-eight", "nine hundred ninety-nine", "one thousand",
+        "one thousand one.", "one thousand two hundred sixty-three",
+    ]  # fmt: skip
+    # In a book of years they are years.
+    titles = [prep.chapter(chapter)[0] for chapter in _titled(*YEAR_TITLES)]
+    assert titles == [
+        "Preface", "nineteen fourteen", "nineteen fifteen", "nineteen sixteen",
+        "nineteen seventeen", "nineteen eighteen",
+    ]  # fmt: skip
+    for chapter in chapters:
+        prepared = prep.chapter(chapter, by_number=True)
+        written = " ".join(chapter.spoken_paragraphs())
+        assert words_lost(written, " ".join(prepared), english.consumed_words) == []
 
 
 # --- a whole sentence -------------------------------------------------------------------------
@@ -1845,6 +2746,14 @@ SAMPLE_PARAGRAPHS = [
     "His accession, June 16 632. Pindar, vol. ii. p. 86-96 243-248. Jerusalem, 3 311 they.",
     "Rooms 101 102 103 were let for four s. ⅘ths, or 10 000-20 000 men; a 5/16″ x 3″x5″ card.",
     "On 12/25 of that year, no later than 11/30, their number was 500-1000 men.",
+    # The repros of TP-02, TP-07, TP-18, TP-20 and TP-22, and the reviews of those fixes.
+    "It cost £3 10s. 6d., or £ 2:1:6 9/13, or 2/6, or 1½d.; 3l. 10s. a year; 20s a week.",
+    "The 2d Regiment paid $5m-$10m, then $1½, $10k, £2bn, $.50 and about .5 of it.",
+    "See Section 2d; a 3d model; in the 1920s and 30s, and in her 40s; 1s and 0s.",
+    "A $5mm loan, $5 m and $5-10% more. He came 2d. The fare was 6d. 20 men paid it on 10/6.",
+    "It was all 1s and 0s. Temperatures reached 90s; we built it in 3d, at 7/2, open 24/7.",
+    "Spacetime is 4d. String theory needs 10d. It took 30s. It's worth noting highs hit 90s.",
+    "His heart rate dropped to 50s; he rolled 6s each time. Updated 32d ago, a .300 hitter.",
     # The repros of TP-03, TP-11, TP-12, TP-13, TP-19 and TP-23, and their reviews.
     "He was 5 ft. 10 in. tall* and left at 8.45 p.m. on Baker St. He read the Wall St. Journal.",
     "Add 1½ oz. of salt, 2 lb. of flour, &c. at 9.30 in the morning, ~5 km away (#1, §§ 5-7).",
@@ -1869,8 +2778,8 @@ def test_every_input_word_is_in_the_output_or_has_a_known_expansion(paragraph: s
     expansions = {
         "dr", "mr", "mrs", "ms", "st", "jr", "sr", "e", "g", "i", "etc", "vs", "approx", "fig",
         "p", "pp", "no", "nos", "ch", "a", "m", "d", "b", "c", "th", "nd", "rd", "s", "x",
-        "km", "ave", "et", "al", "cf", "vol", "chap", "rds", "ths", "ft", "in", "oz", "lb", "mph",
-        "pt",
+        "km", "ave", "et", "al", "cf", "vol", "chap", "rds", "ths", "l", "bn", "k", "mm", "ft",
+        "in", "oz", "lb", "mph", "pt",
     }  # fmt: skip
     prepared_words = set("".join(c if c.isalpha() else " " for c in say(paragraph)).lower().split())
     for word in "".join(c if c.isalpha() else " " for c in paragraph).split():
@@ -1907,6 +2816,46 @@ def test_a_rule_that_empties_the_text_is_skipped() -> None:
             return ""
 
     assert TextPrep(Empties()).body("1999") == "1999"
+
+
+class _LosesWordsInOneSentence:
+    """Says "5" as "five", but drops the word "lost", as a broken rule might."""
+
+    language = "xx"
+    consumed_words: frozenset[str] = frozenset({"dr"})
+
+    def heading(self, text: str) -> str:
+        return self.body(text)
+
+    def body(self, text: str) -> str:
+        return text.replace("5", "five").replace("Dr.", "Doctor").replace(" lost", "")
+
+
+def test_only_the_sentence_that_would_lose_a_word_is_left_as_written() -> None:
+    """TP-02: one odd sentence no longer leaves the whole paragraph unprepared."""
+    paragraph = "I had 5 cats. A word lost 5 here! “Then 5 left,” Dr. Who said.\tThe end 5."
+    prepared = TextPrep(_LosesWordsInOneSentence()).body(paragraph)
+    assert prepared == (
+        "I had five cats. A word lost 5 here! “Then five left,” Doctor Who said.\tThe end five."
+    )
+    assert words_lost(paragraph, prepared, {"dr"}) == []
+
+
+def test_the_sentences_join_back_into_the_paragraph() -> None:
+    """Every character of the paragraph is in one sentence or the space after it."""
+    for paragraph in [*SAMPLE_PARAGRAPHS, "", "  a.  B?  ", "He met Dr. Smith at 3 p.m. Then"]:
+        pieces = _sentences(paragraph, english.consumed_words)
+        assert "".join(sentence + gap for sentence, gap in pieces) == paragraph
+    # Not cut after an abbreviation the rules read by the words around it.
+    assert _sentences("He met Dr. Smith. Then he left.", english.consumed_words) == [
+        ("He met Dr. Smith.", " "),
+        ("Then he left.", ""),
+    ]
+
+
+def test_a_heading_that_would_lose_a_word_is_left_as_written() -> None:
+    prep = TextPrep(_LosesWordsInOneSentence())
+    assert prep.heading("Part 5. The word lost.") == "Part 5. The word lost."
 
 
 def test_words_lost_names_the_missing_words() -> None:
@@ -1975,10 +2924,30 @@ def test_a_chapter_with_no_title_has_only_paragraphs() -> None:
 @pytest.mark.parametrize(
     ("language", "is_english"),
     [(None, True), ("", True), ("en", True), ("en-GB", True), ("EN_us", True),
-     ("fr", False), ("zh-CN", False), ("de", False)],
+     ("eng", True), ("English", True), (" en", True), ("und", True),
+     ("fr", False), ("fra", False), ("French", False), ("zh-CN", False), ("de", False)],
 )  # fmt: skip
 def test_rules_come_from_the_books_language(language: str | None, is_english: bool) -> None:
     assert (rules_for(language) is rules_for("en")) is is_english
+
+
+@pytest.mark.parametrize("language", ["eng", "English", " en", "en-GB", "ENG", "und", None])
+def test_every_way_of_writing_english_gets_the_english_rules(language: str | None) -> None:
+    """ISO 639-2's "eng" (common in EPUB metadata), the name, a stray space, and "und"
+    (undetermined, like a book that doesn't say) all get the English rules, losing no word."""
+    written = "Dr. Smith paid $5.50 on 4 July 1776."
+    spoken = TextPrep.for_language(language).body(written)
+    assert spoken == (
+        "Doctor Smith paid five dollars and fifty cents on the fourth of July, "
+        "seventeen seventy-six."
+    )
+    assert words_lost(written, spoken, rules_for("en").consumed_words) == []
+
+
+@pytest.mark.parametrize("language", ["fr", "fra", "French", "fr-CA"])
+def test_another_language_however_written_is_voiced_as_written(language: str) -> None:
+    written = "Dr. Smith paid $5.50 on 4 July 1776."
+    assert TextPrep.for_language(language).body(written) == written
 
 
 def test_languages_without_rules_are_voiced_as_written() -> None:
