@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import io
 import math
+import os
 import platform
 import re
 import shutil
@@ -13,11 +15,11 @@ import sys
 import tempfile
 import time
 import wave
-from collections.abc import Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Literal, TextIO
+from typing import Literal, TextIO, cast
 
-from tomecast import __version__, listen_back, pronunciations
+from tomecast import __version__, listen_back, pronunciations, voices
 from tomecast.audio import concatenate_wavs
 from tomecast.book import Book, Chapter
 from tomecast.chunking import CoverageError, chunk_paragraphs
@@ -43,9 +45,11 @@ from tomecast.downloads import (
     installed_sha256,
     is_installed,
     mark_proven,
+    needs_download,
     roll_back,
     waiting_check,
 )
+from tomecast.engines import ming
 from tomecast.engines.audiocpp import (
     AUDIOCPP_VULKAN,
     DEFAULT_VOICE,
@@ -58,15 +62,18 @@ from tomecast.engines.audiocpp import (
     EngineError,
     check_system,
     glibc_version,
-    prepare_voice,
 )
-from tomecast.hardware import list_devices, vulkan_possible
+from tomecast.engines.ming import AutoMing
+from tomecast.hardware import GpuDevice, list_devices, pick_device, vulkan_possible
 from tomecast.machine import (
     LOW_MEMORY,
     ON_BATTERY,
+    PREMIUM_MIN_FREE_GPU_BYTES,
+    PREMIUM_MIN_GPU_BYTES,
     Machine,
     Recommendation,
     memory_note,
+    premium_fits,
     recommend,
     scan_machine,
 )
@@ -79,6 +86,7 @@ from tomecast.speed import (
     audio_minutes,
     engine_speed,
     forget_speeds,
+    known_card_speed,
     known_cpu_speed,
     make_minutes,
     probe,
@@ -131,8 +139,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="m4b: one audiobook file with chapters (default); mp3: a folder, one MP3 per chapter",
     )  # fmt: skip
     convert.add_argument(
-        "--voice", default=DEFAULT_VOICE, choices=VOICES, metavar="VOICE",
-        help=f"Kokoro voice (default: {DEFAULT_VOICE}; see `tomecast voices`)",
+        "--voice", default=DEFAULT_VOICE, choices=voices.ALL_VOICES, metavar="VOICE",
+        help=f"voice (default: {DEFAULT_VOICE}; see `tomecast voices`). The premium voices, "
+        f"such as {ming.DEFAULT_VOICE}, need a graphics card",
     )  # fmt: skip
     convert.add_argument(
         "--speed",
@@ -148,6 +157,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--gpu", action=argparse.BooleanOptionalAction, default=None,
         help="use the graphics card through the driver already installed "
         "(default: on when one is found); --no-gpu uses the CPU",
+    )  # fmt: skip
+    convert.add_argument(
+        "--if-card-fails", choices=ming.CARD_POLICIES, default=ming.DEFAULT_CARD_POLICY,
+        help="with a premium voice, what to do if the graphics card stops working: kokoro "
+        "finishes the book with the closest Kokoro voice (default), cpu carries on with the "
+        "premium voice on the CPU (much slower), stop stops and keeps what's made, so running "
+        "the same command again on a working card finishes it",
     )  # fmt: skip
     cleanup = convert.add_argument_group(
         "cleanup", "What to leave out. By default Tomecast reads the book, not the page."
@@ -224,8 +240,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     preview.add_argument("text", nargs="+", help="the word or sentence to say")
     preview.add_argument(
-        "--voice", default=DEFAULT_VOICE, choices=VOICES, metavar="VOICE",
-        help=f"Kokoro voice (default: {DEFAULT_VOICE}; see `tomecast voices`)",
+        "--voice", default=DEFAULT_VOICE, choices=voices.ALL_VOICES, metavar="VOICE",
+        help=f"voice (default: {DEFAULT_VOICE}; see `tomecast voices`). The premium voices, "
+        f"such as {ming.DEFAULT_VOICE}, need a graphics card",
     )  # fmt: skip
     preview.add_argument(
         "--speed", type=_speed, default=1.0,
@@ -270,49 +287,150 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the ``tomecast`` command and return its exit code."""
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    # Treat `kill` like Ctrl-C, so the voice engine is stopped and work is saved for resuming.
-    previous = signal.signal(signal.SIGTERM, _interrupt)
+    with _terminal_output():
+        parser = build_parser()
+        args = parser.parse_args(argv)
+        # Treat `kill` and a hang-up (the terminal closed, ssh dropped) like Ctrl-C, so the
+        # voice engine is stopped, work is saved for resuming and a half-written audiobook is
+        # removed. Not a hang-up under `nohup`, which ignores it, nor in the window, which
+        # handles its own signals.
+        stops = [signal.SIGTERM]
+        if sys.platform != "win32" and args.command != "gui":
+            if signal.getsignal(signal.SIGHUP) is not signal.SIG_IGN:
+                stops.append(signal.SIGHUP)
+        previous = {sig: signal.signal(sig, _interrupt) for sig in stops}
+        try:
+            if args.command == "convert":
+                return _convert(args)
+            if args.command == "voices":
+                return _voices()
+            if args.command == "doctor":
+                return _doctor()
+            if args.command == "scan":
+                return _scan(args)
+            if args.command == "names":
+                return _names(args)
+            if args.command == "preview":
+                return _preview(args)
+            if args.command == "gui":
+                return _gui(args)
+            if args.command == "desktop-entry":
+                return _desktop_entry(args)
+        except CliError as error:
+            print(f"tomecast: error: {error}", file=sys.stderr)
+            return 1
+        except KeyboardInterrupt:
+            print("\ntomecast: stopped.", file=sys.stderr)
+            return 130
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, signal.SIG_DFL if handler is None else handler)
+        parser.print_help()
+        return 0
+
+
+# What is never written to the terminal as it is. Text from a book (its title, its sections'
+# names, the file names inside a damaged EPUB) could otherwise send the terminal escape
+# sequences: write to the clipboard (OSC 52), change the window's title, move the cursor.
+_UNSAFE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f"  # control characters but \t, \n and \r; DEL
+    r"\u202a-\u202e\u2066-\u2069"  # bidirectional overrides and isolates
+    r"\ud800-\udfff]"  # lone surrogates: a file name's undecodable bytes
+)
+
+
+class _TerminalText:
+    """``sys.stdout`` or ``sys.stderr`` while a command runs (see :func:`_terminal_output`).
+
+    Unsafe characters are written as visible escapes (``\\x1b``, ``\\u202e``). Each stream
+    flushes the other before it writes, so a log of both (``> log 2>&1``) reads in the order
+    things happened. Writing to a reader that's gone is skipped: a terminal after a hang-up,
+    or a pipe nobody reads any more (``tomecast names book.epub | head``)."""
+
+    def __init__(self, stream: TextIO) -> None:
+        self.stream = stream
+        self.other: _TerminalText | None = None
+        self.hung_up = False  # set on SIGHUP: the terminal may be gone, and writing to it fail
+
+    def write(self, text: str) -> int:
+        self.write_unfiltered(_UNSAFE.sub(lambda match: ascii(match[0])[1:-1], text))
+        return len(text)
+
+    def write_unfiltered(self, text: str) -> int:
+        """Write Tomecast's own escape sequences (the progress line's "clear the rest")."""
+        if self.other is not None:
+            self.other.flush()
+        with self._unless_gone():
+            self.stream.write(text)
+        return len(text)
+
+    def flush(self) -> None:
+        with self._unless_gone():
+            self.stream.flush()
+
+    def isatty(self) -> bool:
+        return self.stream.isatty()
+
+    def fileno(self) -> int:
+        return self.stream.fileno()
+
+    def __getattr__(self, name: str) -> object:  # encoding, errors and the rest
+        return getattr(self.stream, name)
+
+    @contextlib.contextmanager
+    def _unless_gone(self) -> Iterator[None]:
+        try:
+            yield
+        except OSError as error:
+            if not (self.hung_up or isinstance(error, BrokenPipeError)):
+                raise
+            # What's still to be written goes nowhere, so that Python's own flush as it exits
+            # doesn't fail too.
+            with contextlib.suppress(OSError, ValueError):
+                nowhere = os.open(os.devnull, os.O_WRONLY)
+                try:
+                    os.dup2(nowhere, self.stream.fileno())
+                finally:
+                    os.close(nowhere)
+
+
+@contextlib.contextmanager
+def _terminal_output() -> Iterator[None]:
+    """Make ``sys.stdout`` and ``sys.stderr`` :class:`_TerminalText` for the ``with`` block, and
+    stdout line-buffered (it's block-buffered when redirected), then put them back."""
+    stdout, stderr = sys.stdout, sys.stderr
+    # No console (pythonw on Windows), or already done (main() called from within main()).
+    if stdout is None or stderr is None or isinstance(stdout, _TerminalText):
+        yield
+        return
+    buffered = isinstance(stdout, io.TextIOWrapper) and not stdout.line_buffering
+    if buffered and isinstance(stdout, io.TextIOWrapper):
+        with contextlib.suppress(OSError, ValueError):
+            stdout.reconfigure(line_buffering=True)
+    out, err = _TerminalText(stdout), _TerminalText(stderr)
+    out.other, err.other = err, out
+    sys.stdout, sys.stderr = cast(TextIO, out), cast(TextIO, err)
     try:
-        if args.command == "convert":
-            return _convert(args)
-        if args.command == "voices":
-            return _voices()
-        if args.command == "doctor":
-            return _doctor()
-        if args.command == "scan":
-            return _scan(args)
-        if args.command == "names":
-            return _names(args)
-        if args.command == "preview":
-            return _preview(args)
-        if args.command == "gui":
-            return _gui(args)
-        if args.command == "desktop-entry":
-            return _desktop_entry(args)
-    except CliError as error:
-        print(f"tomecast: error: {error}", file=sys.stderr)
-        return 1
-    except KeyboardInterrupt:
-        print("\ntomecast: stopped.", file=sys.stderr)
-        return 130
+        yield
     finally:
-        signal.signal(signal.SIGTERM, previous)
-    parser.print_help()
-    return 0
+        sys.stdout, sys.stderr = stdout, stderr
+        if buffered and isinstance(stdout, io.TextIOWrapper):
+            with contextlib.suppress(OSError, ValueError):
+                stdout.reconfigure(line_buffering=False)
 
 
 def _voices() -> int:
+    # No Japanese: the voice model Tomecast downloads can't speak it (engines.audiocpp.VOICES).
     languages = {
         "a": "American English", "b": "British English", "e": "Spanish", "f": "French",
-        "h": "Hindi", "i": "Italian", "j": "Japanese", "p": "Brazilian Portuguese",
-        "z": "Mandarin Chinese",
+        "h": "Hindi", "i": "Italian", "p": "Brazilian Portuguese", "z": "Mandarin Chinese",
     }  # fmt: skip
     for code, language in languages.items():
         names = [v for v in VOICES if v.startswith(code)]
         print(f"{language}: {', '.join(names)}")
+    print(f"\nPremium (Ming, needs a graphics card): {', '.join(ming.VOICES)}")
     print(f"\nDefault: {DEFAULT_VOICE}. Use one with `tomecast convert BOOK --voice NAME`.")
+    print("The premium voice is downloaded the first time it's used, after asking.")
     return 0
 
 
@@ -367,14 +485,14 @@ def _convert(args: argparse.Namespace) -> int:
 
     use_gpu = _wants_gpu(args.gpu)
     root = data_dir()
+    route, speed = _route(args.voice, book.language, args.speed, use_gpu, root)
+    voice = route.voice
     prep, warnings = _text_prep(book, book_path, root)
     for warning in warnings:
         print(f"Note: {warning}", file=sys.stderr)
     try:
-        builds = _prepare(use_gpu, root, assume_yes=args.yes).builds
-        workdir = work_folder(
-            root, book_path, args.voice, args.speed, use_gpu=use_gpu, builds=builds
-        )
+        builds = _prepare(use_gpu, root, assume_yes=args.yes, voice=voice).builds
+        workdir = work_folder(root, book_path, voice, speed, use_gpu=use_gpu, builds=builds)
     except OSError as error:
         raise CliError(str(error)) from error
 
@@ -382,7 +500,7 @@ def _convert(args: argparse.Namespace) -> int:
     plan = [chunk for chapter in chunked for chunk in chapter]
     print(
         f"Converting “{book.title}”: {_plural(len(chapters), 'chapter')}, "
-        f"{_plural(len(plan), 'piece')} of text, voice {args.voice}."
+        f"{_plural(len(plan), 'piece')} of text, voice {voice}."
     )
     if prep.pronunciations:
         count = len(prep.pronunciations)
@@ -401,14 +519,20 @@ def _convert(args: argparse.Namespace) -> int:
         except WorkFolderBusy as error:
             raise CliError(str(error)) from None
         try:
-            engine = AutoKokoro(
+            engine = _engine(
                 root,
-                voice=args.voice,
-                speed=args.speed,
+                voice,
+                route.language,
+                speed=speed,
                 use_gpu=use_gpu,
                 builds=builds,
                 threads=choice.threads,
+                if_card_fails=args.if_card_fails,
             )
+            position = ming.BookPosition(plan)  # which chapters a premium-voice note names
+            if isinstance(engine, AutoMing):
+                engine.where = position.where
+                engine.resume_from(workdir)  # a book Kokoro took over finishes in Kokoro
             with engine as running:
                 print(_hardware_line(running, args.gpu))
 
@@ -425,10 +549,14 @@ def _convert(args: argparse.Namespace) -> int:
                     notes.say()
                     threads_line()
                 if speedup is not None:
-                    print(_estimate_line(words_in(book, chapters), args.speed, speedup))
+                    words = words_in(book, chapters)
+                    voice_speed = running.voice_speed  # the premium voice's is always 1.0
+                    print(_estimate_line(words, speed, speedup, voice_speed=voice_speed))
                 # The listen-back check, for a voice that asks for it (not Kokoro): a speech
                 # recogniser on the CPU hears every piece, until the book is made.
-                check = listen_back.for_engine(root, running, prep=prep, language=book.language)
+                check = voices.listen_back_check(
+                    root, running, voice, prep=prep, language=book.language, builds=builds
+                )
                 if check is not None:
                     if reason := check.uncheckable(c.text for c in plan if c.speakable):
                         raise CliError(f"this book can't be checked for skipped words: {reason}")
@@ -436,16 +564,29 @@ def _convert(args: argparse.Namespace) -> int:
                     print(LISTENING_LINE)
 
                 def update(report: ConversionProgress) -> None:
+                    position.update(report.chunks_done)
                     # Partway through, the card ran out of memory and the engine carried on
-                    # on the CPU: say so on its own line, with a new estimate for the rest.
+                    # on the CPU (or Kokoro took over from the premium voice): say so on its
+                    # own line, with a new estimate for the rest if the speed is known.
                     if notes.pending:
                         progress.finish()
                         notes.say()
                         threads_line()
-                        if (cpu := known_cpu_speed(root, running)) is not None:
+                        on_cpu = running.backend == "cpu"
+                        known = (
+                            known_cpu_speed(root, running)
+                            if on_cpu
+                            else known_card_speed(root, running)
+                        )
+                        if known is not None:
                             rest = plan[report.chunks_done :]
                             words = sum(len(chunk.text.split()) for chunk in rest)
-                            print(_rest_line(words, args.speed, cpu))
+                            print(
+                                _rest_line(
+                                    words, speed, known,
+                                    on_cpu=on_cpu, voice_speed=running.voice_speed,
+                                )
+                            )  # fmt: skip
                         progress.restart(report.chunks_done)
                     progress.update(report)
 
@@ -469,6 +610,11 @@ def _convert(args: argparse.Namespace) -> int:
             if note := _saved_note(workdir):
                 print(note)
             raise
+        except ming.CardStopped as error:
+            # The user's choice (--if-card-fails stop): nothing is blamed on the build, and
+            # the pieces made so far are kept for the same command to finish on a working card.
+            progress.finish()
+            raise CliError(f"{error}\n{_saved_note(workdir)}".rstrip()) from error
         except (EngineError, MissingAudioError) as error:
             progress.finish()
             # A switched-to update that crashes (or makes no usable audio) on the book, before
@@ -479,9 +625,13 @@ def _convert(args: argparse.Namespace) -> int:
             # the card's memory is the computer's).
             # Nor after the card was lost (reset by its driver, or the driver crashed).
             # Nor for words the listen-back check kept hearing missing, or text it can't read:
-            # those are the voice's, not the build's.
+            # those are the voice's, not the build's. Nor after a premium-voice run: what fails
+            # under the premium voice (an error its model answers with) is that voice's, not the
+            # engine build's, which Kokoro's own check judges; and when the card failed it fell
+            # back anyway.
             blameless = not_the_builds_fault(error) or (
-                engine is not None and (engine.out_of_memory or engine.device_lost)
+                engine is not None
+                and (engine.out_of_memory or engine.device_lost or isinstance(engine, AutoMing))
             )
             if not blameless and roll_back(root, builds, str(error)):
                 raise CliError(f"{error}\nNote: {UPDATE_FAILED_NOTE} {AGAIN_NOTE}") from error
@@ -542,6 +692,7 @@ class _EngineNotes:
 
 AGAIN_NOTE = "Run the same command again to make the book with it."
 LISTENING_LINE = "Listening back to every piece for skipped words (speech recogniser, CPU)."
+WRITING_LINE = "Writing the audiobook… (this can take a few minutes for a long book)"
 
 NO_VULKAN_NOTE = (
     "No usable Vulkan graphics driver was found, so Tomecast will use the CPU. To use the "
@@ -559,6 +710,51 @@ def _wants_gpu(requested: bool | None) -> bool:
     return possible if requested is None else requested
 
 
+def _route(
+    voice: str, language: str | None, speed: float, use_gpu: bool, root: Path
+) -> tuple[voices.Route, float]:
+    """The voice for a book in ``language`` (see :func:`tomecast.voices.route`) and the speed
+    it's made at, printing why if either isn't what was asked for. A premium voice is refused
+    without a graphics card; above 2x it's made at 2x. A Kokoro voice is never refused."""
+    route = voices.route(voice, language, premium_ok=lambda: voices.premium_can_take(root, use_gpu))
+    if route.note:
+        print(f"Note: {route.note}")
+    if not ming.is_ming_voice(route.voice):
+        return route, speed
+    if not use_gpu:
+        raise CliError(voices.NEEDS_GPU)
+    if speed > ming.MAX_SPEED:
+        print(f"Note: {ming.CAPPED_NOTE}")
+    return route, ming.capped_speed(speed)
+
+
+def _engine(
+    root: Path,
+    voice: str,
+    language: str,
+    *,
+    speed: float,
+    use_gpu: bool,
+    builds: Mapping[str, Path],
+    threads: int | None = None,
+    if_card_fails: ming.CardPolicy = ming.DEFAULT_CARD_POLICY,
+) -> AutoKokoro:
+    """The engine for ``voice`` (:func:`tomecast.voices.make_engine`, with this module's
+    engine classes), not started."""
+    return voices.make_engine(
+        root,
+        voice,
+        speed=speed,
+        use_gpu=use_gpu,
+        language=language,
+        builds=builds,
+        threads=threads,
+        if_card_fails=if_card_fails,
+        kokoro=AutoKokoro,
+        premium=AutoMing,
+    )
+
+
 def _hardware_line(engine: AutoKokoro, requested: bool | None) -> str:
     if engine.gpu_description:
         return f"Using the graphics card: {engine.gpu_description}."
@@ -572,18 +768,30 @@ def _measuring() -> None:
     print("Measuring how fast this computer voices (once, a few seconds)…")
 
 
-def _estimate_line(words: int, speed: float, speedup: float) -> str:
-    """``"About 2 h 47 min of audio, about 9 min to make here (19.8x real time)."``"""
+def _estimate_line(
+    words: int, speed: float, speedup: float, *, voice_speed: float | None = None
+) -> str:
+    """``"About 2 h 47 min of audio, about 9 min to make here (19.8x real time)."``
+    ``voice_speed`` is the engine's own (see :func:`tomecast.speed.make_minutes`)."""
     audio = _rough_minutes(audio_minutes(words, speed))
-    make = _rough_minutes(make_minutes(words, speed, speedup))
+    make = _rough_minutes(make_minutes(words, speed, speedup, voice_speed=voice_speed))
     return f"{audio.capitalize()} of audio, {make} to make here ({speedup:.1f}\u00d7 real time)."
 
 
-def _rest_line(words: int, speed: float, speedup: float) -> str:
+def _rest_line(
+    words: int,
+    speed: float,
+    speedup: float,
+    *,
+    on_cpu: bool = True,
+    voice_speed: float | None = None,
+) -> str:
     """``"About 25 min more to make on the CPU (3.1x real time)."``: after the graphics card
-    ran out of memory partway, for the text that's left."""
-    make = _rough_minutes(make_minutes(words, speed, speedup))
-    return f"{make.capitalize()} more to make on the CPU ({speedup:.1f}\u00d7 real time)."
+    ran out of memory partway (or Kokoro took over from the premium voice, maybe still on
+    the card: "… more to make (19.4x real time)."), for the text that's left."""
+    make = _rough_minutes(make_minutes(words, speed, speedup, voice_speed=voice_speed))
+    where = " on the CPU" if on_cpu else ""
+    return f"{make.capitalize()} more to make{where} ({speedup:.1f}\u00d7 real time)."
 
 
 def _rough_minutes(minutes: float) -> str:
@@ -612,6 +820,7 @@ def _doctor() -> int:
     print(f"Python: {platform.python_version()}")
     print(f"Vulkan possible: {'yes' if vulkan_possible() else 'no'}")
     vulkan = build_in_use(AUDIOCPP_VULKAN, root)
+    devices: list[GpuDevice] | None = None
     if vulkan is not None:
         devices = list_devices(vulkan / EXECUTABLE)
         if devices is None:
@@ -627,11 +836,43 @@ def _doctor() -> int:
             print("Vulkan devices: none found")
     else:
         print("Vulkan devices: not checked (the graphics-card engine isn't installed yet)")
+    print(f"Premium voice: {_premium_state(root, devices)}")
     print(f"Data folder: {root}")
     print("Installed:")
     for asset in ASSETS:
         print(f"  {asset.name}{' (opt-in)' if asset.opt_in else ''}: {_install_state(asset, root)}")
     return 0
+
+
+def _premium_state(root: Path, devices: list[GpuDevice] | None) -> str:
+    """For ``tomecast doctor``: whether the premium voice is installed, and whether the card
+    the engine would use has room for it (the scan's rule, :func:`tomecast.machine.recommend`):
+    ``"installed; the NVIDIA RTX PRO 1000 has room for it"``. ``devices`` are the cards the
+    installed graphics-card build sees (``None``: not known)."""
+    missing = [
+        asset
+        for asset in voices.required_assets(ming.DEFAULT_VOICE, True)
+        if needs_download(asset, root, verify=False)
+    ]
+    if not missing:
+        installed = "installed"
+    elif any(asset.opt_in for asset in missing):
+        size = sum(asset.size for asset in missing) / 1e9
+        installed = f"not installed (opt-in, about {size:.1f} GB)"
+    else:
+        installed = "installed, but the voice engine's own files aren't yet"
+    if devices is None:
+        return f"{installed}; the graphics cards weren't checked"
+    card = pick_device(devices)
+    if card is None:
+        return f"{installed}; no graphics card to run it on"
+    if premium_fits(card):
+        return f"{installed}; the {card.description} has room for it"
+    return (
+        f"{installed}; the {card.description} hasn't room for it "
+        f"(it needs {PREMIUM_MIN_GPU_BYTES / 2**30:.0f} GiB in all and "
+        f"{PREMIUM_MIN_FREE_GPU_BYTES / 1e9:.0f} GB free)"
+    )
 
 
 def _install_state(asset: Asset, root: Path) -> str:
@@ -683,7 +924,15 @@ def _scan(args: argparse.Namespace) -> int:
                 f", {speeds.gpu / speeds.cpu:.1f}\u00d7 as fast as the CPU" if speeds.cpu else ""
             )
             print(f"{speeds.gpu_description}: about {speeds.gpu:.1f}\u00d7 real time{faster}.")
+            if voices.scan_recommendation(root).voice == "ming":
+                print(PREMIUM_RECOMMENDED)
     return 0
+
+
+PREMIUM_RECOMMENDED = (
+    "This graphics card can run the premium voice (Ming): try `tomecast convert BOOK "
+    f"--voice {ming.DEFAULT_VOICE}` (about 1.8 GB to download, asked first)."
+)
 
 
 _FEWER = {ON_BATTERY: "on battery", LOW_MEMORY: "with little memory"}
@@ -816,13 +1065,16 @@ def _preview(args: argparse.Namespace) -> int:
         print(f"Saying: {spoken}")
 
     use_gpu = _wants_gpu(args.gpu)
-    builds = _prepare(use_gpu, root, assume_yes=args.yes).builds
+    _unused, speed = _route(args.voice, None, args.speed, use_gpu, root)
+    builds = _prepare(use_gpu, root, assume_yes=args.yes, voice=args.voice).builds
     with tempfile.TemporaryDirectory(prefix="tomecast-preview-") as folder:
         wav = Path(folder) / "preview.wav"
         try:
-            with AutoKokoro(
-                root, voice=args.voice, speed=args.speed, use_gpu=use_gpu, builds=builds
-            ) as engine:
+            # A premium preview never quietly turns into Kokoro: if the card fails, it stops.
+            with _engine(
+                root, args.voice, "en", speed=speed, use_gpu=use_gpu, builds=builds,
+                if_card_fails="stop",
+            ) as engine:  # fmt: skip
                 notes = _EngineNotes(engine)
                 notes.say(sys.stderr)
                 _voice_text(engine, spoken, wav)
@@ -840,7 +1092,7 @@ def _preview(args: argparse.Namespace) -> int:
                 print(f"Saved {output}")
             else:
                 play(wav)
-        except (EngineError, OSError, wave.Error, RuntimeError) as error:
+        except (EngineError, OSError, wave.Error, RuntimeError, ming.CardStopped) as error:
             raise CliError(str(error)) from error
     return 0
 
@@ -892,6 +1144,10 @@ def _display_name(removal: Removal, chapters: Sequence[Chapter]) -> str:
 
 
 def _interrupt(signum: int, frame: object) -> None:
+    if signum != signal.SIGTERM:  # a hang-up: what's said from now on mustn't stop the cleanup
+        for stream in (sys.stdout, sys.stderr):
+            if isinstance(stream, _TerminalText):
+                stream.hung_up = True
     raise KeyboardInterrupt
 
 
@@ -929,13 +1185,22 @@ def _saved_note(workdir: Path) -> str:
     return ""
 
 
-def _prepare(use_gpu: bool, root: Path, *, assume_yes: bool, take_over: bool = False) -> Prepared:
+def _prepare(
+    use_gpu: bool,
+    root: Path,
+    *,
+    assume_yes: bool,
+    take_over: bool = False,
+    voice: str = DEFAULT_VOICE,
+) -> Prepared:
     """Download what a run needs (after asking), and switch to new engine builds only once
     they pass their self-check. Prints a note when an update was kept back. ``take_over``
     (``tomecast scan``) checks this Tomecast's own builds even where a newer one chose."""
+    printer = _DownloadPrinter()
 
     def consent(missing: Sequence[Asset], updates: bool) -> bool:
         total = sum(asset.size for asset in missing)
+        on_disk = sum(asset.installed_size for asset in missing)
         print(
             "Tomecast has an update to download:"
             if updates
@@ -943,7 +1208,12 @@ def _prepare(use_gpu: bool, root: Path, *, assume_yes: bool, take_over: bool = F
         )
         for asset in missing:
             print(f"  • {asset.name} ({_megabytes(asset.size)})")
-        print(f"Total: {_megabytes(total)}, saved in {root}")
+        print(
+            f"Total: {_megabytes(total)} to download, about {_megabytes(on_disk)} on disk, "
+            f"saved in {root}"
+        )
+        if premium := voices.premium_note(missing):
+            print(premium)
         if assume_yes:
             return True
         # Only asked where the question can be seen: with the output going to a file, it
@@ -969,20 +1239,24 @@ def _prepare(use_gpu: bool, root: Path, *, assume_yes: bool, take_over: bool = F
         raise CliError("nothing was downloaded, so the book can't be converted")
 
     def checking() -> None:
+        printer.end_line()
         print("Checking the new voice engine on this computer (a few seconds)…")
 
     try:
-        prepared = prepare_voice(
+        prepared = voices.prepare_voice(
             root,
+            voice,
             use_gpu,
             consent=consent,
-            on_download=_download_printer,
+            on_download=printer,
             on_check=checking,
             take_over=take_over,
             on_wait=_waiting_for_install,
         )
     except DownloadError as error:
+        printer.end_line()  # a download stopped partway: the error goes on a line of its own
         raise CliError(str(error)) from error
+    printer.end_line()  # an update whose download stopped partway, which a note explains
     for note in prepared.notes:
         print(f"Note: {note}")
     return prepared
@@ -992,24 +1266,38 @@ def _waiting_for_install() -> None:
     print("Waiting for another Tomecast to finish installing…", flush=True)
 
 
-def _download_printer(asset: Asset, number: int, count: int) -> ProgressCallback:
-    stream: TextIO = sys.stderr
-    finished = False
-    shown = -1
+class _DownloadPrinter:
+    """Shows each download's progress on one updating line, on stderr. A download that stops
+    partway leaves its line open: :meth:`end_line` ends it, so what comes next (the error, a
+    note, the next download) starts on a line of its own."""
 
-    def show(done: int, total: int) -> None:
-        nonlocal finished, shown
-        percent = 100 * done // total if total else 100
-        if percent == shown:
-            return  # progress comes in small pieces; the line changes once per percent
-        shown = percent
-        stream.write(f"\r  Downloading {asset.name}: {percent}% of {_megabytes(total)}")
-        if done >= total and not finished:
-            finished = True
-            stream.write("\n")
-        stream.flush()
+    def __init__(self) -> None:
+        self._open: TextIO | None = None  # the stream with a line left open
 
-    return show
+    def __call__(self, asset: Asset, number: int, count: int) -> ProgressCallback:
+        self.end_line()
+        stream: TextIO = sys.stderr
+        shown = -1
+
+        def show(done: int, total: int) -> None:
+            nonlocal shown
+            percent = 100 * done // total if total else 100
+            if percent == shown:
+                return  # progress comes in small pieces; the line changes once per percent
+            shown = percent
+            stream.write(f"\r  Downloading {asset.name}: {percent}% of {_megabytes(total)}")
+            self._open = stream
+            if done >= total:
+                self.end_line()
+            stream.flush()
+
+        return show
+
+    def end_line(self) -> None:
+        if self._open is not None:
+            self._open.write("\n")
+            self._open.flush()
+            self._open = None
 
 
 class _ProgressPrinter:
@@ -1021,6 +1309,10 @@ class _ProgressPrinter:
 
     def __init__(self, stream: TextIO) -> None:
         self._stream = stream
+        # Its own escape sequence gets past the filter that keeps the book's off the terminal.
+        self._control = (
+            stream.write_unfiltered if isinstance(stream, _TerminalText) else stream.write
+        )
         self._interactive = stream.isatty()
         self._last: float | None = None  # when the last report came
         self._done = self._reused = 0  # as of the last report
@@ -1028,6 +1320,7 @@ class _ProgressPrinter:
         self._voicing = 0.0  # the seconds they took
         self._last_percent = -1
         self._shown = False
+        self._packaging = False
 
     def restart(self, done: int) -> None:
         """Measure the time left again from the next piece on (the engine moved to the
@@ -1045,7 +1338,15 @@ class _ProgressPrinter:
             self._voiced += voiced
             self._voicing += now - self._last
         self._last, self._done, self._reused = now, progress.chunks_done, progress.chunks_reused
-        if self._voiced <= 0 or progress.stage == "packaging":
+        if progress.stage == "packaging":
+            # After "100% · about 0s left", the audiobook is written: minutes for a long book.
+            if not self._packaging:
+                self._packaging = True
+                self.finish()
+                self._stream.write(WRITING_LINE + "\n")
+                self._stream.flush()
+            return
+        if self._voiced <= 0:
             return
         percent = 100 * progress.chunks_done // max(1, progress.chunks_total)
         remaining = self._voicing / self._voiced * (progress.chunks_total - progress.chunks_done)
@@ -1055,7 +1356,8 @@ class _ProgressPrinter:
             f"about {_duration(remaining)} left"
         )
         if self._interactive:
-            self._stream.write(f"\r{line}\033[K")
+            self._stream.write(f"\r{line}")
+            self._control("\033[K")  # clear the rest of the line
             self._stream.flush()
             self._shown = True
         elif percent // 10 > self._last_percent // 10:

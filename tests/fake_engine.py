@@ -41,11 +41,27 @@ with it) change how it behaves:
                           and the server stays up
 ``FAKE_LOST_VULKAN_START`` on the Vulkan backend, log ggml's line for a lost card and exit
                           (``FAKE_LOST_HANG``: and keep running without ever serving)
+``FAKE_RATE``             the sample rate it voices at (default: the model's, 44100 for Ming and
+                          24000 for Kokoro)
+``FAKE_ONLY_MODEL``       the failures above (crashes, out of memory) only happen to this model
+                          (``ming``, ``kokoro`` or ``asr``), so one voice fails on the card and
+                          the other doesn't
+``FAKE_CARD_LOST_AFTER``  the graphics card is lost after this many requests voiced on the
+                          Vulkan backend, counted across restarts: the next one crashes the
+                          engine, and from then on every Vulkan start exits and
+                          ``--list-devices`` fails (as with a lost device), until the test ends
 ``FAKE_HEARD``            what a transcription request hears (``/v1/audio/transcriptions``,
                           the speech recogniser), unless a file next to the WAV, its name plus
                           ``.heard``, says otherwise; ``FAKE_TRANSCRIBE_FAIL``: fail with this
+``FAKE_HEARD_LAST``       instead, it hears the text of the last request voiced by any server
+                          logging to the same ``$FAKE_LOG`` (the voice beside it), less what
+                          ``FAKE_LEAVES_OUT`` says the voice left out: a JSON list of
+                          ``[model, words, longer_than]``, that model leaving ``words`` out of
+                          any text longer than ``longer_than`` characters
 
-Each voiced request is logged with the backend that voiced it.
+Each voiced request is logged with the backend that voiced it. A Kokoro request naming a voice
+Kokoro hasn't got fails with HTTP 500, as audio.cpp's does (audiocpp-v0.9.8-tc1 replies
+``unknown Kokoro voice id: UK_George``).
 
 SIGINT and SIGTERM are handled the way audio.cpp 0.9.4 handles them (its handler only sets a
 flag, app/server/main.cpp): each is logged as a ``signal`` event; while the model loads nothing
@@ -63,6 +79,8 @@ import sys
 import textwrap
 from collections.abc import Mapping
 from pathlib import Path
+
+from tomecast.engines import audiocpp
 
 # Copied from audio.cpp 0.9.4's own output on the maintainer's laptop, with 7.1 of the NVIDIA
 # card's 7.6 GiB in use by other programs (#49). Kokoro started, then answered every request
@@ -99,7 +117,10 @@ FAKE_SERVER = textwrap.dedent(
     """
     import http.server, json, math, os, socket, struct, sys, time, wave, io
 
+    CARD_LOST = os.environ.get("FAKE_LOG", "fake.log") + ".card-lost"
     if "--list-devices" in sys.argv:
+        if os.path.exists(CARD_LOST):
+            sys.exit(3)  # the driver has lost the device
         if os.environ.get("FAKE_LOG"):
             with open(os.environ["FAKE_LOG"], "a") as listed:
                 listed.write(json.dumps({"event": "list", "exe": sys.argv[0]}) + "\\n")
@@ -139,9 +160,16 @@ FAKE_SERVER = textwrap.dedent(
     signal.signal(signal.SIGTERM, on_signal)
 
     time.sleep(float(os.environ.get("FAKE_START_DELAY", "0")))  # a slow first start
+    MODEL = config["models"][0]["id"]
+    TARGETED = os.environ.get("FAKE_ONLY_MODEL", MODEL) == MODEL
+    if config["backend"] == "vulkan" and os.path.exists(CARD_LOST):
+        print("ggml_vulkan: vk::DeviceLostError", flush=True)
+        sys.exit(1)
     ON_THE_CARD = config["backend"] == "vulkan" and START >= int(
         os.environ.get("FAKE_FAILS_FROM_START", "1"))  # the start-up failures on the card
-    if os.environ.get("FAKE_CRASH") or (os.environ.get("FAKE_CRASH_VULKAN") and ON_THE_CARD):
+    if TARGETED and (os.environ.get("FAKE_CRASH") or (
+        os.environ.get("FAKE_CRASH_VULKAN") and ON_THE_CARD
+    )):
         print("model failed to load", flush=True)
         sys.exit(3)
     if os.environ.get("FAKE_OOM_LOG"):
@@ -156,7 +184,7 @@ FAKE_SERVER = textwrap.dedent(
         if os.environ.get("FAKE_LOST_HANG"):
             time.sleep(60)
         sys.exit(1)
-    if os.environ.get("FAKE_OOM_VULKAN_START") and ON_THE_CARD:
+    if TARGETED and os.environ.get("FAKE_OOM_VULKAN_START") and ON_THE_CARD:
         print("\\n".join(OOM_MING_START), file=sys.stderr, flush=True)
         if os.environ.get("FAKE_OOM_HANG"):
             time.sleep(60)
@@ -165,11 +193,12 @@ FAKE_SERVER = textwrap.dedent(
         sys.exit(0)
 
     def wav_for(text):
-        frames = max(1, int(len(text) / 15 * 24000))
+        rate = int(os.environ.get("FAKE_RATE") or (44100 if MODEL == "ming" else 24000))
+        frames = max(1, int(len(text) / 15 * rate))
         loud = 0 if os.environ.get("FAKE_SILENT") else 8000
         buf = io.BytesIO()
         with wave.open(buf, "wb") as w:
-            w.setnchannels(1); w.setsampwidth(2); w.setframerate(24000)
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate)
             w.writeframes(b"".join(
                 struct.pack("<h", int(loud * math.sin(i / 10))) for i in range(frames)))
         return buf.getvalue()
@@ -212,9 +241,20 @@ FAKE_SERVER = textwrap.dedent(
             if os.environ.get("FAKE_BUSY"):
                 open(os.environ["FAKE_BUSY"], "a").close()
             time.sleep(float(os.environ.get("FAKE_DELAY", "0")))
+            lost_after = os.environ.get("FAKE_CARD_LOST_AFTER")
+            if lost_after is not None and config["backend"] == "vulkan":
+                counter = CARD_LOST + ".count"
+                done = int(open(counter).read()) if os.path.exists(counter) else 0
+                if done >= int(lost_after):
+                    open(CARD_LOST, "w").close()
+                    print("ggml_vulkan: vk::DeviceLostError", file=sys.stderr, flush=True)
+                    os._exit(1)
+                with open(counter, "w") as count:
+                    count.write(str(done + 1))
             die_after = os.environ.get("FAKE_DIE_AFTER")
             if (
-                die_after is not None
+                TARGETED
+                and die_after is not None
                 and REQUESTS[0] > int(die_after)
                 and START <= int(os.environ.get("FAKE_DIE_STARTS", "1000"))
             ):
@@ -234,11 +274,18 @@ FAKE_SERVER = textwrap.dedent(
             text = body["input"]
             if "DIGITS" in text and len(text) > 12:
                 return self.fail("Kokoro phoneme string exceeds 510 symbols")
+            # As audio.cpp does, a Chinese voice refuses a number of more than 12 digits.
+            runs = "".join(c if c.isdigit() else " " for c in text).split()
+            if str(body.get("voice")).startswith("z") and max(map(len, runs), default=0) > 12:
+                return self.fail("Kokoro CJK number exceeds 12 digits; spell it out")
             if "EXPLODE" in text:
                 return self.fail("something broke")
+            if MODEL == "kokoro" and body.get("voice") not in KOKORO_VOICES:
+                return self.fail("unknown Kokoro voice id: " + str(body.get("voice")))
             oom_after = os.environ.get("FAKE_OOM_VULKAN_AFTER")
             if (
-                oom_after is not None
+                TARGETED
+                and oom_after is not None
                 and (config["backend"] == "vulkan" or os.environ.get("FAKE_OOM_CPU_TOO"))
                 and REQUESTS[0] > int(oom_after)
             ):
@@ -259,7 +306,8 @@ FAKE_SERVER = textwrap.dedent(
                 log.flush()
                 return self.fail(LOST_REPLY)
             log.write(json.dumps(
-                {"event": "voiced", "body": body, "backend": config["backend"]}) + "\\n")
+                {"event": "voiced", "body": body, "backend": config["backend"], "model": MODEL})
+                + "\\n")
             log.flush()
             data = wav_for(text)
             self.send_response(200)
@@ -277,14 +325,30 @@ FAKE_SERVER = textwrap.dedent(
             if "FAKE_TRANSCRIBE_FAIL" in os.environ:
                 return self.fail(os.environ["FAKE_TRANSCRIBE_FAIL"])
             sidecar = body["audio"] + ".heard"
-            heard = open(sidecar).read() if os.path.exists(sidecar) else os.environ.get(
-                "FAKE_HEARD", "")
+            if os.path.exists(sidecar):
+                heard = open(sidecar).read()
+            elif os.environ.get("FAKE_HEARD_LAST"):
+                heard = self.last_voiced()
+            else:
+                heard = os.environ.get("FAKE_HEARD", "")
             data = json.dumps({"text": heard}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
+
+        def last_voiced(self):
+            # What the voice beside it said last, less the words it leaves out.
+            with open(os.environ["FAKE_LOG"]) as events:
+                voiced = [json.loads(line) for line in events if '"event": "voiced"' in line]
+            if not voiced:
+                return ""
+            text, model = voiced[-1]["body"]["input"], voiced[-1]["model"]
+            for who, words, longer_than in json.loads(os.environ.get("FAKE_LEAVES_OUT", "[]")):
+                if who == model and len(text) > longer_than:
+                    text = text.replace(words, "")
+            return text
 
         def fail(self, message):
             data = json.dumps({"error": {"message": message, "type": "server_error"}}).encode()
@@ -307,7 +371,7 @@ def write_fake_server(path: Path, env: Mapping[str, str] | None = None) -> Path:
     messages = (
         f"OOM_KOKORO_REPLY = {OOM_KOKORO_REPLY!r}\nOOM_KOKORO_LOG = {OOM_KOKORO_LOG!r}\n"
         f"OOM_MING_START = {OOM_MING_START!r}\nLOST_REPLY = {LOST_REPLY!r}\n"
-        f"LOST_GGML = {LOST_GGML!r}\n"
+        f"LOST_GGML = {LOST_GGML!r}\nKOKORO_VOICES = {frozenset(audiocpp.VOICES)!r}\n"
     )
     path.write_text(f"#!{sys.executable}\n{header}{messages}{FAKE_SERVER}")
     path.chmod(path.stat().st_mode | stat.S_IXUSR)

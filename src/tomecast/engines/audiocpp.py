@@ -96,6 +96,9 @@ def required_assets(use_gpu: bool) -> tuple[Asset, ...]:
 
 
 # Kokoro's built-in voices. The first letter is the language, the second the voice's gender.
+# Not the Japanese ones (jf_alpha, jf_gongitsune, jf_nezumi, jf_tebukuro, jm_kumo): the pinned
+# kokoro-82m-q8_0.gguf has no UniDic dictionary, and libmecab isn't bundled, so audio.cpp
+# fails every Japanese request ("Kokoro UniDic resources are not bundled in this GGUF").
 VOICES = (
     "af_alloy",
     "af_aoede",
@@ -135,11 +138,6 @@ VOICES = (
     "hm_psi",
     "if_sara",
     "im_nicola",
-    "jf_alpha",
-    "jf_gongitsune",
-    "jf_nezumi",
-    "jf_tebukuro",
-    "jm_kumo",
     "pf_dora",
     "pm_alex",
     "pm_santa",
@@ -168,6 +166,12 @@ _PORT_TAKEN = re.compile(
     r"could not bind|failed to bind ip|failed to listen|address already in use", re.IGNORECASE
 )
 _PHONEME_LIMIT_MESSAGE = "exceeds 510"
+# audio.cpp reads a run of digits in Chinese as one number, and refuses one of more than 12
+# digits ("Kokoro CJK number exceeds 12 digits; spell it out"). Checked with 0.9.8: a space
+# between the digits makes each one a number of its own, read in turn with every zero
+# ("9 7 8 0" is jiǔ qī bā líng). Written as Chinese numerals, every zero was dropped.
+CHINESE_NUMBER_DIGITS = 12
+_LONG_NUMBER = re.compile(rf"\d{{{CHINESE_NUMBER_DIGITS + 1},}}")
 
 # How audio.cpp 0.9.4 says the graphics card is out of memory, seen on the maintainer's laptop
 # with 7.1 of the NVIDIA card's 7.6 GiB in use by other programs (#49). Kokoro starts, then every
@@ -248,6 +252,14 @@ def _whole_lines(text: str) -> str:
     return text[: text.rfind("\n") + 1]
 
 
+def digit_by_digit(text: str) -> str:
+    """``text`` with each run of more than :data:`CHINESE_NUMBER_DIGITS` digits spaced out, one
+    digit at a time, the way Chinese reads a long number (an ISBN, a phone number): the
+    Chinese voices refuse a longer run. Only spaces are added, so every digit is still there.
+    """
+    return _LONG_NUMBER.sub(lambda match: " ".join(match.group()), text)
+
+
 class EngineError(RuntimeError):
     """Raised when the voice engine can't start or can't voice a piece of text."""
 
@@ -276,7 +288,14 @@ class _PhonemeLimit(EngineError):
     request's limit, and must not split this piece."""
 
 
-class _ConnectionLost(EngineError):
+class EngineCrashed(EngineError):
+    """The engine's program died, hung or wouldn't start again, as opposed to answering a
+    request with an error. On the graphics card, that's what a lost device looks like when
+    the log doesn't say so: the premium voice treats it as the card failing
+    (:mod:`tomecast.engines.ming`)."""
+
+
+class _ConnectionLost(EngineCrashed):
     """The engine didn't answer at all (as opposed to answering with an error)."""
 
 
@@ -372,6 +391,10 @@ def _checked_speed(speed: float) -> float:
 
 class KokoroServer:
     """A running audio.cpp server with Kokoro loaded. Use it as a context manager."""
+
+    # The model's id in the server config, requests and /v1/models. Another voice on the same
+    # server (Ming, in tomecast.engines.ming) changes it with the config and the request.
+    MODEL_ID = "kokoro"
 
     def __init__(
         self,
@@ -544,6 +567,8 @@ class KokoroServer:
         """Voice ``text`` into ``output`` (24 kHz mono 16-bit WAV)."""
         if self._process is None:
             raise EngineError("the voice engine isn't running")
+        if self.voice.startswith("z"):
+            text = digit_by_digit(text)  # or a Chinese voice refuses the whole piece
         try:
             data = self._request_with_recovery(text)
         except _PhonemeLimit:
@@ -586,7 +611,7 @@ class KokoroServer:
             self._raise_if_the_card_gave_out(error)
             log = _tail(self._log_path)
             if self._consecutive_restarts >= _MAX_RESTARTS:
-                raise EngineError(f"the voice engine keeps crashing. Its log:\n{log}") from error
+                raise EngineCrashed(f"the voice engine keeps crashing. Its log:\n{log}") from error
             self._consecutive_restarts += 1
             self._stop_process()
             try:
@@ -616,7 +641,7 @@ class KokoroServer:
                 if self._process is not None and _has_exited(self._process):
                     self._stop_if_asked()
                     self._raise_if_the_card_gave_out(retry_error)
-                raise EngineError(
+                raise EngineCrashed(
                     f"the voice engine crashed and didn't recover. Its log:\n"
                     f"{_tail(self._log_path)}"
                 ) from retry_error
@@ -722,7 +747,7 @@ class KokoroServer:
                     raise GpuDeviceLost(
                         f"the graphics card was lost while the voice engine started:\n{said}"
                     )
-                raise EngineError(f"the voice engine stopped while starting:\n{said}")
+                raise EngineCrashed(f"the voice engine stopped while starting:\n{said}")
             if self._healthy():
                 if self.backend == "vulkan" and self._reported_backend != "vulkan":
                     raise GpuUnavailable(
@@ -755,7 +780,7 @@ class KokoroServer:
             raise GpuDeviceLost(
                 f"the graphics card was lost and {problem}:\n{_tail(self._log_path)}"
             )
-        raise EngineError(f"{problem}:\n{_tail(self._log_path)}")
+        raise EngineCrashed(f"{problem}:\n{_tail(self._log_path)}")
 
     def _stopped(self) -> bool:
         """The user stopped it: :meth:`abort` (closing the window), or ``cancelled``."""
@@ -788,17 +813,19 @@ class KokoroServer:
         self._process.wait()
         self._process = None
 
+    def _request_body(self, text: str) -> dict[str, object]:
+        """The JSON body of one request to voice ``text``."""
+        return {
+            "model": "kokoro",
+            "input": text,
+            "voice": self.voice,
+            "speed": self.voice_speed,
+            "response_format": "wav",
+            "options": {"seed": self.seed},
+        }
+
     def _request(self, text: str) -> bytes:
-        body = json.dumps(
-            {
-                "model": "kokoro",
-                "input": text,
-                "voice": self.voice,
-                "speed": self.voice_speed,
-                "response_format": "wav",
-                "options": {"seed": self.seed},
-            }
-        ).encode()
+        body = json.dumps(self._request_body(text)).encode()
         request = urllib.request.Request(
             f"{self._base_url}/v1/audio/speech",
             data=body,
@@ -848,7 +875,7 @@ class KokoroServer:
             return None
         models = payload.get("data") if isinstance(payload, dict) else None
         for model in models if isinstance(models, list) else ():
-            if isinstance(model, dict) and model.get("id") == "kokoro" and model.get("loaded"):
+            if isinstance(model, dict) and model.get("id") == self.MODEL_ID and model.get("loaded"):
                 device = model.get("device")
                 return device if isinstance(device, int) and not isinstance(device, bool) else None
         return None
@@ -1177,6 +1204,8 @@ def check_build(
     backend: Literal["cpu", "vulkan"],
     device: int | None = None,
     cancelled: IsCancelled | None = None,
+    server: type[KokoroServer] | None = None,
+    listen: Callable[[Path, Path], CheckResult] | None = None,
 ) -> CheckResult:
     """Try the engine build in the folder ``engine``: ``None`` if it works, else why not.
 
@@ -1189,37 +1218,57 @@ def check_build(
     rather than report a failure. If the graphics card runs out of memory (other programs
     are using it), that says nothing about the build: the result is
     :class:`~tomecast.downloads.Inconclusive`, so nothing is switched or recorded.
+    ``server`` is the voice to check with (``None``: Kokoro; Ming's check passes its own).
+    ``listen(engine, wav)``, if given, runs once the voice has stopped and its audio passed:
+    the premium voice's check has the build's speech recogniser hear the WAV
+    (:func:`tomecast.engines.recogniser.hears`), and what it returns is the verdict.
     """
     with tempfile.TemporaryDirectory(prefix="tomecast-check-") as folder:
         wav = Path(folder) / "check.wav"
         try:
-            with KokoroServer(
+            with (server or KokoroServer)(
                 root,
                 executable=engine / EXECUTABLE,
                 espeak=espeak,
                 backend=backend,
                 device=device,
                 cancelled=cancelled,
-            ) as server:
+            ) as running:
                 if backend == "vulkan":
-                    loaded = server.loaded_device()
+                    loaded = running.loaded_device()
                     if loaded is not None and loaded != device:
                         return (
                             f"the voice model was loaded on device {loaded}, not on the "
                             f"graphics card (device {device})"
                         )
-                server.synthesize(SELF_CHECK_TEXT, wav)
+                running.synthesize(SELF_CHECK_TEXT, wav)
         except (EngineError, OSError) as error:
             if cancelled is not None and cancelled():
                 raise Cancelled from error
             if isinstance(error, GpuOutOfMemory):
                 return Inconclusive(f"the graphics card ran out of memory: {error}")
             return str(error) or type(error).__name__
-        return audio_problem(wav, SELF_CHECK_TEXT) or None
+        if problem := audio_problem(wav, SELF_CHECK_TEXT):
+            return problem
+        if listen is None:
+            return None
+        heard = listen(engine, wav)
+        if heard is not None and cancelled is not None and cancelled():
+            raise Cancelled  # stopped while listening, not a failure
+        return heard
 
 
-def self_check(root: Path, use_gpu: bool, cancelled: IsCancelled | None = None) -> SelfCheck:
+def self_check(
+    root: Path,
+    use_gpu: bool,
+    cancelled: IsCancelled | None = None,
+    *,
+    server: type[KokoroServer] | None = None,
+    listen: Callable[[Path, Path], CheckResult] | None = None,
+) -> SelfCheck:
     """Kokoro's check of new engine and eSpeak builds, for a run with or without the card.
+    (``server`` makes it another voice's check: Ming's, in :mod:`tomecast.engines.ming`,
+    which also ``listen``s to the result: see :func:`check_build`.)
 
     Without the graphics card, the new builds must voice on the CPU. With it, they must voice
     on the card a run would use. If they fail there, the builds in use are tried on the card
@@ -1307,6 +1356,8 @@ def self_check(root: Path, use_gpu: bool, cancelled: IsCancelled | None = None) 
                     backend="vulkan",
                     device=device.index,
                     cancelled=cancelled,
+                    server=server,
+                    listen=listen,
                 )
                 if problem is None or isinstance(problem, Inconclusive) or old_engine is None:
                     return problem  # out of memory on the card says nothing about any build
@@ -1317,11 +1368,16 @@ def self_check(root: Path, use_gpu: bool, cancelled: IsCancelled | None = None) 
                     backend="vulkan",
                     device=device.index,
                     cancelled=cancelled,
+                    server=server,
+                    listen=listen,
                 )
                 if old_problem is None:
                     return problem  # the card worked with the builds in use, not these
                 return Inconclusive(f"the graphics card didn't work with any build: {problem}")
-        return check_build(root, new_engine, new_espeak, backend="cpu", cancelled=cancelled)
+        return check_build(
+            root, new_engine, new_espeak, backend="cpu", cancelled=cancelled, server=server,
+            listen=listen,
+        )  # fmt: skip
 
     return check
 

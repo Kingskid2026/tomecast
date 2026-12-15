@@ -1,4 +1,4 @@
-"""Apostrophe-like marks that eSpeak NG reads out by name, made into plain apostrophes.
+"""Marks and letters that eSpeak NG reads out by name or by code, made into ones it reads.
 
 Names and transliterations use several letters that look like an apostrophe: U+02BC for a
 glottal stop or as the apostrophe itself ("Kʼicheʼ", some ebooks' "donʼt"), U+02BE and
@@ -25,11 +25,41 @@ after a lone capital letter at the end of a word, a label such as "Aʹ" (A prime
 "Part Dʼ": as "D'" the English rules would read it as a Roman numeral ("five hundred").
 Nothing else changes, and each mark becomes exactly one apostrophe, so the text keeps its
 length.
+
+Letters can be written in ways eSpeak doesn't follow either, measured the same way. A letter
+eSpeak doesn't know is read out by its code, and the word it sits in is spelled out:
+"Kṛṣṇa" was "K letter-1E5B letter-1E63 letter-1E47 a". :func:`normalised` evens out how a
+letter is written, in every language:
+
+* NFC: a base letter and a combining accent become the one letter. eSpeak skips a combining
+  accent, so a decomposed "café" was read kˈeɪf where "café" is kæfˈeɪ.
+* A zero-width space, non-joiner or joiner, a word joiner or a byte-order mark inside a word
+  goes. eSpeak splits the word there: "la(U+200B)zy" was read "la zy" (lˌæ zˈaɪ). Elsewhere
+  it says nothing for them, so they stay.
+* Compatibility letters become plain ones (NFKC, for these only): fullwidth letters and digits
+  ("ＡＢＣ"), mathematical letters and digits ("𝐀", "𝔄", "ℝ"), circled letters ("ⓐ"), Roman
+  numeral signs ("Ⅻ" is "XII"), the ligatures ("ﬃ"), the long s "ſ", "ŉ", the one-letter
+  digraphs ("ǅ", "ǈ") and the Greek letters of maths ("ϑ", "ϕ", "ϖ", "ϵ"). eSpeak reads each
+  of these letters out by code, and says nothing at all for those digits. Others are left as
+  written: fullwidth punctuation ends a sentence in Chinese, numbers in circles are the English
+  rules' job, "µ" is read "micro" and "ℹ" "information".
+
+:func:`folded` is for English text. eSpeak's English knows the accented letters of Latin-1
+and Latin Extended-A (é ü ñ ç å ø ł ő š...): it reads them in a word, and names them on their
+own. It doesn't know those of Latin Extended Additional, which transliterations and
+Vietnamese use (ṛ ṣ ṇ ḥ ṭ ḍ ẓ ḷ ễ ạ), or polytonic Greek (ἀ ὁ ῥ ᾳ), and reads them out by code
+wherever they are. The accented letters of Latin Extended-B (the pinyin ǎ ǐ ǒ ǔ ǚ, ǫ, ș ț, ơ
+ư) it reads in a word, but by code on their own. Each of these becomes its base letter, with
+the accents dropped: "Krsna" is kˌeɪˈɑːɹsnˈɑː, "Nguyen" nˈuːjɛn, "Muhammad" məhˈæmɪd. Greek
+becomes plain Greek letters, which eSpeak reads by name. The letters it knows stay as they
+are, since without the accent they would sound different ("café" is kæfˈeɪ, "cafe" kˈæfeɪ).
+"Ǯ" and "ǯ" stay too: their base letter, ʒ, is read out by code as well.
 """
 
 from __future__ import annotations
 
 import re
+import unicodedata
 
 # Each of these is read out by name, and spells its word out, in eSpeak NG 1.52 (en-us).
 APOSTROPHE_LIKE = (
@@ -72,3 +102,111 @@ def speakable(text: str) -> str:
         return "'" * (end - start)
 
     return _MARKS.sub(replace, text)
+
+
+# Zero-width characters eSpeak NG splits a word at: zero-width space, non-joiner and joiner, the
+# word joiner and the byte-order mark (once a zero-width no-break space).
+ZERO_WIDTH = "\u200b\u200c\u200d\u2060\ufeff"
+_ZERO_WIDTH = re.compile(f"[{ZERO_WIDTH}]+")
+
+# Compatibility letters and digits eSpeak NG reads out by code or not at all, made plain
+# (NFKC): (decomposition kind, first, last). Only those whose plain form is letters or digits
+# count, so fullwidth punctuation (！，？), which ends a sentence in Chinese, stays.
+_COMPATIBILITY_RANGES = (
+    ("<wide>", 0xFF10, 0xFF5A),  # fullwidth digits and letters: ０ ＡＢＣ ａ
+    ("<font>", 0x1D400, 0x1D7FF),  # mathematical letters and digits: 𝐀 𝔄 𝒜 𝛂 𝟏
+    ("<font>", 0x2100, 0x214F),  # letters in a font among the letterlike symbols: ℂ ℝ ℓ ℏ ⅅ
+    ("<circle>", 0x24B6, 0x24E9),  # circled letters: Ⓐ ⓐ (numbers in circles are the rules')
+    ("<compat>", 0x2160, 0x217F),  # Roman numeral signs: Ⅻ ⅻ
+    ("<compat>", 0xFB00, 0xFB06),  # ligatures: ﬀ ﬁ ﬂ ﬃ ﬄ ﬅ ﬆ (ﬃ and ﬄ are read by code)
+)
+_COMPATIBILITY_LETTERS = (
+    "ŉ"  # Afrikaans 'n, as ʼn: an apostrophe and n, once speakable() has run
+    "ſ"  # the long s of old books
+    "ǄǅǆǇǈǉǊǋǌǱǲǳ"  # one-letter digraphs (Croatian, Serbian): DŽ Lj Nj Dz
+    "ϐϑϒϕϖϰϱϲϵϹ"  # Greek letters as maths symbols: β θ Υ φ π κ ρ ς ε Σ
+)
+_KEPT_AS_WRITTEN = "ℹ"  # the information sign, which eSpeak reads as "information"
+
+
+def _compatibility_table() -> dict[int, str]:
+    characters = [
+        chr(code)
+        for kind, first, last in _COMPATIBILITY_RANGES
+        for code in range(first, last + 1)
+        if unicodedata.decomposition(chr(code)).startswith(kind + " ")
+    ]
+    table = {}
+    for character in [*characters, *_COMPATIBILITY_LETTERS]:
+        plain = unicodedata.normalize("NFKC", character)
+        if character not in _KEPT_AS_WRITTEN and all(c.isalnum() for c in plain):
+            table[ord(character)] = plain  # "ŉ" is "ʼn", and ʼ is a modifier letter
+    return table
+
+
+_COMPATIBLE = _compatibility_table()
+
+# Where the accented letters that eSpeak NG's English reads out by code are (measured on their
+# own, and at the start, in the middle and at the end of a word): Latin Extended-B from Ơ (ǎ ǐ
+# ǒ ǔ ǚ ǫ ș ț ơ ư, by code on their own), Latin Extended Additional (ṛ ṣ ṇ ḥ ễ, by code
+# anywhere) and Greek Extended (polytonic Greek: ἀ ὁ ῥ ᾳ). Of the Greek block's own accented
+# letters, eSpeak reads all but these three.
+_FOLDED_BLOCKS = ((0x01A0, 0x024F), (0x1E00, 0x1EFF), (0x1F00, 0x1FFF))
+_FOLDED_LETTERS = "\u0390\u03d3\u03d4"  # ΐ, and ϓ ϔ (whose base letter ϒ is a symbol's)
+# Their base letter, ʒ, is an IPA letter that eSpeak reads out by code too.
+_NOT_FOLDED = "Ǯǯ"
+
+
+def _base_letter(character: str) -> str:
+    """``character`` without its accents, as a plain letter: "ṛ" -> "r", "ἄ" -> "α"."""
+    decomposed = unicodedata.normalize("NFD", character)
+    base = "".join(c for c in decomposed if not unicodedata.combining(c))
+    return base.translate(_COMPATIBLE)  # "ẛ" is a long s with a dot: "ſ", which is "s"
+
+
+def _folded_table() -> dict[int, str]:
+    characters = [chr(code) for first, last in _FOLDED_BLOCKS for code in range(first, last + 1)]
+    table = {}
+    for character in [*characters, *_FOLDED_LETTERS]:
+        if (
+            unicodedata.category(character).startswith("L")
+            and unicodedata.normalize("NFC", character) == character  # what normalised() leaves
+            and unicodedata.normalize("NFD", character) != character  # a letter with accents
+            and character not in _NOT_FOLDED
+        ):
+            table[ord(character)] = _base_letter(character)
+    return table
+
+
+_FOLDED = _folded_table()
+
+
+def _in_word(character: str) -> bool:
+    """True for a letter, a digit or a combining mark (an accent, or a Devanagari virama)."""
+    return character.isalnum() or unicodedata.category(character).startswith("M")
+
+
+def normalised(text: str) -> str:
+    """``text`` with its letters written the way eSpeak NG reads them, in any language: in NFC
+    (a letter and its combining accent as one letter), without zero-width characters inside
+    a word (``"la\\u200bzy"`` -> ``"lazy"``), and with compatibility letters plain
+    (``"ＡＢＣ"`` -> ``"ABC"``, ``"Ⅻ"`` -> ``"XII"``, ``"𝐀"`` -> ``"A"``). Every letter and
+    digit is kept: a compatibility letter becomes one or more letters or digits."""
+    text = unicodedata.normalize("NFC", text)
+
+    def joined(match: re.Match[str]) -> str:
+        start, end = match.span()
+        inside = start > 0 and end < len(text) and _in_word(text[start - 1])
+        return "" if inside and _in_word(text[end]) else match.group()
+
+    text = _ZERO_WIDTH.sub(joined, text)
+    # Again after the compatibility letters, which may now take an accent that follows them.
+    return unicodedata.normalize("NFC", text.translate(_COMPATIBLE))
+
+
+def folded(text: str) -> str:
+    """``text`` (English, after :func:`normalised`) with every letter eSpeak NG's English reads
+    out by code as its base letter: ``"Kṛṣṇa"`` -> ``"Krsna"``, ``"Nguyễn"`` -> ``"Nguyen"``,
+    ``"ἀρετή"`` -> ``"αρετή"``. The letters it reads as letters (é ü ñ ç å ø...) stay. Each
+    letter becomes one letter, so no word is lost, split or joined."""
+    return text.translate(_FOLDED)

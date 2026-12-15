@@ -28,6 +28,7 @@ from tomecast.pronunciations import (
     read_list,
     same_written,
     save,
+    unreadable_reason,
     without_phonetic,
 )
 
@@ -82,10 +83,8 @@ def _read(path: Path) -> str:
 
 
 def _reason(error: BaseException) -> str:
-    if isinstance(error, OSError) and error.strerror:
-        return error.strerror.lower()
-    if isinstance(error, UnicodeDecodeError):
-        return "it isn't UTF-8 text"
+    if isinstance(error, UnicodeDecodeError) or (isinstance(error, OSError) and error.strerror):
+        return unreadable_reason(error)  # the words load_for_book's note uses too
     return str(error)
 
 

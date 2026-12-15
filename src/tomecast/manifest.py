@@ -7,13 +7,21 @@ never "latest".
 
 To move to a new audio.cpp build (see docs/architecture.md, "Engines and models"): publish it
 with .github/workflows/engine-build.yml, then change ``AUDIOCPP_VERSION``/``AUDIOCPP_BUILD``
-and the two SHA-256s and sizes below from the release's ``SHA256SUMS``. Users' computers keep
-their current build until the new one passes a self-check (:func:`tomecast.downloads.prepare`).
+and the two SHA-256s and sizes below from the release's ``SHA256SUMS``, and measure the two
+installed sizes again. Users' computers keep their current build until the new one passes a
+self-check (:func:`tomecast.downloads.prepare`).
+
+An archive also pins ``installed_size``, the space its extracted build takes, for the
+free-space check before downloading. Measure it once from the pinned archive: install it into
+an empty data folder with :func:`tomecast.downloads.ensure` and add up the build folder's
+files and folders, each rounded up to a 4 KiB block. A file takes its download size, so it
+needs no ``installed_size``.
 
 Which of these a run needs is decided elsewhere (``required_assets`` in
 :mod:`tomecast.engines.audiocpp`). A voice that is downloaded only when the user chooses it
 (the premium Ming-3.0-tts voice, about 1.74 GB) is pinned here too, with ``opt_in=True``, and
-so is the speech recogniser the listen-back check needs for that voice (:data:`RECOGNISER`).
+so is the speech recogniser the listen-back check needs for that voice (:data:`RECOGNISER`);
+which files a Ming run needs is decided in :mod:`tomecast.engines.ming`.
 
 The llama.cpp builds for the optional AI add-ons (the LFM3 cleanup pass and OCR) are pinned
 here as well, with ``opt_in=True`` and outside :data:`ASSETS`, so a normal run and
@@ -30,10 +38,20 @@ AUDIOCPP_VERSION = "0.9.8"
 # Tomecast's own build of that release, published as a release of the Tomecast repo by
 # .github/workflows/engine-build.yml. A new build of the same source gets a new -tcN tag.
 AUDIOCPP_BUILD = f"audiocpp-v{AUDIOCPP_VERSION}-tc1"
+# Whether that build reads Tomecast's Ming flow-step settings (AUDIOCPP_MING_FLOW_STEPS and
+# AUDIOCPP_MING_FLOW_SCHEDULE, our own patch to Ming's flow head; upstream always takes 10
+# steps). The 0.9.8 -tc1 build carries the patch. On Vulkan with the listen-back check
+# (2026-12-15), 5 uniform steps were 1.7x as fast as 10 on both graphics cards here, and lost
+# the same words. Set it to False for a build without the patch: Ming is told to take fewer
+# steps only when it's True, and the setting is part of the work folder's key and of Ming's
+# measured speed (see tomecast.engines.ming).
+AUDIOCPP_MING_FLOW_STEPS = True
 _ENGINE_DOWNLOADS = "https://github.com/Kingskid2026/tomecast/releases/download"
 
 
-def _engine_build(variant: str, label: str, *, sha256: str, size: int) -> Asset:
+def _engine_build(
+    variant: str, label: str, *, sha256: str, size: int, installed_size: int
+) -> Asset:
     """One of the engine tarballs (``cpu``, ``vulkan``) published with :data:`AUDIOCPP_BUILD`."""
     return Asset(
         id=f"audiocpp-{variant}",
@@ -41,6 +59,7 @@ def _engine_build(variant: str, label: str, *, sha256: str, size: int) -> Asset:
         url=f"{_ENGINE_DOWNLOADS}/{AUDIOCPP_BUILD}/{AUDIOCPP_BUILD}-linux-x86_64-{variant}.tar.gz",
         sha256=sha256,
         size=size,
+        installed_size=installed_size,
         path=f"engines/audiocpp-{variant}",
         archive="tar.gz",
         # Tomecast 0.1.x put upstream's build of 0.9.4 here.
@@ -53,6 +72,7 @@ AUDIOCPP_CPU = _engine_build(
     "CPU",
     sha256="fa69068a2d37808bd5d20d18a154e23c9e9b25342b508c727d9b7c44c1f2e06d",
     size=32_805_942,
+    installed_size=80_883_712,  # measured 2026-12-15
 )
 
 # The same audio.cpp, built with Vulkan. It also contains the CPU backend, so a machine that
@@ -64,6 +84,7 @@ AUDIOCPP_VULKAN = _engine_build(
     "graphics card",
     sha256="15b722d269f88f6cc57654eed17e7b780621f07a72c1333df419efecdc34512a",
     size=50_002_017,
+    installed_size=138_850_304,  # measured 2026-12-15
 )
 
 ESPEAK_NG = Asset(
@@ -76,6 +97,7 @@ ESPEAK_NG = Asset(
     ),
     sha256="08721baf27d13d461f6be6eed9a65277e70d68234ff484fd8b9897b222cdcb6d",
     size=10_078_484,
+    installed_size=21_737_472,  # measured 2026-12-15
     path="engines/espeak-ng",
     archive="zip",
     replaces=("engines/espeak-ng-1.52",),  # where Tomecast 0.1.x put this same wheel
@@ -129,8 +151,31 @@ RECOGNISER = Asset(
     opt_in=True,
 )
 
+# The premium voice (issue #11): audio.cpp's own Q8_0 file of Ming-3.0-tts 0.5B (MIT, from
+# inclusionAI), downloaded only after the user chooses it. It runs on the engine builds
+# above, needs no eSpeak, and is offered only with a graphics card (too slow on a CPU).
+MING_Q8 = Asset(
+    id="ming-3.0-tts-0.5b-q8_0",
+    name="Ming-3.0-tts premium voice model (0.5B, 8-bit)",
+    url=(
+        "https://huggingface.co/audio-cpp/Ming-3.0-TTS-0.5B-GGUF/resolve/"
+        "2eb8d37c7f10672e69c8aa33091baa04c461b66c/ming-3.0-tts-0.5b-q8_0.gguf"
+    ),
+    sha256="fcf2aa25e8e9cf2065a936e506581735c64d6255fb7869f09fbb61a2dde09aa1",
+    size=1_742_280_896,
+    path="models/ming-3.0-tts-0.5b-q8_0.gguf",
+    opt_in=True,
+)
+
 # Everything pinned, in the order `tomecast doctor` lists it.
-ASSETS: tuple[Asset, ...] = (AUDIOCPP_CPU, AUDIOCPP_VULKAN, ESPEAK_NG, KOKORO_Q8, RECOGNISER)
+ASSETS: tuple[Asset, ...] = (
+    AUDIOCPP_CPU,
+    AUDIOCPP_VULKAN,
+    ESPEAK_NG,
+    KOKORO_Q8,
+    MING_Q8,
+    RECOGNISER,
+)
 
 LLAMACPP_VERSION = "1.1.1"
 # Tomecast's own build of that release (upstream build b12977), published as a release of the
@@ -139,7 +184,9 @@ LLAMACPP_VERSION = "1.1.1"
 LLAMACPP_BUILD = f"llamacpp-v{LLAMACPP_VERSION}-tc1"
 
 
-def _llamacpp_build(variant: str, label: str, *, sha256: str, size: int) -> Asset:
+def _llamacpp_build(
+    variant: str, label: str, *, sha256: str, size: int, installed_size: int
+) -> Asset:
     """One of the llama.cpp tarballs (``cpu``, ``vulkan``) published with :data:`LLAMACPP_BUILD`."""
     return Asset(
         id=f"llamacpp-{variant}",
@@ -147,6 +194,7 @@ def _llamacpp_build(variant: str, label: str, *, sha256: str, size: int) -> Asse
         url=f"{_ENGINE_DOWNLOADS}/{LLAMACPP_BUILD}/{LLAMACPP_BUILD}-linux-x86_64-{variant}.tar.gz",
         sha256=sha256,
         size=size,
+        installed_size=installed_size,
         path=f"engines/llamacpp-{variant}",
         archive="tar.gz",
         opt_in=True,
@@ -160,6 +208,7 @@ LLAMACPP_CPU = _llamacpp_build(
     "CPU",
     sha256="0998b484b6ecf6b001b10f9caac2d80505e078f770d9e5c5175fd09228fa8c1b",
     size=15_830_698,
+    installed_size=43_933_696,  # measured 2026-12-15
 )
 
 # The same llama.cpp, plus its Vulkan backend. Unlike the audio.cpp Vulkan build, it also
@@ -170,6 +219,7 @@ LLAMACPP_VULKAN = _llamacpp_build(
     "graphics card",
     sha256="74838d3ca016179a92764eb9e0ada4cab792da790514a1e31b21623bb10b1551",
     size=29_025_075,
+    installed_size=88_555_520,  # measured 2026-12-15
 )
 
 # The programs in each llama.cpp build folder.

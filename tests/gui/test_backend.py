@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import array
 import dataclasses
+import errno
 import hashlib
 import io
 import json
@@ -15,6 +16,7 @@ import sys
 import tarfile
 import threading
 import time
+import urllib.error
 import wave
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
@@ -22,26 +24,31 @@ from typing import Any
 
 import pytest
 from PySide6.QtCore import QSettings, QUrl
+from PySide6.QtGui import QImage
 from pytestqt.qtbot import QtBot
 
 from tomecast import convert as convert_module
 from tomecast import listen_back, machine, packaging, pronunciations
-from tomecast.audio import wav_info
+from tomecast import voices as voices_module
+from tomecast.audio import wav_info, write_silence
 from tomecast.book import Book, Chapter
-from tomecast.cleanup import is_numbered_chapter
+from tomecast.cleanup import Matter, is_numbered_chapter
 from tomecast.convert import plan_chunks
 from tomecast.downloads import (
     UPDATE_FAILED_NOTE,
     Asset,
+    DownloadError,
     build_in_use,
     failure,
     is_installed,
     mark_verified,
     waiting_check,
 )
+from tomecast.engines import ming
 from tomecast.engines.audiocpp import (
     AUDIOCPP_CPU,
     AUDIOCPP_VULKAN,
+    DEFAULT_VOICE,
     DEVICE_LOST_NOTE,
     ESPEAK_NG,
     KOKORO_Q8,
@@ -52,16 +59,27 @@ from tomecast.engines.audiocpp import (
 )
 from tomecast.gui import backend as backend_module
 from tomecast.gui import fixes as fixes_module
+from tomecast.gui import worker as worker_module
 from tomecast.gui.backend import STOPPED_MESSAGE, Backend, safe_file_name, unique_output
-from tomecast.gui.models import DEFAULT_SPEEDUP, ChapterModel, display_title, summarize
+from tomecast.gui.models import (
+    DEFAULT_SPEEDUP,
+    ChapterModel,
+    display_title,
+    matter_labels,
+    summarize,
+)
 from tomecast.gui.worker import BookRead, SelfCheckFor, TimedControl, preview_file
 from tomecast.hardware import GpuDevice, short_name
+from tomecast.manifest import MING_Q8, RECOGNISER
 from tomecast.names import Name
+from tomecast.readers import read_book
 from tomecast.speed import Speeds
 from tomecast.textprep import TextPrep
+from tomecast.workdirs import work_folder
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # for epub_factory, pdf_factory
 from epub_factory import NavPoint, Page, build_epub, tiny_png
+from fake_engine import write_fake_server
 from fake_speech import FakeKokoroServer, FakeRecogniserServer, skipping, write_speech
 from format_factory import book_in_format
 from machine_factory import ON_BATTERY, PLUGGED_IN, pin_machine
@@ -111,6 +129,9 @@ class Engines:
         self.on_card: list[str] = []  # what was voiced on the graphics card
         self.before_start: Callable[[], None] | None = None  # runs as an engine starts
         self.after_close: Callable[[], None] | None = None  # runs once an engine has stopped
+        # runs before each piece is voiced, with its number (counting every engine's) and the
+        # file it goes to; it may raise, as a full disk does
+        self.before_piece: Callable[[int, Path], None] | None = None
 
     def __call__(self, root: Path, voice: str, speed: float, use_gpu: bool = False) -> FakeEngine:
         engine = FakeEngine(self, voice, speed, use_gpu)
@@ -186,6 +207,8 @@ class FakeEngine:
         engines = self._engines
         engines.texts.append(text)
         count = len(engines.texts)
+        if engines.before_piece:
+            engines.before_piece(count, output)
         if self.use_gpu and not self.fell_back and engines.oom_at == count:
             self.warning = RAN_OUT_OF_MEMORY_NOTE  # and it carries on on the CPU
             self.fell_back = self.out_of_memory = True
@@ -384,7 +407,7 @@ def test_opening_a_book_lists_its_chapters(
 def test_a_new_cover_gets_a_new_image_url(
     qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
 ) -> None:
-    covers: list[bytes | None] = []
+    covers: list[QImage | None] = []
     backend = make_backend()
     backend._cover_sink = covers.append
     book = _book_with_front_matter(tmp_path)
@@ -394,11 +417,58 @@ def test_a_new_cover_gets_a_new_image_url(
     backend.goTo("drop")
     _open(qtbot, backend, book)
 
-    assert covers == [tiny_png(), tiny_png()]
+    # The cover is decoded once, and the image goes to the dots provider.
+    assert [cover.size().toTuple() if cover else None for cover in covers] == [(1, 1), (1, 1)]
     assert backend.coverSource != first
     backend.convertAnother()
     assert covers[-1] is None
     assert backend.coverSource == ""
+
+
+def _png(folder: Path, width: int, height: int) -> bytes:
+    """A real PNG of this size, made with Qt."""
+    image = QImage(width, height, QImage.Format.Format_RGB32)
+    image.fill(0xFF808080)
+    path = folder / f"{width}x{height}.png"
+    assert image.save(str(path))
+    return path.read_bytes()
+
+
+@pytest.mark.parametrize(
+    ("cover", "shown"),
+    [
+        ("damaged", False),  # a PNG's first bytes, then nothing an image reader can use
+        ("10x60", False),  # thinner than 1:4
+        ("60x10", False),  # wider than 4:1
+        ("15x60", True),  # exactly 1:4
+        ("60x90", True),
+    ],
+)
+def test_a_cover_the_dots_cant_show_counts_as_no_cover(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, cover: str, shown: bool
+) -> None:
+    """gui.md: coverSource is "" without a cover, and a damaged or sliver cover counts as none
+    (so the window leaves no empty box, announced as the cover)."""
+    if cover == "damaged":
+        data = b"\x89PNG\r\n\x1a\n" + b"garbage" * 50
+    else:
+        width, height = (int(side) for side in cover.split("x"))
+        data = _png(tmp_path, width, height)
+    pages = [Page("c1.xhtml", "<p>Some text here. And more text.</p>")]
+    book = build_epub(tmp_path / "c.epub", pages, toc=[NavPoint("One", "c1.xhtml")], cover=data)
+    covers: list[QImage | None] = []
+    backend = make_backend()
+    backend._cover_sink = covers.append
+
+    _open(qtbot, backend, book)
+
+    assert len(covers) == 1
+    if shown:
+        assert re.fullmatch(r"image://dots/cover/dark\?\d+", backend.coverSource)
+        assert covers[0] is not None and covers[0].width() == width
+    else:
+        assert backend.coverSource == ""
+        assert covers == [None]
 
 
 def test_unticking_chapters_updates_the_summary_and_preview(
@@ -962,6 +1032,183 @@ def test_engine_errors_show_in_the_banner(
     assert not list(tmp_path.glob("*.m4b"))
 
 
+KEPT = " The audio made so far is kept, so starting again continues from there."
+# What ffmpeg printed when the book's folder filled up during packaging (a 3 MB tmpfs).
+FFMPEG_DISK_FULL_LOG = (
+    "[aost#0:0/aac @ 0x55debacd5c00] Error submitting a packet to the muxer: No space left "
+    "on device\n    Last message repeated 1 times\n"
+    "[out#0/ipod @ 0x55debacd9000] Error muxing a packet\n"
+    "[out#0/ipod @ 0x55debacd9000] Error writing trailer: No space left on device\n"
+    "[out#0/ipod @ 0x55debacd9000] Error closing file: No space left on device"
+)
+
+
+def _assert_plain(message: str) -> None:
+    """One paragraph in plain words: no log lines, error numbers or memory addresses."""
+    assert message
+    assert "\n" not in message
+    assert "[Errno" not in message
+    assert "0x" not in message
+
+
+def _failing_packager(monkeypatch: pytest.MonkeyPatch, code: int, log: str) -> None:
+    """Packaging fails as write_m4b does when ffmpeg stops (see test_packaging)."""
+
+    def write(*args: object, **kwargs: object) -> object:
+        raise packaging.PackagingError(
+            f"ffmpeg failed (exit code {code}). Its last lines of output:\n{log}",
+            exit_code=code,
+            log_tail=log,
+        )
+
+    monkeypatch.setattr("tomecast.convert.write_m4b", write)
+
+
+@pytest.mark.parametrize("named", [True, False], ids=["file named", "no file named"])
+def test_a_full_data_folder_is_one_plain_sentence(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, named: bool
+) -> None:
+    """A full disk while voicing names the data folder (where the pieces go) and says what
+    to do, not "[Errno 28] No space left on device: '…/c000-….wav.partial'"."""
+    engines = Engines()
+
+    def disk_full(count: int, output: Path) -> None:
+        if count >= 3:
+            where = (str(output),) if named else ()  # write() names no file; open() does
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), *where)
+
+    engines.before_piece = disk_full
+    backend = make_backend(engines)
+    _open(qtbot, backend, _short_book(tmp_path))
+
+    _convert(qtbot, backend)
+
+    assert backend.screen == "voice"
+    _assert_plain(backend.errorMessage)
+    assert backend.errorMessage == (
+        f"There isn't enough free space for Tomecast's data folder ({tmp_path / 'data'}). "
+        f"Free some space, then press Start again.{KEPT}"
+    )
+
+
+def test_a_full_book_folder_while_packaging_is_one_plain_sentence(
+    qtbot: QtBot,
+    make_backend: MakeBackend,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """ffmpeg's last lines go to the log, not the banner, which names the book's folder."""
+    _failing_packager(monkeypatch, 228, FFMPEG_DISK_FULL_LOG)
+    backend = make_backend()
+    _open(qtbot, backend, _short_book(tmp_path))
+
+    _convert(qtbot, backend)
+
+    assert backend.screen == "voice"
+    _assert_plain(backend.errorMessage)
+    assert backend.errorMessage == (
+        f"There isn't enough free space for the book's folder ({tmp_path}). "
+        f"Free some space, then press Start again.{KEPT}"
+    )
+    assert "Error closing file: No space left on device" in caplog.text
+
+
+def test_ffmpeg_failing_for_another_reason_is_one_plain_sentence(
+    qtbot: QtBot,
+    make_backend: MakeBackend,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    log = "[aac @ 0x5612c0a1f2c0] Unable to set encoding parameters\nConversion failed!"
+    _failing_packager(monkeypatch, 1, log)
+    backend = make_backend()
+    _open(qtbot, backend, _short_book(tmp_path))
+
+    _convert(qtbot, backend)
+
+    _assert_plain(backend.errorMessage)
+    assert backend.errorMessage == (
+        f"Tomecast couldn't put the audiobook together (ffmpeg stopped with exit code 1).{KEPT}"
+    )
+    assert "Unable to set encoding parameters" in caplog.text
+
+
+def test_a_download_that_cant_connect_is_one_plain_sentence(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asset = dataclasses.replace(
+        _test_asset(tmp_path, "model.bin", b"model weights"),
+        name="Kokoro voice model",
+        url="https://downloads.invalid/kokoro.gguf",
+    )
+
+    def refused(*args: object, **kwargs: object) -> object:
+        raise urllib.error.URLError(ConnectionRefusedError(errno.ECONNREFUSED, "refused"))
+
+    monkeypatch.setattr("tomecast.downloads.urllib.request.urlopen", refused)  # no network
+    backend = make_backend(assets=(asset,))
+    _open(qtbot, backend, _short_book(tmp_path))
+
+    _convert(qtbot, backend)
+
+    assert backend.screen == "voice"
+    _assert_plain(backend.errorMessage)
+    assert backend.errorMessage == (
+        "Tomecast couldn't download the Kokoro voice model. Check the internet connection, "
+        "then press Start again."
+    )
+
+
+def test_failure_sentences_find_the_cause_and_the_folder(tmp_path: Path) -> None:
+    book, data = tmp_path / "books", tmp_path / "data"
+    sentence = worker_module.failure_sentence
+
+    def no_space(*filename: str) -> OSError:
+        return OSError(errno.ENOSPC, "No space left on device", *filename)
+
+    # A file named in the book's folder, the data folder, or neither.
+    output = no_space(str(book / ".Book.1234.partial.m4b"))
+    assert "for the book's folder" in sentence(output, book, data)
+    inside_both = no_space(str(data / "cache" / "x.wav"))
+    assert "for Tomecast's data folder" in sentence(inside_both, tmp_path, data)  # the deeper
+    elsewhere = tmp_path / "elsewhere"
+    assert sentence(no_space(str(elsewhere / "x.wav")), book, data) == (
+        f"There isn't enough free space in {elsewhere}. Free some space, then press Start again."
+    )
+    # A full disk under a download (no file named) is the data folder's; under packaging,
+    # the book's.
+    try:
+        raise DownloadError("couldn't download it", asset_name="Kokoro voice model") from (
+            no_space()
+        )
+    except DownloadError as error:
+        assert "for Tomecast's data folder" in sentence(error, book, data)
+    try:
+        raise packaging.PackagingError("couldn't run ffmpeg") from no_space()
+    except packaging.PackagingError as error:
+        assert "for the book's folder" in sentence(error, book, data)
+    # The server answered, with an error: not the connection's fault.
+    try:
+        raise DownloadError("couldn't download it", asset_name="Kokoro voice model") from (
+            urllib.error.HTTPError("https://x.invalid/k", 404, "Not Found", None, None)  # type: ignore[arg-type]
+        )
+    except DownloadError as error:
+        assert sentence(error, book, data) == (
+            "Tomecast couldn't download the Kokoro voice model: the server answered with error "
+            "404. Try again later."
+        )
+    # A checksum failure, and everything else, keep their own message.
+    checksum = DownloadError("Kokoro voice model failed its checksum check. It wasn't used.")
+    assert sentence(checksum, book, data) == (
+        "Kokoro voice model failed its checksum check. It wasn't used."
+    )
+    assert sentence(EngineError("the voice engine stopped"), book, data) == (
+        "The voice engine stopped."
+    )
+
+
 def test_an_unsupported_system_is_reported(
     qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
 ) -> None:
@@ -1166,6 +1413,17 @@ def test_shutdown_cancels_a_running_conversion_and_joins_the_thread(
     assert len(engines.texts) == 2
     assert not list(tmp_path.glob("*.m4b"))
     backend.shutdown()  # a second call does nothing
+
+
+def test_flagged_sections_between_read_ones_take_the_nearer_ends_label() -> None:
+    """Contents after a preface that's read are front matter, and an "Also by" list between
+    an afterword and the notes is back matter."""
+    kinds = [Matter.FRONT, None, Matter.CONTENTS, None, None, None, Matter.ALSO_BY, None]
+    front, back = "FRONT MATTER", "BACK MATTER"
+
+    assert matter_labels(kinds) == [front, "", front, "", "", "", back, ""]
+    assert matter_labels([Matter.FRONT, Matter.INDEX]) == [front, front]  # all flagged
+    assert matter_labels([None, Matter.INDEX]) == ["", back]
 
 
 # --- Untitled sections ------------------------------------------------------------------------
@@ -1621,11 +1879,12 @@ def test_download_note_says_what_start_will_download(
 def test_download_note_clears_after_the_downloads_finish(
     qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
 ) -> None:
-    asset = _test_asset(tmp_path, "model.bin", b"model weights", size=80_000_000)
+    # Its real size: a download that isn't the pinned size is refused.
+    asset = _test_asset(tmp_path, "model.bin", b"w" * 2_000_000)
     backend = make_backend(assets=(asset,))
     _open(qtbot, backend, _short_book(tmp_path))
     backend.goTo("voice")
-    assert backend.downloadNote == "STARTING DOWNLOADS THE VOICE ONCE · 80 MB"
+    assert backend.downloadNote == "STARTING DOWNLOADS THE VOICE ONCE · 2 MB"
     notes: list[str] = []
     backend.downloadNoteChanged.connect(lambda: notes.append(backend.downloadNote))
 
@@ -1642,7 +1901,7 @@ def test_download_note_is_back_after_a_failed_download(
     qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
 ) -> None:
     asset = _test_asset(tmp_path, "model.bin", b"model weights", size=2_000_000)
-    (tmp_path / "source" / "model.bin").write_bytes(b"changed on the server")  # bad checksum
+    (tmp_path / "source" / "model.bin").write_bytes(b"changed on the server")  # not the pinned file
     backend = make_backend(assets=(asset,))
     _open(qtbot, backend, _short_book(tmp_path))
     backend.goTo("voice")
@@ -2318,6 +2577,87 @@ def test_list_lines_that_cant_be_used_are_noted_on_the_done_screen(
             )
             for w in backend.warnings
         ), backend.warnings
+
+
+def _open_and_wait(qtbot: QtBot, backend: Backend, book: Path) -> None:
+    """Open ``book`` (like _open, but the banner may say something)."""
+    backend.openBook(_url(book))
+    qtbot.waitUntil(lambda: backend.screen == "chapters" and not backend.loading)
+
+
+def _unreadable(path: Path, kind: str) -> None:
+    """A list file with a fix in it that can't be read."""
+    if kind == "latin1":  # saved by an editor that doesn't use UTF-8
+        path.write_bytes("Zorp -> zawrp\nMira -> mïra\n".encode("latin-1"))
+    else:
+        path.write_text("Zorp → zawrp\n", encoding="utf-8")
+        path.chmod(0)
+
+
+@pytest.mark.parametrize(
+    ("kind", "reason", "advice"),
+    [
+        ("latin1", "it isn't UTF-8 text", "Save it as UTF-8 text"),
+        pytest.param(
+            "denied", "permission denied", "Check its permissions", marks=pytest.mark.posix_only
+        ),
+    ],
+)
+def test_a_list_that_cant_be_read_is_in_the_banner_when_the_book_opens(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, kind: str, reason: str, advice: str
+) -> None:
+    """Its fixes won't be used, so that's said before a long conversion, not after it."""
+    if kind == "denied" and os.geteuid() == 0:
+        pytest.skip("root can read any file")
+    engines = Engines()
+    backend = make_backend(engines)
+    book = _names_book(tmp_path)
+    _unreadable(_book_list(tmp_path), kind)
+    try:
+        _open_and_wait(qtbot, backend, book)
+
+        assert backend.screen == "chapters"
+        assert backend.errorMessage == (
+            f"Tomecast couldn't read names.pronunciations.txt ({reason}), so its fixes won't "
+            f"be used. {advice}, then open the book again."
+        )
+        assert backend.nameFixes == {}
+
+        _convert(qtbot, backend)  # and the done screen says the same, in plain words
+        assert backend.screen == "done", backend.errorMessage
+        note = (
+            f"Pronunciation list: couldn't read {_book_list(tmp_path)} ({reason}), so its "
+            "fixes aren't used."
+        )
+        assert note in backend.warnings, backend.warnings
+        assert not any("Errno" in w or "codec" in w for w in backend.warnings)
+        assert any(text.startswith("Zorp") for text in engines.texts)  # the book is all there
+    finally:
+        _book_list(tmp_path).chmod(0o644)
+
+
+def test_an_unreadable_list_for_every_book_is_named_by_its_path(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
+) -> None:
+    backend = make_backend()
+    global_list = pronunciations.global_list_path(tmp_path / "data")
+    global_list.parent.mkdir()
+    _unreadable(global_list, "latin1")
+    _open_and_wait(qtbot, backend, _names_book(tmp_path))
+    assert backend.errorMessage == (
+        f"Tomecast couldn't read {global_list} (it isn't UTF-8 text), so its fixes won't be "
+        "used. Save it as UTF-8 text, then open the book again."
+    )
+
+
+def test_readable_lists_put_nothing_in_the_banner(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
+) -> None:
+    backend = make_backend()
+    _book_list(tmp_path).write_text("Zorp → zawrp\n", encoding="utf-8")
+    _open_and_wait(qtbot, backend, _names_book(tmp_path))
+    assert backend.errorMessage == ""
+    assert backend.nameFixes == {"Zorp": "zawrp"}
 
 
 def test_one_thing_plays_at_a_time_with_the_fixes(
@@ -3298,3 +3638,420 @@ def test_an_engine_failure_under_the_check_still_rolls_back_in_the_window(
         "previous version. Start again to make the book with it."
     )
     assert build_in_use(asset, tmp_path / "data") == legacy
+
+
+# --- The premium voice (Ming, issue #11) --------------------------------------------------
+
+
+def _premium_labels(backend: Backend) -> list[str]:
+    return [group["label"] for group in backend.voiceGroups if "PREMIUM" in group["label"]]
+
+
+def test_the_premium_voices_are_listed_only_while_the_card_is_in_use(
+    make_backend: MakeBackend,
+) -> None:
+    assert _premium_labels(make_backend(gpu=False)) == []
+    backend = make_backend(gpu=True)
+    assert _premium_labels(backend) == ["PREMIUM · BRITISH", "PREMIUM · AMERICAN"]
+    names = [v["id"] for g in backend.voiceGroups if "PREMIUM" in g["label"] for v in g["voices"]]
+    assert sorted(names) == sorted(ming.VOICES)
+    backend.setUseGpu(False)
+    assert _premium_labels(backend) == []
+
+
+def test_choosing_a_premium_voice(make_backend: MakeBackend) -> None:
+    backend = make_backend(gpu=True)
+    backend.setSpeed(3.0)
+    backend.setVoice("UK_George")
+    assert backend.voice == "UK_George"
+    assert backend.voiceLabel == "GEORGE · PREMIUM · BRITISH"
+    assert backend.speed == ming.MAX_SPEED  # all of Ming's speed is the stretch, up to 2x
+    backend.setSpeed(2.5)
+    assert backend.speed == ming.MAX_SPEED
+    backend.setVoice("af_heart")
+    backend.setSpeed(2.5)
+    assert backend.speed == 2.5  # Kokoro still goes to 3x
+
+
+def test_turning_the_card_off_goes_back_to_a_kokoro_voice(make_backend: MakeBackend) -> None:
+    backend = make_backend(gpu=True)
+    backend.setVoice("US_Emma")
+    backend.setUseGpu(False)
+    assert backend.voice == DEFAULT_VOICE
+    backend.setVoice("US_Emma")  # not listed without the card
+    assert backend.voice == DEFAULT_VOICE
+
+
+def test_the_download_note_says_when_start_downloads_the_premium_voice(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
+) -> None:
+    backend = make_backend(gpu=True, assets=None)
+    _open(qtbot, backend, _short_book(tmp_path))
+    backend.goTo("voice")
+    assert backend.downloadNote == _note_for(GPU_DOWNLOADS)
+    # The engine build, Ming and its check's recogniser, and Kokoro's files, for the chunks
+    # Kokoro reads and for when the card fails (nothing is installed here, so they're
+    # missing too).
+    backend.setVoice("UK_George")
+    mb = math.ceil(sum(a.size for a in (*GPU_DOWNLOADS, MING_Q8, RECOGNISER)) / 1_000_000)
+    assert backend.downloadNote == (
+        f"STARTING DOWNLOADS THE PREMIUM VOICE ONCE · {mb:,} MB · NEEDS A GRAPHICS CARD"
+    )
+
+
+def test_a_premium_voice_converts_with_ming(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
+) -> None:
+    engines = Engines()
+    backend = make_backend(engines, gpu=True)
+    _open(qtbot, backend, _short_book(tmp_path))
+    backend.setVoice("UK_Charlotte")
+    _convert(qtbot, backend)
+    assert backend.screen == "done"
+    assert [engine.voice for engine in engines.made] == ["UK_Charlotte"]
+    assert not any("preview" in warning.lower() for warning in backend.warnings)
+
+
+def test_the_premium_note_says_what_they_need_while_they_are_listed(
+    make_backend: MakeBackend,
+) -> None:
+    assert make_backend(gpu=False).premiumNote == ""
+    backend = make_backend(gpu=True)  # nothing to download (the test's files are "installed")
+    assert backend.premiumNote == "PREMIUM VOICES · NEED A GRAPHICS CARD"
+    backend.setUseGpu(False)
+    assert backend.premiumNote == ""
+
+
+def test_the_premium_note_gives_the_download_size(make_backend: MakeBackend) -> None:
+    backend = make_backend(gpu=True, assets=None)  # nothing installed yet
+    # The engine, Ming, its check's recogniser, and Kokoro's files: about 2 GB in all here.
+    size = sum(a.size for a in (AUDIOCPP_VULKAN, MING_Q8, RECOGNISER, ESPEAK_NG, KOKORO_Q8))
+    assert backend.premiumNote == (
+        f"PREMIUM VOICES · {size / 1e9:.1f} GB DOWNLOAD · NEED A GRAPHICS CARD"
+    )
+
+
+_ONE_CARD = json.dumps(
+    {"devices": [{"backend": "vulkan", "index": 0, "name": "Vulkan0", "type": "gpu",
+                  "description": "NVIDIA RTX PRO 1000 Blackwell Generation Laptop GPU",
+                  "memory": {"free_bytes": 7_000_000_000, "total_bytes": 8_000_000_000}}]}
+)  # fmt: skip
+
+
+def test_when_the_card_fails_kokoro_finishes_the_book_and_the_window_says_so(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The real AutoMing, on the fake engine: Ming runs out of graphics memory on the first
+    piece of chapter 2, and Kokoro's George finishes the book on the card."""
+    monkeypatch.setenv("FAKE_LOG", str(tmp_path / "fake.log"))
+    monkeypatch.setenv("FAKE_DEVICES", _ONE_CARD)
+    monkeypatch.setenv("FAKE_ONLY_MODEL", "ming")
+    monkeypatch.setenv("FAKE_HEARD_LAST", "1")  # the recogniser hears every word
+    server = write_fake_server(tmp_path / "audiocpp_server")
+    made: list[ming.AutoMing] = []
+
+    def engines(root: Path, voice: str, speed: float, use_gpu: bool) -> ming.AutoMing:
+        engine = ming.AutoMing(
+            root, voice=voice, speed=speed, use_gpu=use_gpu, executable=server, startup_timeout=20
+        )
+        made.append(engine)
+        return engine
+
+    book = _short_book(tmp_path)
+    pieces = [c for chunks in plan_chunks(read_book(book), ming.MAX_CHARS) for c in chunks]
+    first_of_two = next(i for i, c in enumerate(pieces) if c.chapter != pieces[0].chapter)
+    monkeypatch.setenv("FAKE_OOM_VULKAN_AFTER", str(first_of_two))
+    backend = make_backend(engines, gpu=True)
+    _open(qtbot, backend, book)
+    backend.setVoice("UK_George")
+    _convert(qtbot, backend)
+
+    assert backend.screen == "done"
+    note = (
+        "The graphics card stopped working, so the rest of this book uses Kokoro's George "
+        "(similar British voice). Chapter 1 is in the premium voice."
+    )
+    assert note in backend.warnings
+    assert backend.errorMessage == ""  # shown in the banner while it was made, then listed
+    (engine,) = made
+    assert engine.switched_to == "bm_george"
+    assert backend.gpuName  # Kokoro carried on on the card, and the window says the card
+    events = [json.loads(line) for line in (tmp_path / "fake.log").read_text().splitlines()]
+    voiced = [e for e in events if e["event"] == "voiced"]
+    models = [e["model"] for e in voiced]
+    assert models == ["ming"] * first_of_two + ["kokoro"] * (len(models) - first_of_two)
+    # Each piece voiced once (the window voices the text as prepared, so count rather than
+    # compare it), and the piece the card refused was voiced again by Kokoro.
+    texts = [e["body"]["input"] for e in voiced]
+    assert len(texts) == len(set(texts)) == sum(1 for c in pieces if c.speakable)
+    (refused,) = [e for e in events if e["event"] == "out of memory"]
+    assert refused["body"]["input"] == texts[first_of_two]
+    # The recogniser, from the same build on its CPU, heard Ming's pieces, and nothing from the
+    # one the card failed on (Kokoro's) on.
+    heard = [e for e in events if e["event"] == "transcribed"]
+    assert len(heard) == first_of_two
+    assert {e["backend"] for e in heard} == {"cpu"}
+
+
+def test_a_book_kokoro_took_over_before_finishes_in_kokoro_in_the_window(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Started again after Kokoro took over (a piece at Kokoro's 24 kHz in its work folder):
+    the real AutoMing starts as Kokoro, so the book changes voice once, and the window says
+    why."""
+    monkeypatch.setenv("FAKE_LOG", str(tmp_path / "fake.log"))
+    monkeypatch.setenv("FAKE_DEVICES", _ONE_CARD)
+    server = write_fake_server(tmp_path / "audiocpp_server")
+
+    def engines(root: Path, voice: str, speed: float, use_gpu: bool) -> ming.AutoMing:
+        return ming.AutoMing(
+            root, voice=voice, speed=speed, use_gpu=use_gpu, executable=server, startup_timeout=20
+        )
+
+    book = _short_book(tmp_path)
+    backend = make_backend(engines, gpu=True)
+    _open(qtbot, backend, book)
+    backend.setVoice("UK_George")
+    workdir = work_folder(tmp_path / "data", book, "UK_George", 1.0, use_gpu=True, builds={})
+    (workdir / "chunks").mkdir(parents=True)
+    write_silence(workdir / "chunks" / "c000-p0000-s00.wav", 0.5, 24_000)
+    _convert(qtbot, backend)
+
+    assert backend.screen == "done"
+    assert ming.resumed_note("UK_George") in backend.warnings
+    events = [json.loads(line) for line in (tmp_path / "fake.log").read_text().splitlines()]
+    assert {e["model"] for e in events if e["event"] == "voiced"} == {"kokoro"}
+    assert not any(e["event"] == "transcribed" for e in events)  # Kokoro isn't listened to
+
+
+@pytest.mark.usefixtures("listening")
+def test_the_window_names_the_premium_voice_and_its_kokoro_in_the_checks_note(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
+) -> None:
+    """For the premium voice, the note names it and its closest Kokoro voice, and Kokoro
+    gets the run's builds as prepared (the voice's own, ``engine.builds``, leave out eSpeak,
+    which Kokoro needs)."""
+    asset, _ = _engine_update(tmp_path)
+    backend = make_backend(
+        ListeningEngines(), gpu=True, assets=(asset,),
+        engine_check=lambda r, g, c: lambda n, o: None,
+    )  # fmt: skip
+    _open(qtbot, backend, _jabberwock_book(tmp_path))
+    backend.setVoice("UK_George")
+    _convert(qtbot, backend)
+
+    assert backend.screen == "done"
+    assert (
+        "Kokoro's George (similar British voice) read 1 piece of text that the premium voice "
+        "kept leaving words out of."
+    ) in backend.warnings
+    (kokoro,) = FakeKokoroServer.made
+    assert kokoro.voice == "bm_george" and kokoro.backend == "cpu"
+    # The run's builds as prepared, not the voice's own (ListeningEngine.builds is empty).
+    new_build = tmp_path / "data" / asset.path / asset.sha256[:12]
+    assert kokoro.kwargs["builds"] == {asset.slot: new_build}
+    (ears,) = FakeRecogniserServer.made
+    assert ears.kwargs["builds"] == {asset.slot: new_build}
+
+
+# --- The premium voice: speeds, checks and rollbacks (review of #62) ---------------------------
+
+
+def test_the_premium_voices_need_no_opt_in(make_backend: MakeBackend) -> None:
+    """The listen-back check is plugged in, so they're no longer a preview."""
+    backend = make_backend(gpu=True)
+    assert _premium_labels(backend) == ["PREMIUM · BRITISH", "PREMIUM · AMERICAN"]
+    assert "PREVIEW" not in backend.premiumNote
+    backend.setVoice("UK_George")
+    assert backend.voice == "UK_George"
+
+
+def _saved(tmp_path: Path, **values: object) -> None:
+    settings = QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat)
+    for key, value in values.items():
+        settings.setValue(key, value)
+    settings.sync()
+
+
+def test_a_saved_premium_voice_without_a_card_is_the_default_voice(
+    make_backend: MakeBackend, tmp_path: Path
+) -> None:
+    _saved(tmp_path, voice="UK_George")
+    assert make_backend(gpu=False).voice == DEFAULT_VOICE
+
+
+def test_a_saved_premium_voice_with_a_card_is_kept(
+    make_backend: MakeBackend, tmp_path: Path
+) -> None:
+    _saved(tmp_path, voice="UK_George")
+    assert make_backend(gpu=True).voice == "UK_George"
+
+
+def test_a_saved_speed_above_2x_is_capped_for_a_saved_premium_voice(
+    make_backend: MakeBackend, tmp_path: Path
+) -> None:
+    _saved(tmp_path, voice="UK_George", speed=2.5)
+    backend = make_backend(gpu=True)
+    assert (backend.voice, backend.speed) == ("UK_George", ming.MAX_SPEED)
+
+
+def test_the_premium_voices_speed_is_kept_apart_from_kokoros(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Measured on the same card, the premium voice's speed never replaces Kokoro's (it's
+    several times slower), and its estimate never uses Kokoro's."""
+    card = "NVIDIA RTX PRO 1000 Blackwell Generation Laptop GPU"
+    backend = make_backend(
+        gpu=True, scan=card, speeds=Speeds(cpu=4.6, gpu=19.0, gpu_description=card)
+    )
+    _open(qtbot, backend, _short_book(tmp_path))
+    qtbot.waitUntil(lambda: "NVIDIA RTX PRO 1000" in backend._speeds)
+    used: list[tuple[float, float | None]] = []
+    summary = backend._chapters.summary
+
+    def recording(speedup: float, speed: float = 1.0, *, voice_speed: float | None = None) -> Any:
+        used.append((speedup, voice_speed))
+        return summary(speedup, speed, voice_speed=voice_speed)
+
+    monkeypatch.setattr(backend._chapters, "summary", recording)
+    assert backend.selectionSummary
+    backend.setVoice("UK_George")
+    assert backend.selectionSummary
+    # Kokoro's card speed for Kokoro; the premium voice's own (its default until measured),
+    # at its own voice speed of 1.0, for the premium voice.
+    assert used[0] == (19.0, None)
+    assert used[-1] == (backend_module.DEFAULT_PREMIUM_SPEEDUP, 1.0)
+    _convert(qtbot, backend)
+    assert backend.screen == "done"
+    assert backend._speeds["NVIDIA RTX PRO 1000"] == 19.0  # Kokoro's, untouched
+    assert "NVIDIA RTX PRO 1000/ming" in backend._speeds
+
+
+def test_a_premium_voice_book_routed_to_kokoro_is_measured_as_kokoro(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
+) -> None:
+    """A French book with a premium voice is read by the closest Kokoro voice: what it measures
+    is Kokoro's speed, never filed as the premium voice's (whose estimate would be far too
+    quick)."""
+    card = "NVIDIA RTX PRO 1000 Blackwell Generation Laptop GPU"
+    engines = Engines()
+    backend = make_backend(
+        engines, gpu=True, scan=card, speeds=Speeds(cpu=4.6, gpu=19.0, gpu_description=card)
+    )
+    pages = [
+        Page("c1.xhtml", "<p>Il était une fois. Il était tard. Le vent soufflait.</p>"
+                         "<p>Puis il cessa. Les étoiles parurent. Tout le monde dormait.</p>"),
+    ]  # fmt: skip
+    _open(qtbot, backend, build_epub(tmp_path / "fr.epub", pages, title="Conte", language="fr"))
+    qtbot.waitUntil(lambda: "NVIDIA RTX PRO 1000" in backend._speeds)
+    backend.setVoice("UK_George")
+    _convert(qtbot, backend)
+    assert backend.screen == "done"
+    assert [e.voice for e in engines.made] == ["bm_george"]
+    assert "NVIDIA RTX PRO 1000/ming" not in backend._speeds
+    assert backend._speeds["NVIDIA RTX PRO 1000"] != 19.0  # measured again, as Kokoro's
+
+
+def test_the_window_checks_a_new_engine_build_with_the_jobs_own_voice(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tomecast.gui import worker as worker_module
+
+    asked: list[str] = []
+
+    def recording(root: Path, voice: str, use_gpu: bool, cancelled: object) -> list[object]:
+        asked.append(voice)
+        return []
+
+    monkeypatch.setattr(worker_module, "voice_checks", recording)
+    backend = make_backend(gpu=True)  # the real checks: no engine_check given
+    _open(qtbot, backend, _short_book(tmp_path))
+    backend.setVoice("UK_George")
+    _convert(qtbot, backend)
+    assert asked == ["UK_George"]
+
+
+class _FakePremium(FakeEngine):
+    """A fake engine the worker takes for the premium voice (see the test below)."""
+
+
+def test_a_premium_voice_failure_never_rolls_the_engine_build_back(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same failure that rolls a just-switched build back under Kokoro
+    (test_an_update_that_fails_on_the_book_is_rolled_back) doesn't under the premium voice:
+    what fails there is the voice's, not the shared build's."""
+    monkeypatch.setattr(ming, "MingServer", _FakePremium)
+    asset, _legacy = _engine_update(tmp_path)
+    engines = Engines()
+    engines.start_error = "the voice engine keeps crashing. Its log:\nSegmentation fault"
+
+    def factory(root: Path, voice: str, speed: float, use_gpu: bool = False) -> FakeEngine:
+        engine = _FakePremium(engines, voice, speed, use_gpu)
+        engines.made.append(engine)
+        return engine
+
+    backend = make_backend(
+        factory, gpu=True, assets=(asset,), engine_check=lambda r, g, c: lambda n, o: None
+    )
+    _open(qtbot, backend, _short_book(tmp_path))
+    backend.setVoice("UK_George")
+    _convert(qtbot, backend)
+
+    assert backend.screen == "voice"
+    assert "didn't work on this computer" not in backend.errorMessage
+    new_build = tmp_path / "data" / asset.path / asset.sha256[:12]
+    assert build_in_use(asset, tmp_path / "data") == new_build  # kept, not rolled back
+
+
+def test_a_routed_book_above_2x_is_made_at_2x_and_says_so(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Kokoro book at 2.5x that goes to the premium voice: never refused, made at 2x."""
+    monkeypatch.setattr(ming, "CHECKED_LANGUAGES", frozenset({"en", "de"}))
+    monkeypatch.setattr(voices_module, "premium_can_take", lambda root, use_gpu: True)
+    engines = Engines()
+    backend = make_backend(engines, gpu=True)
+    pages = [Page("c1.xhtml", "<p>Es war einmal. Es war spät. Alle schliefen.</p>")]
+    book = build_epub(tmp_path / "de.epub", pages, title="Buch", language="de")
+    _open(qtbot, backend, book)
+    backend.setSpeed(2.5)
+    _convert(qtbot, backend)
+    assert backend.screen == "done"
+    assert [(e.voice, e.speed) for e in engines.made] == [("UK_George", 2.0)]
+    assert ming.CAPPED_NOTE in backend.warnings
+
+
+class _SkipsWords(FakeEngine):
+    """A fake engine whose listen-back check gives up on the first piece."""
+
+    def synthesize(self, text: str, output: Path) -> None:
+        from tomecast import spoken_check
+
+        comparison = spoken_check.compare(text, "")
+        raise spoken_check.WordsSkippedError("c000-p0000-s00", text, text, comparison, 6)
+
+
+def test_words_the_listen_back_check_kept_missing_never_roll_the_build_back(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
+) -> None:
+    """The failure that rolls a just-switched build back
+    (test_an_update_that_fails_on_the_book_is_rolled_back) doesn't when it's the listen-back
+    check's WordsSkippedError: that's the voice's, by its type, whatever engine raised it."""
+    asset, _legacy = _engine_update(tmp_path)
+    engines = Engines()
+
+    def factory(root: Path, voice: str, speed: float, use_gpu: bool = False) -> FakeEngine:
+        engine = _SkipsWords(engines, voice, speed, use_gpu)
+        engines.made.append(engine)
+        return engine
+
+    backend = make_backend(factory, assets=(asset,), engine_check=lambda r, g, c: lambda n, o: None)
+    _open(qtbot, backend, _short_book(tmp_path))
+    _convert(qtbot, backend)
+
+    assert backend.screen == "voice"
+    assert "words were missing" in backend.errorMessage
+    assert "didn't work on this computer" not in backend.errorMessage
+    new_build = tmp_path / "data" / asset.path / asset.sha256[:12]
+    assert build_in_use(asset, tmp_path / "data") == new_build  # kept, not rolled back

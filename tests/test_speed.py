@@ -108,6 +108,29 @@ def test_a_new_engines_first_use_of_each_sentence_isnt_timed(
     assert measure(engine) == pytest.approx(20.0)
 
 
+def test_the_speed_test_keeps_a_voice_the_engine_changed_to_itself(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The premium voice's engine hands over to Kokoro partway through the test (the card
+    # failed) and changes its own voice. Putting the premium voice's name back would have
+    # Kokoro refuse every piece after it, so that voice is kept; the speed is still put back.
+    class TakesOver(TimedEngine):
+        def synthesize(self, text: str, output: Path) -> None:
+            if len(self.asked) == 2:
+                self.voice = "am_michael"
+            super().synthesize(text, output)
+
+    clock = FakeClock()
+    monkeypatch.setattr(speed_module, "time", clock)
+    engine = TakesOver(seconds=0.05, clock=clock)
+    engine.voice = "US_James"
+
+    measure(engine)
+
+    assert [voice for _, voice, _ in engine.asked] == ["af_heart"] * 2 + ["am_michael"] * 3
+    assert (engine.voice, engine.speed) == ("am_michael", 1.25)
+
+
 def test_a_speed_test_that_makes_no_audio_is_an_engine_error(tmp_path: Path) -> None:
     class Silent(TimedEngine):
         def synthesize(self, text: str, output: Path) -> None:
