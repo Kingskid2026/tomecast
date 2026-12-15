@@ -49,7 +49,17 @@ which lines it may drop:
   that reads as a sentence, a contents entry (a title followed by a page number, such as
   "Heading to Chapter IV. 18"), a note in brackets ("[Illustration:"), a line of fewer than
   4 letters ("OF") and a line that isn't in capitals or title case (a line of verse),
-  unless the rules read it as a heading ("II").
+  unless the rules read it as a heading ("II"). Nor can one start anywhere in a contents
+  list, a list of illustrations or an index, however much its entries look like headings
+  ("CHAPTER II. Strong Temptations"), or on a page number or running header that cleanup
+  removes (:func:`start_bars`).
+- **Lines cleanup removes as page furniture aren't asked about**, and stay page furniture
+  (:attr:`Block.furniture`) in the judged book, so the AI pass can't make cleanup read out
+  a running header it would have left out.
+- **The judged book never reads out what the rules alone leave out, and a chapter start
+  never makes it leave out text.** It's cleaned with every rule on and compared with the
+  book cleaned by the rules alone (and, for the starts, with the same drops and no starts),
+  and the edits that make it worse are taken back (:func:`judge_book`).
 - **Anything unexpected keeps the text.** A reply that isn't valid JSON or has the wrong
   keys is asked again, then those lines are kept as they were. A request that takes too long
   is given up and its lines kept (:func:`request_timeout`); if that keeps happening, or the
@@ -69,7 +79,7 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Protocol
@@ -79,7 +89,9 @@ from tomecast.cleanup import (
     NUMBER_PATTERN,
     CleanupOptions,
     CleanupResult,
+    Matter,
     clean,
+    find_furniture,
     is_chapter_heading,
     is_numbered_chapter,
     is_page_number,
@@ -349,11 +361,12 @@ def answer(labels: Mapping[int, Verdict]) -> str:
     return json.dumps({str(number): label.value for number, label in labels.items()})
 
 
-def can_change(line: str, sign: str | None, options: JudgeOptions) -> bool:
+def can_change(line: str, sign: str | None, options: JudgeOptions, *, barred: bool = False) -> bool:
     """Whether the guards could let the model change this line, so it's worth asking about:
     a short line with a sign of junk that doesn't read as a sentence (it could be dropped),
     or a short line that could be a heading (it could start a chapter). ``sign`` is the
-    line's sign of junk (:func:`junk_signs`). Every other line is kept without asking."""
+    line's sign of junk (:func:`junk_signs`), and ``barred`` says no chapter can start there
+    because of where it is (:func:`start_bars`). Every other line is kept without asking."""
     if not line.strip() or words(line) > max(options.max_drop_words, options.max_heading_words):
         return False
     could_drop = (
@@ -361,7 +374,10 @@ def can_change(line: str, sign: str | None, options: JudgeOptions) -> bool:
         and words(line) <= options.max_drop_words
         and not (options.keep_sentences and looks_like_sentence(line))
     )
-    return could_drop or (words(line) <= options.max_heading_words and _start_refusal(line) is None)
+    could_start = (
+        not barred and words(line) <= options.max_heading_words and _start_refusal(line) is None
+    )
+    return could_drop or could_start
 
 
 @dataclass(frozen=True, slots=True)
@@ -373,17 +389,26 @@ class Request:
 
 
 def requests(
-    lines: Sequence[str], options: JudgeOptions, signs: Sequence[str | None] | None = None
+    lines: Sequence[str],
+    options: JudgeOptions,
+    signs: Sequence[str | None] | None = None,
+    bars: Collection[int] | None = None,
 ) -> list[Request]:
     """Group the lines worth asking about (:func:`can_change`) into requests.
 
     Lines asked about together span at most ``window_lines`` lines, and are close enough that
     their context runs together; each request shows ``context_lines`` lines before and after
     them. Every line worth asking about is asked about exactly once, in order. ``signs`` are
-    the lines' signs of junk (worked out from the lines alone when not given).
+    the lines' signs of junk, and ``bars`` the lines where no chapter can start
+    (:func:`start_bars`); both are worked out from the lines alone when not given.
     """
     signs = junk_signs(lines) if signs is None else signs
-    asked = [index for index, line in enumerate(lines) if can_change(line, signs[index], options)]
+    bars = start_bars(lines) if bars is None else bars
+    asked = [
+        index
+        for index, line in enumerate(lines)
+        if can_change(line, signs[index], options, barred=index in bars)
+    ]
     gap = 2 * options.context_lines + 1  # further apart than this, the context wouldn't touch
     groups: list[list[int]] = []
     for index in asked:
@@ -414,7 +439,10 @@ def _example(options: JudgeOptions) -> list[dict[str, str]]:
     """The worked example as a user message and the assistant's answer."""
     lines = [line for line, _ in EXAMPLE]
     signs = example_signs()
-    asked = [i for i, line in enumerate(lines) if can_change(line, signs[i], options)]
+    bars = start_bars(lines)
+    asked = [
+        i for i, line in enumerate(lines) if can_change(line, signs[i], options, barred=i in bars)
+    ]
     labels = {index + 1: EXAMPLE[index][1] for index in asked}
     return [
         {"role": "user", "content": prompt(lines, list(labels), options)},
@@ -764,11 +792,14 @@ def _filler(text: str) -> bool:
 class ContentsLists:
     """What :func:`find_contents_lists` found: the entries of contents lists and lists of
     illustrations, the headings over them, and the page numbers on lines of their own
-    among them (a list printed in two columns, its page numbers read as lines of their own)."""
+    among them (a list printed in two columns, its page numbers read as lines of their own).
+    ``spans`` holds every line of each list, from its heading (or its first entry) to its
+    last entry, the lines between entries included."""
 
     entries: frozenset[int]
     headings: frozenset[int]
     page_numbers: frozenset[int]
+    spans: frozenset[int] = frozenset()
 
 
 def find_contents_lists(lines: Sequence[str], *, title: str = "") -> ContentsLists:
@@ -805,6 +836,7 @@ def find_contents_lists(lines: Sequence[str], *, title: str = "") -> ContentsLis
     entries: set[int] = set()
     headings: set[int] = set()
     page_numbers: set[int] = set()
+    spans: set[int] = set()
     heads = [index for index, text in enumerate(texts) if heads_a_list(text)]
     for run in runs:
         start = run[0]
@@ -829,19 +861,63 @@ def find_contents_lists(lines: Sequence[str], *, title: str = "") -> ContentsLis
                 index for index in range(heading + 1, start) if _PAGE_COLUMN.match(texts[index])
             )
             span = range(heading + 1, run[-1])
+            spans.update(range(max(heading, 0), run[-1] + 1))
         elif len(led) >= _LEADER_RUN:
             entries.update(led)
             span = range(led[0], led[-1])
+            spans.update(range(led[0], led[-1] + 1))
         else:
             continue
         page_numbers.update(index for index in span if _PAGE_LINE.match(texts[index]))
-    return ContentsLists(frozenset(entries), frozenset(headings), frozenset(page_numbers))
+    return ContentsLists(
+        frozenset(entries), frozenset(headings), frozenset(page_numbers), frozenset(spans)
+    )
 
 
 def contents_entries(lines: Sequence[str], *, title: str = "") -> frozenset[int]:
     """The lines that are entries in a contents list or a list of illustrations
     (:func:`find_contents_lists`)."""
     return find_contents_lists(lines, title=title).entries
+
+
+# The title of an index, as cleanup reads one: "INDEX", "General Index", "Subject Index."
+_INDEX_TITLE = re.compile(r"^\W*(?:general\s+|subject\s+)?index\b", re.IGNORECASE)
+
+
+def listed_lines(lines: Sequence[str], *, title: str = "") -> frozenset[int]:
+    """The lines in a contents list, a list of illustrations or an index: every line of a
+    chapter titled as one ("CONTENTS", "ILLUSTRATIONS", "List of Plates", "INDEX"), and
+    every line of a list :func:`find_contents_lists` finds, from its heading (or its first
+    entry) to its last entry. Their entries often read as headings ("CHAPTER II. Strong
+    Temptations", with no page number, in a chapter titled "CONTENTS"), and so do the titles
+    in a list of illustrations ("Aunt Polly Beguiled") and an index's names ("Cardan,
+    184")."""
+    if heads_a_list(title) or _INDEX_TITLE.match(plain(title)):
+        return frozenset(range(len(lines)))
+    return find_contents_lists(lines, title=title).spans
+
+
+# Why no chapter can start on a line, because of where it is (see :func:`start_bars`).
+IN_A_LIST = "it's in a contents list, a list of illustrations or an index"
+PAGE_FURNITURE = "cleanup removes it as a page number or a running header"
+
+
+def start_bars(
+    lines: Sequence[str], *, title: str = "", furniture: Iterable[int] = ()
+) -> dict[int, str]:
+    """The lines where no chapter can start because of where they are, by index, with why.
+
+    - **In a contents list, a list of illustrations or an index** (:func:`listed_lines`):
+      splitting one into chapters would make each entry a chapter of its own, so cleanup,
+      which leaves such a list out whole, would read them all out, and the audiobook would
+      have a chapter for each.
+    - **The page furniture cleanup removes** (``furniture``, the indices of the lines that
+      :func:`tomecast.cleanup.find_furniture` finds): a running header made a chapter's
+      title would be read out.
+    """
+    bars = dict.fromkeys(sorted(listed_lines(lines, title=title)), IN_A_LIST)
+    bars.update(dict.fromkeys(furniture, PAGE_FURNITURE))
+    return bars
 
 
 def _header_number(text: str) -> str | None:
@@ -1093,12 +1169,15 @@ def guard(
     *,
     title: str = "",
     signs: Sequence[str | None] | None = None,
+    bars: Mapping[int, str] | None = None,
 ) -> tuple[dict[int, Verdict], list[Refusal]]:
     """Refuse the verdicts that could lose real text or make a bad chapter. Refused lines
-    are kept as they are. ``title`` is the chapter title the lines come under, if any, and
-    ``signs`` the lines' signs of junk (:func:`junk_signs`, worked out from the lines alone
-    when not given)."""
+    are kept as they are. ``title`` is the chapter title the lines come under, if any,
+    ``signs`` the lines' signs of junk (:func:`junk_signs`) and ``bars`` the lines where no
+    chapter can start (:func:`start_bars`), both worked out from the lines and the title when
+    not given."""
     signs = junk_signs(lines, title=title) if signs is None else signs
+    bars = start_bars(lines, title=title) if bars is None else bars
     allowed: dict[int, Verdict] = {}
     refused: list[Refusal] = []
     for index in sorted(verdicts):
@@ -1122,6 +1201,8 @@ def guard(
         elif verdict is Verdict.CHAPTER_START:
             if count > options.max_heading_words:
                 reason = f"{count} words is too long for a heading"
+            elif index in bars:
+                reason = bars[index]
             else:
                 reason = _start_refusal(line)
         else:
@@ -1140,21 +1221,23 @@ def apply_verdicts(
     *,
     title: str = "",
     signs: Sequence[str | None] | None = None,
+    bars: Mapping[int, str] | None = None,
 ) -> Edit:
     """Make the edits: leave out dropped lines and split at chapter starts.
 
     The verdicts go through :func:`guard` first, and the result through :func:`check_edit`,
     so this never returns an edit that changes a kept line. ``title`` is the chapter title
     the lines come under, if any: a chapter start on the first line would only repeat it,
-    so it's refused. ``signs`` are the lines' signs of junk (:func:`junk_signs`, worked out
-    from the lines alone when not given).
+    so it's refused. ``signs`` are the lines' signs of junk (:func:`junk_signs`) and
+    ``bars`` the lines where no chapter can start (:func:`start_bars`), both worked out from
+    the lines and the title when not given.
     """
     options = options or JudgeOptions()
     original = tuple(lines)
     signs = tuple(junk_signs(original, title=title) if signs is None else signs)
     if len(signs) != len(original):
         raise ValueError(f"{len(signs)} signs for {len(original)} lines")
-    allowed, refused = guard(original, verdicts, options, title=title, signs=signs)
+    allowed, refused = guard(original, verdicts, options, title=title, signs=signs, bars=bars)
     if title and allowed.get(0) is Verdict.CHAPTER_START:
         del allowed[0]
         refused.append(Refusal(0, Verdict.CHAPTER_START, "the chapter already starts here"))
@@ -1243,14 +1326,16 @@ def judge_lines(
     stats: Stats | None = None,
     *,
     signs: Sequence[str | None] | None = None,
+    bars: Collection[int] | None = None,
     cancelled: Callable[[], bool] | None = None,
 ) -> dict[int, Verdict]:
     """Ask the model about the lines worth asking about, a request at a time (see
     :func:`requests`). Returns its verdicts by 0-based index (unguarded:
     :func:`apply_verdicts` applies the guards). Lines it isn't asked about are kept.
-    ``signs`` are the lines' signs of junk (:func:`junk_signs`, worked out from the lines
-    alone when not given). ``cancelled`` is asked before each request: when it returns True,
-    the pass stops (:class:`JudgeStopped`).
+    ``signs`` are the lines' signs of junk (:func:`junk_signs`) and ``bars`` the lines where
+    no chapter can start (:func:`start_bars`), both worked out from the lines alone when not
+    given. ``cancelled`` is asked before each request: when it returns True, the pass stops
+    (:class:`JudgeStopped`).
 
     A request whose replies keep failing, or that times out, gets no verdicts, so its lines
     are kept, and the next request is asked.
@@ -1262,7 +1347,7 @@ def judge_lines(
     options = options or JudgeOptions()
     stats = stats if stats is not None else Stats()
     verdicts: dict[int, Verdict] = {}
-    for request in requests(lines, options, signs):
+    for request in requests(lines, options, signs, bars):
         if cancelled is not None and cancelled():
             raise JudgeStopped("The AI pass was stopped.", verdicts)
         shown = [lines[index] for index in request.shown]
@@ -1320,8 +1405,10 @@ class LeftOut:
     chapters: tuple[str, ...]  # the titles of the chapters they were in, each once, in order
 
 
-# Why a chapter start was taken back after the edits (see :func:`judge_book`).
+# Why an edit was taken back after the edits were made (see :func:`judge_book`).
 START_LOSES_TEXT = "cleanup would leave out text around it as front matter"
+START_READS_JUNK = "cleanup would read out text the rules alone leave out"
+DROP_READS_JUNK = "without it, cleanup would read out text the rules alone leave out"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1432,11 +1519,24 @@ def block_text(block: Block) -> str:
     return plain(join_lines(block.lines))
 
 
-def raw_chapters_from(chapter: RawChapter, edit: Edit) -> list[RawChapter]:
+def _as_furniture(block: Block) -> Block:
+    """The block marked as page furniture (:attr:`Block.furniture`)."""
+    return block if block.furniture else replace(block, furniture=True)
+
+
+def raw_chapters_from(
+    chapter: RawChapter, edit: Edit, furniture: Collection[int] = ()
+) -> list[RawChapter]:
     """The chapters of a book's layout that one chapter becomes, judged block by block
     (``edit.original`` holds :func:`block_text` of each block). Dropped blocks are left out,
     and each chapter start begins a new chapter titled by its block's text; every other block
-    is kept as it is, page, band and role included, so cleanup still sees the layout."""
+    is kept as it is, page, band and role included, so cleanup still sees the layout.
+
+    The blocks at ``furniture`` (the page numbers and running headers cleanup finds in the
+    book as read: :func:`tomecast.cleanup.find_furniture`) are marked as page furniture
+    (:attr:`Block.furniture`), so cleanup still removes them whatever was left out around
+    them: cleanup counts a running header as one only if it comes up on 3 pages or more, so
+    one left out on some pages but not others would otherwise be read out on the rest."""
     dropped, starts = set(edit.dropped), set(edit.starts)
     parts: list[tuple[str, list[Block]]] = [(chapter.title, [])]
     for index, block in enumerate(chapter.blocks):
@@ -1445,15 +1545,22 @@ def raw_chapters_from(chapter: RawChapter, edit: Edit) -> list[RawChapter]:
         if index in starts:
             parts.append((edit.original[index], []))
         else:
-            parts[-1][1].append(block)
+            parts[-1][1].append(_as_furniture(block) if index in furniture else block)
     if not parts[0][0] and not parts[0][1]:
         parts.pop(0)
     return [RawChapter(title, tuple(blocks)) for title, blocks in parts]
 
 
-def check_raw_chapters(before: RawChapter, edit: Edit, after: Sequence[RawChapter]) -> None:
+def check_raw_chapters(
+    before: RawChapter,
+    edit: Edit,
+    after: Sequence[RawChapter],
+    furniture: Collection[int] = (),
+) -> None:
     """Prove the layout's chapters made from ``before`` hold exactly its blocks minus the
-    dropped ones, in order and unchanged, with the chapter starts' text as titles.
+    dropped ones, in order and unchanged, with the chapter starts' text as titles, and with
+    the blocks at ``furniture`` marked as page furniture and otherwise unchanged (see
+    :func:`raw_chapters_from`).
 
     Raises:
         EditCheckError: if a block or a title changed, moved or went missing.
@@ -1466,15 +1573,20 @@ def check_raw_chapters(before: RawChapter, edit: Edit, after: Sequence[RawChapte
         if index in starts:
             expected.append(edit.original[index])
         elif index not in dropped:
-            expected.append(block)
+            expected.append(_as_furniture(block) if index in furniture else block)
     got: list[str | Block] = []
     for chapter in after:
         if chapter.title:
             got.append(chapter.title)
         got.extend(chapter.blocks)
+
+    def matches(got: str | Block, want: str | Block) -> bool:
+        if isinstance(want, Block):  # the very block, or a copy only marked as furniture
+            return got is want or (want.furniture and got == want)
+        return isinstance(got, str) and _same(got, want)
+
     same = len(got) == len(expected) and all(
-        (a is b) if isinstance(a, Block) else (isinstance(b, str) and _same(a, b))
-        for a, b in zip(got, expected, strict=True)
+        matches(a, b) for a, b in zip(got, expected, strict=True)
     )
     if not same:
         raise EditCheckError(f"the layout made from {before.title!r} doesn't match its blocks")
@@ -1517,6 +1629,48 @@ def edge_ranges(book: Book, edges: int | None) -> list[list[range]]:
     return result
 
 
+@dataclass(frozen=True, slots=True)
+class _Unit:
+    """One chapter as the judge reads it (:func:`judged_lines`), with what it knows of its
+    lines."""
+
+    title: str
+    lines: tuple[str, ...]
+    signs: tuple[str | None, ...]  # each line's sign of junk (:func:`junk_signs`)
+    bars: Mapping[int, str]  # the lines where no chapter can start (:func:`start_bars`)
+    furniture: frozenset[int]  # the blocks cleanup removes as page furniture
+
+
+def _units(book: Book) -> list[_Unit]:
+    """Each chapter the judge reads, with its lines' signs of junk and bars to a chapter
+    start.
+
+    The blocks cleanup removes as page numbers and running headers
+    (:func:`tomecast.cleanup.find_furniture`) are left to it. They have no sign of junk, so
+    they're never dropped (putting one back would change nothing: cleanup still removes it),
+    and no chapter starts on one, so the model isn't asked about them at all. With the "page
+    numbers" rule off, they're read, as the user asked.
+    """
+    on_pages: dict[int, set[int]] = {}
+    for chapter, block in find_furniture(book.raw) if book.raw else ():
+        on_pages.setdefault(chapter, set()).add(block)
+    layout = layout_signs(book)
+    units: list[_Unit] = []
+    for number, (title, lines) in enumerate(judged_lines(book)):
+        furniture = frozenset(on_pages.get(number, ()))
+        signs = junk_signs(lines, title=title, layout=layout[number])
+        units.append(
+            _Unit(
+                title,
+                lines,
+                tuple(None if index in furniture else sign for index, sign in enumerate(signs)),
+                start_bars(lines, title=title, furniture=furniture),
+                furniture,
+            )
+        )
+    return units
+
+
 def judge_book(
     book: Book,
     model: JsonModel,
@@ -1535,15 +1689,25 @@ def judge_book(
     are made there: :func:`tomecast.cleanup.clean` rebuilds such a book's chapters from its
     layout, so edits made only to ``chapters`` would be lost. Its ``chapters`` are then
     rebuilt from the edited layout, as its reader builds them. Page numbers and running
-    headers are found across the whole book's layout (:func:`layout_signs`). The reader's
-    :attr:`Book.warnings` are kept.
+    headers are found across the whole book's layout (:func:`layout_signs`); those cleanup
+    removes anyway aren't asked about, and stay page furniture in the judged layout
+    (:func:`raw_chapters_from`). The reader's :attr:`Book.warnings` are kept.
 
-    A chapter start splits a chapter, and cleanup leaves out short sections before the
-    first numbered chapter as front matter, so a start in the wrong place (on a speaker's
-    name in a verse play, say) could make cleanup leave out real text. So the edits are
-    cleaned with every rule on, and if any word the book would have spoken without the
-    chapter starts isn't spoken with them, the starts in the chapters that lost it are taken
-    back (refused with :data:`START_LOSES_TEXT`), and then all of them if that isn't enough.
+    The judged book must never be worse, once cleaned, than the book cleaned by the rules
+    alone. A chapter start splits a chapter, and cleanup leaves out short sections before
+    the first numbered chapter as front matter, so a start in the wrong place (on a
+    speaker's name in a verse play, say) could make cleanup leave out real text; and an edit
+    can change what cleanup finds, so that it reads out what it would have left out (a
+    contents list split into chapters, or with only some of its lines left out, may no
+    longer read as one). So the edits are cleaned with every rule on, and:
+
+    - if the judged book reads out a word more often than the rules alone do, where the
+      rules alone leave it out, the edits in the chapters that text is in are taken back:
+      their chapter starts (refused with :data:`START_READS_JUNK`), then their drops
+      (:data:`DROP_READS_JUNK`), or every chapter's if that can't be told;
+    - if any word the book would have spoken without the chapter starts isn't spoken with
+      them, the starts in the chapters that lost it are taken back (refused with
+      :data:`START_LOSES_TEXT`), and then all of them if that isn't enough.
 
     With ``edges``, only the first and last ``edges`` lines of the book are judged (see
     :func:`edge_ranges`); the rest are kept as they are. Every result is checked
@@ -1558,14 +1722,10 @@ def judge_book(
     """
     options = options or JudgeOptions()
     stats = stats if stats is not None else Stats()  # one for the book: timeouts add up
-    units = judged_lines(book)
-    furniture = layout_signs(book)
+    units = _units(book)
     found_verdicts: list[dict[int, Verdict]] = []
     stopped: str | None = None
-    for number, ((title, lines), parts) in enumerate(
-        zip(units, edge_ranges(book, edges), strict=True)
-    ):
-        signs = junk_signs(lines, title=title, layout=furniture[number])
+    for number, (unit, parts) in enumerate(zip(units, edge_ranges(book, edges), strict=True)):
         verdicts: dict[int, Verdict] = {}
         for part in parts:
             if stopped is None and cancelled is not None and cancelled():
@@ -1574,11 +1734,12 @@ def judge_book(
                 break
             try:
                 found = judge_lines(
-                    lines[part.start : part.stop],
+                    unit.lines[part.start : part.stop],
                     model,
                     options,
                     stats,
-                    signs=signs[part.start : part.stop],
+                    signs=unit.signs[part.start : part.stop],
+                    bars={index - part.start for index in unit.bars if index in part},
                     cancelled=cancelled,
                 )
             except JudgeStopped as error:
@@ -1588,7 +1749,7 @@ def judge_book(
         found_verdicts.append(verdicts)
         if progress is not None:
             progress(number + 1, len(units))
-    judged, edits = _rebuild(book, found_verdicts, options)
+    judged, edits = _rebuild(book, found_verdicts, options, units)
     return JudgedBook(judged, edits, stopped, book, tuple(found_verdicts), options)
 
 
@@ -1617,33 +1778,57 @@ def _spoken_words(
     return spoken, headings
 
 
+_MATTER = frozenset(Matter)
+
+
+def _left_out(result: CleanupResult) -> set[str]:
+    """Everything a cleaned book leaves out, stripped: the paragraphs and titles of the
+    sections cleanup skipped (front and back matter), and what its rules removed from the
+    rest (page numbers and running headers, captions, footnotes, web addresses…)."""
+    chapters = result.book.chapters
+    texts = {
+        text.strip() for index in result.skipped for text in chapters[index].spoken_paragraphs()
+    }
+    texts.update(removal.text.strip() for removal in result.removed if removal.rule not in _MATTER)
+    return texts
+
+
 def _build(
     book: Book,
+    units: Sequence[_Unit],
     verdicts: Sequence[Mapping[int, Verdict]],
     options: JudgeOptions,
-    no_starts: frozenset[int],
+    starts_back: Mapping[int, str],
+    drops_back: Mapping[int, str],
 ) -> tuple[Book, tuple[Edit, ...]]:
-    """Make and check the edits, the chapter starts in the chapters ``no_starts`` refused."""
-    units = judged_lines(book)
-    furniture = layout_signs(book)
+    """Make and check the edits, with the chapter starts in the chapters (by number) in
+    ``starts_back``, and the drops in those in ``drops_back``, taken back: refused, with the
+    reason each maps to."""
     chapters: list[Chapter] = []
     layout: list[RawChapter] = []
     edits: list[Edit] = []
-    for number, (title, lines) in enumerate(units):
-        signs = junk_signs(lines, title=title, layout=furniture[number])
+    for number, unit in enumerate(units):
         found = verdicts[number] if number < len(verdicts) else {}
-        edit = apply_verdicts(lines, found, options, title=title, signs=signs)
-        if number in no_starts and edit.starts:
-            taken_back = [
-                Refusal(index, Verdict.CHAPTER_START, START_LOSES_TEXT) for index in edit.starts
-            ]
-            drops = {i: v for i, v in found.items() if v is not Verdict.CHAPTER_START}
-            edit = apply_verdicts(lines, drops, options, title=title, signs=signs)
+        edit = apply_verdicts(
+            unit.lines, found, options, title=unit.title, signs=unit.signs, bars=unit.bars
+        )
+        taken_back: list[Refusal] = []
+        if number in starts_back:
+            reason = starts_back[number]
+            taken_back += [Refusal(i, Verdict.CHAPTER_START, reason) for i in edit.starts]
+        if number in drops_back:
+            taken_back += [Refusal(i, Verdict.DROP, drops_back[number]) for i in edit.dropped]
+        if taken_back:
+            lines = {refusal.line for refusal in taken_back}
+            kept = {index: verdict for index, verdict in found.items() if index not in lines}
+            edit = apply_verdicts(
+                unit.lines, kept, options, title=unit.title, signs=unit.signs, bars=unit.bars
+            )
             refused = sorted([*edit.refused, *taken_back], key=lambda refusal: refusal.line)
             edit = replace(edit, refused=tuple(refused))
         if book.raw:
-            made_raw = raw_chapters_from(book.raw[number], edit)
-            check_raw_chapters(book.raw[number], edit, made_raw)
+            made_raw = raw_chapters_from(book.raw[number], edit, unit.furniture)
+            check_raw_chapters(book.raw[number], edit, made_raw, unit.furniture)
             layout.extend(made_raw)
         else:
             made = chapters_from(book.chapters[number], edit)
@@ -1667,39 +1852,69 @@ def _build(
 
 
 def _rebuild(
-    book: Book, verdicts: Sequence[Mapping[int, Verdict]], options: JudgeOptions
+    book: Book,
+    verdicts: Sequence[Mapping[int, Verdict]],
+    options: JudgeOptions,
+    units: Sequence[_Unit] | None = None,
 ) -> tuple[Book, tuple[Edit, ...]]:
-    """Make the edits, taking back chapter starts that would make cleanup (every rule on)
-    leave out text the book speaks without them (see :func:`judge_book`)."""
-    no_starts: frozenset[int] = frozenset()
-    every = frozenset(range(len(verdicts)))
-    judged, edits = _build(book, verdicts, options, no_starts)
+    """Make the edits, taking back those that make the book, cleaned with every rule on,
+    read out what the rules alone leave out, or chapter starts that make it leave out text
+    it reads without them (see :func:`judge_book`)."""
+    units = _units(book) if units is None else units
+    starts_back: dict[int, str] = {}
+    drops_back: dict[int, str] = {}
+    judged, edits = _build(book, units, verdicts, options, starts_back, drops_back)
+    if not any(edit.starts or edit.dropped for edit in edits):
+        return judged, edits  # the book as it was
+    rules = clean(book)
+    rules_spoken, _ = _spoken_words(rules)
+    rules_left_out = _left_out(rules)
+    left_out_words = {word for text in rules_left_out for word in text.split()}
     headings_alone = frozenset(
-        {title.strip() for title, _ in judged_lines(book)}
+        {unit.title.strip() for unit in units}
         | {
             line.strip()
-            for edit in edits
-            for line, sign in zip(edit.original, edit.signs, strict=True)
+            for unit in units
+            for line, sign in zip(unit.lines, unit.signs, strict=True)
             if sign is not None
         }
     )
-    baseline: Counter[str] | None = None
-    while any(edit.starts for edit in edits):
+    baselines: dict[frozenset[int], Counter[str]] = {}  # by the chapters with drops taken back
+    while True:
         result = clean(judged)
-        if not result.skipped:
-            break  # cleanup leaves nothing out, so nothing can be lost
-        if baseline is None:
-            baseline, _ = _spoken_words(clean(_build(book, verdicts, options, every)[0]))
         spoken, headings = _spoken_words(result, headings_alone)
-        if not baseline - spoken - headings:
-            break
-        culprits = _culprits(result, edits, book) - no_starts
-        no_starts = no_starts | (culprits or every)
-        judged, edits = _build(book, verdicts, options, no_starts)
-    return judged, edits
+        if any(word in left_out_words for word in spoken - rules_spoken):
+            # It reads out what the rules alone leave out: take back the edits around it.
+            culprits = _junk_culprits(rules, rules_left_out, result, units, edits)
+            if not culprits:  # it can't be told where from: every edit could be
+                culprits = [
+                    number for number, edit in enumerate(edits) if edit.starts or edit.dropped
+                ]
+            with_starts = [number for number in culprits if edits[number].starts]
+            if with_starts:
+                starts_back.update(dict.fromkeys(with_starts, START_READS_JUNK))
+            elif culprits:
+                drops_back.update(dict.fromkeys(culprits, DROP_READS_JUNK))
+            else:
+                raise EditCheckError("the book as read reads out what the rules leave out")
+        elif any(edit.starts for edit in edits) and result.skipped:
+            key = frozenset(drops_back)
+            if key not in baselines:
+                every = dict.fromkeys(range(len(units)), START_LOSES_TEXT)
+                made, _ = _build(book, units, verdicts, options, every, drops_back)
+                baselines[key], _ = _spoken_words(clean(made))
+            if not baselines[key] - spoken - headings:
+                return judged, edits
+            culprits = _culprits(result, units, edits) or [
+                number for number, edit in enumerate(edits) if edit.starts
+            ]
+            starts_back.update(dict.fromkeys(culprits, START_LOSES_TEXT))
+        else:
+            return judged, edits
+        judged, edits = _build(book, units, verdicts, options, starts_back, drops_back)
 
 
-def _culprits(result: CleanupResult, edits: Sequence[Edit], source: Book) -> frozenset[int]:
+def _culprits(result: CleanupResult, units: Sequence[_Unit], edits: Sequence[Edit]) -> list[int]:
     """The chapters (as in ``edits``) with chapter starts whose text cleanup left out: a
     section left out has their title, a start's heading or one of their lines."""
     left_out: set[str] = set()
@@ -1707,9 +1922,41 @@ def _culprits(result: CleanupResult, edits: Sequence[Edit], source: Book) -> fro
         chapter = result.book.chapters[index]
         left_out.add(chapter.title.strip())
         left_out.update(paragraph.strip() for paragraph in chapter.paragraphs)
-    return frozenset(
+    return [
         number
-        for number, ((title, _), edit) in enumerate(zip(judged_lines(source), edits, strict=True))
+        for number, (unit, edit) in enumerate(zip(units, edits, strict=True))
         if edit.starts
-        and (title.strip() in left_out or any(line.strip() in left_out for line in edit.original))
-    )
+        and (unit.title.strip() in left_out or any(line.strip() in left_out for line in unit.lines))
+    ]
+
+
+def _junk_culprits(
+    rules: CleanupResult,
+    rules_left_out: set[str],
+    result: CleanupResult,
+    units: Sequence[_Unit],
+    edits: Sequence[Edit],
+) -> list[int]:
+    """The chapters (as in ``edits``) with edits that hold a line the judged book
+    (``result``) reads out more often than the rules alone (``rules``) do, and that the
+    rules alone leave out (``rules_left_out``, :func:`_left_out`): an entry of a contents
+    list made a chapter's title, say. A line that's in one chapter only points at it, so if
+    any do, only the chapters they're in are given: the same short line can be in a
+    contents list and in the text ("30 B.C. to 641 A.D."), and a chapter's starts shouldn't
+    be taken back for a list elsewhere."""
+
+    def read(cleaned: CleanupResult) -> Counter[str]:
+        chapters = cleaned.book.chapters
+        return Counter(
+            text.strip() for index in cleaned.kept for text in chapters[index].spoken_paragraphs()
+        )
+
+    junk = {line for line in read(result) - read(rules) if line in rules_left_out}
+    owners: dict[str, set[int]] = {}
+    for number, unit in enumerate(units):
+        for text in (unit.title, *unit.lines):
+            if text.strip() in junk:
+                owners.setdefault(text.strip(), set()).add(number)
+    edited = {number for number, edit in enumerate(edits) if edit.starts or edit.dropped}
+    alone = {number for found in owners.values() if len(found) == 1 for number in found}
+    return sorted((alone & edited) or {n for found in owners.values() for n in found} & edited)

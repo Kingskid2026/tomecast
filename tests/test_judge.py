@@ -4,6 +4,8 @@ kept line changed. No model runs here: a fake one answers with canned JSON."""
 from __future__ import annotations
 
 import json
+import random
+import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
@@ -14,17 +16,22 @@ import pytest
 from tomecast.ai.judge import (
     CONTENTS_ENTRY,
     CONTENTS_HEADING,
+    DROP_READS_JUNK,
     EDITORS_NOTE,
     EXAMPLE,
+    IN_A_LIST,
     INSIDE_NOTE,
     NO_WORDS,
+    PAGE_FURNITURE,
     PAGE_NUMBER,
     PRODUCERS_NOTE,
     RUNNING_HEADER,
     START_LOSES_TEXT,
+    START_READS_JUNK,
     SYSTEM_PROMPT,
     Edit,
     EditCheckError,
+    JudgedBook,
     JudgeOptions,
     JudgeOutputError,
     JudgeStopped,
@@ -48,6 +55,7 @@ from tomecast.ai.judge import (
     judge_lines,
     junk_signs,
     layout_signs,
+    listed_lines,
     looks_like_contents_entry,
     looks_like_heading,
     looks_like_sentence,
@@ -62,9 +70,10 @@ from tomecast.ai.judge import (
     requests,
     running_headers,
     schema,
+    start_bars,
 )
 from tomecast.book import Band, Block, Book, Chapter, RawChapter, Role
-from tomecast.cleanup import CleanupOptions, CleanupResult, clean
+from tomecast.cleanup import CleanupOptions, CleanupResult, clean, find_furniture
 
 # Public domain: O. Henry, "The Gift of the Magi" (1905), with the junk a PDF or a scanned
 # text leaves behind.
@@ -117,6 +126,10 @@ class FakeModel:
         assert isinstance(properties, dict)
         return [int(key) for key in properties]
 
+    def asked_lines(self) -> list[str]:
+        """The lines every request asked about, as shown to the model."""
+        return lines_asked(self.prompts, self.schemas)
+
     def generate_json(
         self,
         messages: Sequence[Message],
@@ -140,6 +153,41 @@ class FakeModel:
         elif not isinstance(reply, str):
             reply = labelled(self.asked(), reply.get("drop", ()), reply.get("chapter_start", ()))
         return Reply(reply, prompt_tokens=10, generated_tokens=3, prompt_ms=100, generated_ms=300)
+
+
+def lines_asked(prompts: Sequence[str], schemas: Sequence[Mapping[str, object]]) -> list[str]:
+    """The lines the requests asked about, as shown to the model."""
+    lines: list[str] = []
+    for text, request in zip(prompts, schemas, strict=True):
+        shown = dict(re.findall(r"^\[(\d+)\] (.*)$", text, re.MULTILINE))
+        properties = request["properties"]
+        assert isinstance(properties, dict)
+        lines += [shown[key] for key in properties]
+    return lines
+
+
+class RandomModel:
+    """Labels every line it's asked about keep, drop or chapter start, at random (seeded):
+    the reviews' stand-in for a model that's often wrong."""
+
+    def __init__(self, seed: int, labels: Sequence[Verdict] = tuple(Verdict)) -> None:
+        self.random = random.Random(seed)
+        self.labels = [label.value for label in labels]
+        self.prompts: list[str] = []
+        self.schemas: list[Mapping[str, object]] = []
+
+    def generate_json(
+        self,
+        messages: Sequence[Message],
+        schema: Mapping[str, object],
+        max_tokens: int,
+        timeout: float,
+    ) -> Reply:
+        self.prompts.append(messages[-1]["content"])
+        self.schemas.append(schema)
+        properties = schema["properties"]
+        assert isinstance(properties, dict)
+        return Reply(json.dumps({key: self.random.choice(self.labels) for key in properties}))
 
 
 def spoken(edit: Edit) -> list[str]:
@@ -1088,12 +1136,12 @@ def test_left_out_lines_are_grouped_and_any_can_be_put_back() -> None:
 
 
 def test_judge_book_keeps_a_title_whose_lines_were_all_dropped() -> None:
-    chapter = Chapter("Contents", ("The Gift 1", "The Combs 9", "CHAPTER I.", "Text."))
+    chapter = Chapter("I. THE GIFT", ("[Illustration]", "[Pg 12]", "CHAPTER II.", "Text."))
     model = FakeModel([{"drop": [1, 2], "chapter_start": [3]}])
     judged = judge_book(Book("T", (), None, (chapter,)), model)
     assert [(c.title, c.paragraphs) for c in judged.book.chapters] == [
-        ("Contents", ()),
-        ("CHAPTER I.", ("Text.",)),
+        ("I. THE GIFT", ()),
+        ("CHAPTER II.", ("Text.",)),
     ]
 
 
@@ -1382,7 +1430,8 @@ def test_a_book_with_a_layout_keeps_the_judges_edits_through_cleanup() -> None:
     model = FakeModel([{"drop": [1], "chapter_start": [5]}])
     judged = judge_book(book, model)
     assert judged.dropped == 1 and judged.refused == 0
-    assert model.asked() == [1, 3, 5]  # the note, the page number and the heading
+    # The note and the heading. The page number is cleanup's, so the model isn't asked.
+    assert model.asked() == [1, 5]
     # The judged book's layout has the edits, so cleanup keeps them.
     cleaned = clean(judged.book).book
     spoken_text = [p for chapter in cleaned.chapters for p in chapter.spoken_paragraphs()]
@@ -1396,10 +1445,13 @@ def test_a_book_with_a_layout_keeps_the_judges_edits_through_cleanup() -> None:
     # Its chapters are rebuilt from the edited layout, as the PDF reader builds them.
     found = clean(Book("T", (), None, (), None, judged.book.raw), CleanupOptions.keep_everything())
     assert judged.book.chapters == found.book.chapters
-    # Every block kept is the very block it was, page, band and all.
+    # Every block kept is the very block it was, page, band and all, but the page number:
+    # cleanup removes it, so it's marked as page furniture, and cleanup still does.
     kept = [block for chapter in judged.book.raw for block in chapter.blocks]
-    assert [id(block) for block in kept] == [
-        id(block) for i, block in enumerate(book.raw[0].blocks) if i not in {0, 4}
+    original = [block for i, block in enumerate(book.raw[0].blocks) if i not in {0, 4}]
+    assert kept[1] == replace(original[1], furniture=True) and not original[1].furniture
+    assert [id(block) for i, block in enumerate(kept) if i != 1] == [
+        id(block) for i, block in enumerate(original) if i != 1
     ]
 
 
@@ -1417,7 +1469,7 @@ def test_judge_book_keeps_the_readers_warnings() -> None:
     assert clean(judged.book).book.warnings == (warning,)
     laid_out = replace(laid_out_book(), warnings=(warning,))
     judged = judge_book(laid_out, FakeModel([DROP_EVERYTHING]))
-    assert judged.dropped == 2
+    assert judged.dropped == 1  # the note: the page number is left to cleanup
     assert judged.book.warnings == (warning,)
     assert clean(judged.book).book.warnings == (warning,)
 
@@ -1466,6 +1518,263 @@ def test_judge_book_finds_running_headers_across_the_whole_book() -> None:
 
 def test_edge_ranges_count_the_blocks_of_a_book_with_a_layout() -> None:
     assert edge_ranges(laid_out_book(), 2) == [[range(0, 2), range(5, 7)]]
+
+
+# --- the judged book is never worse, cleaned, than the rules alone make it ---
+
+HEADER = "CH. I] EGYPTIAN AND PHOENICIAN MATHEMATICS {}"
+
+
+def headed_book(pages: int = 8) -> Book:
+    """After Rouse Ball's *A Short Account of the History of Mathematics* (1908), read from
+    a PDF: a running header with the page's number at the top of every page, set apart in
+    a band, so cleanup removes it, and a word broken over every page break ("geome-", the
+    header, "try")."""
+    blocks: list[Block] = []
+    for page in range(pages):
+        blocks.append(Block((HEADER.format(page + 2),), page=page, band=Band.TOP))
+        if page:
+            text = f"try was their art on page {page}, and they measured the land after floods."
+            blocks.append(Block((text,), page=page, continues=True))
+        blocks.append(Block(("[Illustration]",), page=page))
+        if page < pages - 1:
+            text = "The priests kept the records of the fields, and the history of geome-"
+        else:
+            text = "So ends the first chapter."
+        blocks.append(Block((text,), page=page))
+    raw = (RawChapter("CHAPTER I.", tuple(blocks)),)
+    found = clean(Book("History", (), "en", (), None, raw), CleanupOptions.keep_everything())
+    return Book("History", (), "en", found.book.chapters, None, raw)
+
+
+def words_after_cleanup(book: Book) -> Counter[str]:
+    """Every word cleanup has spoken (titles included), with how many times."""
+    result = clean(book)
+    return Counter(
+        word
+        for index in result.kept
+        for text in result.book.chapters[index].spoken_paragraphs()
+        for word in text.split()
+    )
+
+
+def dropped_words(judged: JudgedBook) -> Counter[str]:
+    return Counter(word for e in judged.edits for i in e.dropped for word in e.original[i].split())
+
+
+def test_a_running_header_cleanup_removes_is_never_read_out_whatever_the_model_does() -> None:
+    """From the review of PR #63: on Rouse Ball's *History of Mathematics*, the model left out
+    a running header on 5 pages and kept it on 2, so it no longer came up often enough for
+    cleanup to remove it, and the book read out "geome-", the header, "try". Lines cleanup
+    removes as page furniture aren't asked about now, and stay page furniture in the judged
+    book, so a model that drops lines at random never makes cleanup read one out."""
+    book = headed_book()
+    rules = words_after_cleanup(book)
+    # The rules remove the header, and join the word over each of the 7 page breaks.
+    assert rules["EGYPTIAN"] == 0 and rules["geometry"] == 7
+    for seed in range(8):
+        model = RandomModel(seed)
+        judged = judge_book(book, model)
+        asked = lines_asked(model.prompts, model.schemas)
+        assert asked and not any("EGYPTIAN" in line for line in asked)
+        headers = [b for chapter in judged.book.raw for b in chapter.blocks if b.band is Band.TOP]
+        assert len(headers) == 8 and all(header.furniture for header in headers)
+        after = words_after_cleanup(judged.book)
+        assert after - rules == Counter()  # nothing the rules leave out is read
+        assert rules - after - dropped_words(judged) == Counter()  # nor lost
+
+
+def test_page_furniture_stays_furniture_when_only_some_of_it_is_left_out() -> None:
+    """The judged layout marks the blocks cleanup found as page furniture in the book as
+    read (:attr:`Block.furniture`), so leaving out a running header on some pages can't
+    leave too few of it on the rest for cleanup to count it as one."""
+    book = headed_book()
+    raw = book.raw[0]
+    lines = [block_text(block) for block in raw.blocks]
+    headers = [i for i, block in enumerate(raw.blocks) if block.band is Band.TOP]
+    furniture = {block for _, block in find_furniture(book.raw)}
+    assert furniture == set(headers)
+    signs = [RUNNING_HEADER if i in headers else None for i in range(len(lines))]
+    # Left out on every page but 2, as the model did on Rouse Ball's pages 3, 4, 6, 7 and 8.
+    verdicts = {headers[page]: Verdict.DROP for page in (1, 2, 4, 5, 6, 7)}
+    edit = apply_verdicts(lines, verdicts, title=raw.title, signs=signs)
+    assert len(edit.dropped) == 6
+
+    def read(chapters: Sequence[RawChapter]) -> str:
+        cleaned = clean(Book("History", (), "en", (), None, tuple(chapters))).book
+        return " ".join(text for chapter in cleaned.chapters for text in chapter.paragraphs)
+
+    marked = raw_chapters_from(raw, edit, furniture)
+    check_raw_chapters(raw, edit, marked, furniture)
+    assert "EGYPTIAN" not in read(marked) and read(marked).count("geometry") == 7
+    # Unmarked, the 2 left come up too few times to count, and are read out, breaking
+    # "geome-" and "try" apart: what the review found.
+    unmarked = raw_chapters_from(raw, edit)
+    assert read(unmarked).count("EGYPTIAN") == 2 and read(unmarked).count("geometry") == 6
+    # The check knows the furniture must be marked, and nothing else changed.
+    with pytest.raises(EditCheckError):
+        check_raw_chapters(raw, edit, unmarked, furniture)
+    changed = [
+        replace(marked[0], blocks=(replace(marked[0].blocks[0], page=99), *marked[0].blocks[1:]))
+    ]
+    with pytest.raises(EditCheckError):
+        check_raw_chapters(raw, edit, changed, furniture)
+
+
+TOM_SAWYER = "The Adventures of Tom Sawyer"
+# Tom Sawyer's contents and list of illustrations (Project Gutenberg's EPUB, pg74): no page
+# numbers, and entries that read as headings.
+ENTRIES = (
+    "CHAPTER I. Tom Plays\u2014The Fence\u2014A Trick",
+    "CHAPTER II. Strong Temptations\u2014Strategic Movements",
+    "CHAPTER III. Tom as a General\u2014Triumph and Reward",
+    "CHAPTER IV. Mental Acrobatics\u2014Attending Sunday\u2014School",
+    "CHAPTER V. A Useful Minister\u2014In Church\u2014The Climax",
+)
+PICTURES = ("Tom at Home", "Aunt Polly Beguiled", "A Good Opportunity", "Who\u2019s Afraid")
+
+
+def tom_sawyer(*front: Chapter) -> Book:
+    story = tuple(
+        Chapter(
+            f"CHAPTER {numeral}",
+            tuple(
+                f"Sentence {n} of chapter {numeral}, {' '.join(['word'] * 9)}." for n in range(3)
+            ),
+        )
+        for numeral in ("I", "II", "III", "IV", "V")
+    )
+    return Book(TOM_SAWYER, ("Mark Twain",), "en", (*front, *story))
+
+
+def test_a_contents_list_never_becomes_chapters() -> None:
+    """From the review of PR #63: a model that starts a chapter at every line it may made
+    each entry of Tom Sawyer's contents a chapter of its own ("CHAPTER II. Strong
+    Temptations"), and each title in its list of illustrations, so cleanup read them all
+    out, and the audiobook had 52 extra chapters. No chapter starts in a chapter titled as a
+    contents list, a list of illustrations or an index, so the model isn't even asked."""
+    index = Chapter("INDEX", ("Aunt Polly, 3", "Becky Thatcher, 12", "Injun Joe, 40"))
+    book = tom_sawyer(Chapter("CONTENTS", ENTRIES), Chapter("ILLUSTRATIONS", PICTURES))
+    book = replace(book, chapters=(*book.chapters, index))
+    model = FakeModel([START_EVERYTHING] * 10)
+    judged = judge_book(book, model)
+    assert model.prompts == []
+    assert judged.book == book
+    titles = [c.title for c in clean(judged.book).book.chapters if c.title.startswith("CHAPTER")]
+    assert titles == ["CHAPTER I", "CHAPTER II", "CHAPTER III", "CHAPTER IV", "CHAPTER V"]
+    # Even when it's asked about them for another reason, a start there is refused.
+    starts = dict.fromkeys(range(len(ENTRIES)), Verdict.CHAPTER_START)
+    edit = apply_verdicts(ENTRIES, starts, title="CONTENTS")
+    assert edit.starts == () and {r.reason for r in edit.refused} == {IN_A_LIST}
+
+
+def test_no_chapter_starts_anywhere_in_a_contents_list_found_in_a_chapter() -> None:
+    """A list found under a contents heading bars chapter starts on every line of it, from
+    its heading to its last entry, lines between entries included; the text after it is
+    the book's."""
+    lines = (
+        "CONTENTS",
+        "PAGE",
+        "I. Down the Rabbit-Hole 1",
+        "The Pool of Tears 11",
+        "The Caucus-Race",  # a line between entries
+        "Advice from a Caterpillar 29",
+        "CHAPTER I.",
+        "Alice was beginning to get very tired.",
+    )
+    assert listed_lines(lines) == frozenset(range(6))
+    edit = apply_verdicts(lines, dict.fromkeys(range(len(lines)), Verdict.CHAPTER_START))
+    assert edit.starts == (6,)
+    assert [(r.line, r.reason) for r in edit.refused] == [
+        *((line, IN_A_LIST) for line in range(6)),
+        (7, "it reads as a sentence, not a heading"),
+    ]
+    # The lines a model isn't asked about: the list's lines can only be dropped.
+    model = FakeModel([START_EVERYTHING])
+    judge_lines(lines, model)
+    assert model.asked_lines() == [*lines[:4], lines[5], lines[6]]
+
+
+def test_start_bars_say_why_by_where_the_line_is() -> None:
+    lines = ("CONTENTS", "Down the Rabbit-Hole 1", "The Pool of Tears 11", "TEXT", "12")
+    assert start_bars(lines, furniture=[4]) == {
+        0: IN_A_LIST, 1: IN_A_LIST, 2: IN_A_LIST, 4: PAGE_FURNITURE
+    }  # fmt: skip
+    assert start_bars(("Tom at Home", "Jim"), title="List of Illustrations") == {
+        0: IN_A_LIST, 1: IN_A_LIST
+    }  # fmt: skip
+    assert set(start_bars(("Cardan, 184",), title="General Index.")) == {0}
+    assert start_bars(("Tom at Home", "Jim"), title="Tom at Home") == {}
+
+
+def test_a_start_that_makes_cleanup_read_out_what_the_rules_leave_out_is_taken_back() -> None:
+    """A contents list without page numbers on a title page isn't found as a list, so a
+    start on each entry passes the guards. But cleanup leaves the title page out, and the
+    entries made chapters would be read out (the first, a numbered chapter, would end the
+    front matter). So the starts are taken back, and the book reads what the rules read."""
+    title_page = Chapter(TOM_SAWYER, ("BY MARK TWAIN", "CONTENTS", *ENTRIES))
+    book = tom_sawyer(title_page)
+    starts = dict.fromkeys(range(len(title_page.paragraphs)), Verdict.CHAPTER_START)
+    allowed = apply_verdicts(title_page.paragraphs, starts, title=TOM_SAWYER).starts
+    assert allowed == (1, 2, 3, 4, 5, 6)  # the guards alone let them all through
+    judged = judge_book(book, FakeModel([START_EVERYTHING] * 2))
+    assert judged.edits[0].starts == ()
+    assert [r.line for r in judged.edits[0].refused if r.reason == START_READS_JUNK] == [
+        1, 2, 3, 4, 5, 6
+    ]  # fmt: skip
+    assert spoken_after_cleanup(judged.book) == spoken_after_cleanup(book)
+
+
+def test_drops_that_make_cleanup_read_out_what_the_rules_leave_out_are_taken_back() -> None:
+    """Cleanup tells a contents list by its lines: 3 or more, most of them, end in a page
+    number. A model that leaves out the heading and most of the entries, but not all, leaves
+    too few for that, and cleanup would read out the rest. So those drops are taken back."""
+    numerals = ("I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII")
+    entries = tuple(
+        f"{numeral}. The Tale of the Long Road Home and Away {page * 9 + 1}"
+        for page, numeral in enumerate(numerals)
+    )
+    contents = Chapter("Of the Road", ("CONTENTS", *entries))
+    story = tuple(
+        Chapter(
+            f"CHAPTER {numeral}",
+            tuple(
+                f"Sentence {n} of chapter {numeral}, {' '.join(['word'] * 9)}." for n in range(3)
+            ),
+        )
+        for numeral in numerals[:3]
+    )
+    book = Book("The Long Road", (), "en", (contents, *story))
+    assert clean(book).skipped == {0}  # the rules leave the contents out
+    model = FakeModel([{"drop": list(range(1, 12))}])  # all but the last 2 entries
+    judged = judge_book(book, model)
+    assert model.asked() == list(range(1, 14))
+    assert judged.edits[0].dropped == ()
+    assert [r.reason for r in judged.edits[0].refused] == [DROP_READS_JUNK] * 11
+    assert spoken_after_cleanup(judged.book) == spoken_after_cleanup(book)
+
+
+def test_only_the_chapter_whose_lines_are_read_out_loses_its_starts() -> None:
+    """Starts are taken back in the chapter that holds what's read out. A line that's in
+    another chapter too ("NEW YORK", on the title page and in the story) doesn't point at
+    that chapter, so its starts stay."""
+    title_page = Chapter("The Gift", ("BY O. HENRY", "NEW YORK", "1905"))
+    story = Chapter(
+        "CHAPTER I",
+        (
+            *(f"Sentence {n} of the story, {' '.join(['word'] * 9)}." for n in range(3)),
+            "NEW YORK",
+            *(f"Sentence {n} of the city, {' '.join(['word'] * 9)}." for n in range(3)),
+            "THE SECOND PART",
+            *(f"Sentence {n} of the end, {' '.join(['word'] * 9)}." for n in range(3)),
+        ),
+    )
+    book = Book("The Gift", ("O. Henry",), "en", (title_page, story))
+    judged = judge_book(book, FakeModel([START_EVERYTHING] * 3))
+    assert judged.edits[0].starts == ()
+    assert {r.reason for r in judged.edits[0].refused} >= {START_READS_JUNK}
+    assert judged.edits[1].starts == (3, 7)
+    assert spoken_after_cleanup(judged.book) == spoken_after_cleanup(book)
 
 
 # --- the gold set (tests/data/judge, public-domain books, labelled by hand) ---

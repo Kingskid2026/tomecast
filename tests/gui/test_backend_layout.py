@@ -148,6 +148,20 @@ def _magi(tmp_path: Path) -> Path:
     return build_sample_book(tmp_path / "magi.pdf")
 
 
+# Lines for the AI cleanup pass to leave out, one in each chapter, that cleanup's rules read:
+# it leaves the page numbers and running headers to cleanup, so the sample book has nothing
+# else for it.
+EDITORS_NOTES = (
+    "[Transcriber's note: spelling as printed.]",
+    "[Copyright by Doubleday, Page and Company.]",
+    "[Blank Page]",
+)
+
+
+def _noted_magi(tmp_path: Path) -> Path:
+    return build_sample_book(tmp_path / "magi.pdf", editors_notes=EDITORS_NOTES)
+
+
 def _read_with_ai(qtbot: QtBot, backend: Backend) -> None:
     backend.setAiLayout(True)
     assert backend.aiLayout is True
@@ -593,7 +607,7 @@ def test_the_ai_cleanup_pass_runs_once_on_each_reading_of_the_pdf(
     pass kept) uses it at once, without the model."""
     model = AiModel()
     backend = make_ai_backend(model)
-    _open(qtbot, backend, _magi(tmp_path))
+    _open(qtbot, backend, _noted_magi(tmp_path))
     rules = backend._raw_book
     _tidy_up(qtbot, backend)
     assert (backend.aiCleanup, backend.aiStep) == (True, "done")
@@ -636,7 +650,7 @@ def test_a_pass_that_ran_but_is_off_is_kept_for_its_reading(
     tmp_path: Path,
 ) -> None:
     backend = make_ai_backend(AiModel())
-    _open(qtbot, backend, _magi(tmp_path))
+    _open(qtbot, backend, _noted_magi(tmp_path))
     rules = backend._raw_book
     _tidy_up(qtbot, backend)
     backend.setAiCleanup(False)
@@ -670,8 +684,7 @@ def test_lines_put_back_stay_put_back_when_the_reading_changes_and_back(
     left out again, without a word, the lines the user had put back. Each reading keeps its
     lines put back, even one whose Restore was still being made when the switch changed."""
     backend = make_ai_backend(AiModel())
-    _open(qtbot, backend, _magi(tmp_path))
-    backend.setSkipPageNumbers(False)  # the lines it leaves out here are page numbers
+    _open(qtbot, backend, _noted_magi(tmp_path))
     _read_with_ai(qtbot, backend)
     by_layout = _spoken_words(backend)
     _tidy_up(qtbot, backend)
@@ -738,7 +751,7 @@ def test_reading_the_layout_while_the_ai_pass_works_runs_it_again_after(
 
     monkeypatch.setattr(llama, "stop_all_servers", stop_all_servers)
     backend = make_ai_backend(model)
-    _open(qtbot, backend, _magi(tmp_path))
+    _open(qtbot, backend, _noted_magi(tmp_path))
     rules = backend._raw_book
     backend.setAiCleanup(True)
     backend.acceptAiDownload()
@@ -777,7 +790,7 @@ def test_tidy_up_ticked_while_the_layout_is_read_waits_for_it(
     fake_pass.detector = held
     model = AiModel()
     backend = make_ai_backend(model)
-    _open(qtbot, backend, _magi(tmp_path))
+    _open(qtbot, backend, _noted_magi(tmp_path))
     rules = backend._raw_book
     _slow_window(monkeypatch)
     backend.setAiLayout(True)
@@ -819,7 +832,7 @@ def test_stopping_the_layout_pass_lets_a_waiting_ai_pass_run_on_the_rules_readin
     held = Held()
     fake_pass.detector = held
     backend = make_ai_backend(AiModel())
-    _open(qtbot, backend, _magi(tmp_path))
+    _open(qtbot, backend, _noted_magi(tmp_path))
     rules = backend._raw_book
     backend.setAiLayout(True)
     assert held.holding.wait(PASS_TIMEOUT / 1000)
@@ -846,7 +859,7 @@ def test_opening_another_book_stops_the_ai_pass_at_once(
     model = AiModel(block=True)
     monkeypatch.setattr(llama, "stop_all_servers", model.release.set)
     backend = make_ai_backend(model)
-    _open(qtbot, backend, _magi(tmp_path))
+    _open(qtbot, backend, _noted_magi(tmp_path))
     backend.setAiCleanup(True)
     backend.acceptAiDownload()
     qtbot.waitUntil(model.asking.is_set)
@@ -867,7 +880,7 @@ def test_with_both_passes_every_word_of_the_layout_reading_is_spoken_or_listed(
     """No text is lost between the two: whatever the AI cleanup pass leaves out of the
     layout's reading is in its list, and everything else is spoken."""
     backend = make_ai_backend(AiModel())
-    _open(qtbot, backend, _magi(tmp_path))
+    _open(qtbot, backend, _noted_magi(tmp_path))
     _read_with_ai(qtbot, backend)
     by_layout = _spoken_words(backend)
     _tidy_up(qtbot, backend)
@@ -877,6 +890,8 @@ def test_with_both_passes_every_word_of_the_layout_reading_is_spoken_or_listed(
         for _ in group.places:
             left_out.update(group.text.split())
     assert left_out  # it left something out (the fake model drops all it may)
+    # Only the editor's notes: the page numbers and running headers are left to cleanup.
+    assert {group.text for group in backend._ai_groups} == set(EDITORS_NOTES)
     assert not by_layout - _spoken_words(backend) - left_out
     for row in range(len(backend.aiLeftOut)):  # put everything back: the layout's reading
         backend.restoreAiLine(row)
