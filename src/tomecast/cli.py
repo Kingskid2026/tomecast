@@ -38,6 +38,8 @@ from tomecast.convert import (
     plan_chunks,
 )
 from tomecast.downloads import (
+    PROVE_WAIT,
+    ROLL_BACK_WAIT,
     UPDATE_FAILED_NOTE,
     AddOn,
     Asset,
@@ -52,6 +54,7 @@ from tomecast.downloads import (
     forget_failures,
     installed_sha256,
     is_installed,
+    lost_card,
     mark_proven,
     needs_download,
     roll_back,
@@ -715,7 +718,9 @@ def _convert(args: argparse.Namespace) -> int:
                 engine is not None
                 and (engine.out_of_memory or engine.device_lost or isinstance(engine, AutoMing))
             )
-            if not blameless and roll_back(root, builds, str(error)):
+            # But losing the card counts towards rolling a just-switched build back (#86).
+            lost = _lost_card(root, engine, builds)
+            if lost or (not blameless and roll_back(root, builds, str(error))):
                 raise CliError(f"{error}\nNote: {UPDATE_FAILED_NOTE} {AGAIN_NOTE}") from error
             raise CliError(f"{error}\n{_saved_note(workdir)}".rstrip()) from error
         except OutputExistsError as error:
@@ -730,11 +735,14 @@ def _convert(args: argparse.Namespace) -> int:
             raise CliError(f"{error}\n{_saved_note(workdir)}".rstrip()) from error
         progress.finish()
     shutil.rmtree(workdir, ignore_errors=True)
+    rolled = _lost_card(root, engine, builds, wait=PROVE_WAIT)  # a finished book counts too
 
     for warning in result.warnings:
         print(f"Note: {warning}")
     if check is not None and check.note:  # Kokoro read pieces the voice kept skipping words in
         print(f"Note: {check.note}")
+    if rolled:
+        print(f"Note: {UPDATE_FAILED_NOTE}")
     if result.reused_chunks:
         print(f"Picked up where the last run stopped ({_plural(result.reused_chunks, 'piece')}).")
     length = result.chapters[-1].end_seconds if result.chapters else 0.0
@@ -752,6 +760,25 @@ def _convert(args: argparse.Namespace) -> int:
         with contextlib.suppress(OSError):
             mark_proven(root, engine.proves(builds))
     return 0
+
+
+def _lost_card(
+    root: Path,
+    engine: AutoKokoro | None,
+    builds: Mapping[str, Path],
+    *,
+    wait: float = ROLL_BACK_WAIT,
+) -> bool:
+    """If the run lost the graphics card on a just-switched engine build, count it, and roll
+    that build back once it has lost the card on 3 books (:func:`tomecast.downloads.lost_card`,
+    #86). True if it was rolled back. A data folder that can't be written to isn't an error
+    here: the run's own outcome is what to report."""
+    if engine is None:
+        return False
+    try:
+        return lost_card(root, voices.lost_card_on(engine, builds), wait=wait)
+    except OSError:
+        return False
 
 
 _SLASHES = tuple(sep for sep in (os.sep, os.altsep) if sep)

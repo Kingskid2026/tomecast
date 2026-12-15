@@ -47,6 +47,8 @@ from tomecast.convert import (
     plan_chunks,
 )
 from tomecast.downloads import (
+    PROVE_WAIT,
+    ROLL_BACK_WAIT,
     UPDATE_FAILED_NOTE,
     Asset,
     Cancelled,
@@ -57,6 +59,7 @@ from tomecast.downloads import (
     VoiceCheck,
     build_in_use,
     is_usable,
+    lost_card,
     mark_proven,
     needs_download,
     prepare,
@@ -116,7 +119,8 @@ class Engine(VoiceEngine, Protocol):
     # using it, so a failure in this run is never blamed on the build
     out_of_memory: bool
     # the card was lost (reset by its driver, or the driver crashed) as the engine started or
-    # partway: a failure in this run is never blamed on the build either
+    # partway: a failure in this run is never blamed on the build either, but the run counts
+    # towards rolling a just-switched build back (downloads.lost_card, #86)
     device_lost: bool
 
     @property
@@ -863,12 +867,19 @@ class ConversionWorker(QObject):
                     )
                 )
             )
-            if failed_voicing and builds and not blameless and self._roll_back(job, builds, error):
+            # But losing the card counts towards rolling a just-switched build back (#86).
+            lost = failed_voicing and not stopped and self._lost_card(job, engine, builds)
+            if lost or (
+                failed_voicing and builds and not blameless and self._roll_back(job, builds, error)
+            ):
                 message += f" {UPDATE_FAILED_NOTE} Start again to make the book with it."
             elif workdir is not None and any((workdir / "chunks").glob("*.wav")):
                 message += " The audio made so far is kept, so starting again continues from there."
             self.failed.emit(job.job, message)
             return
+        if self._lost_card(job, engine, builds, wait=PROVE_WAIT):  # a finished book counts too
+            said = tuple(dict.fromkeys((*outcome.warnings, UPDATE_FAILED_NOTE)))
+            outcome = replace(outcome, warnings=said)
         self.converted.emit(job.job, outcome)  # the book is done: tell the window first
         # A run that fell back to the CPU (as it started, or partway) proves nothing for the
         # card, so only the builds other than the engine's (eSpeak NG).
@@ -883,10 +894,36 @@ class ConversionWorker(QObject):
         except (Cancelled, OSError):
             return False
         if rolled:
-            for kind in ("kokoro", "ming"):  # every voice on that build prepares again
-                self._assets_ready.pop((kind, job.use_gpu), None)
-            self._close_preview_engine()  # it may be running the build that failed
+            self._rolled_back(job)
         return rolled
+
+    def _lost_card(
+        self,
+        job: ConvertJob,
+        engine: Engine | None,
+        builds: Mapping[str, Path],
+        *,
+        wait: float = ROLL_BACK_WAIT,
+    ) -> bool:
+        """If the run lost the graphics card on a just-switched engine build, count it, and
+        roll that build back once it has lost the card on 3 books
+        (:func:`tomecast.downloads.lost_card`, #86). True if it was rolled back."""
+        if engine is None:
+            return False
+        lost = voices.lost_card_on(engine, builds)
+        try:
+            rolled = lost_card(self._root, lost, self._stopping.is_set, wait=wait)
+        except (Cancelled, OSError):
+            return False
+        if rolled:
+            self._rolled_back(job)
+        return rolled
+
+    def _rolled_back(self, job: ConvertJob) -> None:
+        """An engine build was rolled back: prepare again next time."""
+        for kind in ("kokoro", "ming"):  # every voice on that build prepares again
+            self._assets_ready.pop((kind, job.use_gpu), None)
+        self._close_preview_engine()  # it may be running the build that failed
 
     def _voice_book(
         self,
