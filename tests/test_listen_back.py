@@ -274,6 +274,32 @@ def test_text_the_check_cant_read_is_refused_before_anything_is_voiced(tmp_path:
     assert spoken_check.not_the_builds_fault(raised.value)
 
 
+def test_a_chunk_with_a_quote_in_another_script_is_read_by_kokoro_not_stopped(
+    tmp_path: Path,
+) -> None:
+    """A mostly English chunk with a short quote in another script passes the check up front,
+    but the quote on its own can't be checked. When the voice keeps skipping words in the
+    chunk, Kokoro reads all of it, and the book goes on: it doesn't stop partway."""
+    voice = SkippingVoice()
+    quoted = (
+        "The Queen of Hearts made some tarts on a summer day, and said: «Москва Ленинград Киев "
+        "Минск»."
+    )
+    b = book("It was a fine day.", quoted)
+    chunk = next(c for c in chunks_of(b) if "Queen" in c.text)
+    with make_check(tmp_path, voice) as check:
+        assert check.uncheckable(c.text for c in chunks_of(b) if c.speakable) == ""
+        convert_book(b, voice, tmp_path / "book.m4b", workdir=tmp_path / "work", checked=check)
+
+    (kokoro,) = FakeKokoroServer.made
+    assert kokoro.texts == [chunk.text]  # the whole chunk, once
+    assert [text for text, _seed in voice.requests if "Москва" in text] == [chunk.text] * 2
+    assert check.read_by_fallback == [chunk.id]
+    assert check.note is not None
+    assert_every_word_is_in_the_book(b, tmp_path / "work")
+    assert (tmp_path / "book.m4b").is_file()
+
+
 def test_a_book_in_another_language_is_refused(tmp_path: Path) -> None:
     check = make_check(tmp_path, SkippingVoice(), language="de")
     assert check.uncheckable(["Guten Tag."]) == "the listen-back check only hears English so far"

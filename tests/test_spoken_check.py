@@ -23,6 +23,7 @@ from tomecast.spoken_check import (
     WordsSkippedError,
     check,
     compare,
+    not_the_builds_fault,
     speak_checked,
     spoken_words,
     uncheckable,
@@ -605,6 +606,40 @@ def test_the_other_voice_can_be_checked_too() -> None:
             ID, TEXT, ming, listener(ming), seed=42, plan=RetryPlan(split_sizes=()),
             on_unfixable=failing,
         )  # fmt: skip
+
+
+QUOTED_AT_80 = "He walked into the old room and looked around, said: «Москва Ленинград Киев Минск»."
+QUOTED_AT_40 = (
+    "It was late in the evening when the old man came home and sat down; then he said to them: "
+    "«Москва Ленинград Киев»."
+)
+
+
+@pytest.mark.parametrize("text", [QUOTED_AT_80, QUOTED_AT_40], ids=["at 80", "at 40"])
+def test_a_quote_in_another_script_is_never_split_off_on_its_own(text: str) -> None:
+    """The chunk can be checked as a whole, but the quote on its own can't. When the voice
+    keeps skipping words in it, a split that would leave the quote alone isn't made: the chunk
+    is unfixable, and the other voice reads all of it, rather than the check giving up."""
+    assert uncheckable(text) == ""
+    ming = FakeVoice(say=lambda said, number: "" if "Москва" in said else said)
+    kokoro_calls: list[str] = []
+
+    def kokoro(said: str) -> Path:
+        kokoro_calls.append(said)
+        return Path("/fake/kokoro.wav")
+
+    result = speak_checked(
+        ID, text, ming, listener(ming), seed=42, on_unfixable=UseOtherVoice(kokoro, voice="Kokoro")
+    )
+    assert kokoro_calls == [text]  # the whole chunk: no sentence lost
+    assert result.pieces == [SpokenPiece(text, Path("/fake/kokoro.wav"), None, None, "Kokoro")]
+    assert isinstance(result.fallback, WordsSkippedError)  # so the caller tells the user
+    assert all(uncheckable(said) == "" for said, _seed in ming.calls)  # never voiced unchecked
+
+    with pytest.raises(WordsSkippedError) as raised:  # with "stop", the usual error
+        speak_checked(ID, text, ming, listener(ming), seed=42)
+    assert raised.value.chunk_text == text
+    assert not_the_builds_fault(raised.value)
 
 
 # --- The Listener's settings reach the check ----------------------------------------------

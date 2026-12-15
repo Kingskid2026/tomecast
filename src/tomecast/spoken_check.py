@@ -669,9 +669,10 @@ def speak_checked(
     splitter as chunking, so no text is lost) and checks each piece the same way, splitting a
     failing piece further at the next size. Words lost by earlier pieces count against later
     ones, so splitting never lets more words through than the whole chunk could lose. No seed
-    is used twice. When the smallest pieces still fail, ``on_unfixable`` decides: by default
-    :func:`stop` raises :class:`WordsSkippedError`. Raises :class:`UncheckableTextError`
-    before voicing anything if the text can't be checked.
+    is used twice. When the smallest pieces still fail, or a split would leave a piece the
+    check can't read on its own (a quote in another script), ``on_unfixable`` decides: by
+    default :func:`stop` raises :class:`WordsSkippedError`. Raises
+    :class:`UncheckableTextError` before voicing anything if the text can't be checked.
     """
     reason = uncheckable(text)
     if reason:
@@ -705,6 +706,11 @@ def _speak(run: _Run, text: str, seed: int, level: int, tries_before: int) -> No
         if len(pieces) > 1:
             break
     else:  # already as small as the plan goes
+        raise WordsSkippedError(run.chunk_id, run.chunk_text, text, worst, tries)
+    if any(uncheckable(piece) for piece in pieces):
+        # A piece the check can't read on its own (a quote in another script, split off from
+        # the English around it) could never pass: nothing smaller can be tried, so the chunk
+        # is unfixable and goes to ``on_unfixable`` (Kokoro reads all of it), never unchecked.
         raise WordsSkippedError(run.chunk_id, run.chunk_text, text, worst, tries)
     for number, piece in enumerate(pieces, start=1):
         piece_seed = seed + (index + 1) * 7919 + number * plan.seed_step
