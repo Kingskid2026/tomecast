@@ -33,7 +33,7 @@ from tomecast.readers._markup import (
     first,
     local_name,
     parse_document,
-    read_limited,
+    read_markup,
 )
 from tomecast.readers.errors import InvalidEbookError
 
@@ -109,7 +109,7 @@ def read_html(path: Path) -> Book:
             or has no readable text.
         OSError: if the file itself can't be opened.
     """
-    root = parse_document(read_limited(path), path.name)
+    root = parse_document(read_markup(path), path.name)
     title, title_author = _book_title(root)
     book_title = title or path.stem
     events = _split_at_headings(DocumentWalker({}).walk(root))

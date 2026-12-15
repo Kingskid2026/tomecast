@@ -3,8 +3,10 @@
 import io
 import re
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from xml.sax.saxutils import escape
 
 import pytest
 from docx import Document
@@ -14,6 +16,7 @@ from docx.opc.part import Part
 from docx.oxml import parse_xml
 from docx.oxml.ns import nsdecls
 from docx.shared import Inches
+from epub_factory import DEFLATE64, break_checksum, damage_file, mark_compression
 from format_factory import (
     ALICE_1,
     ALICE_2,
@@ -32,7 +35,7 @@ from format_factory import (
 
 from tomecast.book import MARKER_END, MARKER_START, Role
 from tomecast.cleanup import CleanupOptions, clean
-from tomecast.readers import InvalidEbookError, docx, read_docx
+from tomecast.readers import InvalidEbookError, _markup, docx, read_docx
 
 
 def _chapter_items() -> list[tuple[str, str]]:
@@ -213,7 +216,10 @@ def test_a_zip_bomb_is_refused_before_it_is_expanded(tmp_path: Path) -> None:
     path = zip_bomb(tmp_path / "bomb.docx", member="word/document.xml", size=70 * 1024 * 1024)
     assert path.stat().st_size < 1024 * 1024  # a small file that claims to be huge
 
-    with pytest.raises(InvalidEbookError, match=r"too large to read safely"):
+    with pytest.raises(
+        InvalidEbookError,
+        match=r"^word/document\.xml is too large to read safely \(possible zip bomb\)$",
+    ):
         read_docx(path)
 
 
@@ -817,3 +823,314 @@ def test_a_notes_part_that_is_not_xml_is_refused(tmp_path: Path) -> None:
 
     with pytest.raises(InvalidEbookError, match="isn't well-formed XML"):
         read_docx(path)
+
+
+# --- Damaged files and XML entities --------------------------------------------------------
+
+
+def _rewrite_part(path: Path, name: str, change: Callable[[bytes], bytes]) -> Path:
+    """Rewrite one part of a DOCX."""
+    with zipfile.ZipFile(path) as original:
+        contents = [(info, original.read(info)) for info in original.infolist()]
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as rewritten:
+        for info, data in contents:
+            rewritten.writestr(info, change(data) if info.filename == name else data)
+    return path
+
+
+def _with_body(path: Path, body: str) -> Path:
+    """Replace the paragraphs of a DOCX's document with ``body`` (WordprocessingML)."""
+
+    def replace(xml: bytes) -> bytes:
+        start = xml.index(b"<w:body>") + len(b"<w:body>")
+        return xml[:start] + body.encode("utf-8") + xml[xml.index(b"<w:sectPr", start) :]
+
+    return _rewrite_part(path, "word/document.xml", replace)
+
+
+def _paragraph(text: str, style: str = "") -> str:
+    properties = f'<w:pPr><w:pStyle w:val="{style}"/></w:pPr>' if style else ""
+    return f"<w:p>{properties}<w:r><w:t>{escape(text)}</w:t></w:r></w:p>"
+
+
+@pytest.mark.parametrize(
+    "doctype",
+    [
+        '<!DOCTYPE w:document [<!ENTITY hero "the brave knight Sir Galahad">]>',
+        '<!DOCTYPE w:document [<!ENTITY hero SYSTEM "file:///etc/hostname">]>',
+        '<!DOCTYPE w:document SYSTEM "entities.dtd">',
+    ],
+    ids=["text-entity", "file-entity", "outside-dtd"],
+)
+def test_a_document_that_defines_xml_entities_is_refused(tmp_path: Path, doctype: str) -> None:
+    """python-docx doesn't expand entities, so the text after each reference would be lost:
+    "Alpha &hero; rode out at dawn." was read as "Alpha". Word never writes a DOCTYPE, so a
+    file with one is refused, as an FB2 file that defines entities is."""
+    path = build_docx(tmp_path / "book.docx", [("Normal", "PLACEHOLDER")])
+    _rewrite_part(
+        path,
+        "word/document.xml",
+        lambda xml: xml.replace(b"<w:document", f"{doctype}\n<w:document".encode(), 1).replace(
+            b"PLACEHOLDER", b"Alpha &hero; rode out at dawn."
+        ),
+    )
+
+    with pytest.raises(
+        InvalidEbookError,
+        match=r"^book\.docx defines XML entities in word/document\.xml, which Tomecast doesn't "
+        "read$",
+    ):
+        read_docx(path)
+
+
+def test_entities_in_any_xml_part_are_refused(tmp_path: Path) -> None:
+    path = build_docx(tmp_path / "book.docx", [("Normal", "Text.")])
+    _rewrite_part(
+        path,
+        "word/styles.xml",
+        lambda xml: xml.replace(
+            b"<w:styles", b'<!DOCTYPE w:styles [<!ENTITY x "y">]>\n<w:styles', 1
+        ),
+    )
+
+    with pytest.raises(InvalidEbookError, match=r"defines XML entities in word/styles\.xml"):
+        read_docx(path)
+
+
+def test_a_picture_with_a_doctype_is_not_refused(tmp_path: Path) -> None:
+    """An SVG picture often has a DOCTYPE. It's a picture, not text, so it isn't checked."""
+    path = build_docx(tmp_path / "book.docx", [("Normal", "Text.")])
+    _rewrite_part(
+        path,
+        "[Content_Types].xml",
+        lambda xml: xml.replace(
+            b"<Default ", b'<Default Extension="svg" ContentType="image/svg+xml"/><Default ', 1
+        ),
+    )
+    svg = (
+        b'<?xml version="1.0"?><!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" '
+        b'"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg/>'
+    )
+    with zipfile.ZipFile(path, "a") as archive:
+        archive.writestr("word/media/logo.svg", svg)
+
+    assert paragraphs_of(read_docx(path)) == [["Text."]]
+
+
+@pytest.mark.parametrize("damage", [break_checksum, damage_file])
+def test_a_damaged_picture_doesnt_stop_the_text(
+    tmp_path: Path, damage: Callable[[Path, str], Path]
+) -> None:
+    """python-docx loads every part, so a damaged picture made the whole file "not a zip file".
+    The text is read without it, and a damaged cover is no cover."""
+    path = build_docx(tmp_path / "book.docx", _chapter_items(), picture=(png(600, 900), 4, 6))
+    assert read_docx(path).cover is not None
+    with zipfile.ZipFile(path) as archive:
+        picture = next(name for name in archive.namelist() if name.startswith("word/media/"))
+
+    book = read_docx(damage(path, picture))
+
+    assert titles_of(book) == [title for title, _ in CHAPTERS]
+    assert paragraphs_of(book) == [list(paragraphs) for _, paragraphs in CHAPTERS]
+    assert book.cover is None
+
+
+def test_a_picture_compressed_in_a_way_zipfile_cant_read_doesnt_stop_the_text(
+    tmp_path: Path,
+) -> None:
+    """A picture compressed with Deflate64 can't be read, so it's left out like a damaged one.
+    The copy made without it is written so zipfile can write it: it can't write Deflate64
+    either, so copying the picture's compression raised NotImplementedError."""
+    path = build_docx(tmp_path / "book.docx", _chapter_items(), picture=(png(600, 900), 4, 6))
+    with zipfile.ZipFile(path) as archive:
+        picture = next(name for name in archive.namelist() if name.startswith("word/media/"))
+
+    book = read_docx(mark_compression(path, picture, DEFLATE64))
+
+    assert paragraphs_of(book) == [list(paragraphs) for _, paragraphs in CHAPTERS]
+    assert book.cover is None
+
+
+def test_a_part_that_holds_text_compressed_in_a_way_zipfile_cant_read_is_refused(
+    tmp_path: Path,
+) -> None:
+    path = build_docx(tmp_path / "book.docx", _chapter_items())
+
+    with pytest.raises(
+        InvalidEbookError,
+        match=r"^book\.docx can't be read: word/document\.xml is compressed in a way Tomecast "
+        "can't read$",
+    ):
+        read_docx(mark_compression(path, "word/document.xml", DEFLATE64))
+
+
+@pytest.mark.parametrize(
+    ("damage", "problem"),
+    [(break_checksum, "fails its checksum"), (damage_file, "can't be decompressed")],
+)
+@pytest.mark.parametrize("part", ["word/document.xml", "word/styles.xml"])
+def test_a_damaged_part_that_holds_text_is_refused_by_name(
+    tmp_path: Path, damage: Callable[[Path, str], Path], problem: str, part: str
+) -> None:
+    path = damage(build_docx(tmp_path / "book.docx", _chapter_items()), part)
+
+    with pytest.raises(
+        InvalidEbookError, match=rf"^book\.docx is damaged: {re.escape(part)} {problem}$"
+    ):
+        read_docx(path)
+
+
+# --- Limits on markup ----------------------------------------------------------------------
+
+
+def test_dense_markup_is_refused_before_it_is_parsed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """16 MB of one-letter paragraphs, in an 85 KB file, took 450 MB to read. With the real
+    limits, a document of 2.1 million tags is refused before python-docx opens it."""
+    path = _with_body(
+        build_docx(tmp_path / "dense.docx", [("Normal", "Text.")]),
+        "<w:p><w:r><w:t>a</w:t></w:r></w:p>" * 350_000,
+    )
+    assert path.stat().st_size < 200_000
+
+    def open_document(source: object) -> None:
+        raise AssertionError("python-docx opened it")
+
+    monkeypatch.setattr(docx, "Document", open_document)
+
+    with pytest.raises(
+        InvalidEbookError, match=r"^dense\.docx has more text than Tomecast can read safely$"
+    ):
+        read_docx(path)
+
+
+def test_many_attributes_are_refused_before_they_are_parsed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """python-docx keeps every part's tree, and each attribute in it takes about 240 bytes:
+    64 MB of short attributes, with few tags, took 1.9 GB. With the real limits, 2.6 million
+    attributes are refused before python-docx opens the file."""
+    attributes = "".join(f' a{n}=""' for n in range(2_000))
+    path = _with_body(
+        build_docx(tmp_path / "attributes.docx", [("Normal", "Text.")]),
+        f"<w:p{attributes}><w:r><w:t>a</w:t></w:r></w:p>" * 1_300,
+    )
+
+    def open_document(source: object) -> None:
+        raise AssertionError("python-docx opened it")
+
+    monkeypatch.setattr(docx, "Document", open_document)
+
+    with pytest.raises(
+        InvalidEbookError, match=r"^attributes\.docx has more text than Tomecast can read safely$"
+    ):
+        read_docx(path)
+
+
+def test_too_many_attributes_in_all_are_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(docx, "MAX_ATTRIBUTES", 30_000)  # the empty document has 22,000
+    path = _with_body(build_docx(tmp_path / "book.docx", []), _word_paragraph("Text.") * 1_000)
+
+    with pytest.raises(InvalidEbookError, match="has more text than Tomecast can read safely"):
+        read_docx(path)
+
+
+def test_too_much_markup_in_all_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(docx, "MAX_MARKUP_BYTES", 900_000)  # the empty document's is 820 KB
+    path = _with_body(build_docx(tmp_path / "book.docx", []), _paragraph("word " * 20_000))
+
+    with pytest.raises(
+        InvalidEbookError, match=r"^book\.docx has more text than Tomecast can read safely$"
+    ):
+        read_docx(path)
+
+
+def test_too_many_tags_are_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_markup, "MAX_TAGS", 30_000)  # the empty document has 25,000
+    path = _with_body(build_docx(tmp_path / "book.docx", []), _paragraph("a") * 2_000)
+
+    with pytest.raises(InvalidEbookError, match="has more text than Tomecast can read safely"):
+        read_docx(path)
+
+
+def test_pictures_dont_count_toward_the_limits_on_markup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(docx, "MAX_MARKUP_BYTES", 900_000)
+    path = build_docx(tmp_path / "book.docx", [("Normal", "Text.")])
+    with zipfile.ZipFile(path, "a") as archive:
+        archive.writestr("word/media/big.png", png(1, 1) + b"<" * 1_000_000)
+
+    assert paragraphs_of(read_docx(path)) == [["Text."]]
+
+
+def _word_paragraph(text: str, style: str = "", *, runs: int = 1) -> str:
+    """A paragraph with the markup Word writes around it: IDs and revision marks, and the
+    formatting of the paragraph and of each run (``text`` is split into ``runs`` runs)."""
+    font = (
+        '<w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" '
+        'w:cs="Times New Roman"/><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr>'
+    )
+    words = text.split(" ")
+    size = -(-len(words) // runs)
+    pieces = [" ".join(words[start : start + size]) for start in range(0, len(words), size)]
+    style_xml = f'<w:pStyle w:val="{style}"/>' if style else ""
+    return (
+        '<w:p w14:paraId="1F2E3D4C" w14:textId="5B6A7988" w:rsidR="00A12B3C" '
+        'w:rsidRDefault="00A12B3C" w:rsidP="00D45E6F"><w:pPr>'
+        f'{style_xml}<w:spacing w:after="0" w:line="360" w:lineRule="auto"/>'
+        f'<w:ind w:firstLine="720"/><w:jc w:val="both"/>{font}</w:pPr>'
+        + "".join(
+            f'<w:r w:rsidRPr="00C67D8E">{font}<w:t xml:space="preserve">'
+            f"{escape(piece)}{' ' if n < len(pieces) - 1 else ''}</w:t></w:r>"
+            for n, piece in enumerate(pieces)
+        )
+        + "</w:p>"
+    )
+
+
+def test_a_long_book_written_in_word_is_read_completely(tmp_path: Path) -> None:
+    """Word writes a few hundred bytes of markup around each paragraph, so a long book written
+    in Word has far more markup than text. This one is War and Peace's size (365 chapters and
+    12,000 paragraphs of public-domain text) with Word's markup and four runs in each
+    paragraph: its document is larger than an EPUB's file may be, and every paragraph is read.
+    (The Complete Works of Shakespeare made this way has 44 MB of markup and 1.6 million tags,
+    and reads too.)"""
+    texts = [ALICE_1, ALICE_2, ALICE_3, ISHMAEL]
+    body: list[str] = []
+    expected: list[list[str]] = []
+    for chapter in range(1, 366):
+        body.append(_word_paragraph(f"Chapter {chapter}", "Heading1"))
+        paragraphs = [f"{chapter}.{n}. {texts[n % len(texts)]}" for n in range(33)]
+        body.extend(_word_paragraph(text, runs=4) for text in paragraphs)
+        expected.append(paragraphs)
+    markup = "".join(body)
+    assert len(markup.encode()) > _markup.MAX_DOCUMENT_BYTES
+    path = _with_body(build_docx(tmp_path / "war-and-peace.docx", []), markup)
+
+    book = read_docx(path)
+
+    assert titles_of(book) == [f"Chapter {chapter}" for chapter in range(1, 366)]
+    assert paragraphs_of(book) == expected
+
+
+def test_a_document_as_large_as_war_and_peace_is_read_completely(tmp_path: Path) -> None:
+    """The limits leave real books far below them. War and Peace has 365 chapters and 12,000
+    paragraphs; so does this document (of public-domain text), and every paragraph is read."""
+    texts = [ALICE_1, ALICE_2, ALICE_3, ISHMAEL]
+    body: list[str] = []
+    expected: list[list[str]] = []
+    for chapter in range(1, 366):
+        body.append(_paragraph(f"Chapter {chapter}", "Heading1"))
+        paragraphs = [f"{chapter}.{n}. {texts[n % len(texts)]}" for n in range(33)]
+        body.extend(_paragraph(text) for text in paragraphs)
+        expected.append(paragraphs)
+    path = _with_body(build_docx(tmp_path / "war-and-peace.docx", []), "".join(body))
+
+    book = read_docx(path)
+
+    assert titles_of(book) == [f"Chapter {chapter}" for chapter in range(1, 366)]
+    assert paragraphs_of(book) == expected

@@ -961,6 +961,60 @@ def test_names_explains_bad_input(tmp_path: Path, capsys: pytest.CaptureFixture[
     assert "can't read .odt files" in capsys.readouterr().err
 
 
+_DRM = b"""<?xml version="1.0"?>
+<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container"
+            xmlns:enc="http://www.w3.org/2001/04/xmlenc#">
+  <enc:EncryptedData>
+    <enc:EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#aes128-cbc"/>
+    <enc:CipherData><enc:CipherReference URI="OEBPS/one.xhtml"/></enc:CipherData>
+  </enc:EncryptedData>
+</encryption>"""
+
+
+def _locked_epub(path: Path) -> Path:
+    return build_epub(
+        path, [Page("one.xhtml", "<p>Text.</p>")], extra_files={"META-INF/encryption.xml": _DRM}
+    )
+
+
+def _epub_missing_a_file(path: Path) -> Path:
+    pages = [Page("one.xhtml", "<p>One.</p>"), Page("two.xhtml", "<p>Two.</p>")]
+    return without_file(build_epub(path, pages), "OEBPS/two.xhtml")
+
+
+@pytest.mark.parametrize("command", ["convert", "names"])
+@pytest.mark.parametrize(
+    ("make", "name", "message"),
+    [
+        (
+            _locked_epub,
+            "locked.epub",
+            "couldn't read locked.epub: it's DRM-protected, and Tomecast can only read DRM-free "
+            "books",
+        ),
+        (
+            _epub_missing_a_file,
+            "missing-file.epub",
+            "couldn't read missing-file.epub: it's damaged: OEBPS/two.xhtml is missing",
+        ),
+    ],
+)
+def test_a_book_that_cant_be_read_inside_is_named_in_the_error(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+    make: Callable[[Path], Path],
+    name: str,
+    message: str,
+) -> None:
+    """The EPUB reader's messages about the book's insides don't name the file ("it's
+    DRM-protected, …"), so the command line names it, as the window does."""
+    book = make(tmp_path / name)
+
+    assert cli.main([command, str(book)]) == 1
+    assert capsys.readouterr().err == f"tomecast: error: {message}\n"
+
+
 # --- preview ----------------------------------------------------------------------------------
 
 
@@ -1610,7 +1664,7 @@ def test_a_damaged_epubs_file_names_cant_send_escape_sequences_to_the_terminal(
     assert cli.main(["convert", str(book)]) == 1
 
     err = capsys.readouterr().err
-    assert "the EPUB is missing OEBPS/\\x1b]52;c;Y3VybC" in err
+    assert "couldn't read book.epub: it's damaged: OEBPS/\\x1b]52;c;Y3VybC" in err
     assert _escapes(err) == []
 
 

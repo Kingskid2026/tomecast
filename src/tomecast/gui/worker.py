@@ -84,7 +84,7 @@ from tomecast.pronunciations import (
     global_list_path,
     load_for_book,
 )
-from tomecast.readers import InvalidEbookError, read_book
+from tomecast.readers import InvalidEbookError, naming_the_book, read_book
 from tomecast.readers.heron import DEFAULT_THREADS as LAYOUT_THREADS
 from tomecast.readers.heron import LayoutUnavailable
 from tomecast.speed import Speeds, probe
@@ -543,6 +543,18 @@ def _as_sentence(message: str, *, capitalize: bool = True) -> str:
     return message
 
 
+def _unreadable_book(message: str, name: str) -> str:
+    """The banner's sentence for a book that can't be read (``name`` is the file's name).
+
+    Readers' messages mostly start with the file's name ("alice.epub isn't an EPUB: …"), which
+    keeps its case. One that names it later ("page 3 of book.pdf …") starts with a capital, and
+    one that doesn't name it at all (about a file inside an EPUB, say) gets "Couldn't read
+    alice.epub:" first, as on the command line (:func:`~tomecast.readers.naming_the_book`).
+    """
+    message = naming_the_book(message, name)
+    return _as_sentence(message, capitalize=not message.startswith(name))
+
+
 def megabytes(size: int) -> str:
     return "<1 MB" if size < 1_000_000 else f"{size / 1_000_000:,.0f} MB"
 
@@ -724,7 +736,7 @@ class ConversionWorker(QObject):
         try:
             book = read_book(job.path, cancelled=cancelled)
         except InvalidEbookError as error:
-            self.failed.emit(job.job, _as_sentence(str(error), capitalize=False))
+            self.failed.emit(job.job, _unreadable_book(str(error), job.path.name))
             return
         except Cancelled:
             return  # the window no longer waits for this book

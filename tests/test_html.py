@@ -1,5 +1,7 @@
 """Tests for the single-file HTML reader. Every page is built here from public-domain text."""
 
+import base64
+import random
 import time
 from html import escape
 from pathlib import Path
@@ -22,7 +24,8 @@ from tomecast.book import Book, Chapter
 from tomecast.chunking import verify_coverage
 from tomecast.cleanup import CleanupOptions, CleanupResult, Matter, clean
 from tomecast.convert import plan_chunks
-from tomecast.readers import InvalidEbookError, read_html
+from tomecast.readers import InvalidEbookError, _markup, read_html
+from tomecast.readers import html as html_reader
 from tomecast.readers._markup import Block, DocumentWalker, parse_document
 from tomecast.textprep import TextPrep
 
@@ -968,18 +971,66 @@ def test_a_page_with_no_text_is_refused(tmp_path: Path, content: str) -> None:
 def test_a_page_too_large_to_read_safely_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from tomecast.readers import _markup
+    monkeypatch.setattr(_markup, "MAX_DOCUMENT_BYTES", 1_000)
 
-    monkeypatch.setattr(_markup, "MAX_FILE_BYTES", 1_000)
-
-    with pytest.raises(InvalidEbookError, match="too large"):
+    with pytest.raises(InvalidEbookError, match=r"^book\.html is too large to read safely$"):
         read_html(_write(tmp_path, _page("<p>" + "word " * 1_000 + "</p>")))
 
 
-def test_a_page_nested_too_deeply_to_read_completely_is_refused(tmp_path: Path) -> None:
-    page = "<html><body>" + "<div>" * 400 + "<p>Deep.</p>" + "</div>" * 400 + "</body></html>"
+def _picture(size: int, seed: int) -> str:
+    """A picture of ``size`` random bytes as a data: URI, as a page saved as one file has it."""
+    data = base64.b64encode(random.Random(seed).randbytes(size)).decode("ascii")
+    return f"data:image/jpeg;base64,{data}"
 
-    with pytest.raises(InvalidEbookError, match="can't be read completely"):
+
+def test_a_page_with_its_pictures_inside_it_is_read_completely(tmp_path: Path) -> None:
+    """A book saved as one page (pandoc's --embed-resources, a browser's "save as one file")
+    carries its pictures as data: URIs. They're bytes, not markup, so this 24 MB page with six
+    4 MB pictures is read, every paragraph of it, though one markup file may have only 16 MB."""
+    texts = [ALICE_1, ALICE_2, ALICE_3, ISHMAEL]
+    body: list[str] = []
+    expected: list[list[str]] = []
+    for chapter in range(1, 7):
+        paragraphs = [f"{chapter}.{n}. {texts[n % len(texts)]}" for n in range(20)]
+        body.append(f"<h2>Chapter {chapter}</h2>")
+        body.append(f'<p><img alt="" src="{_picture(3_000_000, chapter)}"/></p>')
+        body.extend(f"<p>{escape(text)}</p>" for text in paragraphs)
+        expected.append(paragraphs)
+    path = _write(tmp_path, _page("\n".join(body)))
+    assert path.stat().st_size > 24_000_000 > _markup.MAX_DOCUMENT_BYTES
+
+    book = read_html(path)
+
+    assert titles_of(book) == [f"Chapter {chapter}" for chapter in range(1, 7)]
+    assert paragraphs_of(book) == expected
+
+
+def test_a_page_s_pictures_let_no_more_markup_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_markup, "MAX_DOCUMENT_BYTES", 20_000)
+    picture = f'<p><img alt="" src="{_picture(100_000, 1)}"/></p>'
+
+    book = read_html(_write(tmp_path, _page(picture + f"<p>{ALICE_1}</p>")))
+    assert paragraphs_of(book) == [[ALICE_1]]
+
+    with pytest.raises(InvalidEbookError, match=r"^book\.html is too large to read safely$"):
+        read_html(_write(tmp_path, _page(picture + "<p>" + "word " * 5_000 + "</p>")))
+
+
+def test_base64_out_of_place_counts_as_markup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In a tag, out of place, each "/" in base64 starts an attribute of its own, so a page
+    can't pass off markup as a picture: "/" counts."""
+    monkeypatch.setattr(_markup, "MAX_DOCUMENT_BYTES", 20_000)
+    names = "/".join(f"a{n}" for n in range(6_000))
+    page = _page(f"<p data:image/png;base64,{names}>Text.</p>")
+    paragraph = _markup.parse_document(page.encode(), "book.html").find(".//p")
+    assert paragraph is not None
+    assert len(paragraph.attrib) > 6_000  # one after each "/"
+
+    with pytest.raises(InvalidEbookError, match=r"^book\.html is too large to read safely$"):
         read_html(_write(tmp_path, page))
 
 
@@ -1555,3 +1606,81 @@ def test_people_in_one_creator_tag_are_each_kept(
     book = read_html(_write(tmp_path, _page("<h1>One</h1><p>Text.</p>", head=head)))
 
     assert book.authors == authors
+
+
+def test_a_page_with_pictures_inside_it_is_still_limited_in_size(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_markup, "MAX_FILE_BYTES", 100_000)
+    page = _page(f'<p><img alt="" src="{_picture(100_000, 1)}"/></p><p>{ALICE_1}</p>')
+
+    with pytest.raises(InvalidEbookError, match=r"^book\.html is too large to read safely$"):
+        read_html(_write(tmp_path, page))
+
+
+def test_dense_markup_is_refused_before_it_is_parsed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A page of 2.1 million tags (8 MB of "<p>a") would take over a gigabyte to read."""
+    path = _write(tmp_path, "<p>a" * 2_100_000)
+
+    def parse(data: bytes, name: str) -> object:
+        raise AssertionError(f"{name} was parsed")
+
+    monkeypatch.setattr(html_reader, "parse_document", parse)
+
+    with pytest.raises(
+        InvalidEbookError, match=r"^book\.html has more text than Tomecast can read safely$"
+    ):
+        read_html(path)
+
+
+def test_a_page_with_too_many_tags_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_markup, "MAX_TAGS", 1_000)
+
+    with pytest.raises(InvalidEbookError, match="has more text than Tomecast can read safely"):
+        read_html(_write(tmp_path, _page("<p>Text.</p>" * 600)))
+
+
+@pytest.mark.parametrize("depth", [300, 400])
+def test_a_page_nested_too_deeply_to_read_completely_is_refused(tmp_path: Path, depth: int) -> None:
+    page = "<html><body>" + "<div>" * depth + "<p>Deep.</p>" + "</div>" * depth + "</body></html>"
+
+    with pytest.raises(
+        InvalidEbookError, match=r"^book\.html is nested too deeply to read safely$"
+    ):
+        read_html(_write(tmp_path, page))
+
+
+def test_a_page_with_a_paragraph_too_long_to_read_completely_is_refused(tmp_path: Path) -> None:
+    """libxml2 stops at a text of about 10 MB, and its message names options a reader can't
+    use ("try XML_PARSE_HUGE"), so it's said plainly."""
+    page = "<html><body><p>" + "a" * (11 * 1024 * 1024) + "</p><p>After.</p></body></html>"
+
+    with pytest.raises(InvalidEbookError) as error:
+        read_html(_write(tmp_path, page))
+
+    assert str(error.value) == "book.html has a single block of text too long to read safely"
+
+
+def test_a_page_as_large_as_the_largest_gutenberg_books_is_read_completely(tmp_path: Path) -> None:
+    """The limits leave real books far below them. The largest single-page books on Project
+    Gutenberg, like the Complete Works of Shakespeare, are 6 to 8 MB of HTML; so is this page
+    (of public-domain text), and every paragraph of it is read."""
+    texts = [ALICE_1, ALICE_2, ALICE_3, ISHMAEL]
+    body: list[str] = []
+    expected: list[list[str]] = []
+    for chapter in range(1, 201):
+        paragraphs = [f"{chapter}.{n}. {texts[n % len(texts)]}" for n in range(150)]
+        body.append(f"<h2>Chapter {chapter}</h2>")
+        body.extend(f'<p class="text">{escape(text)}</p>' for text in paragraphs)
+        expected.append(paragraphs)
+    path = _write(tmp_path, _page("\n".join(body)))
+    assert path.stat().st_size > 6_000_000
+
+    book = read_html(path)
+
+    assert titles_of(book) == [f"Chapter {chapter}" for chapter in range(1, 201)]
+    assert paragraphs_of(book) == expected
