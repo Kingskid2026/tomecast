@@ -775,9 +775,13 @@ def _output_path(given: str | None, output_format: Literal["m4b", "mp3"], book: 
     output = Path(given)
     if output_format == "m4b":
         folder = given.endswith(_SLASHES)
-        if folder and not output.is_dir():
+        try:
+            is_folder = output.is_dir()
+        except OSError as error:  # a name longer than the disk allows, or a folder it can't look in
+            raise CliError(_unwritable(error, output.parent, output.name)) from None
+        if folder and not is_folder:
             raise CliError(f"the folder {given} doesn't exist")
-        if folder or output.is_dir():
+        if folder or is_folder:
             return output / book.with_suffix(".m4b").name
     return output
 

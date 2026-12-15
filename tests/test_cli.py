@@ -472,19 +472,26 @@ def test_an_output_name_too_long_for_the_disk_is_said_plainly(
 @pytest.mark.skipif(
     sys.platform != "win32" and os.geteuid() == 0, reason="root can look in any folder"
 )
-@pytest.mark.parametrize("output_format", ["m4b", "mp3"])
+@pytest.mark.parametrize(
+    ("name", "output_format"),
+    [
+        ("mine.m4b", "m4b"),
+        ("Audiobooks" + os.sep, "m4b"),  # a folder: asking whether it is one fails too
+        ("mine", "mp3"),
+    ],
+)
 def test_an_output_in_a_folder_it_cant_look_in_is_said_plainly(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], output_format: str
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], name: str, output_format: str
 ) -> None:
     """Like `-o /root/mine.m4b` for anyone else: asking whether the name was taken used to
     crash with a Python traceback."""
     shut = tmp_path / "shut"
     shut.mkdir()
     book = _epub(tmp_path)
-    output = shut / ("mine.m4b" if output_format == "m4b" else "mine")
+    output = os.path.join(shut, name)
     shut.chmod(0o000)
     try:
-        arguments = ["convert", str(book), "--format", output_format, "-o", str(output)]
+        arguments = ["convert", str(book), "--format", output_format, "-o", output]
         assert cli.main(arguments) == 1
     finally:
         shut.chmod(0o755)
