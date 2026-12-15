@@ -222,6 +222,18 @@ def test_footnotes_can_be_read_at_chapter_end_or_kept_in_place() -> None:
         ("Write to help@example.org, please.", "Write to, please.", ["help@example.org"]),
         ("See gutenberg.org/ebooks/7256 for more.", "See for more.", ["gutenberg.org/ebooks/7256"]),
         ("He worked at Amazon.com for years.", "He worked at Amazon.com for years.", []),
+        # Broken over two lines after "?" or "&", and joined with a space: the query goes too.
+        (
+            "Retrieved from https://en.wikisource.org/w/index.php? title=The_Gift&oldid=1 on Eve.",
+            "Retrieved from on Eve.",
+            ["https://en.wikisource.org/w/index.php? title=The_Gift&oldid=1"],
+        ),
+        (
+            "See www.example.org/find?q=gift& page=2 for more.",
+            "See for more.",
+            ["www.example.org/find?q=gift& page=2"],
+        ),
+        ("Is it at www.example.org? Yes, it is.", "Is it at? Yes, it is.", ["www.example.org"]),
     ],
 )
 def test_links_are_removed(paragraph: str, cleaned: str, removed: list[str]) -> None:
