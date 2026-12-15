@@ -180,7 +180,8 @@ while [ "$added" -gt 0 ]; do
             elif [ -e "$bin/$lib" ]; then
                 cp -L "$bin/$lib" "$out/$lib"
             elif [[ "$from_base" == *" $lib "* ]]; then
-                cp -L "$(ldconfig -p | awk -v n="$lib" '$1 == n && /x86-64/ {print $NF; exit}')" "$out/$lib"
+                path=$(ldconfig -p | awk -v n="$lib" '$1 == n && /x86-64/ && !p {print $NF; p = 1}')
+                cp -L "${path:?$lib is not installed on the build system}" "$out/$lib"
             else
                 echo "$(basename "$f") needs $lib, which isn't on every system" >&2
                 exit 1
@@ -221,9 +222,16 @@ system's GCC 8) is included as a file. Both are under the GPL version 3 with the
 Library Exception (gcc-runtime/), which allows this.
 EOF
 
-# Assigned first, so a server that doesn't start fails the build here (set -e).
-version=$("${run[@]}" "$out/llama-server" --version 2>&1)
-devices=$("${run[@]}" "$out/llama-server" --list-devices 2>&1)
+# A server that doesn't start fails the build here.
+for args in --version --list-devices; do
+    if ! output=$("${run[@]}" "$out/llama-server" "$args" 2>&1); then
+        echo "llama-server $args failed:" >&2
+        echo "$output" >&2
+        "${run[@]}" ldd "$out/llama-server" >&2 || true
+        exit 1
+    fi
+    [ "$args" = --version ] && version=$output || devices=$output
+done
 cat >"$out/BUILD-INFO.txt" <<EOF
 llama.cpp $LLAMACPP_VERSION ($variant), built for Tomecast.
 
