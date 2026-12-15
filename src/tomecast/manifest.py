@@ -25,12 +25,15 @@ which files a Ming run needs is decided in :mod:`tomecast.engines.ming`.
 
 The llama.cpp builds for the optional AI add-ons (the LFM3 cleanup pass and OCR) are pinned
 here as well, with ``opt_in=True`` and outside :data:`ASSETS`, so a normal run and
-``tomecast doctor`` never fetch them. They're published by
+``tomecast doctor`` never fetch them, and so is the cleanup pass's model
+(:data:`LFM3_QAD_Q4_0`, with its licence notice, :data:`LFM3_LICENCE`). They're published by
 .github/workflows/llamacpp-build.yml; move to a new one the same way as audio.cpp, from the
 release's ``SHA256SUMS``.
 """
 
 from __future__ import annotations
+
+from dataclasses import dataclass
 
 from tomecast.downloads import AddOn, Asset
 
@@ -177,9 +180,9 @@ ASSETS: tuple[Asset, ...] = (
     RECOGNISER,
 )
 
-# The optional AI add-ons (0.3.0), in the order `tomecast doctor` lists them. Each is off by
-# default and downloads its files only after the user turns it on and agrees; none of their
-# files is in ASSETS. The OCR and AI cleanup add-ons join this list as they're wired in.
+# The optional AI add-ons (0.3.0), listed by `tomecast doctor` (ADDONS, below). Each is off
+# by default and downloads its files only after the user turns it on and agrees; none of their
+# files is in ASSETS. The OCR add-on joins them as it's wired in.
 LAYOUT_ADDON = AddOn(
     name="AI page layout for PDFs (Docling Heron)",
     switch="--ai-layout",
@@ -188,8 +191,6 @@ LAYOUT_ADDON = AddOn(
     extra="layout",
     modules=("numpy", "onnxruntime"),
 )
-ADDONS: tuple[AddOn, ...] = (LAYOUT_ADDON,)
-
 LLAMACPP_VERSION = "1.1.1"
 # Tomecast's own build of that release (upstream build b12977), published as a release of the
 # Tomecast repo by .github/workflows/llamacpp-build.yml. A new build of the same source gets a
@@ -241,3 +242,63 @@ LLAMACPP_QUANTIZE = "llama-quantize"
 
 # The llama.cpp builds, for the AI add-ons to pick from. Not part of ASSETS.
 LLAMACPP_ASSETS: tuple[Asset, ...] = (LLAMACPP_CPU, LLAMACPP_VULKAN)
+
+# The AI cleanup pass's model ("Tidy up with AI", ``--ai-cleanup``; tomecast.ai.cleanup_pass):
+# Liquid AI's own LFM3-1.7B file, trained to recover 4-bit losses (QAD). LFM Open License
+# v1.0: commercial use is only licensed for a person or company with under US$10M annual
+# revenue; non-commercial use has no cap. Downloaded by the user, on first use, after seeing
+# :data:`LFM3_LICENCE`, so Tomecast never redistributes it (the maintainer's decision,
+# 2026-12-14). It needs llama.cpp b11960 or newer; v1.1.1 is b12977.
+LFM3_QAD_Q4_0 = Asset(
+    id="lfm3-1.7b-qad-q4_0",
+    name="LFM3-1.7B AI cleanup model (4-bit, QAD)",
+    url=(
+        "https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/resolve/"
+        "cd0c74c575b5c416f3011b5b4c298077f26ca8c2/LFM3-1.7B-QAD-Q4_0.gguf"
+    ),
+    sha256="43a7d09a0e9cba91b63eb7052488b9564569bddfd65754d2e426465e572a7452",
+    size=1_049_615_680,
+    path="models/LFM3-1.7B-QAD-Q4_0.gguf",
+    opt_in=True,
+)
+
+# What the AI cleanup pass downloads: llama.cpp's CPU build and the model (1.07 GB together).
+AI_CLEANUP_ASSETS: tuple[Asset, ...] = (LLAMACPP_CPU, LFM3_QAD_Q4_0)
+
+
+@dataclass(frozen=True, slots=True)
+class LicenceNotice:
+    """A model's licence, as the user sees it before choosing to download the model."""
+
+    name: str
+    url: str  # the licence text, at the same commit as the pinned file
+    summary: str  # what it allows, in plain words, for the terminal
+    short: str  # the same in one line, for the window
+
+
+LFM3_LICENCE = LicenceNotice(
+    name="LFM Open License v1.0",
+    url=(
+        "https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF/blob/"
+        "cd0c74c575b5c416f3011b5b4c298077f26ca8c2/LICENSE"
+    ),
+    summary=(
+        "The AI cleanup model, LFM3-1.7B, is made by Liquid AI and comes under the LFM Open "
+        "License v1.0. It's free for personal and other non-commercial use. Commercial use is "
+        "only allowed for people and companies with less than US$10 million in yearly revenue. "
+        "Tomecast doesn't include the model: it downloads it from Liquid AI for you."
+    ),
+    short="Free for personal use, and for companies under US$10M a year in revenue",
+)
+
+# The AI cleanup pass as an add-on (the licence's terms are shown, in full, before it's
+# downloaded: LFM3_LICENCE).
+AI_CLEANUP_ADDON = AddOn(
+    name="AI cleanup (LFM3-1.7B by Liquid AI)",
+    switch="--ai-cleanup",
+    assets=AI_CLEANUP_ASSETS,
+    licence=LFM3_LICENCE.name,
+)
+
+# The optional AI add-ons, in the order `tomecast doctor` lists them.
+ADDONS: tuple[AddOn, ...] = (LAYOUT_ADDON, AI_CLEANUP_ADDON)
