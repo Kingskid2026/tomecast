@@ -30,6 +30,10 @@ Language comes from the book (or ``--language``), however it writes it: "en-GB",
 (:mod:`tomecast.textprep_en`); a book in a language without rules is voiced as written, apart
 from the pronunciation lists. A new language plugs in by adding an object with ``heading`` and
 ``body`` methods to :data:`RULES`.
+
+In English, a sentence that clearly starts after another one keeps its capital letter when the
+rules or a fix write a word there (:func:`_mark_sentence_starts`): "He left. 5 men came."
+becomes "He left. Five men came.", so the chunker still ends the first sentence there.
 """
 
 from __future__ import annotations
@@ -38,13 +42,23 @@ import re
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from functools import cache
 from typing import Protocol
 
 from tomecast.book import Chapter
+from tomecast.chunking import ABBREVIATIONS
 from tomecast.language import normalize_language
 from tomecast.marks import folded, normalised, speakable
 from tomecast.pronunciations import Pronunciations
-from tomecast.textprep_en import NUMBERED_I_BEFORE, ROMAN_PATTERN, EnglishRules, roman_value
+from tomecast.textprep_en import (
+    CONSUMED_WORDS,
+    NOT_SENTENCE_ENDS,
+    NUMBERED_I_BEFORE,
+    ROMAN_PATTERN,
+    EnglishRules,
+    ordinary_words,
+    roman_value,
+)
 
 
 class TextRules(Protocol):
@@ -233,11 +247,25 @@ class TextPrep:
         return tuple(prepared)
 
     def _prepare(self, text: str, rule: _Rule, *, by_sentence: bool = False) -> str:
+        # The letters and marks first, so the fixes see them as the lists' left sides are.
+        written = speakable(normalised(text))
+        # Where a sentence clearly starts, judged on the text as written, before a fix or a rule
+        # turns "Govt." into "Government." or "5" into "five" (see _mark_sentence_starts).
+        marked = self.rules.language == "en" and _SENTENCE_START not in written
+        if marked:
+            written = _mark_sentence_starts(written)
+        prepared = self._prepare_marked(text, written, rule, by_sentence=by_sentence)
+        return _capitalise_sentence_starts(prepared) if marked else prepared
+
+    def _prepare_marked(
+        self, text: str, written: str, rule: _Rule, *, by_sentence: bool = False
+    ) -> str:
+        """:meth:`_prepare` between marking the sentence starts of ``written`` (``text`` with
+        its letters and marks made speakable) and capitalising them."""
         # Taken from the text as written, before any step: a paragraph that says something
         # (even just a hamza sign, in a transliteration table) must not become a scene break.
         has_content = _has_content(text)
-        # The letters and marks first, so the fixes see them as the lists' left sides are.
-        fixed = self.pronunciations.apply(speakable(normalised(text)))
+        fixed = self.pronunciations.apply(written)
         if self.rules.language == "en":
             fixed = folded(fixed)  # after the fixes, which may say how "Kṛṣṇa" sounds
         prepared = rule(fixed)
@@ -296,6 +324,97 @@ def _sentences(text: str, abbreviations: Iterable[str] = ()) -> list[tuple[str, 
 def _has_content(text: str) -> bool:
     """True if ``text`` has something to say (a letter or a digit), so it isn't a pause."""
     return any(character.isalnum() for character in text)
+
+
+# --- Sentence starts ------------------------------------------------------------------------
+#
+# The chunker only ends a sentence before a word that doesn't start in lowercase, and the rules
+# write numbers and signs as lowercase words. So "He left. 5 men came." would become "He left.
+# five men came.", one sentence (#85). Before the fixes and the rules run, the space after each
+# clear sentence end is swapped for _SENTENCE_START; after them, a lowercase letter right after
+# it (past opening quotes and signs) is made a capital, and it is a space again.
+#
+# Only a clear end counts, judged on the text as written: "!" or "?" with no closing quote
+# after it ('"Stop!" 5 men cried.' is one sentence), or a full stop after an ordinary English
+# word in lowercase. Lowercase abbreviations are an open class ("[4th cent. B.C.]", "cf.
+# Alcaeus frag. 18", "lib. 33", "pop. 5,000"), so an ordinary word is one on the common-word
+# list (tomecast.names.common_words) and not a known abbreviation. A word the list doesn't
+# know, a capitalised word ("Rom. 8:28", "Govt. 5"), a number, an initial, a dotted form
+# ("U.S.", "p.m.") or an ellipsis is never a clear end: there the number stays lowercase and
+# the sentence whole, as it always was. So a capital is only added where the chunker would
+# split the text as written too.
+
+# Swapped in for the space after a clear sentence end while the fixes and the rules run. It is
+# whitespace to them (str.isspace, and "\s" in a pattern), so they read the text as they would
+# with the space, but no line break (str.splitlines). A paragraph that has one of its own isn't
+# marked.
+_SENTENCE_START = "\x1f"
+_OPENERS = "\"'([\u201c\u2018\u00ab"  # opening quotes and brackets
+_CLOSERS = "\"')]\u201d\u2019\u00bb"  # closing quotes and brackets
+# A sentence end and the spaces after it. A run of marks is matched from its first mark.
+_SENTENCE_GAP = re.compile(
+    rf"(?<![.!?\u2026])(?P<marks>[.!?\u2026]+)(?P<closers>[{re.escape(_CLOSERS)}]*) +"
+)
+# What may come between a sentence end and the number or word it starts with: opening quotes
+# and brackets, and signs the rules say as words ("-5", "$5", "~5", "#5", "'70s").
+_LEADING = _OPENERS + "-\u2212+~\u00b1\u2248$\u00a3\u20ac\u00a5#\u00a7\u2019"
+_MARKED = re.compile(rf"{_SENTENCE_START}( *[^\w\s]*)([a-z]?)")
+# Three or more lowercase letters with a vowel ("y" counts after the first letter): "left",
+# "fly". Not "vv", "lbs" or "hrs".
+_ORDINARY_WORD = re.compile(r"(?=[a-z]{3})(?:[a-z]*[aeiou][a-z]*|[a-z]+y[a-z]*)")
+_LOWERCASE_NUMERAL = re.compile(ROMAN_PATTERN.lower())  # "iii.", "xiv."
+
+
+@cache
+def _ordinary_words() -> frozenset[str]:
+    """The lowercase words a full stop clearly ends a sentence after: the common-word list,
+    without the abbreviations on it."""
+    return ordinary_words() - ABBREVIATIONS - CONSUMED_WORDS - NOT_SENTENCE_ENDS
+
+
+def _clearly_ends_sentence(text: str, match: re.Match[str]) -> bool:
+    """True if the marks of ``match`` (from :data:`_SENTENCE_GAP`) end a sentence for sure."""
+    marks = match["marks"]
+    if set(marks) <= {"!", "?"}:
+        return not match["closers"]  # '"Stop!" 5 men cried.' is one sentence
+    if marks != ".":
+        return False  # an ellipsis or a dot leader often doesn't end the sentence
+    before = text[max(0, match.start() - 40) : match.start()]
+    if not before or before[-1].isspace():
+        return False  # a full stop set apart from the word, as in a table: "precipitated . 24"
+    word = before.split()[-1].strip(_OPENERS + _CLOSERS)
+    return (
+        _ORDINARY_WORD.fullmatch(word) is not None
+        and word in _ordinary_words()
+        and _LOWERCASE_NUMERAL.fullmatch(word) is None
+    )
+
+
+def _mark_sentence_starts(text: str) -> str:
+    """``text`` with :data:`_SENTENCE_START` for the space after each clear sentence end before
+    a sentence that doesn't start in lowercase. The paragraph's own start needs no mark: it
+    starts a sentence whatever its case."""
+    pieces: list[str] = []
+    cursor = 0
+    for match in _SENTENCE_GAP.finditer(text):
+        index = match.end()
+        while index < len(text) and text[index] in _LEADING:
+            index += 1
+        first = text[index : index + 1]
+        if not first.isalnum() or first.islower() or not _clearly_ends_sentence(text, match):
+            continue
+        space = match.start() + len(match["marks"]) + len(match["closers"])
+        pieces += [text[cursor:space], _SENTENCE_START]
+        cursor = space + 1
+    pieces.append(text[cursor:])
+    return "".join(pieces)
+
+
+def _capitalise_sentence_starts(text: str) -> str:
+    """``text`` with a lowercase letter right after each :data:`_SENTENCE_START` (past any
+    opening quotes and signs) made a capital, and each mark a space again. Only ``a``-``z``
+    change: a word the rules or a fix wrote ("five", "minus", "number", "the", "dell-uh")."""
+    return _MARKED.sub(lambda match: " " + match[1] + match[2].upper(), text)
 
 
 class _Rule(Protocol):

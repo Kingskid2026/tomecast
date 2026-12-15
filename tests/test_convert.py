@@ -949,9 +949,16 @@ def test_a_fixed_name_is_never_read_as_a_roman_numeral(
     book = Book("Names", (), "en", (Chapter(written, paragraphs),))
     prep = TextPrep.for_language("en", Pronunciations((Pronunciation(written, spoken),)))
     chunks = plan_chunks(book, 200, prep=prep)[0]  # checks every character is in a chunk
-    # No text is lost, and none turns into a number: only the name is respelled.
+    # No text is lost, and none turns into a number: only the name is respelled. Where it
+    # starts a sentence after a clear end, it gets its capital once the rules have run (#85),
+    # so no rule reads it as a numeral and the sentence still ends where the book's does.
     expected = [said, *(paragraph.replace(written, said) for paragraph in paragraphs)]
+    expected[-1] = f"Jim was late. {said[0].upper()}{said[1:]} was not."
     assert " ".join(c.text for c in chunks) == " ".join(expected)
+    assert [c.text for c in chunks if c.paragraph == len(paragraphs)] == [
+        "Jim was late.",
+        f"{said[0].upper()}{said[1:]} was not.",
+    ]
 
 
 @pytest.mark.parametrize(
