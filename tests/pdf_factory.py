@@ -144,6 +144,7 @@ class Line:
     y: float
     spans: tuple[Span, ...]
     angle: int = 0
+    invisible: bool = False  # drawn in render mode 3, as OCR programs lay text over a scan
 
 
 @dataclass(frozen=True, slots=True)
@@ -587,7 +588,8 @@ def _content(page: PdfPage) -> bytes:
         x, y = page.drawn(line.x, line.y)
         turn = (line.angle + page.rotate) % 360
         cos, sin = {0: (1, 0), 90: (0, 1), 180: (-1, 0), 270: (0, -1)}[turn]
-        parts = [f"BT {cos} {sin} {-sin} {cos} {x:.2f} {y:.2f} Tm".encode()]
+        mode = "3 Tr " if line.invisible else ""  # invisible, as OCR programs draw text
+        parts = [f"BT {mode}{cos} {sin} {-sin} {cos} {x:.2f} {y:.2f} Tm".encode()]
         for span in line.spans:
             parts.append(
                 f"/{_FONT_KEYS[span.font]} {span.size:.2f} Tf {span.rise:.2f} Ts ".encode()

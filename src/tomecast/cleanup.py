@@ -210,6 +210,7 @@ def _clean(book: Book, options: CleanupOptions) -> tuple[CleanupResult, list[int
         cover=book.cover,
         raw=book.raw,
         warnings=book.warnings,
+        picture_pages=book.picture_pages,
     )
     matter = _find_matter(own_texts, book.title, chapter_lines, index_lines, authors=book.authors)
     skipped = frozenset(i for i, kind in enumerate(matter) if kind in options.skip)

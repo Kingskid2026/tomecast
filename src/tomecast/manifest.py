@@ -170,6 +170,36 @@ MING_Q8 = Asset(
     opt_in=True,
 )
 
+# OCR for scanned PDFs (issue #14): MiniCPM-OCR 1.0 (OpenBMB, Apache 2.0), from OpenBMB's own
+# GGUF files: the language part at 8 bits and the vision part (mmproj) at 16. llama.cpp's
+# llama-server runs them (Tomecast's own build of llama.cpp 1.1.1, #90; needs b11901 or
+# newer). Heron (above) finds the text blocks first. Downloaded only when the user turns OCR
+# on. Not in ASSETS yet, like Heron.
+_MINICPM_OCR = (
+    "https://huggingface.co/openbmb/MiniCPM-OCR-1.0-gguf/resolve/"
+    "0133ad8db635210441a55dcf421e25bfb9915142"
+)
+MINICPM_OCR = Asset(
+    id="minicpm-ocr-1.0-q8_0",
+    name="MiniCPM-OCR 1.0 text reader (8-bit)",
+    url=f"{_MINICPM_OCR}/MiniCPM-OCR-1_0-Q8_0.gguf",
+    sha256="791486a476bdacb48acb3f31aa3a18dbb5be87e723a4074bcd13a37d61c852e2",
+    size=811_598_432,
+    path="models/MiniCPM-OCR-1_0-Q8_0.gguf",
+    opt_in=True,
+)
+MINICPM_OCR_VISION = Asset(
+    id="minicpm-ocr-1.0-mmproj",
+    name="MiniCPM-OCR 1.0 vision part (16-bit)",
+    url=f"{_MINICPM_OCR}/mmproj-model-f16-4x.gguf",
+    sha256="ceed82261b3b1380c3165f8b37c10117a50093be1362cbfeeb692fa036444682",
+    size=901_017_536,
+    path="models/MiniCPM-OCR-1_0-mmproj-f16.gguf",
+    opt_in=True,
+)
+# What OCR needs besides llama.cpp: about 1.9 GB.
+OCR_ASSETS: tuple[Asset, ...] = (HERON_LAYOUT, MINICPM_OCR, MINICPM_OCR_VISION)
+
 # Everything pinned, in the order `tomecast doctor` lists it.
 ASSETS: tuple[Asset, ...] = (
     AUDIOCPP_CPU,

@@ -1,0 +1,1120 @@
+"""Reading scanned PDF pages: which pages, which boxes, the loop guard, the cache, the joining.
+
+No model runs here: a fake detector hands out layout boxes and a fake reader stands in for
+MiniCPM-OCR. Pages are built by ``pdf_factory`` (a scanned page is a full-page picture) or
+drawn as pixels by hand. The text is from O. Henry's "The Gift of the Magi" (1905), which is
+in the public domain.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Any
+
+import pypdfium2 as pdfium
+import pytest
+from pdf_factory import (
+    PAGE_HEIGHT,
+    PAGE_WIDTH,
+    Line,
+    PageBuilder,
+    PdfPage,
+    build_pdf,
+    spans,
+    wrap,
+)
+
+from tomecast.book import Band, Role
+from tomecast.cleanup import CleanupOptions, clean
+from tomecast.readers.errors import InvalidEbookError, ScannedPdfError
+from tomecast.readers.pdf import read_pdf
+from tomecast.readers.pdf_layout import Label, Region
+from tomecast.readers.scanned import (
+    BODY_LINES,
+    BODY_SHARE,
+    CHAR_SLACK,
+    CROP_MARGIN,
+    LIVE_AFTER,
+    PIPELINE_VERSION,
+    RETRY_TEMPERATURE,
+    SECONDS_PER_PAGE_CPU,
+    SECONDS_PER_PAGE_GPU,
+    SHORT_SHARE,
+    SPARSE_SHARE,
+    STITCH_GAP,
+    BlockText,
+    Crop,
+    OcrCache,
+    OcrProblem,
+    PageImage,
+    Printed,
+    ReadResult,
+    ScannedPage,
+    ScannedText,
+    Survey,
+    TimeLeft,
+    _page_to_pixel,
+    cache_folder,
+    cache_key,
+    estimate_seconds,
+    fewest_chars,
+    loop_reason,
+    max_chars,
+    ocr_pages,
+    page_blocks,
+    pixel_box,
+    plan_page,
+    printed_lines,
+    read_block,
+    read_page,
+    read_together,
+    render_page,
+    repeated_tail,
+    seconds_per_page,
+    short_reason,
+    split_box,
+    stack,
+    survey,
+    trim_loop,
+)
+
+LOOP = "and the " * 40  # what a stuck model writes
+
+
+def _words(text: str) -> list[str]:
+    """The words of ``text``, with words hyphenated over a line break put back together."""
+    return re.findall(r"[\w']+", re.sub(r"-\s*\n\s*", "", text))
+
+
+def _scan(builder: PageBuilder | None = None) -> PdfPage:
+    """A scanned page: a picture covering the whole page."""
+    return (builder or PageBuilder()).picture(0, 0, PAGE_WIDTH, PAGE_HEIGHT).page
+
+
+def _image(rows: Sequence[str], page: int = 0) -> PageImage:
+    """A picture drawn by hand: ``#`` is ink, anything else is paper."""
+    width = len(rows[0])
+    pixels = b"".join(
+        bytes([0, 0, 0] if char == "#" else [255, 255, 255]) for row in rows for char in row
+    )
+    return PageImage(page, width, len(rows), width * 3, pixels, ink=128)
+
+
+def _lines_image(lines: int, *, height: int = 5, gap: int = 4, width: int = 30) -> PageImage:
+    """``lines`` printed lines ``height`` rows tall, ``gap`` rows apart, under a gap."""
+    rows = ["." * width] * gap
+    for _ in range(lines):
+        rows += ["#" * (width - 4) + "...."] * height + ["." * width] * gap
+    return _image(rows)
+
+
+class FakeReader:
+    """Hands out scripted replies in order, running the loop guard on each as a model would."""
+
+    def __init__(self, replies: Sequence[str]) -> None:
+        self.replies = list(replies)
+        self.calls: list[tuple[Crop, int, float]] = []
+
+    def read(
+        self,
+        crop: Crop,
+        *,
+        max_tokens: int,
+        temperature: float,
+        guard: Callable[[str], str | None],
+    ) -> ReadResult:
+        self.calls.append((crop, max_tokens, temperature))
+        text = self.replies.pop(0)
+        return ReadResult(text, 2.0, stopped=guard(text))
+
+
+class FakeDetector:
+    """Hands out each page's boxes in turn (or raises, for a page given as an exception)."""
+
+    def __init__(self, pages: Sequence[list[Region] | Exception]) -> None:
+        self.pages = list(pages)
+        self.calls = 0
+
+    def detect(self, page: Any, width: float, height: float) -> list[Region]:
+        self.calls += 1
+        boxes = self.pages.pop(0)
+        if isinstance(boxes, Exception):
+            raise boxes
+        return boxes
+
+
+def _block(
+    text: str,
+    box: tuple[float, float, float, float] = (54, 80, 378, 594),
+    *,
+    label: Label = Label.TEXT,
+    role: Role = Role.BODY,
+    band: Band | None = None,
+    column: int = 1,
+    lines: int = 0,
+    line_height: float = 11.0,
+    problem: str | None = None,
+) -> BlockText:
+    return BlockText(label, 0.8, box, role, band, column, text, lines, line_height, problem=problem)
+
+
+# --- Which pages need OCR --------------------------------------------------------------------
+
+
+def test_the_survey_finds_scans_and_hidden_text_layers(tmp_path: Path) -> None:
+    hidden = _scan()
+    hidden.lines.append(Line(72, 500, spans("One dollar and eighty-seven cents."), invisible=True))
+    illustrated = PageBuilder().picture(0, 0, PAGE_WIDTH, PAGE_HEIGHT).line("A caption.").page
+    pages = [
+        PageBuilder().line("One dollar and eighty-seven cents.").page,  # text
+        _scan(),  # scanned: only OCR can read it
+        PdfPage(),  # blank
+        PageBuilder().picture(100, 100, 50, 50).page,  # a small logo
+        hidden,  # an earlier OCR's invisible text over the picture
+        illustrated,  # a full-page plate with visible text: a text page
+    ]
+    path = build_pdf(tmp_path / "mixed.pdf", pages)
+    document = pdfium.PdfDocument(path)
+    try:
+        found = survey(document)
+    finally:
+        document.close()
+    assert found == Survey(6, (1,), (4,))
+    assert found.needs_ocr
+    assert not Survey(3, (), (0, 1)).needs_ocr
+
+
+def test_a_scan_is_still_refused_without_ocr_with_the_same_message(tmp_path: Path) -> None:
+    path = build_pdf(
+        tmp_path / "scan.pdf", [_scan(), PageBuilder().line("Della.").page, _scan(), _scan()]
+    )
+    with pytest.raises(ScannedPdfError) as caught:
+        read_pdf(path)
+    assert str(caught.value) == (
+        "scan.pdf is a scan: its pages are pictures, with no text layer to read. "
+        "Reading scanned PDFs (OCR) comes with an add-on"
+    )
+    assert caught.value.pages == (0, 2, 3)
+    assert isinstance(caught.value, InvalidEbookError)
+
+
+# --- Pages as pictures -----------------------------------------------------------------------
+
+
+def test_a_page_is_drawn_at_the_scale_and_page_points_map_to_its_pixels(tmp_path: Path) -> None:
+    document = pdfium.PdfDocument(build_pdf(tmp_path / "scan.pdf", [_scan()]))
+    try:
+        page = document[0]
+        image = render_page(page, 0, scale=1.0)
+        to_pixel = _page_to_pixel(page, image.width, image.height)
+        page.close()
+    finally:
+        document.close()
+    assert (image.page, image.width, image.height) == (0, PAGE_WIDTH, PAGE_HEIGHT)
+    assert len(image.pixels) == image.stride * image.height
+    assert image.pixels[:3] == bytes([150, 150, 150])  # the factory's grey picture
+    assert image.ink_rows((0, 0, 10, 3)) == [0, 0, 0]  # grey paper isn't ink
+    assert to_pixel(0, PAGE_HEIGHT) == pytest.approx((0, 0), abs=0.1)
+    assert to_pixel(PAGE_WIDTH, 0) == pytest.approx((PAGE_WIDTH, PAGE_HEIGHT), abs=0.1)
+    assert to_pixel(100, 548) == pytest.approx((100, 100), abs=0.1)
+
+
+def test_a_box_becomes_pixels_with_a_margin() -> None:
+    def to_pixel(x: float, y: float) -> tuple[float, float]:
+        return 2 * x, 2 * (100 - y)
+
+    region = Region(Label.TEXT, 0.9, 10, 20, 30, 40)
+    assert pixel_box(to_pixel, region, 1.0) == (18, 118, 62, 162)
+    assert pixel_box(to_pixel, region, 0.0) == (20, 120, 60, 160)
+
+
+def test_a_crop_is_a_png_of_the_box_kept_on_the_page() -> None:
+    image = _lines_image(2)
+    crop = image.crop((2, 1, 12, 9))
+    assert (crop.width, crop.height) == (10, 8)
+    assert crop.png.startswith(b"\x89PNG\r\n\x1a\n")
+    edge = image.crop((-5, -5, 1000, 1000))
+    assert (edge.width, edge.height) == (image.width, image.height)
+
+
+def test_printed_lines_are_counted_from_the_ink() -> None:
+    assert printed_lines(_lines_image(3), (0, 0, 30, 31)) == Printed(3, 5.0, 3.0)
+    assert printed_lines(_lines_image(1, height=7), (0, 0, 30, 15)) == Printed(1, 7.0, 1.0)
+    assert printed_lines(_lines_image(0), (0, 0, 30, 4)) == Printed(0, 0.0, 0.0)
+    # The dot over an i, a row above its line, belongs to the line.
+    dotted = _image(["." * 10, "..#.......", "." * 10, *["#" * 10] * 6, "." * 10])
+    assert printed_lines(dotted, (0, 0, 10, 10)).lines == 1
+
+
+def _book_lines(full: int, short: int = 0) -> PageImage:
+    """Lines as a scan shows them: a row of tall letters, the body of the line, two rows with
+    almost no ink, then two rows of descenders (g, p, y). A last line ``short`` tenths long
+    follows ``full`` full ones."""
+    rows = ["." * 100] * 4
+    for tenths in [10] * full + ([short] if short else []):
+        line = ["#" * (2 * tenths), *["#" * (8 * tenths)] * 6, "#", "#", "#" * 6, "#" * 6]
+        rows += [row.ljust(100, ".") for row in line] + ["." * 100] * 7
+    return _image(rows)
+
+
+def test_a_line_s_descenders_are_part_of_it_not_a_line_of_their_own() -> None:
+    # A paragraph of the 1906 test book was counted 9 lines for 6, because the descenders
+    # under a nearly empty row looked like lines of their own.
+    image = _book_lines(5)
+    printed = printed_lines(image, (0, 0, image.width, image.height))
+    assert (printed.lines, printed.full) == (5, 5.0)
+    # The body of the line, from the tall letters down: not the descenders.
+    assert printed.height == 7.0
+    # A paragraph's short last line counts for what it holds.
+    image = _book_lines(4, short=2)
+    printed = printed_lines(image, (0, 0, image.width, image.height))
+    assert printed.lines == 5
+    assert printed.full == pytest.approx(4.2, abs=0.05)
+
+
+def test_a_box_is_split_on_an_empty_row_near_the_middle() -> None:
+    image = _lines_image(4, height=6, gap=4)
+    box = (0, 0, image.width, image.height)
+    halves = split_box(image, box)
+    assert halves is not None
+    top, bottom = halves
+    cut = top[3]
+    assert top[1] == 0 and bottom[3] == image.height and bottom[1] == cut
+    assert image.height // 3 <= cut < 2 * image.height // 3
+    assert image.ink_rows((0, cut, image.width, cut + 1)) == [0]
+    assert split_box(_lines_image(1), (0, 0, 30, 13)) is None  # too small to split
+
+
+def test_header_and_footer_lines_are_stacked_into_one_picture() -> None:
+    image = _lines_image(2, height=5, gap=4)
+    crop = stack(image, [(0, 4, 20, 9), (5, 13, 11, 20)])
+    assert (crop.width, crop.height) == (20, 5 + STITCH_GAP + 7)
+    assert crop.png.startswith(b"\x89PNG")
+
+
+# --- What to read ----------------------------------------------------------------------------
+
+
+def _page_regions() -> list[Region]:
+    return [
+        Region(Label.PAGE_HEADER, 0.95, 100, 610, 330, 622),  # sure: furniture, not read
+        Region(Label.PAGE_HEADER, 0.7, 300, 610, 378, 622),  # unsure: read as a header line
+        Region(Label.SECTION_HEADER, 0.9, 54, 560, 378, 590),
+        Region(Label.TEXT, 0.9, 54, 400, 378, 550),
+        Region(Label.TEXT, 0.9, 60, 450, 300, 500),  # inside the box above: read with it
+        Region(Label.PICTURE, 0.9, 54, 250, 378, 390),
+        Region(Label.CAPTION, 0.9, 54, 230, 378, 245),
+        Region(Label.FOOTNOTE, 0.9, 54, 60, 378, 80),
+        Region(Label.TEXT, 0.9, 54, 100, 378, 220),
+        Region(Label.PAGE_FOOTER, 0.6, 200, 30, 230, 42),
+    ]
+
+
+def test_the_plan_leaves_furniture_and_pictures_and_reads_the_rest_in_order() -> None:
+    regions = _page_regions()
+    planned, left = plan_page(regions)
+    assert left == [regions[0], regions[5]]
+    assert [(item.region, item.role, item.band) for item in planned] == [
+        (regions[1], Role.BODY, Band.TOP),
+        (regions[2], Role.HEADING, None),
+        (regions[3], Role.BODY, None),
+        (regions[6], Role.CAPTION, None),
+        (regions[8], Role.BODY, None),
+        (regions[7], Role.FOOTNOTE, None),
+        (regions[9], Role.BODY, Band.BOTTOM),
+    ]
+    columns = [item.column for item in planned]
+    assert columns == sorted(columns) and columns[-1] > columns[-2] > columns[1]
+
+
+def test_a_page_with_only_furniture_and_pictures_has_nothing_to_read() -> None:
+    regions = [_page_regions()[0], _page_regions()[5]]
+    assert plan_page(regions) == ([], regions)
+
+
+def test_paragraphs_close_together_in_a_column_can_be_read_as_one_box() -> None:
+    first = Region(Label.TEXT, 0.9, 54, 500, 378, 590)
+    second = Region(Label.TEXT, 0.8, 54, 400, 370, 490)
+    far = Region(Label.LIST_ITEM, 0.9, 54, 300, 378, 370)  # 30 points below: read apart
+    heading = Region(Label.SECTION_HEADER, 0.9, 54, 600, 378, 620)
+    planned, _ = plan_page([heading, first, second, far], merge_area=1e6)
+    assert [item.region for item in planned] == [
+        heading,
+        Region(Label.TEXT, 0.8, 54, 400, 378, 590),
+        far,
+    ]
+    small, _ = plan_page([first, second], merge_area=10_000)  # the union would be too big
+    assert [item.region for item in small] == [first, second]
+    alone, _ = plan_page([first, second])  # no merging unless asked
+    assert len(alone) == 2
+
+
+def test_paragraphs_are_not_merged_over_another_box() -> None:
+    first = Region(Label.TEXT, 0.9, 54, 500, 200, 590)
+    second = Region(Label.TEXT, 0.9, 54, 400, 378, 490)
+    picture = Region(Label.PICTURE, 0.9, 250, 520, 378, 590)  # in the union's corner
+    planned, _ = plan_page([first, second, picture], merge_area=1e6)
+    assert [item.region for item in planned] == [first, second]
+
+
+def test_a_box_mostly_inside_a_bigger_one_is_read_whole_with_it() -> None:
+    big = Region(Label.TEXT, 0.9, 54, 300, 378, 600)
+    sticking_out = Region(Label.TEXT, 0.8, 54, 280, 378, 360)  # 75% inside, 20 points below
+    planned, _ = plan_page([big, sticking_out])
+    # One read, of both boxes' outline: the strip below the big box isn't left out.
+    assert [item.region for item in planned] == [Region(Label.TEXT, 0.9, 54, 280, 378, 600)]
+    inside = Region(Label.TEXT, 0.9, 60, 450, 300, 500)
+    assert [item.region for item in plan_page([big, inside])[0]] == [big]
+    # A box below that holds the rest of the part that stuck out stays a box of its own, and
+    # the growth stops a crop margin short of it, so its top line isn't read twice.
+    below = Region(Label.TEXT, 0.7, 54, 250, 378, 290)
+    planned, _ = plan_page([big, sticking_out, below])
+    assert [item.region for item in planned] == [
+        Region(Label.TEXT, 0.9, 54, 290 + CROP_MARGIN, 378, 600),
+        below,
+    ]
+
+
+def test_a_box_grown_over_the_gutter_stops_short_of_the_next_column() -> None:
+    first = Region(Label.TEXT, 0.9, 54, 300, 378, 600)
+    across = Region(Label.TEXT, 0.6, 290, 400, 410, 450)  # 73% in the first column
+    second = Region(Label.TEXT, 0.9, 396, 300, 720, 600)
+    planned, _ = plan_page([first, across, second])
+    # The second column reads the part that stuck out into it; the first doesn't take in the
+    # start of its lines.
+    grown = Region(Label.TEXT, 0.9, 54, 300, 396 - CROP_MARGIN, 600)
+    assert [item.region for item in planned] == [grown, second]
+    # A picture beside it, which isn't read, stops the growth too.
+    picture = Region(Label.PICTURE, 0.9, 396, 300, 720, 600)
+    planned, left = plan_page([first, across, picture])
+    assert [item.region for item in planned] == [grown] and left == [picture]
+    # A box beside only some of the part that stuck out doesn't hold all of it: the box grows
+    # to the whole outline, so nothing is left unread.
+    lower = Region(Label.TEXT, 0.9, 396, 300, 720, 420)
+    planned, _ = plan_page([first, across, lower])
+    assert planned[0].region == Region(Label.TEXT, 0.9, 54, 300, 410, 600)
+
+
+# --- The loop guard --------------------------------------------------------------------------
+
+
+def test_the_loop_guard_spots_repetition_and_overlong_text() -> None:
+    text = "One dollar and eighty-seven cents. That was all. And sixty cents of it was in pennies."
+    assert loop_reason(text, 1000) is None
+    assert loop_reason(text + " " + LOOP, 1000) == "it kept repeating 'and the'"
+    assert loop_reason(text, 20) == "it wrote more than the box can hold (20 characters)"
+    assert loop_reason("Della.\nSo Della did it.\nSo Della did it.\nSo Della did it.", 999) == (
+        "it wrote 'So Della did it.' 3 times"
+    )
+    # Short repeats are text, and dot leaders in a table of contents need far more.
+    assert loop_reason("Ha ha ha ha! Who, who, who?", 999) is None
+    assert loop_reason("Chapter I " + "." * 120 + " 1", 999) is None
+    assert loop_reason("Chapter I " + "." * 400, 999) is not None
+
+
+def test_a_loop_is_cut_back_to_one_copy() -> None:
+    text = "So Della did it. " + LOOP
+    unit = repeated_tail(text.rstrip())
+    assert unit is not None and unit.strip() == "and the"
+    trimmed = trim_loop(text)
+    assert trimmed.startswith("So Della did it.")
+    assert loop_reason(trimmed, 999) is None
+    assert len(trimmed) < len("So Della did it. ") + 2 * len(unit)
+    assert trim_loop("No loop here.  ") == "No loop here."
+
+
+def test_a_box_can_hold_about_one_character_per_18_square_points() -> None:
+    assert max_chars(Region(Label.TEXT, 0.9, 0, 0, 180, 100)) == 1000 + CHAR_SLACK
+
+
+def test_the_fewest_characters_a_box_should_hold_come_from_its_printed_lines() -> None:
+    body = Region(Label.TEXT, 0.9, 54, 400, 378, 550)  # 324 points wide
+    few = BODY_LINES - 1
+    assert fewest_chars(body, few, 9.0, few) == math.ceil(SHORT_SHARE * few * 324 / 9.0)
+    # Many lines of running text hold a steady amount, so they must be read more fully.
+    assert fewest_chars(body, 10, 9.0, 10.0) == math.ceil(BODY_SHARE * 10 * 324 / 9.0)
+    # Short lines (a paragraph's last, dialogue, verse) count for what they hold.
+    assert fewest_chars(body, 10, 9.0, 7.5) == math.ceil(BODY_SHARE * 7.5 * 324 / 9.0)
+    table = Region(Label.TABLE, 0.9, 54, 400, 378, 550)
+    assert fewest_chars(table, 10, 9.0, 10.0) == math.ceil(SPARSE_SHARE * 10 * 324 / 9.0)
+    # Headings may be set in spaced capitals: only the lower share, however many lines.
+    title = Region(Label.TITLE, 0.9, 54, 400, 378, 550)
+    assert fewest_chars(title, 10, 9.0, 10.0) == math.ceil(SHORT_SHARE * 10 * 324 / 9.0)
+    # Boxes of the 1906 test book, as measured, hold far more than the least.
+    two_lines = Region(Label.TEXT, 0.97, 21, 311, 319, 343)
+    read = "Jim drew a package from his overcoat pocket and threw it upon the table."
+    assert 0 < fewest_chars(two_lines, 2, 10.0, 1.42) < len(read) / 2
+    header = Region(Label.PAGE_HEADER, 0.79, 79, 543, 258, 554)
+    assert 0 < fewest_chars(header, 1, 9.0, 1.0) < len("THE GIFT OF THE MAGI") / 2
+    # Too small to tell: a page number, a rule, a box with no ink.
+    assert fewest_chars(Region(Label.PAGE_FOOTER, 0.8, 159, 67, 185, 82), 1, 12.5, 1.0) == 0
+    assert fewest_chars(body, 1, 1.0, 1.0) == 0
+    assert fewest_chars(body, 0, 0.0, 0.0) == 0
+
+
+def test_a_column_read_only_a_quarter_of_the_way_down_is_too_short() -> None:
+    # The ninth test page of the 1906 book read as one box: 27 printed lines (22.2 full ones)
+    # 9.5 points tall, 1,134 characters read. Cut after 301 (about 7 lines), it got past the
+    # old least of 0.35 characters a line height (296).
+    column = Region(Label.TEXT, 0.56, 18.77, 65.44, 316.28, 528.27)
+    least = fewest_chars(column, 27, 9.5, 22.2)
+    assert short_reason("x" * 1134, least) is None
+    assert short_reason("x" * 301, least) is not None
+    assert least > 1134 / 3
+
+
+_COLUMN = (
+    "One dollar and eighty-seven cents. That was all. And sixty cents of it was in pennies. "
+    "Pennies saved one and two at a time by bulldozing the grocer and the vegetable man and "
+    "the butcher until one's cheeks burned with the silent imputation of parsimony that such "
+    "close dealing implied. Three times Della counted it. One dollar and eighty-seven cents. "
+    "And the next day would be Christmas. There was clearly nothing to do but flop down on "
+    "the shabby little couch and howl. So Della did it."
+)
+
+
+@pytest.mark.parametrize(
+    ("font", "capitals"),
+    [("regular", False), ("sans", False), ("regular", True), ("mono", False), ("mono", True)],
+    ids=["book", "sans", "capitals", "typewriter", "typewriter-capitals"],
+)
+def test_the_floor_lets_a_whole_column_through_in_any_type(
+    tmp_path: Path, font: str, capitals: bool
+) -> None:
+    """The "stopped early" floor for a column of running text, measured from the drawn page
+    as a real read is. A whole column passes, even typewritten (Courier: about one character
+    per line height, where book type has 1.5 to 2) or in capitals, so the floor can't be
+    raised much without failing those. A reply that stopped a third of the way down a column
+    of book type is caught."""
+    text = _COLUMN.upper() if capitals else _COLUMN
+    lines = wrap(text, 52)
+    path = build_pdf(tmp_path / "column.pdf", [PageBuilder().paragraph(lines, font=font).page])
+    document = pdfium.PdfDocument(path)
+    try:
+        page = document[0]
+        textpage = page.get_textpage()
+        boxes = [textpage.get_charbox(i) for i in range(textpage.count_chars())]
+        textpage.close()
+        column = Region(
+            Label.TEXT,
+            0.9,
+            min(box[0] for box in boxes) - 2,
+            min(box[1] for box in boxes) - 2,
+            max(box[2] for box in boxes) + 2,
+            max(box[3] for box in boxes) + 2,
+        )
+        image = render_page(page, 0)
+        to_pixel = _page_to_pixel(page, image.width, image.height)
+        page.close()
+    finally:
+        document.close()
+    printed = printed_lines(image, pixel_box(to_pixel, column, 0.0))
+    assert printed.lines == len(lines) >= BODY_LINES
+    least = fewest_chars(column, printed.lines, printed.height / 2.0, printed.full)
+    whole = " ".join(lines)
+    assert short_reason(whole, least) is None
+    if font == "regular" and not capitals:
+        assert short_reason(whole[: len(whole) // 3], least) is not None
+
+
+# --- Reading a block -------------------------------------------------------------------------
+
+
+def test_a_block_read_cleanly_the_first_time_is_read_once() -> None:
+    reader = FakeReader(["  So Della did it.\n"])
+    image = _lines_image(4)
+    assert read_block(reader, image, (0, 0, 30, 40), 500) == ("So Della did it.", 2.0, 1, None)
+    _, max_tokens, temperature = reader.calls[0]
+    assert temperature == 0.0 and max_tokens == 500 // 2 + 64
+
+
+def test_a_block_that_loops_is_read_again_warmer() -> None:
+    reader = FakeReader([LOOP, "So Della did it."])
+    text, seconds, attempts, problem = read_block(reader, _lines_image(4), (0, 0, 30, 40), 500)
+    assert (text, seconds, attempts, problem) == ("So Della did it.", 4.0, 2, None)
+    assert [call[2] for call in reader.calls] == [0.0, RETRY_TEMPERATURE]
+
+
+def test_a_block_that_loops_twice_is_read_in_two_halves() -> None:
+    reader = FakeReader([LOOP, LOOP, "One dollar and", "eighty-seven cents."])
+    image = _lines_image(4, height=6, gap=4)
+    box = (0, 0, image.width, image.height)
+    assert read_block(reader, image, box, 500) == (
+        "One dollar and\neighty-seven cents.",
+        8.0,
+        4,
+        None,
+    )
+    halves = [call[0].height for call in reader.calls[2:]]
+    assert sum(halves) == image.height and [call[2] for call in reader.calls[2:]] == [0.0, 0.0]
+
+
+def test_a_block_that_keeps_looping_keeps_its_text_and_flags_a_problem() -> None:
+    reader = FakeReader(["So Della did it. " + LOOP, LOOP, LOOP])
+    image = _lines_image(4, height=6, gap=4)
+    text, _, attempts, problem = read_block(reader, image, (0, 0, image.width, image.height), 500)
+    assert text.startswith("So Della did it.") and loop_reason(text, 500) is None
+    assert attempts == 3 and problem == "it kept repeating 'and the'"
+    small = FakeReader([LOOP, LOOP])
+    assert read_block(small, _lines_image(1), (0, 0, 30, 13), 500)[2:] == (
+        2,
+        "it kept repeating 'and the'",
+    )
+
+
+def test_a_block_whose_reply_stops_early_is_read_again() -> None:
+    reader = FakeReader(["One dollar.", "One dollar and eighty-seven cents. That was all."])
+    text, _, attempts, problem = read_block(reader, _lines_image(4), (0, 0, 30, 40), 500, 30)
+    assert text == "One dollar and eighty-seven cents. That was all."
+    assert (attempts, problem) == (2, None)
+    assert [call[2] for call in reader.calls] == [0.0, RETRY_TEMPERATURE]
+    image = _lines_image(4, height=6, gap=4)
+    first, second = "One dollar and eighty-seven cents.", "That was all. And sixty cents."
+    halves = FakeReader(["One dollar.", "", first, second])
+    assert read_block(halves, image, (0, 0, image.width, image.height), 500, 40) == (
+        f"{first}\n{second}",
+        8.0,
+        4,
+        None,
+    )
+
+
+def test_a_half_that_stops_early_is_not_carried_by_the_other() -> None:
+    # Ten full lines, split five and five: each half must hold half the box's least. Here the
+    # first half is read whole and the second stops after a few words, which together would
+    # pass the whole box's least, but the second half is far short of its own.
+    image = _lines_image(10, height=6, gap=4)
+    box = (0, 0, image.width, image.height)
+    whole_half = _PARAGRAPH[:110]
+    reader = FakeReader(["", "", whole_half, "And the"])
+    _, _, attempts, problem = read_block(reader, image, box, 2000, 110)
+    assert attempts == 4
+    assert problem is not None and problem.startswith("it stopped early")
+    # With the second half read too, the box is taken.
+    reader = FakeReader(["", "", whole_half, _PARAGRAPH[110:210]])
+    assert read_block(reader, image, box, 2000, 110)[3] is None
+
+
+def test_a_block_that_keeps_stopping_early_keeps_its_most_text_and_flags_a_problem() -> None:
+    image = _lines_image(10, height=6, gap=4)
+    box = (0, 0, image.width, image.height)
+    reader = FakeReader(["Only the first line.", "", "Only the first line.", "And the next."])
+    text, _, attempts, problem = read_block(reader, image, box, 2000, 120)
+    assert (text, attempts) == ("Only the first line.\nAnd the next.", 4)
+    assert problem == "it stopped early (34 characters for a box that should hold 120 or more)"
+    # Nothing at all from a box with printed lines: flagged, not taken as an empty box.
+    empty = FakeReader(["", ""])
+    assert read_block(empty, _lines_image(1), (0, 0, 30, 13), 500, 40) == (
+        "",
+        4.0,
+        2,
+        "it stopped early (0 characters for a box that should hold 40 or more)",
+    )
+    # Without a least (a box too small to tell), an empty reply is fine.
+    assert read_block(FakeReader([""]), _lines_image(1), (0, 0, 30, 13), 500) == ("", 2.0, 1, None)
+
+
+def test_header_and_footer_lines_are_read_together_when_the_model_keeps_them_apart() -> None:
+    image = _lines_image(3)
+    boxes = [(0, 3, 30, 10), (0, 21, 30, 28)]
+    reader = FakeReader(["THE GIFT OF THE MAGI\n\n[16]\n"])
+    assert read_together(reader, image, boxes) == (["THE GIFT OF THE MAGI", "[16]"], 2.0)
+    assert reader.calls[0][0].height == 7 + STITCH_GAP + 7
+    assert read_together(FakeReader(["THE GIFT OF THE MAGI [16]"]), image, boxes) is None
+    assert read_together(FakeReader([]), image, boxes[:1]) is None
+    assert read_together(FakeReader([]), image, [(0, 0, 30, 31), boxes[0]]) is None  # 3 lines
+    # A line far shorter than its box should hold: each is read on its own, with the check.
+    assert read_together(FakeReader(["THE\n[16]"]), image, boxes, [7, 0]) is None
+    together = read_together(FakeReader(["THE GIFT OF THE MAGI\n[16]"]), image, boxes, [7, 0])
+    assert together == (["THE GIFT OF THE MAGI", "[16]"], 2.0)
+
+
+# --- Reading a page and a book ---------------------------------------------------------------
+
+BODY = Region(Label.TEXT, 0.9, 54, 300, 378, 594)
+PLATE = Region(Label.PICTURE, 0.9, 54, 60, 378, 290)
+SURE_FOOTER = Region(Label.PAGE_FOOTER, 0.95, 200, 30, 230, 42)
+
+
+def _three_scans(tmp_path: Path) -> Path:
+    return build_pdf(tmp_path / "scan.pdf", [_scan(), _scan(), _scan()])
+
+
+def test_a_page_is_read_box_by_box_and_a_page_without_text_is_not_read(tmp_path: Path) -> None:
+    path = _three_scans(tmp_path)
+    document = pdfium.PdfDocument(path)
+    reader = FakeReader(["One dollar and eighty-seven cents."])
+    try:
+        page = read_page(document, 0, FakeDetector([[BODY, PLATE, SURE_FOOTER]]), reader)
+        empty = read_page(document, 1, FakeDetector([[PLATE]]), reader)
+    finally:
+        document.close()
+    assert [(block.text, block.label, block.role) for block in page.blocks] == [
+        ("One dollar and eighty-seven cents.", Label.TEXT, Role.BODY)
+    ]
+    assert page.left == (("picture", 0.9), ("page_footer", 0.95))
+    assert page.problem is None and page.layout_failed is None
+    crop = reader.calls[0][0]
+    assert crop.width == pytest.approx(2 * (378 - 54 + 6), abs=2)  # 144 dpi, 3-point margin
+    assert empty.blocks == () and empty.left == (("picture", 0.9),)
+    assert len(reader.calls) == 1  # the page with only a picture never reached the model
+
+
+def test_a_page_the_layout_model_fails_on_is_read_whole(tmp_path: Path) -> None:
+    document = pdfium.PdfDocument(_three_scans(tmp_path))
+    reader = FakeReader(["So Della did it."])
+    try:
+        page = read_page(document, 2, FakeDetector([RuntimeError("bad input")]), reader)
+    finally:
+        document.close()
+    assert page.layout_failed == "the layout model failed: bad input"
+    assert [block.text for block in page.blocks] == ["So Della did it."]
+    assert page.blocks[0].box == (0, 0, PAGE_WIDTH, PAGE_HEIGHT)
+
+
+def test_unsure_header_and_footer_lines_are_read_in_one_go(tmp_path: Path) -> None:
+    document = pdfium.PdfDocument(_three_scans(tmp_path))
+    header = Region(Label.PAGE_HEADER, 0.7, 100, 610, 330, 622)
+    footer = Region(Label.PAGE_FOOTER, 0.7, 200, 30, 230, 42)
+    reader = FakeReader(["THE GIFT OF THE MAGI\n[16]", "So Della did it."])
+    try:
+        page = read_page(document, 0, FakeDetector([[header, BODY, footer]]), reader)
+    finally:
+        document.close()
+    assert [(block.text, block.band, block.attempts) for block in page.blocks] == [
+        ("THE GIFT OF THE MAGI", Band.TOP, 1),
+        ("So Della did it.", None, 1),
+        ("[16]", Band.BOTTOM, 0),
+    ]
+    assert len(reader.calls) == 2
+
+
+_PARAGRAPH = (
+    "One dollar and eighty-seven cents. That was all. And sixty cents of it was in pennies. "
+    "Pennies saved one and two at a time by bulldozing the grocer and the vegetable man and "
+    "the butcher until one's cheeks burned with the silent imputation of parsimony that such "
+    "close dealing implied. Three times Della counted it. One dollar and eighty-seven cents. "
+    "And the next day would be Christmas. There was clearly nothing to do but flop down on "
+    "the shabby little couch and howl. So Della did it. Which instigates the moral reflection "
+    "that life is made up of sobs, sniffles, and smiles, with sniffles predominating."
+)
+
+
+def test_a_box_read_back_far_too_short_flags_its_page(tmp_path: Path) -> None:
+    lines = wrap(_PARAGRAPH)  # 11 printed lines
+    path = build_pdf(tmp_path / "printed.pdf", [PageBuilder().paragraph(lines, indent=0).page])
+    box = Region(Label.TEXT, 0.9, 54, 594 - 14 * len(lines) - 4, 378, 594)
+    first_line = "One dollar and eighty-seven cents. That was all. And sixty"
+    short = FakeReader([first_line] * 4)
+    document = pdfium.PdfDocument(path)
+    try:
+        whole = read_page(document, 0, FakeDetector([[box]]), FakeReader([_PARAGRAPH]))
+        cut = read_page(document, 0, FakeDetector([[box]]), short)
+    finally:
+        document.close()
+    # The whole paragraph is taken at once: real text is far above the least.
+    assert whole.problem is None and whole.blocks[0].text == _PARAGRAPH
+    assert whole.blocks[0].lines >= 10
+    # One line of eleven: read again, then in halves, then flagged.
+    assert len(short.calls) == 4 and cut.blocks[0].attempts == 4
+    assert cut.problem is not None and cut.problem.startswith("it stopped early")
+    with pytest.raises(OcrProblem, match="stopped early"):
+        ScannedText({0: cut})
+
+
+def test_a_box_of_many_lines_read_only_a_quarter_of_the_way_flags_its_page(
+    tmp_path: Path,
+) -> None:
+    lines = wrap(_PARAGRAPH)  # 11 printed lines
+    path = build_pdf(tmp_path / "printed.pdf", [PageBuilder().paragraph(lines, indent=0).page])
+    box = Region(Label.TEXT, 0.9, 54, 594 - 14 * len(lines) - 4, 378, 594)
+    quarter = "\n".join(lines[:3])
+    document = pdfium.PdfDocument(path)
+    try:
+        reader = FakeReader([quarter, quarter, quarter, ""])  # whole, warmer, then halves
+        page = read_page(document, 0, FakeDetector([[box]]), reader)
+    finally:
+        document.close()
+    assert page.blocks[0].lines == len(lines)
+    assert page.blocks[0].attempts == 4
+    assert page.problem is not None and page.problem.startswith("it stopped early")
+
+
+def test_a_stopped_job_resumes_from_the_cache(tmp_path: Path) -> None:
+    path = _three_scans(tmp_path)
+    key = cache_key(path, ["model=abc"])
+    folder = cache_folder(tmp_path / "data", key)
+    progress: list[tuple[int, int]] = []
+    stops = iter([False, True])
+    first = ocr_pages(
+        path,
+        [0, 1, 2],
+        detector=FakeDetector([[BODY]]),
+        reader=FakeReader(["One dollar."]),
+        cache=OcrCache(folder, key),
+        progress=lambda done, total, _left: progress.append((done, total)),
+        stop=lambda: next(stops),
+    )
+    assert list(first) == [0] and progress == [(1, 3)]
+
+    reader = FakeReader(["Two dollars.", "Three dollars."])
+    second = ocr_pages(
+        path,
+        [0, 1, 2],
+        detector=FakeDetector([[BODY], [BODY]]),
+        reader=reader,
+        cache=OcrCache(folder, key),
+    )
+    assert [second[index].blocks[0].text for index in range(3)] == [
+        "One dollar.",
+        "Two dollars.",
+        "Three dollars.",
+    ]
+    assert len(reader.calls) == 2  # page 1 came from the cache
+
+
+def test_the_cache_is_emptied_when_the_settings_change(tmp_path: Path) -> None:
+    page = ScannedPage(4, (_block("So Della did it."),), seconds=3.0)
+    cache = OcrCache(tmp_path / "cache", "key one")
+    cache.put(page)
+    assert OcrCache(tmp_path / "cache", "key one").get(4) == page
+    assert OcrCache(tmp_path / "cache", "key two").get(4) is None
+    broken = OcrCache(tmp_path / "cache", "key two")
+    (tmp_path / "cache" / "page-00005.json").write_text("{not json")
+    assert broken.get(4) is None
+
+
+def test_the_cache_key_names_the_pdf_the_pipeline_and_the_settings(tmp_path: Path) -> None:
+    path = _three_scans(tmp_path)
+    key = cache_key(path, ["model=abc", "scale=2.0"])
+    lines = key.splitlines()
+    assert lines[0].startswith("pdf=") and len(lines[0]) == 4 + 64
+    assert lines[1:] == [f"pipeline={PIPELINE_VERSION}", "model=abc", "scale=2.0"]
+    assert cache_key(path, ["model=xyz"]) != cache_key(path, ["model=abc"])
+    folder = cache_folder(tmp_path, key)
+    assert folder.parent == tmp_path / "cache" and folder.name.startswith("ocr-")
+
+
+def test_a_page_survives_a_trip_through_json() -> None:
+    page = ScannedPage(
+        7,
+        (
+            _block("THE GIFT", band=Band.TOP, lines=1),
+            _block("Della. " * 3, label=Label.FOOTNOTE, role=Role.FOOTNOTE, problem="a loop"),
+        ),
+        left=(("picture", 0.93),),
+        seconds=12.5,
+        layout_failed="the layout model failed: x",
+    )
+    assert ScannedPage.from_json(json.loads(json.dumps(page.to_json()))) == page
+    assert page.problem == "a loop"
+    with pytest.raises(ValueError, match="not a scanned page"):
+        ScannedPage.from_json({"page": 1})
+
+
+# --- Time --------------------------------------------------------------------------------------
+
+
+def test_the_time_left_comes_from_the_table_then_from_this_machine() -> None:
+    timer = TimeLeft(per_page=100.0)
+    assert timer.seconds(10) == 1000.0
+    timer.add(ScannedPage(0, (), seconds=1.0))  # nothing to read: doesn't count
+    timer.add(ScannedPage(1, (_block("x"),), seconds=40.0))
+    assert len(timer.read) == 1 < LIVE_AFTER and timer.seconds(10) == 1000.0
+    timer.add(ScannedPage(2, (_block("x"),), seconds=60.0))
+    assert timer.seconds(10) == 500.0
+
+
+def test_the_estimate_scales_with_threads() -> None:
+    assert seconds_per_page(gpu=True) == SECONDS_PER_PAGE_GPU
+    assert seconds_per_page(threads=4) == SECONDS_PER_PAGE_CPU[4]
+    six = seconds_per_page(threads=6)
+    assert SECONDS_PER_PAGE_CPU[4] * (4 / 6) == pytest.approx(six, rel=0.25)
+    assert six < SECONDS_PER_PAGE_CPU[4]
+    assert seconds_per_page(threads=1) > SECONDS_PER_PAGE_CPU[min(SECONDS_PER_PAGE_CPU)]
+    assert estimate_seconds(300, threads=4) == 300 * SECONDS_PER_PAGE_CPU[4]
+
+
+# --- Handing the pages to the PDF reader -----------------------------------------------------
+
+
+def test_a_flagged_page_is_refused_unless_problems_are_accepted() -> None:
+    pages = {2: ScannedPage(2, (_block("Della. Della.", problem="it kept repeating"),))}
+    with pytest.raises(OcrProblem, match=r"\(page 3\)") as caught:
+        ScannedText(pages)
+    assert caught.value.pages == (2,)
+    assert 2 in ScannedText(pages, accept_problems=True)
+
+
+def test_lines_become_paragraphs_that_cleanup_can_join() -> None:
+    page = ScannedPage(
+        3,
+        (
+            _block(
+                "One dollar and eighty-seven cents. And sixty cents of it was in pen-\nnies.\n"
+                "Three times Della counted it."
+            ),
+            _block(
+                "1 A note on pennies.\nand more of the note.",
+                (54, 60, 378, 80),
+                label=Label.FOOTNOTE,
+                role=Role.FOOTNOTE,
+                column=2,
+            ),
+        ),
+    )
+    blocks = page_blocks(page, PAGE_HEIGHT)
+    assert [[line.text for line in block.lines] for block in blocks] == [
+        ["One dollar and eighty-seven cents. And sixty cents of it was in pen-", "nies."],
+        ["Three times Della counted it."],
+        ["1 A note on pennies."],
+        ["and more of the note."],
+    ]
+    assert [block.continues for block in blocks] == [True, True, False, True]
+    assert {block.page for block in blocks} == {3}
+    baselines = [line.baseline for block in blocks[:2] for line in block.lines]
+    assert baselines == sorted(baselines, reverse=True)
+    assert min(baselines) >= 80 and max(baselines) <= 594
+
+
+def test_a_heading_keeps_its_size_and_a_small_one_at_the_top_is_a_running_header() -> None:
+    page = ScannedPage(
+        0,
+        (
+            _block(
+                "THE FOUR MILLION",
+                (100, 610, 330, 622),
+                label=Label.SECTION_HEADER,
+                role=Role.HEADING,
+                lines=1,
+                line_height=11.0,
+            ),
+            _block(
+                "THE GIFT OF THE MAGI",
+                (80, 540, 300, 560),
+                label=Label.SECTION_HEADER,
+                role=Role.HEADING,
+                lines=1,
+                line_height=22.0,
+            ),
+            _block("One dollar and eighty-seven cents.", (54, 300, 378, 530)),
+        ),
+    )
+    blocks = page_blocks(page, PAGE_HEIGHT)
+    assert [(block.role, block.band, block.size) for block in blocks] == [
+        (Role.BODY, Band.TOP, 1.0),
+        (Role.HEADING, None, 2.0),
+        (Role.BODY, None, 1.0),
+    ]
+
+
+def test_a_page_number_read_into_a_paragraph_becomes_a_footer() -> None:
+    page = ScannedPage(
+        8,
+        (
+            _block("[24]\nDella was wrong.\nShe was not.\nSo it was.", (54, 300, 378, 640)),
+            _block("Dell, said he, let's put our Christmas pres-\n[24]", (54, 40, 378, 290)),
+        ),
+    )
+    blocks = page_blocks(page, PAGE_HEIGHT)
+    assert [([line.text for line in block.lines], block.band) for block in blocks] == [
+        (["[24]"], Band.TOP),
+        (["Della was wrong."], None),
+        (["She was not."], None),
+        (["So it was."], None),
+        (["Dell, said he, let's put our Christmas pres-"], None),
+        (["[24]"], Band.BOTTOM),
+    ]
+    alone = page_blocks(ScannedPage(8, (_block("17", (200, 30, 230, 42)),)), PAGE_HEIGHT)
+    assert alone[0].band is Band.BOTTOM
+
+
+def test_a_page_number_in_brackets_run_onto_a_line_is_split_off() -> None:
+    page = ScannedPage(
+        8,
+        (
+            _block("[23] Della was wrong.\nShe was not.\nSo it was.", (54, 300, 378, 640)),
+            _block("Dell, said he, let's put our Christmas pres- [24]", (54, 40, 378, 60)),
+        ),
+    )
+    blocks = page_blocks(page, PAGE_HEIGHT)
+    assert [([line.text for line in block.lines], block.band) for block in blocks] == [
+        (["[23]"], Band.TOP),
+        (["Della was wrong."], None),
+        (["She was not."], None),
+        (["So it was."], None),
+        (["Dell, said he, let's put our Christmas pres-"], None),
+        (["[24]"], Band.BOTTOM),
+    ]
+    # Only in brackets, and only at the very end: "in 1905" and "[12]." stay.
+    for text in ("They were married in 1905", "As Jim said in [12]."):
+        kept = page_blocks(ScannedPage(0, (_block(text, (54, 40, 378, 60)),)), PAGE_HEIGHT)
+        assert [(block.lines[-1].text, block.band) for block in kept] == [(text, None)]
+
+
+def test_a_number_ending_text_in_the_middle_of_the_page_stays() -> None:
+    page = ScannedPage(0, (_block("They were married in\n1905", (54, 300, 378, 500)),))
+    assert [block.band for block in page_blocks(page, PAGE_HEIGHT)] == [None, None]
+    heading = _block("IV", (180, 600, 250, 630), label=Label.SECTION_HEADER, role=Role.HEADING,
+                     lines=1, line_height=22.0)  # fmt: skip
+    blocks = page_blocks(ScannedPage(0, (heading, _block("Della."))), PAGE_HEIGHT)
+    assert [(block.role, block.band) for block in blocks] == [
+        (Role.HEADING, None),
+        (Role.BODY, None),
+    ]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "One dollar and eighty-seven cents.\nThat was all.",
+        "pen-\nnies. And\n\n\nsixty cents\n",
+        "[24]\nDella was wrong.\nShe was not. [25]",
+        "She was born in the year (1906)",
+        "1905\n12\nxiv\nPage 3 of 9",
+        "\n\n",
+        "",
+    ],
+)
+def test_page_blocks_keep_every_word_the_model_read(text: str) -> None:
+    page = ScannedPage(0, (_block(text, (54, 20, 378, 640)),))
+    blocks = page_blocks(page, PAGE_HEIGHT)
+    kept = "\n".join(line.text for block in blocks for line in block.lines)
+    assert _words(kept) == _words(text)
+
+
+# Three scanned pages between two text pages, as the model read them (with its line breaks,
+# a word hyphenated over a page break, and a page number run into the last paragraph).
+_STORY = [
+    "One dollar and eighty-seven cents. That was all. And sixty cents of it was in pen-\n"
+    "nies. Pennies saved one and two at a time by bulldozing the grocer.",
+    "Three times Della counted it. One dollar and eighty-seven cents. And the next day\n"
+    "would be Christmas.",
+    "There was clearly nothing to do but flop down on the shabby little couch and howl.\n"
+    "So Della did it. Jim stopped inside the door, as immovable as a setter at the scent\n"
+    "of quail. Dell, said he, let's put our Christmas pres-\n[18]",
+    "ents away and keep them a while. They're too nice to use just at present.",
+]
+
+
+def _story_pdf(tmp_path: Path) -> tuple[Path, ScannedText]:
+    first = PageBuilder().paragraph(["The magi, as you know, were wise men who brought gifts."])
+    last = PageBuilder().paragraph(["Of all who give gifts these two were the wisest."])
+    path = build_pdf(tmp_path / "story.pdf", [first.page, _scan(), _scan(), _scan(), last.page])
+    header = (100, 610, 330, 622)
+    footer = (200, 30, 230, 42)
+    pages = {
+        1: ScannedPage(1, (
+            _block("THE GIFT OF THE MAGI", header, label=Label.PAGE_HEADER, band=Band.TOP),
+            _block(_STORY[0], (54, 400, 378, 594)),
+            _block(_STORY[1], (54, 80, 378, 390)),
+            _block("[16]", footer, label=Label.PAGE_FOOTER, band=Band.BOTTOM),
+        )),
+        2: ScannedPage(2, (
+            _block("THE GIFT OF THE MAGI", header, label=Label.PAGE_HEADER, band=Band.TOP),
+            _block("Fifteen", (54, 100, 378, 594)),
+            _block("1 A note: a footnote read by the model.", (54, 60, 378, 80),
+                   label=Label.FOOTNOTE, role=Role.FOOTNOTE, column=2),
+            _block("[17]", footer, label=Label.PAGE_FOOTER, band=Band.BOTTOM),
+        )),
+        3: ScannedPage(3, (
+            _block("THE GIFT OF THE MAGI", header, label=Label.PAGE_HEADER, band=Band.TOP),
+            _block(_STORY[2], (54, 40, 378, 594)),
+        )),
+    }  # fmt: skip
+    return path, ScannedText(pages)
+
+
+def _spoken(path: Path, scanned: ScannedText, options: CleanupOptions | None = None) -> str:
+    book = clean(read_pdf(path, scanned=scanned), options).book
+    return "\n".join(paragraph for chapter in book.chapters for paragraph in chapter.paragraphs)
+
+
+def test_every_word_the_model_read_is_spoken_in_order(tmp_path: Path) -> None:
+    path, scanned = _story_pdf(tmp_path)
+    scanned.pages[4] = ScannedPage(4, (_block(_STORY[3], (54, 300, 378, 594)),))
+    # The last page has a text layer of its own; reading it from OCR too shows a scan's page
+    # can come from either.
+    spoken = _spoken(path, scanned)
+    expected = "\n".join(
+        [
+            "The magi, as you know, were wise men who brought gifts.",
+            _STORY[0],
+            _STORY[1],
+            "Fifteen",
+            _STORY[2].removesuffix("\n[18]"),
+            _STORY[3],
+        ]
+    )
+    assert _words(spoken) == _words(expected)
+    assert "presents away" in spoken and "pennies" in spoken
+    assert "MAGI" not in spoken and "[1" not in spoken and "footnote" not in spoken
+
+
+def test_with_cleanup_off_even_headers_page_numbers_and_footnotes_are_spoken(
+    tmp_path: Path,
+) -> None:
+    path, scanned = _story_pdf(tmp_path)
+    spoken = _spoken(path, scanned, CleanupOptions.keep_everything())
+    read = [block.text for page in scanned.pages.values() for block in page.blocks]
+    text_pages = [
+        "The magi, as you know, were wise men who brought gifts.",
+        "Of all who give gifts these two were the wisest.",
+    ]
+    assert sorted(_words(spoken)) == sorted(_words("\n".join(read + text_pages)))
+
+
+def test_text_pages_and_scanned_pages_are_read_in_page_order(tmp_path: Path) -> None:
+    path, scanned = _story_pdf(tmp_path)
+    spoken = _spoken(path, scanned)
+    assert spoken.index("The magi") < spoken.index("One dollar") < spoken.index("Fifteen")
+    assert spoken.index("Dell, said he") < spoken.index("Of all who give")
+
+
+def test_scanned_pages_the_ocr_did_not_read_are_refused_not_skipped(tmp_path: Path) -> None:
+    path = build_pdf(tmp_path / "scan.pdf", [_scan() for _ in range(5)])
+    read = {
+        index: ScannedPage(index, (_block(f"Della counted it {index + 1} times."),))
+        for index in range(3)
+    }  # a stopped job's pages
+    with pytest.raises(ScannedPdfError, match=r"weren't read with OCR \(pages 4 and 5\)") as caught:
+        read_pdf(path, scanned=ScannedText(read))
+    assert caught.value.pages == (3, 4)
+    read |= {index: ScannedPage(index, ()) for index in (3, 4)}  # read: nothing on them
+    assert "3 times" in _spoken(path, ScannedText(read))
+    # One scanned page among text pages is under the old "it's a scan" bar, but with OCR it
+    # must still be read.
+    text = PageBuilder().paragraph(["The magi, as you know, were wise men."]).page
+    mixed = build_pdf(tmp_path / "mixed.pdf", [text, _scan(), text])
+    with pytest.raises(ScannedPdfError) as caught:
+        read_pdf(mixed, scanned=ScannedText({}))
+    assert caught.value.pages == (1,)
+
+
+def test_a_number_in_round_brackets_ending_a_page_is_spoken(tmp_path: Path) -> None:
+    path = build_pdf(tmp_path / "year.pdf", [_scan(), _scan()])
+    last_line = (54, 40, 378, 120)  # in the page's bottom fifth
+    pages = {
+        0: ScannedPage(0, (_block("Her mother was born in the year (1906)", last_line),)),
+        1: ScannedPage(1, (_block("and she lived to see ninety.", (54, 400, 378, 594)),)),
+    }
+    spoken = _spoken(path, ScannedText(pages))
+    assert "(1906)" in spoken and "ninety" in spoken
+    pages[0] = ScannedPage(0, (_block("Her mother was born in the year [16]", last_line),))
+    assert "[16]" not in _spoken(path, ScannedText(pages))  # a page number in square brackets
+
+
+def test_a_contents_list_is_marked_for_cleanup() -> None:
+    contents = _block("Contents\nThe Gift of the Magi 15", label=Label.DOCUMENT_INDEX)
+    blocks = page_blocks(ScannedPage(2, (contents, _block("Della."))), PAGE_HEIGHT)
+    assert [(block.document_index, block.role) for block in blocks] == [
+        (True, Role.BODY),
+        (True, Role.BODY),
+        (False, Role.BODY),
+    ]
+    planned, _ = plan_page([Region(Label.DOCUMENT_INDEX, 0.9, 54, 100, 378, 500)])
+    assert planned[0].role is Role.BODY
