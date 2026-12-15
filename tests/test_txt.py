@@ -217,11 +217,56 @@ def test_windows_1252_text_falls_back_without_crashing(tmp_path: Path) -> None:
     assert book.chapters[0].paragraphs == ("She said “hello” – and left café.",)
 
 
-def test_bytes_that_fit_no_encoding_still_decode_as_latin_1(tmp_path: Path) -> None:
-    # 0x81 and 0x8d are undefined in Windows-1252, so only Latin-1 can read them.
-    book = read_txt(_write(tmp_path, b"Odd \x81 byte \xe9 here.\n"))
+def test_a_byte_windows_1252_leaves_undefined_doesnt_garble_the_rest(tmp_path: Path) -> None:
+    # 0x81 means nothing in Windows-1252. Reading the whole file as Latin-1 instead would turn
+    # the quotes into control characters and the ellipsis (0x85) into a line break.
+    data = b"\x93Odd,\x94 she said\x85 It\x92s a \x81 byte in a caf\xe9.\n"
 
-    assert book.chapters[0].paragraphs == ("Odd \x81 byte \xe9 here.",)
+    book = read_txt(_write(tmp_path, data))
+
+    assert book.chapters[0].paragraphs == ("“Odd,” she said… It’s a byte in a café.",)
+
+
+@pytest.mark.parametrize("bom", [b"", b"\xef\xbb\xbf"], ids=["no-bom", "bom"])
+def test_one_stray_byte_in_utf8_garbles_nothing_else(tmp_path: Path, bom: bytes) -> None:
+    # Decoding the whole file as anything but UTF-8 would garble every quote and accent, and
+    # refusing it would lose the book over one byte. The stray byte is read as Windows-1252.
+    text = f"{ALICE_1}\n\n{ALICE_3}\n\nIt’s café time.\n\n"
+
+    book = read_txt(_write(tmp_path, bom + text.encode("utf-8") + b"Caf\xe9 au lait.\n"))
+
+    assert book.chapters[0].paragraphs == (ALICE_1, ALICE_3, "It’s café time.", "Café au lait.")
+
+
+@pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be"])
+def test_utf16_without_a_byte_order_mark(tmp_path: Path, encoding: str) -> None:
+    book = read_txt(_write(tmp_path, f"{ALICE_1}\n\n{ALICE_3}\n".encode(encoding), "u.txt"))
+
+    assert book.chapters[0].paragraphs == (ALICE_1, ALICE_3)
+
+
+def test_a_nul_after_the_first_8_kb_is_removed_and_the_words_after_it_kept(
+    tmp_path: Path,
+) -> None:
+    # The voice engine reads text as a C string, so a NUL left in would silently end the
+    # chunk there. Other control characters are never read either.
+    filler = "\n\n".join([ALICE_1, ALICE_2, ALICE_3, ISHMAEL] * 12)
+    assert len(filler.encode("utf-8")) > 9 * 1024
+    last = "So she was considering\x00 in her own mind\x01 (as well as she could)\x7f."
+
+    book = read_txt(_write(tmp_path, f"{filler}\n\n{last}\n"))
+
+    paragraphs = book.chapters[0].paragraphs
+    assert paragraphs[-1] == "So she was considering in her own mind (as well as she could)."
+    assert not any(char in paragraph for paragraph in paragraphs for char in "\x00\x01\x7f")
+    expected = [*[ALICE_1, ALICE_2, ALICE_3, ISHMAEL] * 12, paragraphs[-1]]
+    assert not set(sentences_of(expected)) - spoken_sentences(book)
+
+
+def test_a_stray_nul_near_the_start_doesnt_make_the_book_binary(tmp_path: Path) -> None:
+    book = read_txt(_write(tmp_path, f"{ALICE_1}\x00\n\n{ALICE_2}\n"))
+
+    assert book.chapters[0].paragraphs == (ALICE_1, ALICE_2)
 
 
 def test_windows_and_old_mac_line_endings(tmp_path: Path) -> None:

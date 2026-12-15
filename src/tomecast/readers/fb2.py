@@ -5,7 +5,8 @@ elements of nested ``<section>``s, and base64 ``<binary>`` images. Every titled 
 a chapter. Footnotes (``<body name="notes">``) are skipped, because a later change handles
 them; the book's blurb (``<annotation>``) is metadata and isn't read either.
 
-FB2 files are untrusted input. They're parsed without expanding entities, loading DTDs or
+FB2 files are untrusted input. They're decoded like HTML (never failing, see
+:mod:`tomecast.readers._decoding`) and parsed without expanding entities, loading DTDs or
 touching the network, and a file that defines entities at all is refused, because a reference
 to one would otherwise silently lose its text (and is how "billion laughs" files work).
 """
@@ -32,6 +33,8 @@ from tomecast.readers._markup import (
     image_type,
     local_name,
     read_limited,
+    readable_source,
+    readable_tree,
     xml_parser,
 )
 from tomecast.readers.errors import InvalidEbookError
@@ -85,7 +88,7 @@ def read_fb2(path: Path) -> Book:
 def parse_fb2(data: bytes, name: str) -> etree._Element:
     """Parse FB2 bytes safely and check that they are a FictionBook."""
     try:
-        root = etree.fromstring(data, xml_parser())
+        root = etree.fromstring(readable_source(data).encode("utf-8"), xml_parser(encoding="utf-8"))
     except etree.XMLSyntaxError as error:
         raise InvalidEbookError(f"{name} isn't a well-formed FB2 file: {error}") from error
     if local_name(root) != "fictionbook":
@@ -95,7 +98,7 @@ def parse_fb2(data: bytes, name: str) -> etree._Element:
             f"{name} defines XML entities, which Tomecast refuses to read (they can hide "
             "text or be used to exhaust memory)"
         )
-    return root
+    return readable_tree(root)
 
 
 def _read_container(element: etree._Element, events: list[Event]) -> None:

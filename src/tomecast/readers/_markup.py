@@ -2,12 +2,12 @@
 
 The EPUB reader and the HTML reader both walk markup the same way, so the walking, the
 forgiving parsing and the chapter assembly live here. Everything is untrusted input: XML is
-parsed without expanding entities, loading DTDs or touching the network.
+parsed without loading DTDs or touching the network, and only simple text entities a document
+defines itself are expanded (see :func:`_expand_internal_subset`).
 """
 
 from __future__ import annotations
 
-import codecs
 import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -18,6 +18,7 @@ from lxml import etree
 
 from tomecast.book import Chapter
 from tomecast.chunking import normalize_whitespace
+from tomecast.readers._decoding import decode_markup, needs_readable_text, readable_text
 from tomecast.readers.errors import InvalidEbookError
 
 # The most bytes read from a single-file book (HTML, FB2, TXT), so a huge file can't use all memory.
@@ -37,12 +38,11 @@ _BLOCK_TAGS = frozenset(
     }
 )  # fmt: skip
 _HEADING_TAGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
-_NEVER_READ_TAGS = frozenset({"head", "script", "style"})
+# <title> is the page's name, not book text, even where the HTML parser puts it in the body.
+_NEVER_READ_TAGS = frozenset({"head", "title", "script", "style"})
 _GUTENBERG_IDS = frozenset({"pg-header", "pg-footer"})
 _SKIPPED_CLASSES = frozenset({"pagenum", "pg-boilerplate"})
 
-_XML_ENCODING = re.compile(rb"""^\s*<\?xml[^>]*?\sencoding\s*=\s*["']([A-Za-z0-9._:-]+)""")
-_META_CHARSET = re.compile(rb"""<meta[^>]*?charset\s*=\s*["']?([A-Za-z0-9._:-]+)""", re.IGNORECASE)
 _WORD = re.compile(r"[^\W_]+")
 _NUMBER_WORDS = {
     "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8,
@@ -287,10 +287,37 @@ def _roman_to_digits(word: str) -> str:
 
 # --- Parsing -------------------------------------------------------------------------------
 
+# Expanding the entities a document defines itself may add at most this many characters, so a
+# small file can't swell into a huge one. (Entities can't nest, so each reference adds its
+# entity's text once.)
+_MAX_ENTITY_TEXT = 1_000_000
+_PREDEFINED_ENTITIES = frozenset({"amp", "lt", "gt", "quot", "apos"})
+# What may come before a DOCTYPE: whitespace, comments and processing instructions.
+_PROLOG_ITEM = re.compile(r"\s+|<\?.*?\?>|<!--.*?-->", re.DOTALL)
+_DOCTYPE = re.compile(r"<!DOCTYPE\b", re.IGNORECASE)
+_DOCTYPE_PART = re.compile(r"""["'\[>]""")  # a quoted string, the internal subset, or the end
+# What an internal subset holds: whitespace, comments, processing instructions, parameter
+# entity references and declarations (which may hold quoted strings).
+_SUBSET_ITEM = re.compile(
+    r"""\s+|<!--.*?-->|<\?.*?\?>|%[^\s%;]+;|<!(?:[^>"']|"[^"]*"|'[^']*')*>""", re.DOTALL
+)
+_SUBSET_END = re.compile(r"\]\s*>")
+_ENTITY = re.compile(r"""<!ENTITY\s+(%\s+)?([^\s%&;<>"']+)""")
+_TEXT_ENTITY = re.compile(r"""<!ENTITY\s+[^\s%&;<>"']+\s+(?:"([^"]*)"|'([^']*)')\s*>""")
+# Text without markup or entity references, apart from character references and the five
+# predefined entities, so its expansion can't nest or hide anything.
+_PLAIN_ENTITY_TEXT = re.compile(r"(?:[^&<%]|&#[0-9]+;|&#x[0-9a-fA-F]+;|&(?:amp|lt|gt|quot|apos);)*")
+_ENTITY_REFERENCE = re.compile(r"""&([^\s#%&;<>"'=/]+);""")
+_SNIFF_BYTES = 4096
 
-def xml_parser() -> etree.XMLParser:
-    """A parser that's safe for untrusted XML: no entity expansion, DTDs or network access."""
+
+def xml_parser(*, encoding: str | None = None) -> etree.XMLParser:
+    """A parser that's safe for untrusted XML: no entity expansion, DTDs or network access.
+
+    ``encoding`` overrides the encoding the document declares.
+    """
     return etree.XMLParser(
+        encoding=encoding,
         resolve_entities=False,
         no_network=True,
         load_dtd=False,
@@ -311,6 +338,10 @@ def parse_xml(data: bytes, name: str) -> etree._Element:
 def parse_document(data: bytes, name: str) -> etree._Element:
     """Parse an XHTML document, falling back to the forgiving HTML parser for broken markup.
 
+    The bytes are decoded here, never failing (see :mod:`tomecast.readers._decoding`), and
+    characters that are never read, like NUL, are removed. The entities the document defines
+    itself are expanded (see :func:`_expand_internal_subset`).
+
     The XML parser is tried first, because it's exact. Many books aren't well-formed XML,
     though, most often because they use HTML entities like ``&nbsp;`` without a DTD. With
     entity expansion off, those either fail to parse or are left as unexpanded references
@@ -320,81 +351,155 @@ def parse_document(data: bytes, name: str) -> etree._Element:
     deeper than 256 levels, or a single text over about 10 MB) it stops and returns what it
     has so far. That would silently lose the rest of the file, so it raises instead.
     """
+    source = _expand_internal_subset(readable_source(data), name).encode("utf-8")
     try:
-        root = etree.fromstring(data, xml_parser())
+        root = etree.fromstring(source, xml_parser(encoding="utf-8"))
     except etree.XMLSyntaxError:
         pass
     else:
         if next(root.iter(etree.Entity), None) is None:
-            return root
-    parser = _html_parser(guess_encoding(data))
+            return readable_tree(root)
+    parser = _html_parser()
     try:
-        root = lxml.html.document_fromstring(data, parser=parser)
+        root = lxml.html.document_fromstring(source, parser=parser)
     except etree.ParserError:  # the document has no content at all
         root = etree.Element("html")
     fatal = next((e for e in parser.error_log if e.level == etree.ErrorLevels.FATAL), None)
     if fatal is not None:
         raise InvalidEbookError(f"{name} can't be read completely: {fatal.message}")
+    return readable_tree(root)
+
+
+def _html_parser() -> lxml.html.HTMLParser:
+    """An HTML parser for the UTF-8 that :func:`parse_document` gives it, whatever the page's
+    ``<meta>`` tag says."""
+    return lxml.html.HTMLParser(
+        encoding="utf-8",
+        no_network=True,
+        huge_tree=False,
+        remove_comments=True,
+        remove_pis=True,
+    )
+
+
+def readable_source(data: bytes) -> str:
+    """A markup file's text: decoded, never failing, without the characters never read."""
+    return readable_text(decode_markup(data))
+
+
+def readable_tree(root: etree._Element) -> etree._Element:
+    """Clean text the parser made from character references (``&#0;``, ``&#146;``) the way
+    :func:`readable_source` cleans the file's own text."""
+    for node in root.iter():
+        if isinstance(node.tag, str) and node.text and needs_readable_text(node.text):
+            node.text = readable_text(node.text)
+        if node.tail and needs_readable_text(node.tail):
+            node.tail = readable_text(node.tail)
     return root
 
 
-def _html_parser(encoding: str) -> lxml.html.HTMLParser:
-    """An HTML parser for the given encoding, or for UTF-8 if libxml2 doesn't know it."""
-    try:
-        return lxml.html.HTMLParser(
-            encoding=encoding,
-            no_network=True,
-            huge_tree=False,
-            remove_comments=True,
-            remove_pis=True,
-        )
-    except LookupError:
-        return _html_parser("utf-8")
+def _expand_internal_subset(text: str, name: str) -> str:
+    """Expand the entities a document defines itself, in its DOCTYPE, and take the definitions out.
 
-
-def guess_encoding(data: bytes) -> str:
-    """Find a document's encoding from its byte-order mark, its bytes, its XML declaration or
-    its ``<meta>`` tag.
-
-    The HTML parser would otherwise assume Latin-1 and garble UTF-8 text, so this defaults to
-    UTF-8, the encoding EPUB requires.
+    ``<!DOCTYPE html [<!ENTITY author "Jane Austen">]>`` defines ``&author;``. Neither parser
+    reads that safely: the XML parser leaves the reference unexpanded (expansion is off, against
+    "billion laughs" files), and the HTML parser doesn't understand the definitions, so it reads
+    the "]>" after them as text and "&author;" literally. So here the text of a simple entity
+    (plain text and character references: no file, no markup, no other entity, so nothing can
+    nest) replaces each reference to it, up to ``_MAX_ENTITY_TEXT`` characters in all, and the
+    definitions are removed. A reference to any other entity the document defines, or a
+    parameter entity, is refused with an error, so no text is ever silently lost.
     """
-    if data.startswith(codecs.BOM_UTF8):
-        return "utf-8"
-    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
-        return "utf-16"
-    utf16 = _utf16_without_bom(data)
-    if utf16 is not None:
-        return utf16
-    match = _XML_ENCODING.match(data) or _META_CHARSET.search(data)
-    return match.group(1).decode("ascii") if match else "utf-8"
+    found = _internal_subset(text, name)
+    if found is None:
+        return text
+    open_bracket, items, end = found
+    texts: dict[str, str] = {}
+    refused: set[str] = set()
+    for item in items:
+        if item.startswith("%"):
+            raise InvalidEbookError(
+                f"{name} uses XML parameter entities, which Tomecast refuses to read (they can "
+                "hide text or be used to exhaust memory)"
+            )
+        entity = _ENTITY.match(item)
+        if entity is None or entity.group(1) or entity.group(2) in _PREDEFINED_ENTITIES:
+            continue  # not an entity, or a parameter entity, which matters only where it's used
+        entity_name = entity.group(2)
+        if entity_name in texts or entity_name in refused:
+            continue  # the first definition is the one that counts
+        simple = _TEXT_ENTITY.fullmatch(item)
+        value = None if simple is None else simple.group(1) or simple.group(2) or ""
+        if value is not None and _PLAIN_ENTITY_TEXT.fullmatch(value):
+            texts[entity_name] = value
+        else:
+            refused.add(entity_name)
+    added = 0
+
+    def expand(reference: re.Match[str]) -> str:
+        nonlocal added
+        entity_name = reference.group(1)
+        if entity_name in refused:
+            raise InvalidEbookError(
+                f"{name} uses the XML entity &{entity_name};, whose text Tomecast can't read "
+                "safely (it comes from a file, holds markup or uses other entities)"
+            )
+        value = texts.get(entity_name)
+        if value is None:
+            return reference.group()  # an HTML entity like &nbsp;, for the parsers
+        added += len(value)
+        if added > _MAX_ENTITY_TEXT:
+            raise InvalidEbookError(
+                f"{name} expands its XML entities into too much text to read safely"
+            )
+        return value
+
+    body = _ENTITY_REFERENCE.sub(expand, text[end:])
+    return text[:open_bracket].rstrip() + ">" + body
 
 
-def _utf16_without_bom(data: bytes) -> str | None:
-    """Spot UTF-16 that has no byte-order mark, returning "utf-16le", "utf-16be" or None.
-
-    Markup is mostly ASCII, so near the start of a UTF-16 file every other byte is NUL:
-    ``<p`` is ``<\\0p\\0`` in little-endian order and ``\\0<\\0p`` in big-endian order.
-    """
-    sample = data[:256]
-    pairs = len(sample) // 2
-    if pairs < 2:
+def _internal_subset(text: str, name: str) -> tuple[int, list[str], int] | None:
+    """Find the internal subset of the document's DOCTYPE (the definitions between ``[`` and
+    ``]``): where the ``[`` is, the items in it, and where the DOCTYPE ends. None if there's no
+    DOCTYPE or no subset."""
+    position = 0
+    while (prolog := _PROLOG_ITEM.match(text, position)) is not None:
+        position = prolog.end()
+    if _DOCTYPE.match(text, position) is None:
         return None
-    even_nuls, odd_nuls = sample[0 : pairs * 2 : 2].count(0), sample[1 : pairs * 2 : 2].count(0)
-    if odd_nuls >= pairs / 2 and even_nuls < pairs / 8:
-        return "utf-16le"
-    if even_nuls >= pairs / 2 and odd_nuls < pairs / 8:
-        return "utf-16be"
+    open_bracket = _subset_start(text, position + len("<!DOCTYPE"))
+    if open_bracket is None:
+        return None
+    position = open_bracket + 1
+    items: list[str] = []
+    while (item := _SUBSET_ITEM.match(text, position)) is not None:
+        if not item.group().isspace():
+            items.append(item.group())
+        position = item.end()
+    end = _SUBSET_END.match(text, position)
+    if end is None:
+        raise InvalidEbookError(f"{name} has a damaged DOCTYPE, so its XML entities can't be read")
+    return open_bracket, items, end.end()
+
+
+def _subset_start(text: str, position: int) -> int | None:
+    """The index of the ``[`` that opens a DOCTYPE's internal subset, or None if the DOCTYPE
+    (which goes on from ``position``) ends without one."""
+    while (part := _DOCTYPE_PART.search(text, position)) is not None:
+        if part.group() == "[":
+            return part.start()
+        if part.group() == ">":
+            return None
+        close = text.find(part.group(), part.end())  # the end of a quoted string
+        if close < 0:
+            return None
+        position = close + 1
     return None
 
 
 def looks_like_markup(data: bytes) -> bool:
     """Return whether a file is text that starts with a tag, as (X)HTML does."""
-    try:
-        text = data.decode(guess_encoding(data))
-    except (UnicodeDecodeError, LookupError):
-        return False
-    return text.lstrip("\ufeff \t\r\n").startswith("<")
+    return decode_markup(data[:_SNIFF_BYTES]).lstrip(" \t\r\n").startswith("<")
 
 
 def local_name(element: etree._Element) -> str:

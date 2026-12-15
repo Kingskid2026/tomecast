@@ -533,6 +533,51 @@ def test_html_entities_fall_back_to_the_html_parser(
     )
 
 
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        pytest.param(
+            "<p>One&nbsp;two&mdash;three.</p><p>Four.</p>",
+            ["One two—three.", "Four."],
+            id="html-entities",
+        ),
+        pytest.param(
+            "<p>Written by &author; in 1813.</p>",
+            ["Written by Jane Austen in 1813."],
+            id="its-own-entity",
+        ),
+    ],
+)
+def test_entities_defined_in_the_doctype_are_expanded_and_never_read_as_text(
+    tmp_path: Path, body: str, expected: list[str]
+) -> None:
+    # Read by the HTML parser, the definitions left "]>" as text, which (with the <title> it
+    # pulled into the body) opened the chapter, and "&author;" was read literally.
+    doctype = (
+        '<!DOCTYPE html [ <!ENTITY nbsp "&#160;"> <!ENTITY mdash "&#8212;">'
+        ' <!ENTITY author "Jane Austen"> ]>'
+    )
+    source = xhtml(body, doctype=doctype, title="T")
+
+    book = read_epub(build_epub(tmp_path / "book.epub", [Page("book.xhtml", source=source)]))
+
+    assert all_paragraphs(book) == expected
+    assert not any("]>" in text or text == "T" for text in spoken_text(book))
+
+
+def test_an_xhtml_file_labelled_latin_1_is_read_as_windows_1252(tmp_path: Path) -> None:
+    # Parsed as XML, the label used to be trusted: the quotes became control characters and the
+    # ellipsis (0x85) a line break, so the pause was lost.
+    source = '<?xml version="1.0" encoding="iso-8859-1"?>\n' + xhtml(
+        "<p>“Curiouser and curiouser!” cried Alice. It’s a café…</p>", declaration=False
+    )
+    pages = [Page("book.xhtml", source=source, encoding="cp1252")]
+
+    book = read_epub(build_epub(tmp_path / "book.epub", pages))
+
+    assert all_paragraphs(book) == ["“Curiouser and curiouser!” cried Alice. It’s a café…"]
+
+
 @pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be"])
 def test_utf16_without_a_byte_order_mark_is_decoded(tmp_path: Path, encoding: str) -> None:
     # No XML declaration and an HTML entity, so the HTML parser has to work out the encoding.
