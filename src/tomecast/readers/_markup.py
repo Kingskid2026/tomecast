@@ -4,6 +4,23 @@ The EPUB reader and the HTML reader both walk markup the same way, so the walkin
 forgiving parsing and the chapter assembly live here. Everything is untrusted input: XML is
 parsed without loading DTDs or touching the network, and only simple text entities a document
 defines itself are expanded (see :func:`_expand_internal_subset`).
+
+Books tag their own parts, and the walker uses the tags instead of guessing:
+
+- **Never read:** the head, scripts, styles, page-break markers, Project Gutenberg
+  boilerplate (and old Gutenberg header and footer lines, wherever they sit), text a reader
+  never sees (``hidden``, ``aria-hidden="true"``, inline ``display:none``, SVG titles and
+  descriptions), and sections tagged as a copyright page, colophon, list of illustrations or
+  tables, table of contents, index, landmarks or page list. A chapter left with nothing but
+  such a section is dropped, so its title isn't read on its own.
+- **Notes:** a note reference (``epub:type="noteref"``, Gutenberg's note links) is wrapped in
+  :data:`~tomecast.book.MARKER_START` and :data:`~tomecast.book.MARKER_END`, so cleanup's
+  footnote-markers rule removes it, and note text (``epub:type`` footnote or endnote(s),
+  Gutenberg's ``class="foot"``) is :attr:`~tomecast.book.Role.FOOTNOTE`, so the footnotes
+  switch decides where it's read. The link from a note back to its reference ("↩",
+  Gutenberg's "(return)") is never read.
+- **Headings:** an ``<hgroup>``'s parts, and paragraphs typed title, subtitle or label, count
+  as heading text when a chapter's opening headings are checked against its title.
 """
 
 from __future__ import annotations
@@ -19,7 +36,8 @@ from typing import Literal
 import lxml.html
 from lxml import etree
 
-from tomecast.book import Chapter
+from tomecast.book import MARKER_END, MARKER_START, Chapter, RawChapter, Role
+from tomecast.book import Block as RawBlock
 from tomecast.chunking import normalize_whitespace
 from tomecast.readers._decoding import decode_markup, needs_readable_text, readable_text
 from tomecast.readers.errors import InvalidEbookError
@@ -45,6 +63,50 @@ _HEADING_TAGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
 _NEVER_READ_TAGS = frozenset({"head", "title", "script", "style"})
 _GUTENBERG_IDS = frozenset({"pg-header", "pg-footer"})
 _SKIPPED_CLASSES = frozenset({"pagenum", "pg-boilerplate"})
+_SVG_NAMESPACE = "{http://www.w3.org/2000/svg}"
+_SVG_UNSEEN_TAGS = frozenset({"desc", "metadata"})  # an SVG's descriptions, never drawn
+_DISPLAY_NONE = re.compile(r"(?:^|;)\s*display\s*:\s*none\b", re.IGNORECASE)
+
+# Sections that aren't the book's text, as the book tags them (epub:type, and ARIA roles).
+_JUNK_TYPES = frozenset(
+    {
+        "copyright-page", "colophon", "loi", "lot", "toc", "toc-brief", "index", "landmarks",
+        "page-list",
+    }
+)  # fmt: skip
+_JUNK_ROLES = frozenset({"doc-colophon", "doc-toc", "doc-index", "doc-pagelist"})
+# Note text: one footnote or endnote, or a section of them.
+_NOTE_TYPES = frozenset({"footnote", "footnotes", "endnote", "endnotes", "rearnote", "rearnotes"})
+_NOTE_ROLES = frozenset({"doc-footnote", "doc-endnote", "doc-endnotes"})
+_NOTE_CLASSES = frozenset({"foot", "footnote", "footnotes"})  # Project Gutenberg's
+# A note reference: the "1" in the text that points to a note.
+_NOTEREF_CLASSES = frozenset({"fnanchor", "noteref", "footnote-ref"})
+# A link from a note back to where it's referenced.
+_BACKLINK_CLASSES = frozenset({"footnote-back"})
+_BACKLINK_TARGETS = ("linknoteref", "fnanchor")  # Project Gutenberg's, lowercased
+# What a note reference or a back-link says: "1", "[12]", "2a", "iv", "*", "†", "↩", "return".
+_NOTE_LABEL = re.compile(
+    r"[\[(]?(?:\d{1,4}[a-z]?|[a-z]|[ivxlc]{1,6}|[*\u2020\u2021\u00a7\u00b6#\u2016]{1,3})[\])]?\.?",
+    re.IGNORECASE,
+)
+_BACKLINK_TEXT = re.compile(r"[\u21a9\u2191\u2934\ufe0e\ufe0f\s]+|return", re.IGNORECASE)
+_CLOSING_BRACKETS = {"(": ")", "[": "]"}
+_STARTS_CLOSED = re.compile(r"\s*[)\]]")
+# Parts of a heading that aren't heading tags: <p epub:type="title"> in an <hgroup>.
+_TITLE_TYPES = frozenset({"title", "subtitle", "label"})
+_MARKED = re.compile(f"{MARKER_START}[^{MARKER_END}]*{MARKER_END}")
+
+# Project Gutenberg's lines around the book: the book starts after the START line and ends
+# before the END line or "End of the Project Gutenberg EBook of …".
+GUTENBERG_START = re.compile(
+    r"^[ \t]*\*{2,}[ \t]*START OF (?:THE|THIS) PROJECT GUTENBERG E-?(?:BOOK|TEXT)\b.*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+GUTENBERG_END = re.compile(
+    r"^[ \t]*(?:\*{2,}[ \t]*END OF (?:THE|THIS) PROJECT GUTENBERG E-?(?:BOOK|TEXT)\b"
+    r"|End of (?:the |this )?Project Gutenberg\b).*$",
+    re.IGNORECASE | re.MULTILINE,
+)
 
 _WORD = re.compile(r"[^\W_]+")
 _NUMBER_WORDS = {
@@ -68,14 +130,22 @@ _FIRST_WORD = re.compile(r"[^\W\d_]+")
 
 @dataclass(frozen=True, slots=True)
 class Block:
-    """One paragraph of text, and the level (1 to 6) of the heading it came from, if any."""
+    """One paragraph of text, and the level (1 to 6) of the heading it came from, if any.
+
+    ``titled`` marks a paragraph that is all heading text without being a heading tag (the
+    subtitle in an ``<hgroup>``), and ``note`` one that is a footnote's or endnote's text.
+    Note references in ``text`` are wrapped in :data:`~tomecast.book.MARKER_START` and
+    :data:`~tomecast.book.MARKER_END`.
+    """
 
     text: str
     heading_level: int = 0
+    titled: bool = False
+    note: bool = False
 
     @property
     def is_heading(self) -> bool:
-        return self.heading_level > 0
+        return self.heading_level > 0 or self.titled
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,7 +155,12 @@ class ChapterStart:
     title: str
 
 
-Event = Block | ChapterStart
+@dataclass(frozen=True, slots=True)
+class SkippedSection:
+    """A section the book tags as not being its text (a colophon, an index) was skipped here."""
+
+
+Event = Block | ChapterStart | SkippedSection
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,7 +178,8 @@ class DocumentWalker:
     paragraph. A container's loose text around nested blocks is kept as paragraphs of its own.
     An image's alt text is read only where it stands for text: a drop cap's letters (see
     :func:`_drop_cap_letters`), a heading drawn as a picture, and words in another script
-    drawn in a sentence (see :func:`_render`).
+    drawn in a sentence (see :func:`_render`). What's skipped, and how notes and headings are
+    tagged, is in the module docstring.
     """
 
     def __init__(self, targets: Mapping[str, Sequence[str]]) -> None:
@@ -111,9 +187,14 @@ class DocumentWalker:
         self._events: list[Event] = []
         self._pieces: list[str | _Picture] = []  # the paragraph so far: text and pictures
         self._has_text = False  # whether the paragraph so far has text besides pictures
+        self._has_title_text = False  # whether some of its text is heading text (see Block)
+        self._has_plain_text = False  # whether some of its text isn't
         self._detached_drop_cap = ""  # a drop cap that had a block to itself
         self._heading_depth = 0
         self._heading_level = 0  # the level of the outermost heading being read
+        self._title_depth = 0  # how many <hgroup>s and title, subtitle or label parts we're in
+        self._note_depth = 0  # how many notes we're in
+        self._ended = False  # Project Gutenberg's end line was read: the rest is its license
 
     def walk(self, root: etree._Element) -> list[Event]:
         """Return the paragraphs and chapter starts of the document under ``root``."""
@@ -123,6 +204,8 @@ class DocumentWalker:
 
     def _visit(self, element: etree._Element) -> None:
         # libxml2 caps nesting at 256 levels, so this recursion stays well within Python's limit.
+        if self._ended:
+            return
         self._start_chapters_at(element)
         name = local_name(element)
         if name == "br":
@@ -138,10 +221,20 @@ class DocumentWalker:
             # (Project Gutenberg's license) starts none, because nothing in it is read.
             if not any(local_name(inner) in _BLOCK_TAGS for inner in element.iterdescendants()):
                 self._start_chapters_within(element)
+            # After any chapter it starts, so a chapter pointed at the section itself opens
+            # with it (see assemble_raw_chapters).
+            if _is_skipped_section(element):
+                self._events.append(SkippedSection())
             return  # the caller still reads the text after it (its tail)
         if name == "img":
             self._pieces.append(_Picture(normalize_whitespace(element.get("alt") or "")))
             return
+        if _is_noteref(element, name):
+            self._pieces.append(f"{MARKER_START}{element_text(element)}{MARKER_END}")
+            self._has_text = True
+            return
+        is_note = is_block and _is_note(element)
+        is_title = name == "hgroup" or bool(element.attrib and epub_types(element) & _TITLE_TYPES)
         if is_heading:
             if self._heading_depth == 0:
                 self._heading_level = int(name[1])
@@ -149,15 +242,36 @@ class DocumentWalker:
                 # the heading isn't split between two chapters.
                 self._start_chapters_within(element)
             self._heading_depth += 1
+        self._note_depth += is_note
+        self._title_depth += is_title
         self._add(element.text)
         for child in element:
+            tail = child.tail
             if isinstance(child.tag, str):  # an element, not a comment or entity reference
                 self._visit(child)
-            self._add(child.tail)
+                if tail and _STARTS_CLOSED.match(tail) and _is_backlink(child, local_name(child)):
+                    tail = self._drop_brackets_around_backlink(tail)
+            self._add(tail)
         if is_block:
             self._end_paragraph()
         if is_heading:
             self._heading_depth -= 1
+        self._note_depth -= is_note
+        self._title_depth -= is_title
+
+    def _drop_brackets_around_backlink(self, tail: str) -> str:
+        """Return a skipped back-link's tail without the bracket that closed around it.
+
+        Project Gutenberg's notes read ``31 (<a>return</a>) [The note.]``: with the link left
+        out, the empty brackets go too.
+        """
+        last = self._pieces[-1] if self._pieces else ""
+        before = last.rstrip() if isinstance(last, str) else ""
+        closing = _CLOSING_BRACKETS.get(before[-1:])
+        if closing is None or not tail.lstrip().startswith(closing):
+            return tail
+        self._pieces[-1] = before[:-1]
+        return " " + tail.lstrip()[1:]
 
     def _start_chapters_at(self, element: etree._Element) -> None:
         for name in anchor_names(element):
@@ -174,13 +288,20 @@ class DocumentWalker:
                 self._start_chapters_at(inner)
 
     def _add(self, text: str | None) -> None:
-        if text:
+        if text and not self._ended:
             self._pieces.append(text)
-            self._has_text = self._has_text or not text.isspace()
+            if not text.isspace():
+                self._has_text = True
+                if self._title_depth:
+                    self._has_title_text = True
+                else:
+                    self._has_plain_text = True
 
     def _end_paragraph(self) -> None:
         pieces, has_text = self._pieces, self._has_text
+        titled = self._has_title_text and not self._has_plain_text
         self._pieces, self._has_text = [], False
+        self._has_title_text = self._has_plain_text = False
         heading_level = self._heading_level if self._heading_depth > 0 else 0
         pictures = [piece for piece in pieces if isinstance(piece, _Picture)]
         lone_drop_cap = _drop_cap_letters(pictures[0].alt) if len(pictures) == 1 else ""
@@ -189,7 +310,7 @@ class DocumentWalker:
         # the heading's words. A drop cap's letter is never a heading of its own, even in a
         # heading's markup: it starts the next paragraph, like any drop cap in its own block.
         if has_text:
-            raw = _render(pieces)
+            raw = self._without_gutenberg_lines(_render(pieces))
         elif heading_level and not lone_drop_cap:
             raw = " ".join(picture.alt for picture in pictures)
         else:
@@ -199,9 +320,27 @@ class DocumentWalker:
             if self._detached_drop_cap and not heading_level:
                 text = _with_drop_cap(self._detached_drop_cap, raw, text)
             self._detached_drop_cap = ""
-            self._events.append(Block(text, heading_level))
+            self._events.append(Block(text, heading_level, titled, self._note_depth > 0))
         elif lone_drop_cap:
             self._detached_drop_cap = lone_drop_cap
+
+    def _without_gutenberg_lines(self, text: str) -> str:
+        """Cut a paragraph at Project Gutenberg's START and END lines, if it has them.
+
+        Books from Gutenberg that don't tag their boilerplate (``id="pg-header"``) still have
+        its lines, often in a bare ``<div>`` or ``<pre>``. Everything before the START line is
+        the header, so the paragraphs read so far are dropped too; the END line, and everything
+        after it in the document, is the license.
+        """
+        start = GUTENBERG_START.search(text)
+        if start is not None:
+            text = text[start.end() :]
+            self._events = [event for event in self._events if not isinstance(event, Block)]
+        end = GUTENBERG_END.search(text)
+        if end is not None:
+            text = text[: end.start()]
+            self._ended = True
+        return text
 
 
 def _render(pieces: Sequence[str | _Picture]) -> str:
@@ -288,13 +427,100 @@ def _drop_cap_letters(alt: str) -> str:
 
 def _is_skipped(element: etree._Element, name: str) -> bool:
     """Return whether an element, and everything inside it, is known not to be book text."""
-    if name in _NEVER_READ_TAGS:
+    if name in _NEVER_READ_TAGS or _is_svg_description(element, name):
         return True
+    if not element.attrib:  # most elements have no attributes, so nothing marks them
+        return False
     if "pagebreak" in epub_types(element) or "doc-pagebreak" in tokens(element.get("role")):
         return True
     if tokens(element.get("class")) & _SKIPPED_CLASSES:
         return True
-    return element.get("id") in _GUTENBERG_IDS
+    return _is_skipped_section(element) or _is_unseen(element) or _is_backlink(element, name)
+
+
+def _is_skipped_section(element: etree._Element) -> bool:
+    """Return whether an element is a section the book tags as not being its text: Project
+    Gutenberg's boilerplate, a copyright page, colophon, list of illustrations, table of
+    contents, index, landmarks or page list."""
+    if element.get("id") in _GUTENBERG_IDS:
+        return True
+    return bool(epub_types(element) & _JUNK_TYPES or tokens(element.get("role")) & _JUNK_ROLES)
+
+
+def _is_unseen(element: etree._Element) -> bool:
+    """Return whether an element is never shown: ``hidden``, ``aria-hidden="true"`` or inline
+    ``display:none``."""
+    if element.get("hidden") is not None:
+        return True
+    if (element.get("aria-hidden") or "").strip().lower() == "true":
+        return True
+    return bool(_DISPLAY_NONE.search(element.get("style") or ""))
+
+
+def _is_svg_description(element: etree._Element, name: str) -> bool:
+    """Return whether an element is an SVG drawing's description or metadata, never drawn.
+    (Its ``<title>`` is never read anyway.)"""
+    return name in _SVG_UNSEEN_TAGS and (
+        str(element.tag).startswith(_SVG_NAMESPACE)
+        or any(local_name(ancestor) == "svg" for ancestor in element.iterancestors())
+    )
+
+
+def _is_note(element: etree._Element) -> bool:
+    """Return whether a block element holds a footnote's or endnote's text."""
+    if element.attrib and (
+        epub_types(element) & _NOTE_TYPES
+        or tokens(element.get("role")) & _NOTE_ROLES
+        or tokens(element.get("class")) & _NOTE_CLASSES
+    ):
+        return True
+    # Project Gutenberg's notes without a class open with their anchor: <a id="linknote-3">.
+    if element.text and not element.text.isspace():
+        return False
+    opening = next(iter(element), None)
+    return (
+        opening is not None
+        and local_name(opening) == "a"
+        and any(name.lower().startswith("linknote-") for name in anchor_names(opening))
+    )
+
+
+def _is_noteref(element: etree._Element, name: str) -> bool:
+    """Return whether an element is a note reference, like the "1" in ``stang,<a>1</a>``.
+
+    Only short labels count ("1", "[12]", "iv", "*"), so a link around words is still read.
+    """
+    if not element.attrib:
+        return False
+    typed = "noteref" in epub_types(element) or "doc-noteref" in tokens(element.get("role"))
+    linked = name == "a" and bool(
+        tokens(element.get("class")) & _NOTEREF_CLASSES
+        or (element.get("id") or "").lower().startswith("linknoteref")
+        or _link_target(element).startswith("linknote-")
+    )
+    return (typed or linked) and bool(_NOTE_LABEL.fullmatch(element_text(element)))
+
+
+def _is_backlink(element: etree._Element, name: str) -> bool:
+    """Return whether an element is a link from a note back to its reference ("↩")."""
+    if "backlink" in epub_types(element) or "doc-backlink" in tokens(element.get("role")):
+        return True
+    if name != "a" or not element.get("href"):
+        return False
+    if tokens(element.get("class")) & _BACKLINK_CLASSES:
+        return True
+    text = element_text(element)
+    if _link_target(element).startswith(_BACKLINK_TARGETS):
+        return bool(_NOTE_LABEL.fullmatch(text) or _BACKLINK_TEXT.fullmatch(text))
+    # Elsewhere only an arrow ("↩") counts: a link saying "return" may be part of a sentence.
+    return "#" in element.get("href", "") and bool(
+        text and _BACKLINK_TEXT.fullmatch(text) and text.lower() != "return"
+    )
+
+
+def _link_target(link: etree._Element) -> str:
+    """Return the lowercased fragment (the part after ``#``) of a link's ``href``."""
+    return (link.get("href") or "").partition("#")[2].lower()
 
 
 def anchor_names(element: etree._Element) -> list[str]:
@@ -393,39 +619,87 @@ def _is_text(text: str | None) -> bool:
 
 
 def assemble_chapters(events: Iterable[Event]) -> list[Chapter]:
-    """Group paragraphs into chapters. Text before the first chapter start gets title ``""``."""
-    chapters: list[Chapter] = []
+    """Group paragraphs into chapters. Text before the first chapter start gets title ``""``.
+
+    For readers that tag no notes or note references (TXT, FB2, DOCX): the paragraphs are the
+    blocks' text as it is. Markup readers use :func:`assemble_raw_chapters` instead.
+    """
+    return [
+        Chapter(chapter.title, tuple(block.lines[0] for block in chapter.blocks))
+        for chapter in assemble_raw_chapters(events)
+    ]
+
+
+def assemble_raw_chapters(events: Iterable[Event]) -> tuple[RawChapter, ...]:
+    """Group paragraphs into chapters of blocks, each block one paragraph, with note text as
+    :attr:`~tomecast.book.Role.FOOTNOTE`. Text before the first chapter start gets title ``""``.
+    """
+    chapters: list[RawChapter] = []
     title = ""
     blocks: list[Block] = []
+    skipped = False
 
     def finish_chapter() -> None:
-        chapter = _make_chapter(title, blocks)
+        chapter = _make_chapter(title, blocks, skipped=skipped)
         if chapter is not None:
             chapters.append(chapter)
 
     for event in events:
         if isinstance(event, ChapterStart):
             finish_chapter()
-            title, blocks = event.title, []
+            title, blocks, skipped = event.title, [], False
+        elif isinstance(event, SkippedSection):
+            skipped = True
         else:
             blocks.append(event)
     finish_chapter()
-    return chapters
+    return tuple(chapters)
 
 
-def _make_chapter(title: str, blocks: Sequence[Block]) -> Chapter | None:
+def chapters_as_found(raw: Sequence[RawChapter]) -> tuple[Chapter, ...]:
+    """The chapters with every block of text as found: notes where they are printed, and note
+    references' text kept (see ``Book.raw``)."""
+    chapters: list[Chapter] = []
+    for chapter in raw:
+        title = _unmarked(chapter.title)
+        paragraphs = tuple(
+            text for block in chapter.blocks if (text := _unmarked(" ".join(block.lines)))
+        )
+        if title or paragraphs:
+            chapters.append(Chapter(title, paragraphs))
+    return tuple(chapters)
+
+
+def _unmarked(text: str) -> str:
+    """The text with the brackets around note references taken out (their text stays)."""
+    return normalize_whitespace(text.replace(MARKER_START, "").replace(MARKER_END, ""))
+
+
+def _make_chapter(title: str, blocks: Sequence[Block], *, skipped: bool) -> RawChapter | None:
     """Build a chapter, dropping leading headings that repeat its title.
 
     The title is spoken before the chapter, so a heading saying the same thing would be read
-    twice. Returns None for a chapter with no title and no text.
+    twice. Returns None for a chapter with no title and no text, and for one whose only
+    content was a section skipped as not being the book's text (``skipped``), such as a
+    colophon the table of contents lists: its title would be read on its own.
+
+    A chapter that is only notes (an "Endnotes" section) reads its title as part of its notes,
+    so when cleanup drops the notes, the title goes with them.
     """
     start = 0
     while start < len(blocks) and blocks[start].is_heading and _repeats(blocks[start].text, title):
         start += 1
-    paragraphs = tuple(block.text for block in blocks[start:])
-    if not title and not paragraphs:
+    kept = blocks[start:]
+    if not kept and (skipped or not title):
         return None
-    return Chapter(title=title, paragraphs=paragraphs)
+    if kept and all(block.note for block in kept):
+        heading = (RawBlock((title,), Role.FOOTNOTE),) if title else ()
+        return RawChapter("", heading + tuple(_raw_block(block) for block in kept))
+    return RawChapter(title, tuple(_raw_block(block) for block in kept))
+
+
+def _raw_block(block: Block) -> RawBlock:
+    return RawBlock((block.text,), Role.FOOTNOTE if block.note else Role.BODY)
 
 
 def _repeats(heading: str, title: str) -> bool:
@@ -433,7 +707,8 @@ def _repeats(heading: str, title: str) -> bool:
 
     Case, whitespace and punctuation are ignored, and roman numerals count as numbers, so the
     heading "CHAPTER 1. Loomings" repeats the title "Chapter I. Loomings", and so does
-    "Loomings". Matching whole words keeps "Chapter 1" from matching "Chapter 10".
+    "Loomings". Matching whole words keeps "Chapter 1" from matching "Chapter 10". Note
+    references are left out: "The Rose³" repeats "The Rose".
     """
     heading_words, title_words = _comparable_words(heading), _comparable_words(title)
     if not heading_words or not title_words:
@@ -453,7 +728,7 @@ def _comparable_words(text: str) -> list[str]:
     """
     words: list[str] = []
     after_tens = False  # whether the previous word was "twenty", "thirty" and so on
-    for word in _WORD.findall(text.casefold()):
+    for word in _WORD.findall(_MARKED.sub("", text).casefold()):
         number = _NUMBER_WORDS.get(word)
         if number is not None and number < 10 and after_tens:
             words[-1] = str(int(words[-1]) + number)

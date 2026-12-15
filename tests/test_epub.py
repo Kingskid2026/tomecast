@@ -16,8 +16,10 @@ from epub_factory import (
     without_file,
     xhtml,
 )
+from format_factory import ALICE_1, ALICE_2, ALICE_3, ISHMAEL, sentences_of
 
 from tomecast.book import Book, Chapter, Cover
+from tomecast.cleanup import CleanupOptions, Footnotes, clean
 from tomecast.readers import InvalidEbookError, epub, read_epub
 
 
@@ -958,6 +960,271 @@ def test_url_encoded_and_parent_relative_hrefs_resolve(tmp_path: Path) -> None:
 
     assert "Extra/Chapter Two.xhtml" in zipfile.ZipFile(path).namelist()
     assert book.chapters == (Chapter("One", ("First.",)), Chapter("Two", ("Second.",)))
+
+
+# --- Notes, tagged sections and hidden text ------------------------------------------------
+
+# Public-domain text: Robert Frost (1914), Jonathan Swift (1726), Edward Gibbon (1776),
+# Lewis Carroll (1865) and W. B. Yeats (1893).
+WALL = "Something there is that doesn’t love a wall, That sends the frozen-ground-swell under it,"
+STANG = (
+    "These fields were intermingled with woods of half a stang, and the tallest trees, as I "
+    "could judge, appeared to be seven feet high."
+)
+TARTS = "The King and Queen of Hearts were seated on their throne when they arrived."
+ROSE = "Red Rose, proud Rose, sad Rose of all my days!"
+
+
+def spoken(book: Book, footnotes: Footnotes = "drop") -> list[str]:
+    """What cleanup leaves to voice (titles and paragraphs), with footnotes read as given."""
+    result = clean(book, CleanupOptions(footnotes=footnotes))
+    return [text for i in result.kept for text in result.book.chapters[i].spoken_paragraphs()]
+
+
+def test_note_references_are_not_read_and_endnotes_follow_the_footnotes_switch(
+    tmp_path: Path,
+) -> None:
+    """Standard Ebooks' style: a reference glued to a word, and an endnotes section."""
+    first, second = WALL.split(" That ")
+    wall = (
+        f'<section id="wall"><h2 epub:type="title">Mending Wall</h2><p>{first}'
+        '<a href="endnotes.xhtml#note-1" id="noteref-1" epub:type="noteref">1</a>'
+        f" That {second}</p></section>"
+    )
+    endnotes = """
+        <section id="endnotes" epub:type="backmatter endnotes">
+          <h2 epub:type="title">Endnotes</h2>
+          <ol><li id="note-1" epub:type="endnote"><p>First published in 1914.
+            <a href="wall.xhtml#noteref-1" epub:type="backlink">↩︎</a></p></li></ol>
+        </section>
+    """
+    pages = [Page("wall.xhtml", wall), Page("endnotes.xhtml", endnotes)]
+    toc = [NavPoint("Mending Wall", "wall.xhtml"), NavPoint("Endnotes", "endnotes.xhtml")]
+
+    book = read_epub(build_epub(tmp_path / "book.epub", pages, toc=toc))
+
+    # As found, nothing is lost: the reference's text stays where it was printed, and the
+    # endnotes section reads its title as one of its notes. The back-link arrow is never read.
+    assert book.chapters == (
+        Chapter("Mending Wall", (WALL.replace("wall, ", "wall,1 "),)),
+        Chapter("", ("Endnotes", "First published in 1914.")),
+    )
+    # By default the reference goes, and so does the whole endnotes section, title and all.
+    assert spoken(book) == ["Mending Wall", WALL]
+    assert {(r.rule, r.text) for r in clean(book).removed} >= {
+        ("footnote-markers", "1"),
+        ("footnotes", "First published in 1914."),
+    }
+    assert spoken(book, "end") == ["Mending Wall", WALL, "Endnotes", "First published in 1914."]
+
+
+def test_footnotes_in_asides_are_read_at_the_chapter_end_or_dropped(tmp_path: Path) -> None:
+    body = f"""
+        <p>{STANG.replace("stang,", 'stang,<a href="#n1" role="doc-noteref"><sup>1</sup></a>')}</p>
+        <aside id="n1" epub:type="footnote"><p>A stang is a pole or perch.</p></aside>
+        <p>I walked with the utmost circumspection.</p>
+    """
+
+    book = read_epub(build_epub(tmp_path / "book.epub", [Page("book.xhtml", body)]))
+
+    assert spoken(book) == [STANG, "I walked with the utmost circumspection."]
+    assert spoken(book, "end") == [
+        STANG,
+        "I walked with the utmost circumspection.",
+        "A stang is a pole or perch.",
+    ]
+    assert spoken(book, "keep")[1] == "A stang is a pole or perch."  # where it was printed
+
+
+def test_project_gutenberg_notes_lose_their_references_and_return_links(tmp_path: Path) -> None:
+    body = """
+        <h2 id="c1">CHAPTER I.</h2>
+        <p>He styled himself (as we read on his medals<a href="#linknote-31" id="linknoteref-31"
+          class="pginternal">31</a>) the Roman Hercules.</p>
+        <p><a id="linknote-31"><!-- Note --></a></p>
+        <p class="foot">31 (<a href="#linknoteref-31" class="pginternal">return</a>)<br/>
+          [ The medals are in the British Museum.]</p>
+        <p>The story goes on.<a id="FNanchor_1" href="#Footnote_1" class="fnanchor">[1]</a></p>
+        <div class="footnote"><p><a id="Footnote_1" href="#FNanchor_1"><span class="label">[1]
+          </span></a> A note in the newer style.</p></div>
+        <p><a id="linknote-32"></a> 32 (<a href="#linknoteref-32">return</a>) [ A note without
+          its class.]</p>
+    """
+    toc = [NavPoint("CHAPTER I.", "book.xhtml#c1")]
+
+    book = read_epub(build_epub(tmp_path / "book.epub", [Page("book.xhtml", body)], toc=toc))
+
+    story = [
+        "He styled himself (as we read on his medals) the Roman Hercules.",
+        "The story goes on.",
+    ]
+    notes = [
+        "[ The medals are in the British Museum.]",
+        "A note in the newer style.",
+        "[ A note without its class.]",
+    ]
+    assert spoken(book) == ["CHAPTER I.", *story]
+    assert spoken(book, "end") == ["CHAPTER I.", *story, *notes]
+    found = " ".join(all_paragraphs(book))
+    assert "31 [ The medals" in found  # as found, every note is still there
+    assert "return" not in found and "()" not in found
+
+
+def test_links_that_merely_look_like_notes_are_still_read(tmp_path: Path) -> None:
+    body = """
+        <p>See <a epub:type="noteref" href="#n">the note on stangs</a> below.</p>
+        <p>On his <a href="#ch2">return</a> he wrote it down.</p>
+        <p>The arrow <a href="https://example.org/">↩</a> points nowhere in the book.</p>
+    """
+
+    book = read_epub(build_epub(tmp_path / "book.epub", [Page("book.xhtml", body)]))
+
+    assert all_paragraphs(book) == [
+        "See the note on stangs below.",
+        "On his return he wrote it down.",
+        "The arrow ↩ points nowhere in the book.",
+    ]
+
+
+@pytest.mark.parametrize("fragment", ["", "#section"], ids=["whole-file", "section-id"])
+def test_sections_tagged_as_not_the_book_are_skipped_with_their_toc_entries(
+    tmp_path: Path, fragment: str
+) -> None:
+    def section(kind: str, heading: str, text: str) -> str:
+        return f'<section id="section" {kind}><h2>{heading}</h2><p>{text}</p></section>'
+
+    junk = {
+        "contents.xhtml": '<nav id="section" epub:type="toc"><h1>Contents</h1><ol><li>'
+        '<a href="one.xhtml">Chapter I</a></li></ol></nav>',
+        "loi.xhtml": section('epub:type="loi"', "List of Illustrations", "The White Rabbit."),
+        "colophon.xhtml": section(
+            'epub:type="colophon"', "Colophon", "This ebook was produced for Standard Ebooks."
+        ),
+        "uncopyright.xhtml": section(
+            'epub:type="backmatter copyright-page"', "Uncopyright", "May you do good."
+        ),
+        "index.xhtml": section('role="doc-index"', "Index", "Alice, 3"),
+        "landmarks.xhtml": section('epub:type="landmarks"', "Landmarks", "Start of Content"),
+    }
+    pages = [
+        Page("contents.xhtml", junk["contents.xhtml"]),
+        Page("part.xhtml", "<h1>Part One</h1>"),  # a title-only chapter is still kept
+        Page("one.xhtml", f"<h2>Chapter I</h2><p>{ALICE_1}</p>"),
+        *(Page(name, junk[name]) for name in list(junk)[1:]),
+        Page(
+            "two.xhtml",
+            section('epub:type="copyright-page"', "Copyright", "All rights reserved.")
+            + f"<h2>Chapter II</h2><p>{ALICE_2}</p>",  # the text after it is still read
+        ),
+    ]
+    titles = ["Contents", "Part One", "Chapter I", "List of Illustrations", "Colophon"]
+    titles += ["Uncopyright", "Index", "Landmarks", "Chapter II"]
+    toc = [
+        NavPoint(title, page.name + (fragment if page.name in junk else ""))
+        for title, page in zip(titles, pages, strict=True)
+    ]
+
+    book = read_epub(build_epub(tmp_path / "book.epub", pages, toc=toc))
+
+    assert book.chapters == (
+        Chapter("Part One", ()),
+        Chapter("Chapter I", (ALICE_1,)),
+        Chapter("Chapter II", (ALICE_2,)),
+    )
+
+
+def test_hgroup_titles_that_repeat_the_chapter_title_are_not_read_twice(tmp_path: Path) -> None:
+    tarts = (
+        '<section id="c11"><hgroup><h2 epub:type="ordinal z3998:roman">XI</h2>'
+        f'<p epub:type="title">Who Stole the Tarts?</p></hgroup><p>{TARTS}</p></section>'
+    )
+    evidence = (
+        '<hgroup><h2>XII</h2><p epub:type="subtitle">Alice’s Evidence</p></hgroup>'
+        '<p><span epub:type="title">Alice’s Evidence</span> was the last chapter\'s title.</p>'
+    )
+    pages = [Page("c11.xhtml", tarts), Page("c12.xhtml", evidence)]
+    toc = [NavPoint("XI: Who Stole the Tarts?", "c11.xhtml"), NavPoint("XII", "c12.xhtml")]
+
+    book = read_epub(build_epub(tmp_path / "book.epub", pages, toc=toc))
+
+    assert book.chapters == (
+        Chapter("XI: Who Stole the Tarts?", (TARTS,)),
+        # A subtitle that isn't in the title is read, and so is a sentence that only starts
+        # with a title.
+        Chapter("XII", ("Alice’s Evidence", "Alice’s Evidence was the last chapter's title.")),
+    )
+
+
+@pytest.mark.parametrize("with_toc", [True, False])
+def test_note_references_in_headings_are_not_read(tmp_path: Path, with_toc: bool) -> None:
+    heading = (
+        '<h2 id="rose">The Rose<a epub:type="noteref" href="#n3">3</a>'
+        '<a epub:type="noteref" href="#n4">4</a></h2>'
+    )
+    pages = [Page("rose.xhtml", f"{heading}<p>{ROSE}</p>")]
+    toc = [NavPoint("The Rose", "rose.xhtml#rose")] if with_toc else None
+
+    book = read_epub(build_epub(tmp_path / "book.epub", pages, toc=toc))
+
+    assert book.chapters[0].paragraphs == (ROSE,)  # the heading isn't read twice
+    assert spoken(book) == ["The Rose", ROSE]
+
+
+def test_text_a_reader_never_sees_is_not_read(tmp_path: Path) -> None:
+    body = """
+        <p>Visible text.</p>
+        <p hidden="hidden">Hidden text never shown.</p>
+        <div style="color: red; display : none">Display none text.</div>
+        <p>Shown <span aria-hidden="true">decoration </span>text.</p>
+        <p aria-hidden="false">Not hidden at all.</p>
+        <svg xmlns="http://www.w3.org/2000/svg"><title>Cover image</title><desc>A desc</desc>
+          <metadata>Data</metadata><text x="1" y="1">SVG text</text></svg>
+        <p>Body.</p>
+    """
+    nav = """
+        <nav epub:type="landmarks" hidden=""><ol><li><a href="book.xhtml">Start of Content</a>
+          </li></ol></nav>
+        <nav epub:type="page-list"><ol><li><a href="book.xhtml#p1">1</a></li></ol></nav>
+    """
+    pages = [Page("navigation.xhtml", nav), Page("book.xhtml", body)]
+
+    book = read_epub(build_epub(tmp_path / "book.epub", pages))
+
+    assert all_paragraphs(book) == [
+        "Visible text.",
+        "Shown text.",
+        "Not hidden at all.",
+        "SVG text",
+        "Body.",
+    ]
+
+
+def test_notes_and_skipped_sections_never_cost_a_sentence_of_the_story(tmp_path: Path) -> None:
+    """Every sentence of the story is voiced, whatever notes, references, hidden text and
+    tagged sections sit around it (the Every Sentence rule)."""
+    story = [ALICE_1, ALICE_2, ALICE_3, ISHMAEL]
+
+    def paragraph(number: int, text: str) -> str:
+        reference = f'<a epub:type="noteref" href="#n{number}">{number}</a>'
+        first_word, rest = text.split(" ", 1)
+        return (
+            f"<p>{first_word}{reference} {rest}</p>"
+            f'<aside epub:type="footnote" id="n{number}"><p>Note {number}.</p></aside>'
+            f'<span epub:type="pagebreak" id="p{number}"/><p hidden="">Hidden {number}.</p>'
+        )
+
+    body = "".join(paragraph(number, text) for number, text in enumerate(story, start=1))
+    pages = [
+        Page("story.xhtml", f'<hgroup><h2>I</h2><p epub:type="title">Story</p></hgroup>{body}'),
+        Page("colophon.xhtml", '<section epub:type="colophon"><p>Colophon text.</p></section>'),
+    ]
+    toc = [NavPoint("I: Story", "story.xhtml"), NavPoint("Colophon", "colophon.xhtml")]
+
+    book = read_epub(build_epub(tmp_path / "book.epub", pages, toc=toc))
+
+    voiced = set(sentences_of(spoken(book)))
+    assert not set(sentences_of(story)) - voiced
+    assert not {"Note 1.", "Hidden 1.", "Colophon text."} & voiced
 
 
 # --- Metadata and cover --------------------------------------------------------------------

@@ -18,6 +18,7 @@ from format_factory import (
     titles_of,
 )
 
+from tomecast.cleanup import CleanupOptions, clean
 from tomecast.readers import InvalidEbookError, read_html
 
 
@@ -423,6 +424,92 @@ def test_every_sentence_of_the_source_is_in_the_book(tmp_path: Path) -> None:
     book = read_html(_write(tmp_path, _page(_chapters_html())))
 
     assert not set(sentences_of(expected_source_text())) - spoken_sentences(book)
+
+
+# --- Project Gutenberg and Standard Ebooks pages --------------------------------------------
+
+_OLD_HEADER = """
+<h1>The Project Gutenberg EBook of Alice's Adventures in Wonderland<br>by Lewis Carroll</h1>
+<h2>(#2 in our series by Lewis Carroll)</h2>
+<pre>
+Copyright laws are changing all over the world. Be sure to check the
+copyright laws for your country before downloading this eBook.
+
+Title: Alice's Adventures in Wonderland
+
+*** START OF THE PROJECT GUTENBERG EBOOK, ALICE'S ADVENTURES IN WONDERLAND ***
+
+(Additional editing by a volunteer)
+</pre>
+"""
+_OLD_FOOTER = """
+<pre>The last words of the book.
+
+End of the Project Gutenberg EBook of Alice's Adventures in Wonderland, by Lewis Carroll
+
+*** END OF THIS PROJECT GUTENBERG EBOOK ALICE'S ADVENTURES IN WONDERLAND ***
+
+This file should be named alice30h.htm.
+</pre>
+<p>Donations are welcome, and the license follows.</p>
+"""
+_NEWER_HEADER = "<div>*** START OF THE PROJECT GUTENBERG EBOOK 11 ***</div>"
+_NEWER_FOOTER = """
+<div>*** END OF THE PROJECT GUTENBERG EBOOK 11 ***</div>
+<div><p>Donations are welcome, and the license follows.</p></div>
+"""
+
+
+@pytest.mark.parametrize(
+    ("header", "footer", "opening", "closing"),
+    [
+        pytest.param(
+            _OLD_HEADER,
+            _OLD_FOOTER,
+            ["(Additional editing by a volunteer)"],
+            ["The last words of the book."],
+            id="old-pre",
+        ),
+        pytest.param(_NEWER_HEADER, _NEWER_FOOTER, [], [], id="bare-div"),
+    ],
+)
+def test_gutenberg_lines_without_their_ids_drop_the_header_and_license(
+    tmp_path: Path, header: str, footer: str, opening: list[str], closing: list[str]
+) -> None:
+    book = read_html(_write(tmp_path, _page(header + _chapters_html() + footer)))
+
+    untitled = [""] if opening else []  # what follows the header's START line
+    assert titles_of(book) == [*untitled, "Down the Rabbit-Hole", "The Pool of Tears"]
+    assert paragraphs_of(book) == ([opening] if opening else []) + [
+        [ALICE_1, ALICE_2],
+        [ALICE_3, ISHMAEL, *closing],
+    ]
+    assert "Gutenberg" not in str(book.chapters) and "license" not in str(book.chapters)
+
+
+def test_standard_ebooks_back_matter_and_notes_in_a_single_page(tmp_path: Path) -> None:
+    body = f"""
+        <section id="chapter-1" epub:type="chapter"><h2>Down the Rabbit-Hole</h2>
+          <p>{ALICE_1.replace(" ", ' <a href="#note-1" epub:type="noteref">1</a> ', 1)}</p>
+        </section>
+        <section id="endnotes" epub:type="backmatter endnotes"><h2>Endnotes</h2>
+          <ol><li id="note-1" epub:type="endnote"><p>Written for Alice Liddell.
+            <a href="#noteref-1" epub:type="backlink">↩︎</a></p></li></ol></section>
+        <section id="colophon" epub:type="backmatter colophon"><h2>Colophon</h2>
+          <p>This ebook was produced for Standard Ebooks.</p></section>
+        <section id="uncopyright" epub:type="backmatter copyright-page"><h2>Uncopyright</h2>
+          <p>May you do good and not evil.</p></section>
+    """
+
+    book = read_html(_write(tmp_path, _page(body)))
+
+    assert titles_of(book) == ["Down the Rabbit-Hole", ""]
+    assert paragraphs_of(book)[1] == ["Endnotes", "Written for Alice Liddell."]
+    cleaned = clean(book)
+    assert [chapter.title for chapter in cleaned.book.chapters] == ["Down the Rabbit-Hole"]
+    assert cleaned.book.chapters[0].paragraphs == (ALICE_1,)
+    at_end = clean(book, CleanupOptions(footnotes="end")).book.chapters
+    assert at_end[1].paragraphs == ("Endnotes", "Written for Alice Liddell.")
 
 
 # --- Safety --------------------------------------------------------------------------------

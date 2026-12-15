@@ -323,6 +323,16 @@ def test_back_matter_after_the_last_numbered_chapter() -> None:
     assert find_matter(book) == (None, None, None, Matter.ALSO_BY, Matter.INDEX, Matter.INDEX)
 
 
+def test_an_uncopyright_is_a_copyright_page() -> None:
+    """Standard Ebooks call their public-domain dedication "Uncopyright"."""
+    book = _book(
+        ("Chapter 1", (WORDS_200,)),
+        ("Uncopyright", (WORDS_200, WORDS_200)),  # too long to be found by its text
+    )
+
+    assert find_matter(book) == (None, Matter.COPYRIGHT)
+
+
 def test_a_preview_runs_from_its_introduction_to_the_end() -> None:
     book = _book(
         ("Chapter 1", (WORDS_200,)),

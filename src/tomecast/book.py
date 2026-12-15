@@ -86,10 +86,11 @@ class RawChapter:
 class Book:
     """A whole book, ready to be voiced.
 
-    ``raw`` holds the book as laid out on the page, for formats that need cleanup to read it
-    (PDF): its readers fill ``chapters`` with every block of text as found, and
+    ``raw`` holds the book as its reader found it, in blocks, for formats that need cleanup to
+    read it: PDF (laid out on pages), and EPUB and HTML (whose markup tags notes and note
+    references). Their readers fill ``chapters`` with every block of text as found, and
     :func:`tomecast.cleanup.clean` rebuilds ``chapters`` from ``raw``, leaving out page
-    numbers, footnote markers and the like. Formats without a layout leave ``raw`` empty.
+    numbers, footnote markers and the like. Other formats leave ``raw`` empty.
 
     ``warnings`` are sentences for people about text the reader couldn't read, such as a
     damaged page, so nothing is left out without a word. They end up in the conversion's

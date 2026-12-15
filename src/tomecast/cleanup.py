@@ -544,7 +544,7 @@ SHORT_SECTION_WORDS = 400
 
 _TITLES: dict[Matter, re.Pattern[str]] = {
     Matter.CONTENTS: re.compile(r"^\W*(?:table\s+of\s+)?contents\W*$", re.IGNORECASE),
-    Matter.COPYRIGHT: re.compile(r"\b(?:copyright|imprint|legal\s+notice)\b", re.IGNORECASE),
+    Matter.COPYRIGHT: re.compile(r"\b(?:(?:un)?copyright|imprint|legal\s+notice)\b", re.I),
     Matter.INDEX: re.compile(r"^\W*(?:general\s+|subject\s+)?index\b", re.IGNORECASE),
     Matter.ALSO_BY: re.compile(
         r"^\W*(?:also\s+(?:by|available)|other\s+(?:books|titles|works)\s+by|"
