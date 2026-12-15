@@ -630,9 +630,13 @@ _PREVIEW_TEXT = re.compile(
     r"a\s+sneak\s+peek|preview\s+of)\b",
     re.IGNORECASE,
 )
-# A contents or index line ends with a page number: "Down the Rabbit-Hole ..... 1".
-_ENDS_WITH_PAGE = re.compile(r"[^\W\d_].*?(?:\.{2,}|\s)\s*(?:\d{1,4}|[ivxlc]{1,6})\s*$", re.I)
-_INDEX_LINE = re.compile(r"[^\W\d_].*?,\s*\d{1,4}(?:\s*[-\u2013,]\s*\d{1,4})*\s*$")
+# A contents or index line ends with a page number after a word: "Down the Rabbit-Hole ..... 1"
+# or "Della, 3, 7". These patterns match the end of a line (see _ends_with), and are only
+# tried on its last LINE_END_CHARACTERS, so a long paragraph costs no more than a short one.
+_ENDS_WITH_PAGE = re.compile(r"(?:\.{2,}|\s)\s*(?:\d{1,4}|[ivxlc]{1,6})\s*$", re.I)
+_INDEX_LINE = re.compile(r",\s*\d{1,4}(?:\s*[-\u2013,]\s*\d{1,4})*\s*$")
+_LETTER = re.compile(r"[^\W\d_]")
+LINE_END_CHARACTERS = 120
 
 
 def _words(chapter: Chapter) -> int:
@@ -646,10 +650,18 @@ def _section_name(chapter: Chapter) -> str:
     return " ".join(words[:8]) + (" \u2026" if len(words) > 8 else "")
 
 
+def _ends_with(text: str, pattern: re.Pattern[str]) -> bool:
+    """Whether ``text`` ends with ``pattern`` (one of the page-number endings above), after a
+    word. Only the end of the text is searched, so the time it takes doesn't grow with it."""
+    start = max(0, len(text) - LINE_END_CHARACTERS)
+    match = pattern.search(text, start)
+    return match is not None and _LETTER.search(text, 0, match.start()) is not None
+
+
 def _looks_listed(lines: Sequence[str], pattern: re.Pattern[str]) -> bool:
-    """Whether most of these lines (at least three) match ``pattern``."""
+    """Whether most of these lines (at least three) end with ``pattern``."""
     texts = [_plain(line).strip() for line in lines if any(c.isalpha() for c in line)]
-    matches = sum(1 for text in texts if pattern.search(text))
+    matches = sum(1 for text in texts if _ends_with(text, pattern))
     return matches >= 3 and matches >= 0.5 * len(texts)
 
 

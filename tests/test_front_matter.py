@@ -8,6 +8,7 @@ Dickens, Darwin, Austen, Melville, Conan Doyle, Lewis Carroll, O. Henry).
 
 from __future__ import annotations
 
+import time
 from collections.abc import Sequence
 from html import escape
 from pathlib import Path
@@ -435,6 +436,24 @@ def test_a_story_filed_under_the_books_title_is_kept() -> None:
 
     assert result.matter == (Matter.FRONT, None, None)
     _assert_voiced(result, GIFT)
+
+
+def test_a_whole_book_in_one_long_paragraph_titled_like_the_book_is_cleaned_fast() -> None:
+    """A plain-text book with no blank lines is one section, titled like the book, holding one
+    paragraph of the whole text. It's too long to be a title page, so its text is checked for
+    contents and index lines, and that check looks only at the end of each line: the time
+    doesn't grow with the square of the paragraph's length."""
+    paragraph = " ".join([GIFT] * 600)
+    book = _book(("The Gift of the Magi", (paragraph,)), title="The Gift of the Magi")
+
+    start = time.perf_counter()
+    result = clean(book)
+    elapsed = time.perf_counter() - start
+
+    assert len(paragraph) > 50_000
+    assert result.matter == (None,)
+    _assert_voiced(result, GIFT)
+    assert elapsed < 2.0  # it was minutes
 
 
 def test_stories_under_an_html_h1_with_the_books_title_are_voiced(tmp_path: Path) -> None:
