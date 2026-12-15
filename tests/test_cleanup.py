@@ -3,6 +3,7 @@ footnotes, and front and back matter."""
 
 from __future__ import annotations
 
+import textwrap
 import time
 from collections.abc import Iterable
 from itertools import cycle, islice, product
@@ -662,6 +663,36 @@ def test_real_contents_and_copyright_pages_are_still_found_by_title() -> None:
     assert find_matter(book) == (Matter.CONTENTS, Matter.CONTENTS, Matter.COPYRIGHT, None)
 
 
+def test_a_contents_list_run_together_with_long_titles_is_still_contents(tmp_path: Path) -> None:
+    """The TXT reader keeps a contents list as one paragraph. With long titles, as in Grant's
+    Memoirs ("CHAPTER IV. CORPUS CHRISTI--MEXICAN SMUGGLING--SPANISH RULE IN MEXICO
+    --SUPPLYING TRANSPORTATION."), it's too long to be one entry, has too few numbers to look
+    like a list and too many words to be a bare list of chapters. Each entry in it is short."""
+    titles = [
+        f"THE {colour} {thing}--MARCH TO THE {place}--A COUNCIL OF WAR--SUPPLYING "
+        "TRANSPORTATION--ARRIVAL AT CAMP--THE RIVER IN FLOOD.".upper()
+        for colour, thing, place in _SCENES[:20]
+    ]
+    contents = "\n\n".join(
+        textwrap.fill(f"CHAPTER {number}. {title}", 70)
+        for number, title in zip(_ROMANS, titles, strict=True)
+    )
+    chapters = "\n\n".join(
+        f"CHAPTER {number}.\n\n{textwrap.fill(title, 70)}\n\n" + "\n\n".join(_prose("Grant", 4))
+        for number, title in zip(_ROMANS, titles, strict=True)
+    )
+    path = tmp_path / "memoirs.txt"
+    path.write_text(f"MEMOIRS\n\nCONTENTS\n\nVOLUME I.\n\n{contents}\n\n\n\n{chapters}\n")
+    book = read_book(path)
+    result = clean(book)
+
+    listed = book.chapters[1]
+    assert listed.title == "CONTENTS" and len(listed.paragraphs) == 1
+    assert len(listed.paragraphs[0].split()) > 15 * len(titles)  # 17 words to an entry
+    assert result.matter[:3] == (Matter.FRONT, Matter.CONTENTS, None)
+    assert result.kept == list(range(2, 22))
+
+
 # A play's short speeches and a poem's lines, one to a paragraph, look like the lines of a
 # list. Under a "CONTENTS" heading that swallowed them they're still the book.
 _SCENES = tuple(product(_COLOURS, _THINGS, _PLACES))
@@ -752,8 +783,10 @@ def test_contents_entries_that_end_a_sentence_are_still_contents(entry: str) -> 
         ),
         # Chapters run together into one paragraph each by <br/>: too long to be entries.
         tuple(f"CHAPTER {number}. {' '.join(_prose('Jim', 4))}" for number in _ROMANS[:8]),
+        # Or all into one: each chapter in it is too long to be an entry.
+        (" ".join(f"CHAPTER {number}. {' '.join(_prose('Jim', 2))}" for number in _ROMANS[:8]),),
     ],
-    ids=["numbered-paragraphs", "run-together-chapters"],
+    ids=["numbered-paragraphs", "run-together-chapters", "chapters-in-one-paragraph"],
 )
 def test_prose_that_starts_like_an_entry_under_a_contents_heading_is_story(
     swallowed: tuple[str, ...],

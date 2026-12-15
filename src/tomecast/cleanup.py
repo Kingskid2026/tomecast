@@ -684,6 +684,9 @@ PROSE_RUN = 3
 NUMBERS_IN_A_LIST = 0.1  # a list's lines run together: this share of the words are numbers
 # A contents entry that starts like one ("Chapter IV.", "In which…") is under this many words.
 ENTRY_MAX_WORDS = 100
+# A contents list run together into one paragraph (as the TXT reader keeps one) holds at
+# least this many chapter entries ("CHAPTER II.", "Chap. IV"): see _is_entry.
+RUN_TOGETHER_ENTRIES = 3
 # A section titled "Contents" holding more than this share of the book's words swallowed some
 # of the book, unless most of its words are in lines with the marks of a list (see _swallowed).
 # Real contents pages are a few percent of their book (2.5% at most in the sweep's books).
@@ -803,10 +806,24 @@ def _full_of_numbers(words: Sequence[str]) -> bool:
 
 
 def _is_entry(paragraph: str) -> bool:
-    """Whether a paragraph starts like a contents entry (see _ENTRY_START) and is short
-    enough to be one: "Chapter IV. In which the lamp is found by the river." A chapter run
-    together into one paragraph ("CHAPTER I. It was a dark night…") is too long."""
-    return _ENTRY_START.match(paragraph) is not None and len(paragraph.split()) < ENTRY_MAX_WORDS
+    """Whether a paragraph is a contents entry, or entries run together.
+
+    An entry starts like one (see _ENTRY_START) and is short enough to be one: "Chapter IV.
+    In which the lamp is found by the river." Entries run together into one paragraph, as the
+    TXT reader keeps a list ("VOLUME I. CHAPTER I. ANCESTRY--BIRTH--BOYHOOD. CHAPTER II. WEST
+    POINT--GRADUATION. …"), hold RUN_TOGETHER_ENTRIES chapter entries or more, and each of
+    them, like whatever comes before the first ("VOLUME I."), is short enough to be one. A
+    chapter run together into one paragraph ("CHAPTER I. It was a dark night…") is too long.
+    """
+    if _ENTRY_START.match(paragraph) is not None and len(paragraph.split()) < ENTRY_MAX_WORDS:
+        return True
+    starts = [match.start() for match in _CHAPTER_ENTRY.finditer(paragraph)]
+    if len(starts) < RUN_TOGETHER_ENTRIES:
+        return False
+    return all(
+        len(paragraph[start:end].split()) < ENTRY_MAX_WORDS
+        for start, end in zip([0, *starts], [*starts, len(paragraph)], strict=True)
+    )
 
 
 def _is_prose(paragraph: str, length: int = PROSE_WORDS) -> bool:
@@ -814,8 +831,9 @@ def _is_prose(paragraph: str, length: int = PROSE_WORDS) -> bool:
     full of numbers, and not a contents entry. Lines of a list are short, or don't end a
     sentence ("Treats of the place where Oliver Twist was born"), or end in page numbers, or
     start like an entry ("Chapter i. The introduction to the work, or bill of fare to the
-    feast."); run together, they're full of numbers ("Chapter I. Down the Rabbit-Hole
-    Chapter II. …", "Agassiz, 139. Alps, 365.")."""
+    feast."). Run together, they're full of numbers ("Chapter I. Down the Rabbit-Hole
+    Chapter II. …", "Agassiz, 139. Alps, 365."), or full of chapter entries that are each
+    short enough to be one, however long their titles (see :func:`_is_entry`)."""
     words = paragraph.split()
     return (
         len(words) >= length
@@ -843,10 +861,10 @@ def _mostly_listed(chapter: Chapter) -> bool:
 
 
 def _is_list_line(paragraph: str) -> bool:
-    """Whether a paragraph has the marks of a contents list: it starts like an entry
-    ("Chapter IV. In which…"), ends in a page number, or is full of numbers (topics and
-    their pages run together: "The Flat, 2. The Pier-Glass, 4."). A play's speeches and
-    a poem's lines have none of them."""
+    """Whether a paragraph has the marks of a contents list: it's an entry ("Chapter IV. In
+    which…") or entries run together (see :func:`_is_entry`), ends in a page number, or is
+    full of numbers (topics and their pages run together: "The Flat, 2. The Pier-Glass, 4.").
+    A play's speeches and a poem's lines have none of them."""
     return (
         _is_entry(paragraph)
         or _ends_with(paragraph, _ENDS_WITH_PAGE)
