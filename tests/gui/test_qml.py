@@ -35,6 +35,7 @@ from PySide6.QtQuick import QQuickItem, QQuickWindow
 from PySide6.QtTest import QTest
 from pytestqt.qtbot import QtBot
 
+from tomecast.engines import audiocpp
 from tomecast.manifest import AUDIOCPP_VERSION
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # for epub_factory
@@ -304,6 +305,19 @@ def test_voice_screen_texts(app_window: Window, messages: Messages) -> None:
     assert app_window.get("speedMeter").property("current") == 2  # 1.00x is the third dot
     assert app_window.text("speedMinLabel") == "0.5×"
     assert app_window.text("speedMaxLabel") == "3×"
+    assert_clean(messages)
+
+
+def test_the_voice_count_matches_the_voices_offered(app_window: Window, messages: Messages) -> None:
+    # Kokoro's voices that Tomecast offers, each named for its language by its first letter
+    # (a and b are US and UK English, counted apart as Kokoro does). Not the Japanese ones (#120).
+    voices = audiocpp.VOICES
+    languages = {voice[0] for voice in voices}
+    assert languages <= set("abefhijpz")  # Kokoro's language letters
+    app_window.show("voice")
+    assert app_window.text("languagesNote") == (
+        f"ENGLISH VOICES SHOWN · {len(voices)} VOICES IN {len(languages)} LANGUAGES"
+    )
     assert_clean(messages)
 
 

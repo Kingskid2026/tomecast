@@ -225,10 +225,57 @@ def test_a_lone_letter_is_a_number_in_a_book_numbered_that_way(title: str, shown
     assert display_title(title, bare_numbering=True) == shown
 
 
+# "Chapter Seven Seas" may be chapter seven, "Seas", or a title of its own: the window keeps a
+# number in words unless a separator follows it, so no word of a title is hidden.
+NUMBERED_TITLES = [
+    # A number in words, then a separator: the number goes.
+    ("Chapter Seven: Seas", "Seas"),
+    ("Chapter Seven. Seas", "Seas"),
+    ("Chapter Seven - Seas", "Seas"),
+    ("Chapter Seven\u2014Seas", "Seas"),
+    ("Chapter One Hundred: Years", "Years"),
+    ("Chapter Twenty-One. Seas", "Seas"),
+    ("Chapter the First\u2014Recalled to Life", "Recalled to Life"),
+    # A number in words and only a space: it may be part of the title, so all of it shows.
+    ("Chapter Seven Seas", "Chapter Seven Seas"),
+    ("Chapter One Hundred Years", "Chapter One Hundred Years"),
+    ("Chapter Twenty-One Seas", "Chapter Twenty-One Seas"),
+    ("Chap. Seven Seas", "Chap. Seven Seas"),
+    ("CHAPTER SEVEN SEAS", "CHAPTER SEVEN SEAS"),
+    ("Chapter the Last Stand", "Chapter the Last Stand"),
+    ("Chapter One The Beginning", "Chapter One The Beginning"),
+    # Digits or a Roman numeral and a space: the number goes, as before.
+    ("Chapter 7 Seas", "Seas"),
+    ("Chapter 7: Seas", "Seas"),
+    ("Chapter VII Seas", "Seas"),
+    ("CHAPTER VII THE SEAS", "THE SEAS"),
+    ("chapter vii seas", "seas"),
+    ("CHAPTER I. Down the Rabbit-Hole", "Down the Rabbit-Hole"),
+    # A word of Roman letters that isn't a numeral stays.
+    ("Chapter Mild Day", "Chapter Mild Day"),
+    # Only the number: there's no title to show instead.
+    ("Chapter Seven", "Chapter Seven"),
+    ("Chapter VII", "Chapter VII"),
+]
+
+
+@pytest.mark.parametrize(("title", "shown"), NUMBERED_TITLES)
+def test_a_number_in_words_needs_a_separator_before_the_title(title: str, shown: str) -> None:
+    assert display_title(title) == shown
+    # Only the leading "Chapter N" ever goes: what shows is the end of the title, whole.
+    assert title.endswith(shown)
+
+
 def _titles(titles: Sequence[str]) -> list[str]:
     model = ChapterModel()
     _load(model, [(title, ["Some words to read."], None) for title in titles])
     return [section.title for section in model.sections]
+
+
+def test_the_list_shows_a_title_that_starts_with_a_number_word_whole() -> None:
+    assert _titles(["Chapter Seven Seas", "Chapter Eight: Storms", "Chapter 9 Calm"]) == [
+        "Chapter Seven Seas", "Storms", "Calm"
+    ]  # fmt: skip
 
 
 def test_the_list_strips_lone_letters_only_when_the_book_numbers_its_titles() -> None:

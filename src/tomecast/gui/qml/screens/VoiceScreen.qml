@@ -68,9 +68,12 @@ ScreenPage {
             wrapMode: Text.Wrap
         }
 
+        // Kokoro's voices that Tomecast offers (audiocpp.VOICES), US and UK English counted
+        // apart; a test keeps the numbers in step.
         MonoLabel {
+            objectName: "languagesNote"
             Layout.fillWidth: true
-            text: "ENGLISH VOICES SHOWN · 54 VOICES IN 9 LANGUAGES"
+            text: "ENGLISH VOICES SHOWN · 49 VOICES IN 8 LANGUAGES"
             size: 11
             wrapMode: Text.Wrap
         }
