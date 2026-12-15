@@ -17,20 +17,24 @@ Plain text has no structure, so this reader finds it:
   "CHAPTER I THE TITLE", "Chapter One Hundred and Five", "Part One", "Stave One", "Letter IV"
   and so on starts a chapter if it stands apart from the text around it: it has a blank line
   before it, or it's short and has a blank line after it. A line inside a paragraph is never a
-  heading, however it starts, and nor is a long one that starts a paragraph of several lines.
+  heading, however it starts, and nor is a long one that starts a paragraph of sentences.
   "IV. A TITLE" (a capital roman numeral, a full stop and a capitalised title) counts when at
   least two such lines stand between blank lines. Bare capital roman numerals ("XII") on a
   line of their own count too, when at least two of them appear and no other chapter lines do.
-- **Contents:** a table of contents is a run of headings close together (blank lines between
-  them, or the rest of a title too long for one line) that each name a heading found again
-  further on; it ends where the headings start naming the same ones again (the real
-  "CHAPTER I."). A heading with nothing but blank lines before the next one of its kind (its
-  chapter would be empty), or on the line right after one of its kind, is listed too. A
-  list starts no chapters: it's kept as one paragraph, in a chapter of its own titled by its
-  "Contents" line (if it has one), so cleanup can flag it.
+- **Contents:** a table of contents is a run of headings close together (only blank lines
+  between them, or what an entry holds: the rest of a long title, a synopsis, the titles of a
+  part's chapters, but no paragraph of sentences) in which some kind of heading comes more than
+  once, so "BOOK FIRST" over "CHAPTER I" isn't one. Its entries must be found again: the run
+  ends by going through its first entries again (the real "CHAPTER I.", or "BOOK FIRST" and
+  "CHAPTER I", straight after the list), or each entry names a heading after the run. A heading
+  with only blank lines before the next one of its kind (its chapter would be empty), on the
+  line right after one of its kind, or last of three or more of one kind with only blank lines
+  between them, is listed too. A list starts no chapters: it's kept as one paragraph, in a
+  chapter of its own titled by its "Contents" line (if it has one), so cleanup can flag it.
 - **Paragraphs:** blank lines separate paragraphs, and lines wrapped inside a paragraph are
-  joined, rejoining words hyphenated at line ends ("pen-" + "nies"). A file with no chapter
-  lines is one chapter, titled by the book's title.
+  joined. A word hyphenated at a line end ("pen-" + "nies") is rejoined only if the book spells
+  it whole somewhere else, since most hyphens left at line ends are real ("sea-" + "nymphs").
+  A file with no chapter lines is one chapter, titled by the book's title.
 """
 
 from __future__ import annotations
@@ -43,7 +47,6 @@ from pathlib import Path
 
 from tomecast.book import Book
 from tomecast.chunking import normalize_whitespace
-from tomecast.cleanup import join_lines
 from tomecast.readers._decoding import decode_text, readable_text
 from tomecast.readers._markup import (
     GUTENBERG_END,
@@ -71,11 +74,26 @@ _MAX_CHAPTER_LINE = 100
 # A heading with text right next to it (no blank line between) must be this short, because a
 # long line there is more likely part of a paragraph. "IV. A TITLE" lines must be this short too.
 _SHORT_LINE = 60
+# The most lines the rest of a long title may take up under its heading (Pickwick's take five).
+_MAX_TITLE_LINES = 6
 # How many short lines ("ETYMOLOGY.") may stand between a "Contents" line and its list.
 _MAX_CONTENTS_LEAD = 5
-# The most lines cleanup.join_lines is given at once: it slows down with the square of the
-# lines, and a real paragraph is far shorter (see _join_wrapped).
-_MAX_JOINED_LINES = 200
+# The most text a contents entry holds under its heading: the rest of a title too long for one
+# line, a synopsis ("Civilizing Huck.--Miss Watson.--Tom Sawyer Waits."), or the titles of a
+# part's chapters. The longest seen in Gutenberg's books, Origin of Species' synopses, are up
+# to 841 characters and 13 lines (The War of the Worlds lists 17 chapters under a part).
+_MAX_ENTRY_LINES = 20
+_MAX_ENTRY_CHARACTERS = 1000
+# How many headings _story_start compares before it gives up (a real list needs a few hundred).
+_MAX_STORY_TRIES = 100_000
+
+# Line ends joined to the next line without a space, as cleanup.join_lines joins them.
+_HYPHENS = ("-", "\u2010")
+_SOFT_HYPHEN = "\u00ad"
+_DASHES = ("\u2014", "\u2013", "/")
+_WORD = re.compile(r"[^\W\d_]+")
+_LAST_WORD = re.compile(r"[^\W\d_]+$")
+_FIRST_WORD = re.compile(r"[^\W\d_]+")
 
 # The last line of the "Small Print" license that opens texts from the 1990s.
 _SMALL_PRINT_END = re.compile(r"^[ \t]*\*END\*?[ \t]*THE SMALL PRINT!.*$", re.IGNORECASE | re.M)
@@ -266,12 +284,13 @@ def _events(text: str, book_title: str) -> list[Event]:
     titled = {found.heading for found in contents if chapter_lines and found.heading is not None}
     lists = {found.first: found for found in contents}
     ends = {found.last: found for found in contents}
+    words = _Words(text)
 
     events: list[Event] = []
     paragraph: list[str] = []
 
     def end_paragraph() -> None:
-        joined = normalize_whitespace(_join_wrapped(paragraph))
+        joined = normalize_whitespace(_join_wrapped(paragraph, words))
         paragraph.clear()
         if joined:
             events.append(Block(joined))
@@ -299,32 +318,58 @@ def _events(text: str, book_title: str) -> list[Event]:
     return events
 
 
-def _join_wrapped(lines: Sequence[str]) -> str:
-    """The lines of a paragraph joined by :func:`tomecast.cleanup.join_lines`, which rejoins
-    words hyphenated at line ends ("pen-" + "nies" is "pennies").
+class _Words:
+    """The words of a book, casefolded. They're only gathered when first asked about."""
 
-    ``join_lines`` builds its text a line at a time, which gets slow for a paragraph of
-    thousands of lines (a file with no blank lines is one paragraph). So a long paragraph is
-    given to it a few lines at a time: just the lines around each break where it does more
-    than add a space (after a hyphen or a dash), and the rest are joined with spaces, as it
-    would join them. (After a line that is only a dash, a space may differ. No text does.)
+    def __init__(self, text: str) -> None:
+        self._text = text
+        self._words: frozenset[str] | None = None
+
+    def __contains__(self, word: str) -> bool:
+        if self._words is None:
+            self._words = frozenset(_WORD.findall(self._text.casefold()))
+        return word.casefold() in self._words
+
+
+def _join_wrapped(lines: Sequence[str], words: _Words) -> str:
+    """The lines of a paragraph joined into one, as :func:`tomecast.cleanup.join_lines` joins
+    them (a space between lines, none after a dash or a soft hyphen, which goes), except that
+    a word hyphenated at a line end ("pen-" + "nies") is only rejoined when the book spells it
+    whole somewhere else ("pennies"). Project Gutenberg's transcribers rejoin split words
+    themselves, so the hyphens left at its line ends are mostly real ("sea-" + "nymphs").
+
+    The text is built in one pass, so even a file with no blank lines (one paragraph of
+    thousands of lines) is quick.
     """
-    if len(lines) <= _MAX_JOINED_LINES:
-        return join_lines(lines)
     pieces: list[str] = []
-    group: list[str] = []  # lines that join_lines joins without a space
-    for line in lines:
-        before = group[-2:]
-        if group and (
-            len(group) >= _MAX_JOINED_LINES
-            or join_lines((*before, line)) == f"{join_lines(before)} {join_lines((line,))}"
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line:
+            continue
+        if pieces:
+            pieces[-1] = _end_of_line(pieces[-1], line, words)
+        pieces.append(line)
+    return "".join(pieces).replace(_SOFT_HYPHEN, "")
+
+
+def _end_of_line(line: str, after: str, words: _Words) -> str:
+    """How ``line`` ends when ``after`` is joined to it: with a space, or without one, with a
+    hyphen at its end dropped when the word split there is one the book knows."""
+    if line.endswith(_SOFT_HYPHEN):
+        return line[:-1]
+    if line.endswith(_HYPHENS) and len(line) > 1 and not line[-2].isspace():
+        before, rest = _LAST_WORD.search(line[:-1]), _FIRST_WORD.match(after)
+        if (
+            before is not None
+            and rest is not None
+            and after[0].islower()
+            and before.group() + rest.group() in words
         ):
-            pieces.append(join_lines(group))
-            group = []
-        group.append(line)
-    if group:
-        pieces.append(join_lines(group))
-    return " ".join(pieces)
+            return line[:-1]  # "pen-" + "nies"
+        return line  # "sea-" + "nymphs", "Anglo-" + "Saxon", "1-" + "12"
+    if line.endswith(_DASHES):
+        return line
+    return f"{line} "
 
 
 def _blank(lines: Sequence[str], index: int) -> bool:
@@ -337,9 +382,9 @@ def _headings(lines: Sequence[str]) -> dict[int, _Heading]:
 
     A heading needs a blank line (or the file's edge) before it, or must be short with a blank
     line after it: a line inside a paragraph is never a heading, however it starts. A long one
-    with text right after it is the first line of a paragraph, unless that text is only a line
-    or two (the rest of a title too long for one line). Headings on lines next to each other
-    (a contents list) are taken together, as one. "IV. A TITLE" needs blank lines on both
+    with text right after it is the first line of a paragraph, unless that text is the rest of
+    a title too long for one line (see :func:`_rest_of_title`). Headings on lines next to each
+    other (a contents list) are taken together, as one. "IV. A TITLE" needs blank lines on both
     sides, and at least two such lines.
     """
     shapes: dict[int, tuple[_Heading, bool]] = {}  # line index -> (heading, "IV. A TITLE"?)
@@ -359,7 +404,7 @@ def _headings(lines: Sequence[str]) -> dict[int, _Heading]:
         before, after = _blank(lines, group[0] - 1), _blank(lines, group[-1] + 1)
         short = all(len(lines[i].strip()) <= _SHORT_LINE for i in group)
         if before:
-            stands_alone = after or short or _ends_soon(lines, group[-1] + 1)
+            stands_alone = after or short or _rest_of_title(lines, group[-1] + 1)
         else:
             stands_alone = after and short
         for i in group:
@@ -374,9 +419,16 @@ def _headings(lines: Sequence[str]) -> dict[int, _Heading]:
     return headings
 
 
-def _ends_soon(lines: Sequence[str], start: int) -> bool:
-    """Whether the text from line ``start`` is at most two lines before a blank line."""
-    return any(_blank(lines, index) for index in range(start, start + 3))
+def _rest_of_title(lines: Sequence[str], start: int) -> bool:
+    """Whether the text from line ``start`` to the next blank line is the rest of a title too
+    long for one line: a line or two, or up to :data:`_MAX_TITLE_LINES` lines that don't read
+    as sentences ("KILLING THE CROW, SHOT AT THE CROW AND WOUNDED THE PIGEON; HOW THE")."""
+    block: list[str] = []
+    for index in range(start, start + _MAX_TITLE_LINES + 1):
+        if _blank(lines, index):
+            return len(block) <= 2 or not _reads_as_sentences(" ".join(block))
+        block.append(lines[index].strip())
+    return False
 
 
 def _adjacent(indices: Sequence[int]) -> Iterator[list[int]]:
@@ -394,63 +446,73 @@ def _adjacent(indices: Sequence[int]) -> Iterator[list[int]]:
 def _contents_lists(lines: Sequence[str], headings: dict[int, _Heading]) -> list[_Contents]:
     """Find the tables of contents among the headings.
 
-    A contents list is two or more headings close together (only blank lines between them,
-    or a line or two of a title too long for one line) that each name a heading found again
-    further on. It ends where the headings start naming the same ones again: the real
-    "CHAPTER I." right after the list. A heading with only blank lines between it and the
-    next heading of its kind (its chapter would be empty), or on the line right after one of
-    its kind, is listed too, even if the book doesn't name it again.
+    A contents list is a run of two or more headings close together (see
+    :func:`_runs_of_headings`) in which some kind of heading comes more than once, so it isn't
+    a part heading over its first chapter's ("BOOK FIRST", "CHAPTER I"). Its entries must be
+    found again: either the run goes on through its first entries again (see
+    :func:`_story_start`), or every entry names a heading after the run.
+
+    Failing that, a heading with only blank lines between it and the next one of its kind (its
+    chapter would be empty), on the line right after one of its kind, or last of three or more
+    of one kind with only blank lines between them, is listed too, even if the book doesn't
+    name it again.
     """
     order = sorted(headings)
-    named_later = _named_later(order, headings)
-    listed: set[int] = set()
-    for run in _runs_of_headings(lines, order, loose=True):
-        first = headings[run[0]]
-        end = next((k for k in range(1, len(run)) if headings[run[k]].names_same(first)), len(run))
-        if end >= 2 and all(index in named_later for index in run[:end]):
-            listed.update(run[:end])
-    for run in _runs_of_headings(lines, order, loose=False):
-        for index, after in itertools.pairwise(run):
-            if headings[index].kind == headings[after].kind:
-                listed.add(index)
-                if after == index + 1:
-                    listed.add(after)
     found: list[_Contents] = []
-    for run in _runs_of_headings(lines, order, loose=True):
-        for is_listed, group in itertools.groupby(run, key=listed.__contains__):
-            if is_listed:
-                entries = list(group)
-                found.append(_contents_around(lines, headings, entries[0], entries[-1]))
-    return found
-
-
-def _named_later(order: Sequence[int], headings: dict[int, _Heading]) -> set[int]:
-    """The headings (line indices, in ``order``) that a heading further on names again."""
-    later_kinds: set[tuple[str, str]] = set()  # (kind, number) of the headings after this one
-    later_numbers: set[str] = set()
-    found: set[int] = set()
-    for index in reversed(order):
-        heading = headings[index]
+    after = _Names()  # the headings after the run being looked at
+    for run in reversed(list(_runs_of_headings(lines, order))):
+        start = _story_start(lines, run, headings)
+        entries = run[:start]
         if (
-            (heading.kind, heading.number) in later_kinds
-            or ("", heading.number) in later_kinds
-            or (not heading.kind and heading.number in later_numbers)
+            len(entries) >= 2
+            and len({headings[index].kind for index in entries}) < len(entries)
+            and (start < len(run) or all(headings[index] in after for index in entries))
         ):
-            found.add(index)
-        later_kinds.add((heading.kind, heading.number))
-        later_numbers.add(heading.number)
+            stop = run[start] if start < len(run) else None
+            last = _end_of_entry(lines, entries[-1], stop)
+            found.append(_contents_around(lines, headings, entries[0], last))
+        else:
+            listed = _empty_chapters(lines, run, headings)
+            for is_listed, group in itertools.groupby(
+                enumerate(run), key=lambda item: item[1] in listed
+            ):
+                if is_listed:
+                    places = [place for place, _ in group]
+                    stop = run[places[-1] + 1] if places[-1] + 1 < len(run) else None
+                    last = _end_of_entry(lines, run[places[-1]], stop)
+                    found.append(_contents_around(lines, headings, run[places[0]], last))
+        for index in run:
+            after.add(headings[index])
+    found.reverse()
     return found
 
 
-def _runs_of_headings(
-    lines: Sequence[str], order: Sequence[int], *, loose: bool
-) -> Iterator[list[int]]:
-    """Split headings (sorted line indices) into runs with only blank lines between them, or
-    if ``loose``, also up to two short lines (the rest of a title too long for one line)."""
-    allowed = 2 if loose else 0
+class _Names:
+    """What a set of headings name, to look up whether one of them names the same as another."""
+
+    def __init__(self) -> None:
+        self._named: set[tuple[str, str]] = set()  # (kind, number)
+        self._numbers: set[str] = set()
+
+    def add(self, heading: _Heading) -> None:
+        self._named.add((heading.kind, heading.number))
+        self._numbers.add(heading.number)
+
+    def __contains__(self, heading: _Heading) -> bool:
+        """Whether one of the headings names the same as ``heading``."""
+        return (
+            (heading.kind, heading.number) in self._named
+            or ("", heading.number) in self._named
+            or (not heading.kind and heading.number in self._numbers)
+        )
+
+
+def _runs_of_headings(lines: Sequence[str], order: Sequence[int]) -> Iterator[list[int]]:
+    """Split headings (sorted line indices) into runs with no more than a contents entry's
+    worth of text between one and the next (see :func:`_entry_sized`)."""
     run: list[int] = []
     for index in order:
-        if run and not _only_short_lines(lines, run[-1] + 1, index, allowed):
+        if run and not _entry_sized(lines, run[-1] + 1, index):
             yield run
             run = []
         run.append(index)
@@ -458,16 +520,134 @@ def _runs_of_headings(
         yield run
 
 
-def _only_short_lines(lines: Sequence[str], start: int, stop: int, allowed: int) -> bool:
-    """Whether ``lines[start:stop]`` has at most ``allowed`` lines that aren't blank, all short."""
-    seen = 0
+def _entry_sized(lines: Sequence[str], start: int, stop: int) -> bool:
+    """Whether ``lines[start:stop]``, the lines under a heading, hold no more than a contents
+    entry: the rest of its title or its synopsis straight under it, then maybe the titles of
+    its parts or chapters ("VOLUME II--COSETTE", "I. THE EVE OF THE WAR."), at most
+    :data:`_MAX_ENTRY_LINES` lines and :data:`_MAX_ENTRY_CHARACTERS` characters in all. A
+    paragraph of sentences after a blank line is a chapter's text, however short."""
+    seen = characters = 0
+    block: list[str] = []  # the lines since the last blank line, if there was one
+    under_heading = True
     for index in range(start, stop):
         stripped = lines[index].strip()
-        if stripped:
-            seen += 1
-            if seen > allowed or len(stripped) > _SHORT_LINE:
+        if not stripped:
+            if block and _reads_as_sentences(" ".join(block)):
                 return False
-    return True
+            block.clear()
+            under_heading = False
+            continue
+        seen += 1
+        characters += len(stripped)
+        if seen > _MAX_ENTRY_LINES or characters > _MAX_ENTRY_CHARACTERS:
+            return False
+        if not under_heading:
+            block.append(stripped)
+    return not (block and _reads_as_sentences(" ".join(block)))
+
+
+def _reads_as_sentences(text: str) -> bool:
+    """Whether text reads as sentences rather than titles: at least two of its words, and at
+    least half of them, start in lowercase ("It was a dark night.", but not "THE PRISON-DOOR",
+    "VOLUME II--COSETTE" or "A Caucus-Race and a Long Tale")."""
+    initials = [word[0] for word in _WORD.findall(text)]
+    lowercase = sum(1 for initial in initials if initial.islower())
+    return lowercase >= 2 and lowercase * 2 >= len(initials)
+
+
+def _story_start(lines: Sequence[str], run: Sequence[int], headings: dict[int, _Heading]) -> int:
+    """Where the story starts in a run of headings that ends by going through the list's own
+    first entries again, in order: the real "CHAPTER I." after a list that starts with
+    "CHAPTER I.", or "BOOK FIRST" and "CHAPTER I" after one that starts with them (and any short
+    chapters after those). In the story, two headings of one kind in a row have text between
+    them, as chapters do, so a list whose second half repeats its first ("CHAPTER I" to
+    "CHAPTER V" for each of two parts) isn't taken for one. ``len(run)`` if there is none.
+
+    A run of thousands of headings that all name the same ("CHAPTER 1" over and over) would
+    take long to look through, so the search gives up after :data:`_MAX_STORY_TRIES` tries.
+    """
+    text_below = [_has_text_below(lines, one, two) for one, two in itertools.pairwise(run)]
+    tries = 0
+    for start in range((len(run) + 1) // 2, len(run)):
+        for offset, real in enumerate(range(start, len(run))):
+            tries += 1
+            if not headings[run[real]].names_same(headings[run[offset]]) or (
+                offset
+                and headings[run[real - 1]].kind == headings[run[real]].kind
+                and not text_below[real - 1]
+            ):
+                break
+        else:
+            return start
+        if tries > _MAX_STORY_TRIES:
+            break
+    return len(run)
+
+
+def _has_text_below(lines: Sequence[str], heading: int, stop: int) -> bool:
+    """Whether text stands between line ``heading`` and line ``stop`` with a blank line above
+    it, as a chapter's does (not just the rest of a title, straight under it)."""
+    after_blank = False
+    for index in range(heading + 1, stop):
+        if not lines[index].strip():
+            after_blank = True
+        elif after_blank:
+            return True
+    return False
+
+
+def _end_of_entry(lines: Sequence[str], entry: int, stop: int | None) -> int:
+    """The last line of a contents list whose last entry is on line ``entry``: the lines after
+    the entry belong to it as long as they hold what an entry holds (see :func:`_entry_sized`),
+    up to two blank lines in a row or line ``stop``."""
+    last = entry
+    stop = len(lines) if stop is None else stop
+    index = entry + 1
+    while index < stop:
+        if _blank(lines, index):
+            if index + 1 >= stop or _blank(lines, index + 1):
+                break
+            index += 1
+            continue
+        end = index  # the last line of this block of lines
+        while end + 1 < stop and not _blank(lines, end + 1):
+            end += 1
+        if not _entry_sized(lines, entry + 1, end + 1):
+            break
+        last = index = end
+        index += 1
+    return last
+
+
+def _empty_chapters(
+    lines: Sequence[str], run: Sequence[int], headings: dict[int, _Heading]
+) -> set[int]:
+    """The headings in a run that would start empty chapters: with only blank lines between
+    one and the next of its kind, or on the line right after one of its kind. The last of
+    three or more of one kind with only blank lines between them is listed with them."""
+    listed: set[int] = set()
+    for group in _split_at_text(lines, run):
+        for index, after in itertools.pairwise(group):
+            if headings[index].kind == headings[after].kind:
+                listed.add(index)
+                if after == index + 1:
+                    listed.add(after)
+        last = headings[group[-1]].kind
+        if len(group) >= 3 and all(headings[index].kind == last for index in group[-3:]):
+            listed.add(group[-1])
+    return listed
+
+
+def _split_at_text(lines: Sequence[str], run: Sequence[int]) -> Iterator[list[int]]:
+    """Split a run of headings (line indices) where any text stands between two of them."""
+    group: list[int] = []
+    for index in run:
+        if group and not all(_blank(lines, i) for i in range(group[-1] + 1, index)):
+            yield group
+            group = []
+        group.append(index)
+    if group:
+        yield group
 
 
 def _contents_around(
