@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Build llama.cpp's server for Tomecast's AI add-ons (the LFM3 cleanup pass and MiniCPM-OCR) on
 # an old base system, so it runs on nearly every Linux distro from 2019 on. Upstream's own Linux
-# x64 binaries are built on Ubuntu 22.04: they need glibc 2.34 and the system's libstdc++ from
-# GCC 11 or newer, so they don't start on RHEL, Alma or Rocky 8 and 9, or older distros.
+# x64 binaries are built on Ubuntu 22.04: they need glibc 2.34, the system's libstdc++ from
+# GCC 12 or newer, and the system's libgomp and OpenSSL 3, so they don't start on RHEL, Alma or
+# Rocky 8 and 9, or on many other systems.
 #
 # Runs inside the manylinux_2_28 image (AlmaLinux 8: glibc 2.28, gcc-toolset-14), which
 # .github/workflows/llamacpp-build.yml pins by digest:
@@ -17,8 +18,8 @@
 # The source is upstream's, unchanged, built with upstream's release options for its Linux
 # x64 builds (.github/workflows/release.yml at that commit), with these differences:
 #   - it's built against glibc 2.28 instead of 2.35;
-#   - libstdc++ is linked into each program and library, with its symbols kept private, so
-#     nothing needs the system's libstdc++ (a graphics driver that uses its own still can);
+#   - it uses the system's libstdc++ as old as GCC 8's (GLIBCXX_3.4.25): the toolset links
+#     what's newer into each file, the manylinux way;
 #   - the OpenMP runtime (libgomp.so.1, from the base system's GCC 8) is in the bundle;
 #   - only llama-server and llama-quantize are built: no RPC backend, no llama-connect,
 #     no web UI, and no HTTPS (Tomecast downloads models itself, so the server never does).
@@ -57,13 +58,14 @@ if [ -n "$(git -C "$src" status --porcelain)" ]; then
 fi
 
 # --- Build options ------------------------------------------------------------------------
-# libstdc++ goes inside each file, and --exclude-libs keeps its symbols out of the files'
-# exports, so a graphics driver loaded into the same process still binds to the system's own
-# libstdc++, not to this copy. libgcc_s.so.1 stays shared (it's on every glibc system): C++
-# exceptions cross between the libraries, and they need one shared unwinder to do that.
+# Unlike audio.cpp's single program, llama.cpp is a set of libraries that pass C++ objects to
+# each other, so they must share one libstdc++: a private copy in each (-static-libstdc++)
+# crashed on exit ("free(): invalid pointer"). They use the system's libstdc++.so.6, which
+# every desktop distro has (the graphics drivers and Tomecast's window need it too), and
+# gcc-toolset links the parts newer than GCC 8's into each file, so GLIBCXX_3.4.25 is enough.
 # OpenMP can't be linked in statically (libgomp.a's thread-local storage only works in a
-# program, not in a library), so the bundle carries the base system's libgomp.so.1.
-link_flags="-static-libstdc++ -Wl,--exclude-libs=libstdc++.a"
+# program, not in a library), and many systems don't have libgomp, so the bundle carries the
+# base system's libgomp.so.1.
 cmake_args=(
     -DCMAKE_BUILD_TYPE=Release
     # The build number and commit upstream's own build of this commit reports in --version
@@ -90,10 +92,6 @@ cmake_args=(
     -DLLAMA_USE_PREBUILT_UI=OFF
     -DLLAMA_OPENSSL=OFF
     -DGGML_CCACHE=OFF
-    # Portability: see above.
-    "-DCMAKE_EXE_LINKER_FLAGS=$link_flags"
-    "-DCMAKE_SHARED_LINKER_FLAGS=$link_flags"
-    "-DCMAKE_MODULE_LINKER_FLAGS=$link_flags"
 )
 run=()
 if [ "$variant" = vulkan ]; then
@@ -162,9 +160,9 @@ if [ "$variant" = vulkan ] && [[ " ${backends[*]} " != *" libggml-vulkan.so "* ]
     exit 1
 fi
 for b in "${backends[@]}"; do install -m 0755 "$bin/$b" "$out/$b"; done
-# Libraries every glibc system has (libgcc_s.so.1 comes with glibc's own threads), plus the
-# Vulkan loader, which the Vulkan backend needs and is installed with any graphics driver.
-system=" libc.so.6 libm.so.6 libdl.so.2 libpthread.so.0 librt.so.1 ld-linux-x86-64.so.2 libgcc_s.so.1 "
+# Libraries every desktop system has (glibc's, and GCC's C++ runtime), plus the Vulkan loader,
+# which the Vulkan backend needs and is installed with any graphics driver.
+system=" libc.so.6 libm.so.6 libdl.so.2 libpthread.so.0 librt.so.1 ld-linux-x86-64.so.2 libgcc_s.so.1 libstdc++.so.6 "
 [ "$variant" = vulkan ] && system+="libvulkan.so.1 "
 from_base=" libgomp.so.1 " # copied from the base system
 needed_by() { readelf -d "$1" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p'; }
@@ -217,9 +215,10 @@ stb_image (public domain or MIT), miniaudio (public domain or MIT-0), sheredom's
 subprocess.h (the Unlicense, public domain) and SHA-1 by Steve Reid (public domain).
 llamafile-sgemm.txt is the MIT notice of the CPU backend's llamafile matrix code.
 
-The GCC runtime: libstdc++ is linked into each file, and libgomp.so.1 (OpenMP, from the base
-system's GCC 8) is included as a file. Both are under the GPL version 3 with the GCC Runtime
-Library Exception (gcc-runtime/), which allows this.
+The GCC runtime: the parts of libstdc++ newer than GCC 8's are linked into each file (the rest
+comes from the system's libstdc++.so.6), and libgomp.so.1 (OpenMP, from the base system's
+GCC 8) is included as a file. Both are under the GPL version 3 with the GCC Runtime Library
+Exception (gcc-runtime/), which allows this.
 EOF
 
 # A server that doesn't start fails the build here.
@@ -275,13 +274,16 @@ for f in "${elves[@]}"; do
     fi
     glibc=$(objdump -T "$path" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sort -uV | tail -n1)
     newest=$(printf '%s\n' "$newest" "${glibc:-GLIBC_2.0}" | sort -V | tail -n1)
-    if objdump -T "$path" | grep -qE '\((GLIBCXX|CXXABI)_'; then
-        echo "$f still needs the system's libstdc++" >&2
-        exit 1
-    fi
-    # libstdc++'s own symbols stay private to each file.
+    # No newer libstdc++ than GCC 8's (AlmaLinux 8), and no copy of libstdc++ inside.
+    for v in GLIBCXX_3.4.25 CXXABI_1.3.11; do
+        need=$(objdump -T "$path" | grep -oE "\(${v%_*}_[0-9.]+\)" | tr -d '()' | sort -uV | tail -n1)
+        if [ -n "$need" ] && [ "$(printf '%s\n' "$need" "$v" | sort -V | tail -n1)" != "$v" ]; then
+            echo "$f needs $need, newer than GCC 8's libstdc++ ($v)" >&2
+            exit 1
+        fi
+    done
     if nm -D --defined-only "$path" | grep -qwE '__cxa_throw|__gxx_personality_v0|_ZSt9terminatev'; then
-        echo "$f exports libstdc++'s symbols, which could replace a graphics driver's" >&2
+        echo "$f has its own copy of libstdc++; it should use the system's" >&2
         exit 1
     fi
 done
