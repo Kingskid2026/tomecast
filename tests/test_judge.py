@@ -4,7 +4,9 @@ kept line changed. No model runs here: a fake one answers with canned JSON."""
 from __future__ import annotations
 
 import json
+from collections import Counter
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -33,12 +35,14 @@ from tomecast.ai.judge import (
     Stats,
     Verdict,
     apply_verdicts,
+    block_text,
     can_change,
     chapters_from,
     check_chapters,
     check_edit,
     check_raw_chapters,
     edge_ranges,
+    example_signs,
     judge_book,
     judge_lines,
     junk_signs,
@@ -54,10 +58,11 @@ from tomecast.ai.judge import (
     raw_chapters_from,
     request_timeout,
     requests,
+    running_headers,
     schema,
 )
 from tomecast.book import Band, Block, Book, Chapter, RawChapter, Role
-from tomecast.cleanup import CleanupOptions, clean
+from tomecast.cleanup import CleanupOptions, CleanupResult, clean
 
 # Public domain: O. Henry, "The Gift of the Magi" (1905), with the junk a PDF or a scanned
 # text leaves behind.
@@ -79,6 +84,7 @@ STORY = (
 # label "drop" and "chapter_start" (every other line asked about is "keep"), or an error.
 Canned = str | Mapping[str, Sequence[int]] | Exception
 DROP_EVERYTHING = "drop every line asked about"  # the worst a model can do
+START_EVERYTHING = "start a chapter at every line asked about"
 
 
 def labelled(
@@ -127,6 +133,8 @@ class FakeModel:
             raise reply
         if reply == DROP_EVERYTHING:
             reply = labelled(self.asked(), drop=self.asked())
+        elif reply == START_EVERYTHING:
+            reply = labelled(self.asked(), chapter_start=self.asked())
         elif not isinstance(reply, str):
             reply = labelled(self.asked(), reply.get("drop", ()), reply.get("chapter_start", ()))
         return Reply(reply, prompt_tokens=10, generated_tokens=3, prompt_ms=100, generated_ms=300)
@@ -214,9 +222,13 @@ def test_preview_leaves_out_emphasis_marks_but_not_underscores_in_words() -> Non
     assert preview("___", 160) == "___"  # nothing else on the line: shown as it is
 
 
-def asked_lines(lines: Sequence[str], options: JudgeOptions | None = None) -> list[int]:
+def asked_lines(
+    lines: Sequence[str],
+    options: JudgeOptions | None = None,
+    signs: Sequence[str | None] | None = None,
+) -> list[int]:
     """The lines (0-based) the model would be asked about."""
-    signs = junk_signs(lines)
+    signs = junk_signs(lines) if signs is None else signs
     return [i for i, line in enumerate(lines) if can_change(line, signs[i], options or OPTIONS)]
 
 
@@ -229,7 +241,7 @@ def test_the_chat_is_instructions_then_the_worked_example_then_the_lines() -> No
     assert [message["role"] for message in chat] == ["system", "user", "assistant", "user"]
     assert chat[0]["content"] == SYSTEM_PROMPT
     example_lines = [line for line, _ in EXAMPLE]
-    asked = [i + 1 for i in asked_lines(example_lines)]
+    asked = [i + 1 for i in asked_lines(example_lines, signs=example_signs())]
     assert chat[1]["content"] == prompt(example_lines, asked, options)
     assert chat[3]["content"] == prompt(STORY, [1, 3], options)
     # The example's answer is itself a valid reply, labelling each line it asks about.
@@ -246,10 +258,12 @@ def test_the_worked_example_shows_each_label_and_survives_the_guards() -> None:
     lines = [line for line, _ in EXAMPLE]
     verdicts = {i: label for i, (_, label) in enumerate(EXAMPLE) if label != "keep"}
     assert set(verdicts.values()) == {Verdict.DROP, Verdict.CHAPTER_START}
-    edit = apply_verdicts(lines, verdicts)
+    edit = apply_verdicts(lines, verdicts, signs=example_signs())
     assert edit.refused == ()  # the example never asks for something the guards refuse
     # Every line it labels drop or chapter_start is one the model would be asked about.
-    assert set(verdicts) <= set(asked_lines(lines))
+    assert set(verdicts) <= set(asked_lines(lines, signs=example_signs()))
+    # Its last line is a running header (at the top of a page in the scan).
+    assert example_signs()[-1] == RUNNING_HEADER
 
 
 # --- which lines are asked about ---
@@ -441,6 +455,18 @@ def test_check_edit_catches_a_dropped_index_that_doesnt_exist() -> None:
         "Then he fell ill",  # "ill" isn't a roman numeral
         "VIVID",
         "[Exeunt]",  # a stage direction in brackets isn't an editor's note
+        # The second review of PR #63: the real model dropped these, and the first signs of
+        # junk let it (a line ending in a number next to another, a key that came up 3
+        # times with a number, a word like "Gutenberg" or "copyright" anywhere in a line).
+        "Monday, March 12",
+        "Monday, April 2",
+        "Harvard 12",
+        "The clock struck 12",
+        "And all the bells rang 3",
+        "THE GUTENBERG BIBLE",
+        "My Ebook Diary",
+        "Copyright is theft, he cried",
+        "—Thomas Wentworth Higginson",
     ],
 )
 def test_a_short_real_line_is_never_dropped_whatever_the_model_says(line: str) -> None:
@@ -448,6 +474,38 @@ def test_a_short_real_line_is_never_dropped_whatever_the_model_says(line: str) -
     edit = apply_verdicts(lines, {1: Verdict.DROP})
     assert edit.dropped == ()
     assert spoken(edit) == lines
+
+
+def test_the_second_reviews_book_loses_nothing_whatever_the_model_says() -> None:
+    """The book from the second review of PR #63, as the EPUB reader makes it (one line a
+    paragraph). The real LFM3-1.7B dropped every short line in it, and nothing refused."""
+    diary = (
+        "Monday, March 12",
+        "We walked to the river and back.",
+        "Monday, March 19",
+        "It rained all day, and we stayed in.",
+        "Monday, March 26",
+        "Nothing happened.",
+        "Monday, April 2",
+        "The results came in at last.",
+        "Harvard 12",
+        "Yale 6",
+        "Princeton 3",
+        "THE GUTENBERG BIBLE",
+        "We saw it in the library.",
+    )
+    verse = (
+        "My Ebook Diary",
+        "The clock struck 12",
+        "And all the bells rang 3",
+        "Copyright is theft, he cried",
+        "And no one listened.",
+    )
+    chapters = (Chapter("March", diary), Chapter("Poems", verse), Chapter("April", diary))
+    book = Book("Diary", (), "en", chapters)
+    judged = judge_book(book, FakeModel([DROP_EVERYTHING] * 10))
+    assert judged.dropped == 0
+    assert judged.book.chapters == chapters
 
 
 def test_the_reviews_lines_all_at_once_are_kept() -> None:
@@ -498,7 +556,25 @@ def test_the_reviews_lines_all_at_once_are_kept() -> None:
         ("[Illustration:", EDITORS_NOTE),
         ("[_Copyright 1894 by George Allen._]]", EDITORS_NOTE),
         ("TRANSCRIBER'S NOTE", PRODUCERS_NOTE),
+        ("Transcriber\u2019s Notes", PRODUCERS_NOTE),
         ("End of Project Gutenberg's Tom Swift, by Victor Appleton", PRODUCERS_NOTE),
+        ("The Project Gutenberg EBook of Hamlet", PRODUCERS_NOTE),
+        ("Produced by Greg Weeks", PRODUCERS_NOTE),
+        ("E-text prepared by the Online Distributed Proofreading Team", PRODUCERS_NOTE),
+        ("Copyright 1894 by George Allen", PRODUCERS_NOTE),
+        ("COPYRIGHT, 1916, BY HENRY HOLT", PRODUCERS_NOTE),
+        ("\u00a9 1925 Charles Scribner's Sons", PRODUCERS_NOTE),
+        ("All rights reserved", PRODUCERS_NOTE),
+        ("ISBN 978-0-14-143951-8", PRODUCERS_NOTE),
+        ("http://www.gutenberg.org", PRODUCERS_NOTE),
+        # The book's own text, with one of those words in it.
+        ("THE GUTENBERG BIBLE", None),
+        ("My Ebook Diary", None),
+        ("Copyright is theft, he cried", None),
+        ("The transcriber looked up", None),
+        ("Produce by the bushel", None),
+        ("Monday, March 12", None),  # one line ending in a number isn't a contents list
+        ("Harvard 12", None),
         ("Preface .... xi", CONTENTS_ENTRY),  # dot leaders: an entry on its own
         ("1776", None),  # a year, not a page number
         ("6:00", None),
@@ -512,46 +588,128 @@ def test_signs_of_junk_on_a_line_alone(line: str, sign: str | None) -> None:
     assert junk_signs([line]) == (sign,)
 
 
-def test_a_contents_entry_needs_other_entries_near_it() -> None:
+def test_a_contents_entry_needs_a_list_under_a_contents_heading() -> None:
     lines = ["CONTENTS", "Down the Rabbit-Hole 1", "The Pool of Tears 11", "Text.", "Psalm 23"]
-    assert junk_signs(lines)[:3] == (CONTENTS_HEADING, CONTENTS_ENTRY, CONTENTS_ENTRY)
+    assert junk_signs(lines) == (CONTENTS_HEADING, CONTENTS_ENTRY, CONTENTS_ENTRY, None, None)
     alone = ["Text."] * 6 + ["Psalm 23"] + ["Text."] * 6
     assert set(junk_signs(alone)) == {None}
     # Under a chapter titled "Contents", the first entries are in its list.
     assert junk_signs(["The Gift 1", "Text."], title="Contents") == (CONTENTS_ENTRY, None)
     assert junk_signs(["The Gift 1", "Text."], title="Chapter One") == (None, None)
-
-
-def test_a_running_header_needs_a_page_number_and_to_come_up_again_and_again() -> None:
-    page = ["It was a dark and stormy night."] * 6  # far enough apart not to be a list
+    # A list of illustrations under a heading in a note, with "PAGE" over its numbers.
+    lines = ["[Illustration: List of Illustrations.]", "PAGE", "Frontispiece iv", "Title-page v"]
+    assert junk_signs(lines) == (EDITORS_NOTE, None, CONTENTS_ENTRY, CONTENTS_ENTRY)
+    # A longer list may start a little below its heading (Franklin's list of illustrations).
     lines = [
-        "The Pool of Tears",  # the real heading: no page number, so never a running header
-        *page,
+        "ILLUSTRATIONS",
+        "Franklin at the Court of Louis XVI _Frontispiece_",
+        '"He was therefore feasted and invited to all the court parties."',
+        "PAGE Portrait of Franklin vii",
+        "First page of _The New England Courant_ 33",
+        "Father Abraham in his study 330",
+    ]
+    assert junk_signs(lines)[3:] == (CONTENTS_ENTRY,) * 3
+    assert set(junk_signs(lines[:5])[3:]) == {None}  # 2 entries there aren't enough
+
+
+def test_lines_of_real_text_that_end_in_a_number_arent_contents_entries() -> None:
+    """From the review of PR #63: the real model dropped every one of these when a single
+    nearby line ending in a number was enough to make a contents list."""
+    diary = [
+        "Monday, March 12",
+        "We walked to the river and back.",
+        "Monday, March 19",
+        "It rained all day.",
+        "Monday, March 26",
+        "Nothing happened.",
+        "Monday, April 2",
+    ]
+    assert set(junk_signs(diary)) == {None}
+    results = ["The results were read out.", "Harvard 12", "Yale 6", "Princeton 3"]
+    assert set(junk_signs(results)) == {None}
+    verse = ["The clock struck 12", "And all the bells rang 3", "And no one came."]
+    assert set(junk_signs(verse)) == {None}
+    # Not even under a contents heading: a list's page numbers never go down, it ends at a
+    # chapter heading or a sentence, and an entry 3 lines below a heading must be in a list.
+    lines = ["CONTENTS", "Bed in Summer 1", "A Thought 2", "CHAPTER I.", "The clock struck 12"]
+    assert junk_signs(lines)[3:] == (None, None)
+    lines = ["CONTENTS", "Bed in Summer 7", "Harvard 12", "Yale 6", "Princeton 3"]
+    assert junk_signs(lines)[3:] == (None, None)
+    lines = ["CONTENTS", "Diary", "Monday, March 12", "We walked to the river and back."]
+    assert junk_signs(lines)[2] is None
+
+
+def paged_book(pages: Sequence[Sequence[str]], *, split: int | None = None) -> Book:
+    """A book laid out in pages, as the PDF reader makes it: each line a block on its page,
+    in one chapter, or two when ``split`` says which page the second starts on."""
+    blocks = [
+        (number, Block((line,), page=number)) for number, page in enumerate(pages) for line in page
+    ]
+    raw: tuple[RawChapter, ...]
+    if split is None:
+        raw = (RawChapter("The Pool of Tears", tuple(block for _, block in blocks)),)
+    else:
+        raw = (
+            RawChapter("One", tuple(block for number, block in blocks if number < split)),
+            RawChapter("Two", tuple(block for number, block in blocks if number >= split)),
+        )
+    found = clean(Book("Alice", (), "en", (), None, raw), CleanupOptions.keep_everything())
+    return Book("Alice", (), "en", found.book.chapters, None, raw)
+
+
+NIGHT = "It was a dark and stormy night."
+
+
+def headers_found(book: Book) -> list[str]:
+    """The text of the blocks :func:`running_headers` finds, in order."""
+    return [
+        block_text(book.raw[chapter].blocks[block])
+        for chapter, blocks in enumerate(running_headers(book))
+        for block in sorted(blocks)
+    ]
+
+
+def test_a_running_header_is_at_the_edge_of_a_page_with_that_pages_number() -> None:
+    pages = [
+        ["The Pool of Tears", NIGHT],  # the real heading: no page number
+        ["THE POOL OF TEARS 13", NIGHT],
+        [NIGHT, "14 THE POOL OF TEARS"],  # at the foot of the page
+        ["THE POOL OF TEARS 15", NIGHT],
+    ]
+    assert headers_found(paged_book(pages)) == [
         "THE POOL OF TEARS 13",
-        *page,
         "14 THE POOL OF TEARS",
-        *page,
         "THE POOL OF TEARS 15",
     ]
-    signs = junk_signs(lines)
-    assert [(lines[i], sign) for i, sign in enumerate(signs) if sign] == [
-        ("THE POOL OF TEARS 13", RUNNING_HEADER),
-        ("14 THE POOL OF TEARS", RUNNING_HEADER),
-        ("THE POOL OF TEARS 15", RUNNING_HEADER),
-    ]
-    assert set(junk_signs(lines[:8])) == {None}  # twice isn't enough
-    # Counted across a whole book, it's a running header even if each chapter has one.
-    assert junk_signs(["THE POOL OF TEARS 13"], {"the pool of tears": 3}) == (RUNNING_HEADER,)
-    # A word and a number that come up again and again are numbered headings.
-    psalms = [line for n in (1, 2, 3) for line in (f"Psalm {n}", *page)]
-    assert set(junk_signs(psalms)) == {None}
-    short_psalms = [
-        "Psalm 117",
-        "O praise the LORD, all ye nations.",
-        "Psalm 118",
-        "O give thanks.",
-    ]
-    assert set(junk_signs(short_psalms)) == {None}
+    # Counted across the whole book: each chapter needn't have 3.
+    assert len(headers_found(paged_book(pages, split=2))) == 3
+    assert headers_found(paged_book(pages[:3])) == []  # twice isn't enough
+    # In the middle of the page, it's the book's own text.
+    assert headers_found(paged_book([[NIGHT, *page, NIGHT] for page in pages])) == []
+    # A number that doesn't go up with the page isn't the page's number: diary entries that
+    # happen to start at the top of a page.
+    diary = [["Monday, March 12", NIGHT], ["Monday, March 19", NIGHT], ["Monday, March 26"]]
+    assert headers_found(paged_book([[NIGHT], *diary])) == []
+    # A word and a number are a numbered heading ("Psalm 1"), not a running header.
+    psalms = [[f"Psalm {number + 1}", NIGHT] for number in range(4)]
+    assert headers_found(paged_book(psalms)) == []
+
+
+def test_a_book_without_pages_has_no_running_headers() -> None:
+    """In an EPUB, a line with a number that comes up again and again is the book's text."""
+    lines = (
+        "THE POOL OF TEARS 13",
+        NIGHT,
+        "THE POOL OF TEARS 14",
+        NIGHT,
+        "THE POOL OF TEARS 15",
+        NIGHT,
+    )
+    book = Book("Alice", (), "en", (Chapter("The Pool of Tears", lines),))
+    assert running_headers(book) == (frozenset(),)
+    assert set(junk_signs(lines)) == {None}
+    judged = judge_book(book, FakeModel([DROP_EVERYTHING]))
+    assert judged.dropped == 0
 
 
 def test_the_lines_inside_an_editors_note_split_over_lines() -> None:
@@ -923,6 +1081,9 @@ def test_contents_entries_can_go_even_when_they_start_with_a_chapter_number() ->
         ("So Della did it.", "it reads as a sentence, not a heading"),
         ("[Illustration:", "a note in brackets isn't a heading"),
         ("OF", "it's too short to be a heading"),
+        ("\u2014-Thomas Wentworth Higginson", "it looks like a signature"),
+        ("F. W. P.", "it looks like a signature"),
+        ("C. L. D.", "it looks like a signature"),  # not a chapter numbered "C."
     ],
 )
 def test_a_chapter_start_on_a_contents_entry_or_a_sentence_is_refused(
@@ -979,7 +1140,7 @@ def test_the_title_under_a_chapter_heading_is_never_dropped() -> None:
     lines = ["CHAPTER II.", "[Illustration]", "Text.", "CHAPTER III.", "14"]
     edit = apply_verdicts(lines, {1: Verdict.DROP, 4: Verdict.DROP})
     assert edit.dropped == (1, 4)
-    lines = ["The Gift 1", "The Combs 9", "Text."]
+    lines = ["The Gift ..... 1", "The Combs ..... 9", "Text."]
     edit = apply_verdicts(lines, {0: Verdict.DROP, 1: Verdict.DROP}, title="CHAPTER I.")
     assert edit.dropped == (0, 1)
 
@@ -1039,6 +1200,23 @@ def test_a_book_with_a_layout_keeps_the_judges_edits_through_cleanup() -> None:
     ]
 
 
+def test_judge_book_keeps_the_readers_warnings() -> None:
+    """What the reader couldn't read must still be said: convert.py starts its warnings
+    from the book's, and cleanup passes them on."""
+    warning = "Page 3 couldn't be read."
+    chapter = Chapter("One", ("Hello there.", "12", "More text."))
+    book = Book("T", ("A",), "en", (chapter,), warnings=(warning,))
+    judged = judge_book(book, FakeModel([DROP_EVERYTHING]))
+    assert judged.dropped == 1
+    assert judged.book.warnings == (warning,)
+    assert clean(judged.book).book.warnings == (warning,)
+    laid_out = replace(laid_out_book(), warnings=(warning,))
+    judged = judge_book(laid_out, FakeModel([DROP_EVERYTHING]))
+    assert judged.dropped == 2
+    assert judged.book.warnings == (warning,)
+    assert clean(judged.book).book.warnings == (warning,)
+
+
 def test_a_book_without_a_layout_has_none_after_the_judge() -> None:
     chapter = Chapter("The Gift of the Magi", ("TRANSCRIBER'S NOTE", "Text."))
     judged = judge_book(Book("T", (), None, (chapter,)), FakeModel([DROP_EVERYTHING]))
@@ -1062,15 +1240,23 @@ def test_check_raw_chapters_catches_a_changed_or_lost_block() -> None:
         check_raw_chapters(raw, edit, [RawChapter("Another title", raw.blocks[1:])])
 
 
-def test_judge_book_counts_running_headers_across_the_whole_book() -> None:
-    chapters = tuple(
-        Chapter(f"Chapter {i}", (f"Text {i}.", f"THE GIFT OF THE MAGI {10 + i}", f"More {i}."))
-        for i in range(3)
+def test_judge_book_finds_running_headers_across_the_whole_book() -> None:
+    raw = tuple(
+        RawChapter(
+            f"Chapter {page}",
+            (
+                Block((f"THE GIFT OF THE MAGI {11 + page}",), page=page),
+                Block((f"Text {page}.",), page=page),
+            ),
+        )
+        for page in range(3)
     )
-    judged = judge_book(Book("T", (), None, chapters), FakeModel([DROP_EVERYTHING] * 3))
+    found = clean(Book("T", (), None, (), None, raw), CleanupOptions.keep_everything())
+    book = Book("T", (), None, found.book.chapters, None, raw)
+    judged = judge_book(book, FakeModel([DROP_EVERYTHING] * 3))
     assert judged.dropped == 3  # once a chapter, three times in the book
-    alone = judge_book(Book("T", (), None, chapters[:1]), FakeModel([DROP_EVERYTHING]))
-    assert alone.dropped == 0  # once in the book: no sign of a running header
+    alone = Book("T", (), None, found.book.chapters[:1], None, raw[:1])
+    assert judge_book(alone, FakeModel([DROP_EVERYTHING])).dropped == 0  # once: no sign
 
 
 def test_edge_ranges_count_the_blocks_of_a_book_with_a_layout() -> None:
@@ -1128,6 +1314,42 @@ def test_a_model_that_drops_every_gold_line_loses_no_real_line_of_the_books() ->
     assert lost == []
     # It still removes a good part of the junk the cleanup rules miss.
     assert removed >= 26 and removed / junk > 0.3
+
+
+def spoken_after_cleanup(book: Book) -> Counter[str]:
+    """Every line cleanup has spoken (titles included), with how many times."""
+    result: CleanupResult = clean(book)
+    return Counter(
+        text for index in result.kept for text in result.book.chapters[index].spoken_paragraphs()
+    )
+
+
+def test_a_model_that_starts_a_chapter_at_every_gold_line_loses_no_real_line_in_cleanup() -> None:
+    """The worst case for chapter starts, on real books, run on through cleanup.
+
+    Cleanup leaves out a section of under 100 words before the first numbered chapter as
+    front matter, so a wrong chapter start could make it skip real text: before chapter
+    starts on signatures were refused, one on "—-Thomas Wentworth Higginson" made the poem
+    after Dickinson's preface a section of its own, which cleanup left out. Every real line
+    the rules keep is still spoken, but for two headings the model started a chapter at with
+    (almost) nothing under them: "ACT I" right before "SCENE I." and "First Series" over a
+    title page. Cleanup counts those sections in its summary as front matter.
+    """
+    lost: list[str] = []
+    headings: list[str] = []
+    for path in gold_files():
+        rows = read_gold(path)
+        lines = tuple(line for _, _, line in rows)
+        book = Book("T", (), "en", (Chapter("", lines),))
+        model = FakeModel([START_EVERYTHING] * len(requests(lines, JudgeOptions())))
+        judged = judge_book(book, model)
+        starts = {lines[index] for index in judged.edits[0].starts}
+        spoken_lines = spoken_after_cleanup(judged.book)
+        for label, by_rules, line in rows:
+            if label in {"keep", "chapter_start"} and not by_rules and not spoken_lines[line]:
+                (headings if line in starts else lost).append(f"{path.stem}: {line}")
+    assert lost == []
+    assert headings == ["dickinson-epub: First Series", "hamlet: ACT I"]
 
 
 def test_a_chapter_name_under_its_number_survives_in_a_book() -> None:
