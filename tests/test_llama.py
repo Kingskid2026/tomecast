@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import tempfile
 import textwrap
@@ -9,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from tomecast.ai import assets
+from tomecast import manifest
 from tomecast.ai.judge import ModelError, ModelTimeout, Reply, schema
 from tomecast.ai.llama import (
     GREEDY,
@@ -20,6 +21,7 @@ from tomecast.ai.llama import (
     parse_response,
     request_body,
     server_command,
+    stop_all_servers,
 )
 
 CHAT = [{"role": "system", "content": "sys"}, {"role": "user", "content": "lines"}]
@@ -111,21 +113,28 @@ def _fake_server(folder: Path, answer: str) -> Path:
         textwrap.dedent(
             f"""\
             #!{sys.executable}
-            import http.server, json, sys, time
+            import http.server, json, os, sys, time
 
             port = int(sys.argv[sys.argv.index("--port") + 1])
+            key = os.environ["LLAMA_API_KEY"]  # as llama-server reads it
+            assert len(key) >= 32 and key not in " ".join(sys.argv)
 
             class Handler(http.server.BaseHTTPRequestHandler):
                 def log_message(self, *args):
                     pass
 
                 def do_GET(self):
-                    self.send_response(200)
+                    self.send_response(200)  # /health needs no key
                     self.end_headers()
                     self.wfile.write(b"ok")
 
                 def do_POST(self):
                     self.rfile.read(int(self.headers["Content-Length"]))
+                    if self.headers.get("Authorization") != "Bearer " + key:
+                        self.send_response(401)
+                        self.end_headers()
+                        self.wfile.write(b"Invalid API Key")
+                        return
                     {answer}
                     body = json.dumps({{"choices": [{{"message": {{"content": "{{}}"}}}}]}})
                     self.send_response(200)
@@ -153,6 +162,47 @@ def test_a_request_answered_in_time_is_read(tmp_path: Path) -> None:
         assert server.generate_json(CHAT, schema([1]), 10, timeout=10) == Reply("{}")
     with pytest.raises(LlamaError, match="isn't running"):
         server.generate_json(CHAT, schema([1]), 10, timeout=10)
+
+
+def test_each_run_has_its_own_key_and_requests_without_it_are_refused(tmp_path: Path) -> None:
+    """Only Tomecast can use the server: another program on this computer can reach
+    127.0.0.1, but not without the key, which is never on the command line."""
+    import json
+    import urllib.request
+
+    fake = _fake_server(tmp_path, "pass")
+    with LlamaServer(fake, tmp_path / "m.gguf", threads=1, log=tmp_path / "log.txt") as server:
+        first_key = server._key
+        assert server.generate_json(CHAT, schema([1]), 10, timeout=10) == Reply("{}")
+        stranger = urllib.request.Request(
+            f"{server._base_url}/v1/chat/completions", data=json.dumps({}).encode()
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            opener.open(stranger, timeout=10)
+        assert refused.value.code == 401
+        assert server._base_url.startswith("http://127.0.0.1:")
+    with LlamaServer(fake, tmp_path / "m.gguf", threads=1, log=tmp_path / "log.txt") as server:
+        assert server._key != first_key
+
+
+def test_stop_all_servers_stops_a_request_at_once(tmp_path: Path) -> None:
+    """Closing the window stops a server mid-request: the request fails as a model error,
+    so the AI pass stops and the book is cleaned by the rules alone."""
+    import threading
+    import time
+
+    fake = _fake_server(tmp_path, "time.sleep(30)")
+    with LlamaServer(fake, tmp_path / "m.gguf", threads=1, log=tmp_path / "log.txt") as server:
+        pid = server.pid
+        threading.Timer(0.5, stop_all_servers).start()
+        began = time.monotonic()
+        with pytest.raises(LlamaError):
+            server.generate_json(CHAT, schema([1]), 10, timeout=20)
+        assert time.monotonic() - began < 10
+    assert pid is not None
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
 
 
 def test_a_server_that_exits_at_once_is_reported(tmp_path: Path) -> None:
@@ -192,22 +242,22 @@ def test_a_server_without_a_log_leaves_no_file_behind(
 
 
 def test_judge_downloads_are_pinned_opt_in_and_not_in_the_default_set() -> None:
-    from tomecast import manifest
-
-    for asset in assets.JUDGE_ASSETS:
+    for asset in manifest.AI_CLEANUP_ASSETS:
         assert asset.opt_in
         assert len(asset.sha256) == 64
         assert asset not in manifest.ASSETS
         assert "/resolve/main/" not in asset.url  # pinned to a commit, never "latest"
     # The judge runs Tomecast's own llama.cpp build, the one the other AI add-ons use.
-    assert assets.JUDGE_ASSETS[0] is manifest.LLAMACPP_CPU
-    assert assets.LLAMA_SERVER == manifest.LLAMACPP_SERVER
+    assert manifest.AI_CLEANUP_ASSETS[0] is manifest.LLAMACPP_CPU
+    # 1.07 GB together, as the window and the terminal say.
+    assert round(sum(asset.size for asset in manifest.AI_CLEANUP_ASSETS) / 1e9, 2) == 1.07
 
 
 def test_the_lfm3_licence_notice_names_the_revenue_cap_and_the_pinned_licence() -> None:
-    notice = assets.LFM3_LICENCE
+    notice = manifest.LFM3_LICENCE
     assert "US$10 million" in notice.summary and "non-commercial" in notice.summary
-    commit = assets.LFM3_QAD_Q4_0.url.split("/resolve/")[1].split("/")[0]
+    assert "US$10M" in notice.short
+    commit = manifest.LFM3_QAD_Q4_0.url.split("/resolve/")[1].split("/")[0]
     assert notice.url.endswith(f"/blob/{commit}/LICENSE")
     # THIRD_PARTY.md links the same licence text, not whatever is on the main branch now.
     third_party = (Path(__file__).parent.parent / "THIRD_PARTY.md").read_text("utf-8")

@@ -4,6 +4,16 @@ One server per job: it starts when the AI pass needs it, loads the model once, a
 request at a time and stops afterwards (docs/architecture.md, section 9). Replies are forced
 into a JSON schema by llama.cpp's grammar, so the model can't answer in any other shape.
 
+Safety, as for the audio.cpp engine: the server listens on 127.0.0.1 only, on a free port,
+and answers only requests that carry a random key made for this run (given to it in its
+environment, ``LLAMA_API_KEY``, not on its command line, where other users could read it).
+It's started tied to Tomecast (:func:`tomecast.oslayer.start_tied`), so it can't outlive
+Tomecast, and :func:`stop_all_servers` stops every one still running (the window calls it
+when it closes).
+
+This is the cleanup pass's own runner for now; the OCR add-on's shared runner
+(``tomecast.engines.llamacpp``) will take its place when both have landed.
+
 Memory: the context is capped (``context``) and the working memory (KV cache) is 8-bit
 (``-ctk q8_0 -ctv q8_0``), as section 10 says. The thread count comes from the caller, which
 uses the hardware scan's choice (fewer on battery or with little memory).
@@ -12,17 +22,22 @@ uses the hardware scan's choice (fewer on battery or with little memory).
 from __future__ import annotations
 
 import json
+import os
+import secrets
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
+import weakref
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from types import TracebackType
 from typing import Self
 
+from tomecast import oslayer
 from tomecast.ai.judge import Message, ModelError, ModelTimeout, Reply
 
 # Only ever talks to its own server on 127.0.0.1, so any proxy settings are ignored.
@@ -156,10 +171,26 @@ def _free_port() -> int:
         return port
 
 
+# Every server this process is running, so closing the window stops them all.
+_RUNNING: weakref.WeakSet[LlamaServer] = weakref.WeakSet()
+_RUNNING_LOCK = threading.Lock()
+
+
+def stop_all_servers() -> None:
+    """Stop every llama-server this process is running, now (see :meth:`LlamaServer.abort`).
+    A request waiting on one fails at once, so the AI pass stops and the book is cleaned by
+    the rules alone."""
+    with _RUNNING_LOCK:
+        servers = list(_RUNNING)
+    for server in servers:
+        server.abort()
+
+
 class LlamaServer:
     """A running ``llama-server`` for one model. Use it as a context manager.
 
-    It implements :class:`tomecast.ai.judge.JsonModel`.
+    It implements :class:`tomecast.ai.judge.JsonModel`. Start it from a thread that lives as
+    long as it runs (:func:`tomecast.oslayer.start_tied` ties it to the starting thread).
     """
 
     def __init__(
@@ -188,6 +219,8 @@ class LlamaServer:
         self._base_url = ""
         self._log_file: Path | None = None
         self._own_log = False  # the log is a temporary file this server made, removed on stop
+        self._key = ""  # the random key every request must carry, made for each start
+        self._lock = threading.Lock()
 
     @property
     def pid(self) -> int | None:
@@ -217,6 +250,7 @@ class LlamaServer:
         """
         port = _free_port()
         self._base_url = f"http://127.0.0.1:{port}"
+        self._key = secrets.token_urlsafe(32)
         if self._log is not None:
             self._log_file, self._own_log = self._log, False
         else:
@@ -232,13 +266,26 @@ class LlamaServer:
             context=self.context,
             reasoning_budget=self.reasoning_budget if self.thinking else None,
         )
-        with self._log_file.open("ab") as log:
-            self._process = subprocess.Popen(
-                command, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT
-            )
+        environment = {**os.environ, "LLAMA_API_KEY": self._key}
+        try:
+            with self._log_file.open("ab") as log:
+                process = oslayer.start_tied(
+                    command,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    env=environment,
+                )
+        except OSError as error:
+            self.stop()
+            raise LlamaError(f"llama-server couldn't start: {error}") from None
+        with self._lock:
+            self._process = process
+        with _RUNNING_LOCK:
+            _RUNNING.add(self)
         deadline = time.monotonic() + self._startup_timeout
         while time.monotonic() < deadline:
-            if self._process.poll() is not None:
+            if process.poll() is not None:
                 tail = self._tail()
                 self.stop()
                 raise LlamaError(f"llama-server stopped while starting:\n{tail}")
@@ -262,7 +309,10 @@ class LlamaServer:
 
     def stop(self) -> None:
         """Stop the server (and wait for it to exit), and remove its temporary log."""
-        process, self._process = self._process, None
+        with _RUNNING_LOCK:
+            _RUNNING.discard(self)
+        with self._lock:
+            process, self._process = self._process, None
         if process is not None and process.poll() is None:
             process.terminate()
             try:
@@ -273,6 +323,14 @@ class LlamaServer:
         if self._own_log and self._log_file is not None:
             self._log_file.unlink(missing_ok=True)
             self._log_file, self._own_log = None, False
+
+    def abort(self) -> None:
+        """Kill the server now, from any thread: a request waiting on it fails at once
+        (:class:`LlamaError`). The thread running it still calls :meth:`stop` to tidy up."""
+        with self._lock:
+            process = self._process
+        if process is not None:
+            process.kill()  # does nothing if it has already exited
 
     def generate_json(
         self,
@@ -287,7 +345,9 @@ class LlamaServer:
             LlamaTimeout: if there's no answer within ``timeout`` seconds.
             LlamaError: if the server isn't running or answers with an error.
         """
-        if self._process is None or self._process.poll() is not None:
+        with self._lock:
+            process = self._process
+        if process is None or process.poll() is not None:
             raise LlamaError(f"llama-server isn't running\n{self._tail()}")
         body = json.dumps(
             request_body(
@@ -297,7 +357,7 @@ class LlamaServer:
         request = urllib.request.Request(
             f"{self._base_url}/v1/chat/completions",
             data=body,
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {self._key}"},
         )
         try:
             with _LOCAL.open(request, timeout=timeout) as response:
