@@ -37,7 +37,8 @@ never drops body text by accident: tests check that every sentence of the body s
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Sequence
+import statistics
+from collections.abc import Container, Iterable, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Literal
@@ -156,13 +157,16 @@ def clean(book: Book, options: CleanupOptions | None = None) -> CleanupResult:
         for chapter in book.chapters
     )
     furniture = _find_furniture(raw)
+    words = book_words(raw) if book.raw else frozenset[str]()  # only printed lines split words
     chapters: list[Chapter] = []
     chapter_lines: list[list[str]] = []
     index_lines: list[list[str]] = []
     removed: list[Removal] = []
     for raw_index, raw_chapter in enumerate(raw):
         log: list[tuple[str, str, int | None]] = []
-        chapter, lines, listed = _clean_chapter(raw_chapter, raw_index, furniture, options, log)
+        chapter, lines, listed = _clean_chapter(
+            raw_chapter, raw_index, furniture, options, log, words
+        )
         index = len(chapters) if chapter is not None else None
         removed.extend(Removal(rule, text, index, page) for rule, text, page in log)
         if chapter is not None:
@@ -203,15 +207,17 @@ def _clean_chapter(
     furniture: set[tuple[int, int]],
     options: CleanupOptions,
     log: _Log,
+    words: Container[str] = frozenset(),
 ) -> tuple[Chapter | None, list[str], list[str]]:
     """Clean one chapter. Returns it (None if nothing is left), its lines as printed, and
-    the lines of those that a layout model marked as a contents list or index."""
+    the lines of those that a layout model marked as a contents list or index. ``words`` is
+    the book's vocabulary, for rejoining split words (see :func:`join_lines`)."""
     flow: list[Block] = []
     notes: list[Block] = []
     lines: list[str] = []
     listed: list[str] = []
     for block_index, block in enumerate(raw.blocks):
-        text = join_lines(block.lines)
+        text = join_lines(block.lines, words)
         if (raw_index, block_index) in furniture and options.page_numbers:
             log.append(("page-numbers", _plain(text), block.page))
             continue
@@ -234,13 +240,13 @@ def _clean_chapter(
 
     paragraphs: list[str] = []
     for block in _join_fragments(flow):
-        rows = block.lines if block.role is Role.TABLE else (join_lines(block.lines),)
+        rows = block.lines if block.role is Role.TABLE else (join_lines(block.lines, words),)
         for row in rows:
             paragraph = _finish(row, options, log, block.page)
             if paragraph:
                 paragraphs.append(paragraph)
     for note in _join_fragments(notes):
-        text = join_lines(note.lines)
+        text = join_lines(note.lines, words)
         if options.footnote_markers:
             text = _strip_note_label(text)
         if options.footnotes == "end":
@@ -332,11 +338,21 @@ _SOFT_HYPHEN = "\u00ad"
 _KEEP_HYPHEN_AFTER = frozenset(
     {
         "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
-        "self", "well", "half", "ill", "all", "great", "long", "short", "old", "new",
-        "non", "pre", "post", "anti", "semi", "quasi", "ex", "co", "vice", "mid", "low", "high",
+        "self", "well", "half", "all", "non", "anti", "semi", "quasi", "vice",
     }
 )  # fmt: skip
-_LAST_WORD = re.compile(r"([^\W\d_]+)$")
+# Words that start compounds ("ex-wife", "pre-war", "great-aunt") but also start ordinary
+# words that typesetters break after them ("ex-/periment", "pre-/vious", "New-/ton",
+# "great-/est", "mid-/dle"). They keep their hyphen only before a word the book prints on
+# its own.
+_KEEP_HYPHEN_BEFORE_WORD = frozenset(
+    {"ill", "great", "long", "short", "old", "new", "pre", "post", "ex", "co", "mid", "low", "high"}
+)
+_COMPOUND = r"[^\W\d_]+(?:[-\u2010][^\W\d_]+)*"  # "word", or "father-in-law"
+_LAST_WORD = re.compile(rf"({_COMPOUND})$")
+_FIRST_WORD = re.compile(_COMPOUND)
+_HYPHEN = re.compile("[-\u2010]")
+_WORD_TAIL = 64  # how much of the text before a line break is looked at for its last word
 # A sentence (or clause) is over: ". ! ? … :" maybe followed by closing quotes or brackets.
 _ENDS_SENTENCE = re.compile(r"[.!?\u2026:][\"'\u201d\u2019)\]]*$")
 
@@ -351,12 +367,19 @@ def _starts_lowercase(text: str) -> bool:
     return False
 
 
-def join_lines(lines: Iterable[str]) -> str:
+def join_lines(lines: Iterable[str], words: Container[str] = frozenset()) -> str:
     """Join printed lines into one paragraph, rejoining words hyphenated at line ends.
 
     ``"pen-"`` + ``"nies"`` becomes ``"pennies"``, but a hyphen before a capital (``"Anglo-"``
-    + ``"Saxon"``) or after a word like "twenty" or "self" is kept. A soft hyphen always
-    goes, and a line ending in a dash is joined without a space.
+    + ``"Saxon"``) or after a word like "twenty" or "self" is kept. After a word like "ex",
+    "pre" or "new" it's kept only before a word of its own ("ex-wife", but "experiment",
+    "previous", "Newton"). A soft hyphen always goes, and a line ending in a dash is joined
+    without a space.
+
+    ``words`` is the book's vocabulary (see :func:`book_words`): when the book prints the
+    word elsewhere, whole or with its hyphen, it's joined the same way here. After a word
+    that has a hyphen already, the hyphen stays before a word of its own ("father-in-law"),
+    or always, without a vocabulary.
     """
     text = ""
     for raw_line in lines:
@@ -368,9 +391,12 @@ def join_lines(lines: Iterable[str]) -> str:
         elif text.endswith(_SOFT_HYPHEN):
             text = text[:-1] + line
         elif text.endswith(_HYPHENS) and len(text) > 1 and not text[-2].isspace():
-            word = _LAST_WORD.search(text[:-1])
-            keep = word is None or word.group(1).casefold() in _KEEP_HYPHEN_AFTER
-            if text[-2].isalpha() and line[0].isalpha() and line[0].islower() and not keep:
+            if (
+                text[-2].isalpha()
+                and line[0].isalpha()
+                and line[0].islower()
+                and not _keeps_hyphen(text[-_WORD_TAIL:-1], line, words)
+            ):
                 text = text[:-1] + line  # "pen-" + "nies"
             else:
                 text = text + line  # "Anglo-" + "Saxon", "1-" + "12"
@@ -379,6 +405,52 @@ def join_lines(lines: Iterable[str]) -> str:
         else:
             text = f"{text} {line}"
     return text.replace(_SOFT_HYPHEN, "")
+
+
+def _keeps_hyphen(before: str, after: str, words: Container[str]) -> bool:
+    """Whether a word split at a line end, ``before`` + "-" + ``after``, keeps its hyphen."""
+    first = _LAST_WORD.search(before)
+    second = _FIRST_WORD.match(after)
+    if first is None or second is None:
+        return True
+    head, tail = first.group(1).casefold(), second.group(0).casefold()
+    if head + tail in words:
+        return False  # the book prints it whole: "experiment"
+    if f"{head}-{tail}" in words:
+        return True  # or with its hyphen: "father-in-law"
+    prefix = _HYPHEN.split(head)[-1]  # "in" of "father-in"
+    if prefix in _KEEP_HYPHEN_AFTER or _HYPHEN.search(tail):
+        return True  # "self-" + "made", "long-" + "talked-of"
+    if prefix != head:  # the word before is a compound already: "father-in-" + "law"
+        if prefix + tail in words:
+            return False  # "self-in-" + "dulgent": the book prints "indulgent"
+        # Before a word of its own the hyphen is the compound's. Without the book's words to
+        # go by, keep it: typesetters such as TeX don't break a word that has a hyphen.
+        return tail in words or not words
+    return prefix in _KEEP_HYPHEN_BEFORE_WORD and tail in words  # "ex-" + "wife"
+
+
+def book_words(raw: Iterable[RawChapter]) -> frozenset[str]:
+    """The words a book prints whole (not split at a line end), casefolded: each word, and
+    each hyphenated word ("father-in-law") both whole and in its parts."""
+    words: set[str] = set()
+    for chapter in raw:
+        for block in chapter.blocks:
+            broken = False  # whether the line before ended in a hyphen
+            for raw_line in block.lines:
+                line = raw_line.strip()
+                found = _FIRST_WORD.findall(line.replace(_SOFT_HYPHEN, "").casefold())
+                ends_broken = line.endswith((*_HYPHENS, _SOFT_HYPHEN))
+                for index, word in enumerate(found):
+                    edge = (index == 0 and broken) or (index == len(found) - 1 and ends_broken)
+                    if edge:
+                        continue  # the first and last words may be pieces of split words
+                    words.add(word)
+                    if _HYPHEN.search(word):
+                        words.update(_HYPHEN.split(word))
+                if line:
+                    broken = ends_broken
+    return frozenset(words)
 
 
 def _join_fragments(blocks: Sequence[Block]) -> list[Block]:
@@ -587,6 +659,24 @@ OPENING_SECTIONS = 10
 FRONT_MATTER_WORDS = 100
 # Copyright pages, "Also by" lists and preview introductions are short.
 SHORT_SECTION_WORDS = 400
+# A copyright page that says it is one ("All rights reserved", an ISBN) fits on two pages.
+COPYRIGHT_PAGE_WORDS = 1000
+# Prose is paragraphs longer than ENTRY_WORDS that end a sentence and aren't full of numbers
+# (see _is_prose). A list is mostly not prose, and never has PROSE_RUN paragraphs of prose of
+# PROSE_WORDS or more in a row.
+ENTRY_WORDS = 15
+PROSE_WORDS = 40
+PROSE_RUN = 3
+NUMBERS_IN_A_LIST = 0.1  # a list's lines run together: this share of the words are numbers
+# A contents entry that starts like one ("Chapter IV.", "In which…") is under this many words.
+ENTRY_MAX_WORDS = 100
+# A section titled "Contents" holding more than this share of the book's words swallowed some
+# of the book, unless most of its words are in entries that start like one (see _swallowed).
+# Real contents pages are a few percent of their book (2.5% at most in the sweep's books).
+CONTENTS_SHARE = 0.1
+# Numbered chapters after a book without numbers are another book's preview only if that book
+# has more sections and this many times their words (see _numbering_starts_after_a_book).
+PREVIEW_SHARE = 3
 
 _TITLES: dict[Matter, re.Pattern[str]] = {
     Matter.CONTENTS: re.compile(r"^\W*(?:table\s+of\s+)?contents\W*$", re.IGNORECASE),
@@ -652,6 +742,19 @@ _ENDS_WITH_PAGE = re.compile(r"(?:\.{2,}|\s)\s*(?:\d{1,4}|[ivxlc]{1,6})\s*$", re
 _INDEX_LINE = re.compile(r",\s*\d{1,4}(?:\s*[-\u2013,]\s*\d{1,4})*\s*$")
 _LETTER = re.compile(r"[^\W\d_]")
 LINE_END_CHARACTERS = 120
+# A page or chapter number as a word of its own: "12", "12.", "(14)", "XII", "IV.", "I.".
+_NUMBER_TOKEN = re.compile(
+    rf"[(\[]?(?:\d+|(?=[IVXLCDM]{{2}}){_ROMAN.upper()}|[IVXLCDM]\.)[.,:;)\]]*"
+)
+# How a contents entry may start: with its chapter's number ("Chapter IV.", "BOOK II. —") or
+# with the old synopsis words ("In which", "Containing", "Wherein", "Treats of"). A bare
+# number ("IV.") isn't enough: numbered paragraphs of prose start so too (Marcus Aurelius).
+_ENTRY_START = re.compile(
+    rf"\s*(?:(?:chapter|chap\.|part|book|volume|vol\.|stave|letter|canto)\s+{NUMBER_PATTERN}"
+    r"\s*[.:,\u2014\u2013-]|in\s+which\b(?!\s+case)|wherein\b|containing\b|"
+    r"(?:which\s+)?treats\s+of\b|treating\s+of\b|(?:showing|shewing)\s+how\b)",
+    re.IGNORECASE,
+)
 
 
 def _words(chapter: Chapter) -> int:
@@ -674,10 +777,98 @@ def _ends_with(text: str, pattern: re.Pattern[str]) -> bool:
 
 
 def _looks_listed(lines: Sequence[str], pattern: re.Pattern[str]) -> bool:
-    """Whether most of these lines (at least three) end with ``pattern``."""
+    """Whether most of these lines (at least three), and most of their words, end with
+    ``pattern``: a list of illustrations doesn't make the preface before it a list."""
     texts = [_plain(line).strip() for line in lines if any(c.isalpha() for c in line)]
-    matches = sum(1 for text in texts if _ends_with(text, pattern))
-    return matches >= 3 and matches >= 0.5 * len(texts)
+    matched = [text for text in texts if _ends_with(text, pattern)]
+    words = sum(len(text.split()) for text in texts)
+    listed = sum(len(text.split()) for text in matched)
+    return len(matched) >= 3 and len(matched) >= 0.5 * len(texts) and listed >= 0.5 * words
+
+
+def _full_of_numbers(words: Sequence[str]) -> bool:
+    numbers = sum(1 for word in words if _NUMBER_TOKEN.fullmatch(word))
+    return numbers >= NUMBERS_IN_A_LIST * len(words)
+
+
+def _is_entry(paragraph: str) -> bool:
+    """Whether a paragraph starts like a contents entry (see _ENTRY_START) and is short
+    enough to be one: "Chapter IV. In which the lamp is found by the river." A chapter run
+    together into one paragraph ("CHAPTER I. It was a dark night…") is too long."""
+    return _ENTRY_START.match(paragraph) is not None and len(paragraph.split()) < ENTRY_MAX_WORDS
+
+
+def _is_prose(paragraph: str, length: int = PROSE_WORDS) -> bool:
+    """Whether a paragraph reads as prose: at least ``length`` words, ending a sentence, not
+    full of numbers, and not a contents entry. Lines of a list are short, or don't end a
+    sentence ("Treats of the place where Oliver Twist was born"), or end in page numbers, or
+    start like an entry ("Chapter i. The introduction to the work, or bill of fare to the
+    feast."); run together, they're full of numbers ("Chapter I. Down the Rabbit-Hole
+    Chapter II. …", "Agassiz, 139. Alps, 365.")."""
+    words = paragraph.split()
+    return (
+        len(words) >= length
+        and _ENDS_SENTENCE.search(paragraph[-8:]) is not None
+        and not _full_of_numbers(words)
+        and not _is_entry(paragraph)
+    )
+
+
+def _has_prose_run(chapter: Chapter) -> bool:
+    """Whether a section has a run of paragraphs of prose (see PROSE_WORDS), which no list
+    has. A preface with a list of illustrations after it is still a preface."""
+    run = 0
+    for paragraph in chapter.paragraphs:
+        run = run + 1 if _is_prose(paragraph) else 0
+        if run >= PROSE_RUN:
+            return True
+    return False
+
+
+def _mostly_listed(chapter: Chapter) -> bool:
+    """Whether most of a section's words are in lines of a list, with no run of prose."""
+    prose = sum(len(p.split()) for p in chapter.paragraphs if _is_prose(p, ENTRY_WORDS + 1))
+    return prose <= 0.5 * _words(chapter) and not _has_prose_run(chapter)
+
+
+def _swallowed(chapter: Chapter, book_words: int) -> bool:
+    """Whether a section titled "Contents" holds too much of the book to be a list of it:
+    more than CONTENTS_SHARE of its words, unless most of those are in lines that start like
+    contents entries ("Chapter IV. In which…"). A play's short speeches, or poems set a line
+    to a paragraph, look like lines of a list, but a list is never a tenth of its book. The
+    swallowed part may be well under a quarter: poems after a long introduction, or the
+    first of several books of them."""
+    words = _words(chapter)
+    if words <= CONTENTS_SHARE * book_words:
+        return False
+    entries = sum(len(p.split()) for p in chapter.paragraphs if _is_entry(p))
+    return entries <= 0.5 * words
+
+
+def _looks_like(kind: Matter, chapter: Chapter, book_words: int) -> bool:
+    """Whether a section whose title says it's ``kind`` looks like one, in a book of
+    ``book_words`` words.
+
+    A heading can swallow the book: in an old Project Gutenberg file whose stories sit one
+    heading level down, the "CONTENTS" section holds every story after the list. So a
+    contents list must be short, or mostly lines of a list and not a large share of the
+    book, and a copyright page short. A huge section of prose is never either, and a long
+    section is never a title page or a dedication. (An index comes last, so all it can
+    swallow is more back matter.)
+    """
+    words = _words(chapter)
+    if kind is Matter.FRONT:
+        return words < SHORT_SECTION_WORDS
+    if kind is Matter.COPYRIGHT:
+        if words >= COPYRIGHT_PAGE_WORDS:
+            return False
+        notice = _COPYRIGHT_TEXT.search(" ".join(chapter.paragraphs))
+        return words < SHORT_SECTION_WORDS or notice is not None
+    if kind is Matter.CONTENTS:
+        if words < FRONT_MATTER_WORDS:
+            return True
+        return _mostly_listed(chapter) and not _swallowed(chapter, book_words)
+    return True
 
 
 def _marked_listed(lines: Sequence[str], listed: Sequence[str]) -> bool:
@@ -692,13 +883,14 @@ def _comparable(text: str) -> str:
     return "".join(character for character in text.casefold() if character.isalnum())
 
 
-def _kind_by_title(chapter: Chapter, book_title: str) -> Matter | None:
+def _kind_by_title(chapter: Chapter, book_title: str, book_words: int) -> Matter | None:
+    """The kind of matter a section's title says it is, in a book of ``book_words`` words,
+    if its text agrees (see :func:`_looks_like`). A title that says one thing and text that
+    says another is no guide: the text is checked next."""
     words = _words(chapter)
     for kind, pattern in _TITLES.items():
         if kind is not Matter.PREVIEW and pattern.search(chapter.title):
-            if kind is Matter.FRONT and words >= SHORT_SECTION_WORDS:
-                return None  # a long section isn't a title page or a dedication
-            return kind
+            return kind if _looks_like(kind, chapter, book_words) else None
     if words >= FRONT_MATTER_WORDS:
         return None  # a preface, an essay or a story, whatever its title
     if _SHORT_FRONT_TITLE.search(chapter.title) or (
@@ -784,7 +976,7 @@ def _front_by_look(chapter: Chapter, book_title: str, authors: Sequence[str]) ->
         return Matter.FRONT
     opening = chapter.paragraphs[0]
     if len(opening.split()) <= 4:
-        kind = _kind_by_title(Chapter(opening, ()), book_title)
+        kind = _kind_by_title(Chapter(opening, ()), book_title, 0)  # a heading, no text
         if kind is not None:
             return kind
     if _PRODUCER_NOTE.search(" ".join((chapter.title, *chapter.paragraphs))):
@@ -811,6 +1003,8 @@ def _kind_by_text(
         return Matter.ALSO_BY
     if short and _COPYRIGHT_TEXT.search(" ".join(chapter.paragraphs)):
         return Matter.COPYRIGHT
+    if _has_prose_run(chapter):
+        return None  # a contents list or an index has no paragraphs of prose
     if _looks_listed(lines, _INDEX_LINE) and not front:
         return Matter.INDEX
     if _looks_listed(lines, _ENDS_WITH_PAGE) or _marked_listed(lines, listed):
@@ -818,11 +1012,35 @@ def _kind_by_text(
     return None
 
 
-def _is_preview_start(chapter: Chapter) -> bool:
+def _is_preview_start(
+    chapters: Sequence[Chapter], index: int, story_start: int, last: int | None
+) -> bool:
+    """Whether another book's preview starts at ``chapters[index]``.
+
+    It comes after the last numbered chapter, or the numbering starts again with it (the
+    excerpt's "Chapter 1"), or starts with it after a whole book without numbers. A short
+    introduction ("Read on for an excerpt from…") starts one, and so does a title ("A Sneak
+    Peek at Book Two"). But in a book without numbered chapters that could be a story's ("An
+    Excerpt from a Diary"), so there the section must also be much shorter than the book's
+    sections: a full-length story is never a preview.
+    """
+    chapter = chapters[index]
+    if (
+        last is not None
+        and index <= last
+        and not _numbering_restarts(chapters, index)
+        and not _numbering_starts_after_a_book(chapters, index, story_start)
+    ):
+        return False
+    words = _words(chapter)
     opening = chapter.paragraphs[0] if chapter.paragraphs else ""
-    if _TITLES[Matter.PREVIEW].search(chapter.title):
+    introduces = words < SHORT_SECTION_WORDS and _PREVIEW_TEXT.match(opening) is not None
+    if not introduces and not _TITLES[Matter.PREVIEW].search(chapter.title):
+        return False
+    if last is not None:
         return True
-    return _words(chapter) < SHORT_SECTION_WORDS and bool(_PREVIEW_TEXT.match(opening))
+    typical = statistics.median(_words(section) for section in chapters[story_start:index])
+    return words < SHORT_SECTION_WORDS and words * 4 < typical
 
 
 def _find_matter(
@@ -861,13 +1079,14 @@ def _find_matter(
     numbered = _numbered_chapters(chapters)
     first = numbered[0] if numbered else None
     last = numbered[-1] if numbered else None
+    book_words = sum(_words(chapter) for chapter in chapters)
 
     run = True  # still in the opening run: every section so far is front matter (or a preface)
     for index in range(first if first is not None else min(count, OPENING_SECTIONS)):
         if first is None and not run and index >= count // 2:
             break  # without numbered chapters, the opening part is in the first half
         chapter = chapters[index]
-        kind = _kind_by_title(chapter, book_title)
+        kind = _kind_by_title(chapter, book_title, book_words)
         if first is None and not run:
             # Past the opening run only a title that is all a name for front matter counts
             # ("Frontispiece.", "Index of First Lines"): an essay called "The Law of
@@ -894,15 +1113,14 @@ def _find_matter(
         (
             i
             for i in range(max(story_start + 1, count // 2), count)
-            if _is_preview_start(chapters[i])
-            and (last is None or i > last or _numbering_restarts(chapters, i))
+            if _is_preview_start(chapters, i, story_start, last)
         ),
         count,
     )
     back_start = max(story_start + 1, (last + 1) if last is not None else 0)
     for index in range(count - 1, story_start, -1):
         chapter = chapters[index]
-        by_title = _kind_by_title(chapter, book_title)
+        by_title = _kind_by_title(chapter, book_title, book_words)
         kind = by_title if by_title is not Matter.FRONT else None
         kind = kind or _kind_by_text(chapter, lines[index], front=False, listed=marked[index])
         if index >= preview:
@@ -940,10 +1158,36 @@ def _chapter_number(title: str) -> int | None:
     return _SMALL_NUMBERS.get(number, 99)
 
 
+def _next_number(chapters: Sequence[Chapter], index: int) -> int | None:
+    """The chapter number at ``index`` or within the two sections after it, if any."""
+    later = (_chapter_number(chapter.title) for chapter in chapters[index : index + 3])
+    return next((n for n in later if n is not None), None)
+
+
 def _numbering_restarts(chapters: Sequence[Chapter], index: int) -> bool:
     """Whether chapter numbers go back to 1 at or soon after ``index``, after reaching 2+."""
     earlier = [_chapter_number(chapter.title) for chapter in chapters[:index]]
     if max((n for n in earlier if n is not None), default=0) < 2:
         return False
-    later = (_chapter_number(chapter.title) for chapter in chapters[index : index + 3])
-    return next((n for n in later if n is not None), None) == 1
+    return _next_number(chapters, index) == 1
+
+
+def _numbering_starts_after_a_book(
+    chapters: Sequence[Chapter], index: int, story_start: int
+) -> bool:
+    """Whether chapter numbers start at 1 at or soon after ``index``, after a whole book
+    without them (another book's "Chapter 1" after a story collection).
+
+    The sections without numbers must clearly outweigh the numbered run from ``index`` on:
+    more sections, and PREVIEW_SHARE times its words. Otherwise they're the book's own
+    introduction and prologue, and the numbered chapters are the book: a novella whose
+    "Prologue: An Excerpt from the Captain's Log" comes before its "Chapter 1" is voiced.
+    """
+    if any(_chapter_number(chapter.title) is not None for chapter in chapters[:index]):
+        return False
+    if _next_number(chapters, index) != 1:
+        return False
+    before, after = chapters[story_start:index], chapters[index:]
+    words_before = sum(_words(chapter) for chapter in before)
+    words_after = sum(_words(chapter) for chapter in after)
+    return len(before) > len(after) and words_before >= PREVIEW_SHARE * words_after

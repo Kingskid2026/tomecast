@@ -18,7 +18,7 @@ from format_factory import (
     titles_of,
 )
 
-from tomecast.book import Chapter
+from tomecast.book import Book, Chapter
 from tomecast.cleanup import CleanupOptions, clean
 from tomecast.readers import InvalidEbookError, read_html
 from tomecast.readers._markup import Block, DocumentWalker, parse_document
@@ -651,6 +651,58 @@ def test_standard_ebooks_back_matter_and_notes_in_a_single_page(tmp_path: Path) 
     at_end = clean(book, CleanupOptions(footnotes="end")).book.chapters
     assert at_end[1].title == "Endnotes"
     assert at_end[1].paragraphs == ("Written for Alice Liddell.",)
+
+
+# Old Project Gutenberg HTML puts the contents under an <h2> and the stories in <h3>, so the
+# reader files every story under "Contents". A play's short speeches and a poem's lines look
+# like the lines of a list, so they're here too (generated, every line different).
+_PAIRS = [
+    (thing, place)
+    for thing in ("fan", "gloves", "watch", "key", "bottle", "cake", "door", "hedge")
+    for place in ("hall", "pool", "garden", "table", "burrow", "river", "court", "wood")
+]
+_STORIES = {
+    "I. Down the Rabbit-Hole": [ALICE_1, ALICE_2] * 4,
+    "II. The Pool of Tears": [ALICE_3, ISHMAEL] * 4,
+}
+_PLAY = {
+    "Act I": [
+        f"ALICE. I left the {thing} by the {place}, and the Rabbit took it."
+        for thing, place in _PAIRS
+    ],
+    "Act II": [
+        f"THE RABBIT. My {thing} is by the {place}, and I am late." for thing, place in _PAIRS
+    ],
+}
+_POEMS = {
+    "The Hall": [f"The {thing} lay waiting by the {place}," for thing, place in _PAIRS[:32]],
+    "The Wood": [f"And the {thing} went down to the {place}." for thing, place in _PAIRS[32:]],
+}
+
+
+@pytest.mark.parametrize("stories", [_STORIES, _PLAY, _POEMS], ids=["stories", "play", "poems"])
+def test_stories_under_a_contents_heading_are_voiced(
+    tmp_path: Path, stories: dict[str, list[str]]
+) -> None:
+    """Cleanup must not skip the stories, the play or the poems as contents."""
+    body = (
+        "<h1>Alice</h1><h2>Preface</h2>"
+        + "".join(f"<p>{escape(p)}</p>" for p in (ALICE_1, ALICE_2, ISHMAEL))
+        + "<h2>Contents</h2>"
+        + "".join(f'<p><a href="#c{n}">{escape(t)}</a></p>' for n, t in enumerate(stories))
+        + "".join(
+            f'<h3 id="c{n}">{escape(title)}</h3>' + "".join(f"<p>{escape(p)}</p>" for p in text)
+            for n, (title, text) in enumerate(stories.items())
+        )
+    )
+    result = clean(read_html(_write(tmp_path, _page(body))))
+    kept = Book("Alice", (), None, tuple(result.book.chapters[i] for i in result.kept))
+
+    assert titles_of(result.book) == ["Alice", "Preface", "Contents"]
+    assert result.kept == [1, 2]
+    assert not set(sentences_of([p for text in stories.values() for p in text])) - (
+        spoken_sentences(kept)
+    )
 
 
 # --- Safety --------------------------------------------------------------------------------
