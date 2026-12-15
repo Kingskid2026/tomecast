@@ -30,7 +30,7 @@ from tomecast.packaging import (
     AudiobookInfo,
     ChapterAudio,
     PackagedChapter,
-    cover_is_usable,
+    cover_problem,
     write_m4b,
     write_mp3s,
 )
@@ -269,8 +269,9 @@ def convert_book(
     """
     warnings = list(book.warnings)  # what the reader couldn't read: a damaged page, say
     cover = book.cover
-    if cover is not None and not cover_is_usable(cover):
-        warnings.append("The book's cover image is damaged, so the audiobook has no cover.")
+    problem = cover_problem(cover) if cover is not None else None
+    if problem is not None:  # "damaged", or "too large (12000 by 12000 pixels)"
+        warnings.append(f"The book's cover image is {problem}, so the audiobook has no cover.")
         cover = None
 
     voice_speed = getattr(engine, "voice_speed", 1.0)  # test fakes may not have one
