@@ -425,6 +425,7 @@ class _PageBlock:
     continues: bool = False
     role: Role = Role.BODY
     furniture: bool = False  # a layout model marked it as a page header or footer
+    document_index: bool = False  # a layout model marked it as a contents list or index
 
     @property
     def size(self) -> float:
@@ -981,6 +982,7 @@ def _block(block: _PageBlock) -> Block:
         band=block.band,
         continues=block.continues,
         furniture=block.furniture,
+        document_index=block.document_index,
     )
 
 

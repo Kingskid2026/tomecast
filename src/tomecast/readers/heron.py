@@ -8,7 +8,10 @@ returns 300 boxes with a label and a score each, already sorted out from the mod
 
 The page is rendered straight to 640 x 640 by PDFium (stretched, as Docling's own resize
 stretches it), and the boxes are mapped back to PDF coordinates with PDFium's own transform,
-so rotated pages and odd crop boxes come out right.
+so rotated pages and odd crop boxes come out right. The model only looks at the picture, so
+a scanned page with no text layer gets its boxes too. A page picture from elsewhere (an OCR
+pass's own scan of the page) works as well: :meth:`HeronModel.detect_image` shrinks it to
+640 x 640 itself and gives the boxes in the picture's pixels.
 
 numpy and onnxruntime are imported only when a model is loaded, so the base install doesn't
 need them: ``uv tool install 'tomecast[layout]'`` adds them.
@@ -17,6 +20,7 @@ need them: ``uv tool install 'tomecast[layout]'`` adds them.
 from __future__ import annotations
 
 import ctypes
+import math
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -113,13 +117,95 @@ class HeronModel:
         return labels[0], boxes[0], scores[0]
 
     def detect(self, page: Any, width: float, height: float) -> list[Region]:
+        """The confident boxes on a PDF page, in its coordinates. The page needs no text
+        layer: a scanned page gets its boxes too."""
         labels, boxes, scores = self.run(self.render(page))
         return to_regions(page, labels, boxes, scores)
+
+    def detect_image(self, pixels: Any) -> list[Region]:
+        """The confident boxes on a picture of a page, such as an OCR pass's scan of it.
+
+        ``pixels`` is a numpy array of uint8, height x width, grey or RGB (or RGBA, whose
+        alpha is ignored), of any size. The boxes are in the picture's pixels, with y going up
+        from its bottom edge as on a PDF page, so :func:`~tomecast.readers.pdf_layout.
+        page_order` works on them unchanged. :func:`pixel_box` gives the rows and columns.
+        """
+        height, width = int(pixels.shape[0]), int(pixels.shape[1])
+        labels, boxes, scores = self.run(shrink(pixels))
+        return image_regions(width, height, labels, boxes, scores)
+
+
+def shrink(pixels: Any) -> Any:
+    """A page picture as the model's input: stretched to SIZE x SIZE, each new pixel the
+    average of the area of the picture it covers, RGB, uint8, shape (1, 3, SIZE, SIZE).
+
+    Raises:
+        ValueError: if it isn't a grey, RGB or RGBA picture of uint8.
+    """
+    import numpy as np
+
+    if pixels.dtype != np.uint8 or pixels.ndim not in (2, 3) or 0 in pixels.shape[:2]:
+        raise ValueError("a page picture must be uint8, height x width (x 3 or 4)")
+    if pixels.ndim == 3 and pixels.shape[2] not in (3, 4):
+        raise ValueError("a page picture must be grey, RGB or RGBA")
+    height, width = pixels.shape[:2]
+    # Rows first, all channels at once (a picture's rows are contiguous), then columns.
+    rows = _average(np.ascontiguousarray(pixels).reshape(height, -1), 0).reshape(SIZE, width, -1)
+    channels = [_average(rows[:, :, i], 1) for i in range(min(3, rows.shape[2]))]
+    shrunk = np.stack(channels * 3 if len(channels) == 1 else channels)
+    return np.ascontiguousarray(np.clip(np.rint(shrunk), 0, 255).astype(np.uint8))[None]
+
+
+def _average(values: Any, axis: int) -> Any:
+    """``values`` (2-D) stretched to SIZE along ``axis``: each new value is the average of
+    the stretch of old ones it covers, from running totals, so any size takes one pass."""
+    import numpy as np
+
+    count = values.shape[axis]
+    step = count / SIZE
+    edges = np.arange(SIZE + 1, dtype=np.float64) * step
+    shape = list(values.shape)
+    shape[axis] = count + 1
+    # Running totals of uint8 are exact in float32 up to 65,793 pixels.
+    totals = np.zeros(shape, dtype=np.float32 if count <= 65_000 else np.float64)
+    np.cumsum(values, axis=axis, out=totals[1:] if axis == 0 else totals[:, 1:])
+    low = np.minimum(np.floor(edges).astype(np.intp), count - 1)
+    part_shape = [1, 1]
+    part_shape[axis] = SIZE + 1
+    part = (edges - low).astype(totals.dtype).reshape(part_shape)
+    below = np.take(totals, low, axis=axis)
+    at = below + part * (np.take(totals, low + 1, axis=axis) - below)
+    return np.diff(at, axis=axis) / step
 
 
 def to_regions(page: Any, labels: Any, boxes: Any, scores: Any) -> list[Region]:
     """The confident boxes, in PDF page coordinates."""
-    to_page = _device_to_page(page)
+    return _regions(_device_to_page(page), labels, boxes, scores)
+
+
+def image_regions(width: int, height: int, labels: Any, boxes: Any, scores: Any) -> list[Region]:
+    """The confident boxes, in the pixels of a width x height picture, y going up."""
+
+    def to_image(x: float, y: float) -> tuple[float, float]:
+        return x * width / SIZE, height - y * height / SIZE
+
+    return _regions(to_image, labels, boxes, scores)
+
+
+def pixel_box(region: Region, width: int, height: int) -> tuple[int, int, int, int]:
+    """A box from :meth:`HeronModel.detect_image` as the picture's columns and rows: (left,
+    top, right, bottom), y going down, right and bottom exclusive, widened to whole pixels and
+    kept inside the picture (for cropping: ``pixels[top:bottom, left:right]``)."""
+    left = min(max(math.floor(region.x0), 0), width)
+    right = min(max(math.ceil(region.x1), left), width)
+    top = min(max(math.floor(height - region.y1), 0), height)
+    bottom = min(max(math.ceil(height - region.y0), top), height)
+    return left, top, right, bottom
+
+
+def _regions(
+    to_page: Callable[[float, float], tuple[float, float]], labels: Any, boxes: Any, scores: Any
+) -> list[Region]:
     regions: list[Region] = []
     rows = zip(labels.tolist(), boxes.tolist(), scores.tolist(), strict=True)
     for label_index, box, score in rows:

@@ -157,15 +157,17 @@ def clean(book: Book, options: CleanupOptions | None = None) -> CleanupResult:
     furniture = _find_furniture(raw)
     chapters: list[Chapter] = []
     chapter_lines: list[list[str]] = []
+    index_lines: list[list[str]] = []
     removed: list[Removal] = []
     for raw_index, raw_chapter in enumerate(raw):
         log: list[tuple[str, str, int | None]] = []
-        chapter, lines = _clean_chapter(raw_chapter, raw_index, furniture, options, log)
+        chapter, lines, listed = _clean_chapter(raw_chapter, raw_index, furniture, options, log)
         index = len(chapters) if chapter is not None else None
         removed.extend(Removal(rule, text, index, page) for rule, text, page in log)
         if chapter is not None:
             chapters.append(chapter)
             chapter_lines.append(lines)
+            index_lines.append(listed)
 
     cleaned = Book(
         title=book.title,
@@ -175,7 +177,7 @@ def clean(book: Book, options: CleanupOptions | None = None) -> CleanupResult:
         cover=book.cover,
         raw=book.raw,
     )
-    matter = _find_matter(chapters, book.title, chapter_lines)
+    matter = _find_matter(chapters, book.title, chapter_lines, index_lines)
     skipped = frozenset(i for i, kind in enumerate(matter) if kind in options.skip)
     for index in sorted(skipped):
         kind = matter[index]
@@ -199,17 +201,21 @@ def _clean_chapter(
     furniture: set[tuple[int, int]],
     options: CleanupOptions,
     log: _Log,
-) -> tuple[Chapter | None, list[str]]:
-    """Clean one chapter. Returns it (None if nothing is left) and its lines as printed."""
+) -> tuple[Chapter | None, list[str], list[str]]:
+    """Clean one chapter. Returns it (None if nothing is left), its lines as printed, and
+    the lines of those that a layout model marked as a contents list or index."""
     flow: list[Block] = []
     notes: list[Block] = []
     lines: list[str] = []
+    listed: list[str] = []
     for block_index, block in enumerate(raw.blocks):
         text = join_lines(block.lines)
         if (raw_index, block_index) in furniture and options.page_numbers:
             log.append(("page-numbers", _plain(text), block.page))
             continue
         lines.extend(block.lines)
+        if block.document_index:
+            listed.extend(block.lines)
         if block.role is Role.TABLE and options.tables:
             log.append(("tables", _plain(" / ".join(block.lines)), block.page))
             continue
@@ -244,8 +250,8 @@ def _clean_chapter(
 
     title = _finish(raw.title, options, [], None, links=False)
     if not title and not paragraphs:
-        return None, lines
-    return Chapter(title, tuple(paragraphs)), lines
+        return None, lines, listed
+    return Chapter(title, tuple(paragraphs)), lines, listed
 
 
 # --- Page furniture ----------------------------------------------------------------------------
@@ -589,6 +595,14 @@ def _looks_listed(lines: Sequence[str], pattern: re.Pattern[str]) -> bool:
     return matches >= 3 and matches >= 0.5 * len(texts)
 
 
+def _marked_listed(lines: Sequence[str], listed: Sequence[str]) -> bool:
+    """Whether a layout model marked most of these lines (at least three) as a contents
+    list or index (:attr:`Block.document_index`), page numbers or not."""
+    texts = sum(1 for line in lines if any(c.isalpha() for c in line))
+    marked = sum(1 for line in listed if any(c.isalpha() for c in line))
+    return marked >= 3 and marked >= 0.5 * texts
+
+
 def _comparable(text: str) -> str:
     return "".join(character for character in text.casefold() if character.isalnum())
 
@@ -602,7 +616,9 @@ def _kind_by_title(chapter: Chapter, book_title: str) -> Matter | None:
     return None
 
 
-def _kind_by_text(chapter: Chapter, lines: Sequence[str], *, front: bool) -> Matter | None:
+def _kind_by_text(
+    chapter: Chapter, lines: Sequence[str], *, front: bool, listed: Sequence[str] = ()
+) -> Matter | None:
     opening = chapter.paragraphs[0] if chapter.paragraphs else ""
     short = _words(chapter) < SHORT_SECTION_WORDS
     if short and _ALSO_BY_TEXT.match(opening):
@@ -611,7 +627,7 @@ def _kind_by_text(chapter: Chapter, lines: Sequence[str], *, front: bool) -> Mat
         return Matter.COPYRIGHT
     if _looks_listed(lines, _INDEX_LINE) and not front:
         return Matter.INDEX
-    if _looks_listed(lines, _ENDS_WITH_PAGE):
+    if _looks_listed(lines, _ENDS_WITH_PAGE) or _marked_listed(lines, listed):
         return Matter.CONTENTS if front else Matter.INDEX
     return None
 
@@ -624,7 +640,10 @@ def _is_preview_start(chapter: Chapter) -> bool:
 
 
 def _find_matter(
-    chapters: Sequence[Chapter], book_title: str, lines: Sequence[Sequence[str]]
+    chapters: Sequence[Chapter],
+    book_title: str,
+    lines: Sequence[Sequence[str]],
+    listed: Sequence[Sequence[str]] | None = None,
 ) -> tuple[Matter | None, ...]:
     """Flag the front and back matter among ``chapters``.
 
@@ -635,9 +654,13 @@ def _find_matter(
     book, which run from their introduction ("Read on for an excerpt…") to the end. In a
     book without numbered chapters, only the opening and closing runs of such sections
     count. A book that would be all front and back matter has none.
+
+    ``listed`` holds, for each chapter, the lines a layout model marked as a contents list
+    or index: most of a section's lines marked so make it contents (or an index, at the back).
     """
     count = len(chapters)
     kinds: list[Matter | None] = [None] * count
+    marked = listed if listed is not None else [()] * count
     numbered = [i for i, chapter in enumerate(chapters) if is_numbered_chapter(chapter.title)]
     first = numbered[0] if numbered else None
     last = numbered[-1] if numbered else None
@@ -646,7 +669,7 @@ def _find_matter(
         if first is not None and index >= first:
             break
         kind = _kind_by_title(chapter, book_title) or _kind_by_text(
-            chapter, lines[index], front=True
+            chapter, lines[index], front=True, listed=marked[index]
         )
         if kind is None and _words(chapter) < FRONT_MATTER_WORDS:
             kind = Matter.FRONT
@@ -673,7 +696,7 @@ def _find_matter(
         chapter = chapters[index]
         by_title = _kind_by_title(chapter, book_title)
         kind = by_title if by_title is not Matter.FRONT else None
-        kind = kind or _kind_by_text(chapter, lines[index], front=False)
+        kind = kind or _kind_by_text(chapter, lines[index], front=False, listed=marked[index])
         if index >= preview:
             kinds[index] = kind or Matter.PREVIEW
         elif index >= back_start and (kind is not None or last is not None):

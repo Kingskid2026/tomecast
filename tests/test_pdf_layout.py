@@ -30,7 +30,7 @@ from pdf_factory import (
 
 from tomecast.book import Band, Role
 from tomecast.chunking import split_sentences
-from tomecast.cleanup import CleanupOptions, clean
+from tomecast.cleanup import CleanupOptions, Matter, clean
 from tomecast.readers import heron
 from tomecast.readers.pdf import _page_chars, read_pdf
 from tomecast.readers.pdf_layout import (
@@ -40,7 +40,9 @@ from tomecast.readers.pdf_layout import (
     PageLayoutResult,
     Region,
     check_words,
+    label_role,
     layout_page,
+    page_order,
     page_words,
     reading_order,
 )
@@ -361,6 +363,125 @@ def test_reading_order_of_boxes() -> None:
     ]  # fmt: skip
 
 
+def test_page_order_needs_only_the_boxes() -> None:
+    """The order the AI pass reads boxes in, without any words: what an OCR pass needs for
+    a scanned page. Headers first, then the text by columns, then notes, then footers."""
+    header = box(Label.PAGE_HEADER, 50, 760, 550, 780)
+    number = box(Label.PAGE_FOOTER, 280, 20, 320, 40)
+    title = box(Label.SECTION_HEADER, 50, 700, 550, 740)
+    left = box(Label.TEXT, 50, 300, 290, 690)
+    right = box(Label.TEXT, 310, 300, 550, 690)
+    note = box(Label.FOOTNOTE, 50, 60, 550, 100)
+    figure = box(Label.PICTURE, 50, 110, 550, 290)
+
+    ordered = page_order([note, number, right, figure, left, header, title])
+
+    assert ordered == [header, title, left, right, figure, note, number]
+    assert [label_role(region.label) for region in ordered[1:-1]] == [
+        Role.HEADING, Role.BODY, Role.BODY, Role.CAPTION, Role.FOOTNOTE,
+    ]  # fmt: skip
+
+
+# --- Contents lists ------------------------------------------------------------------------------
+
+CONTENTS = [
+    "The Gift of the Magi",
+    "A Cosmopolite in a Cafe",
+    "Between Rounds",
+    "The Skylight Room",
+    "A Service of Love",
+    "The Coming-Out of Maggie",
+    "Man About Town",
+    "The Cop and the Anthem",
+    "An Adjustment of Nature",
+    "Memoirs of a Yellow Dog",
+    "The Love-Philtre of Ikey Schoenstein",
+    "Mammon and the Archer",
+    "Springtime a la Carte",
+    "The Green Door",
+    "From the Cabby's Seat",
+    "An Unfinished Story",
+    "The Caliph, Cupid and the Clock",
+    "Sisters of the Golden Circle",
+    "The Romance of a Busy Broker",
+    "After Twenty Years",
+    "Lost on Dress Parade",
+    "By Courier",
+    "The Furnished Room",
+    "The Brief Debut of Tildy",
+    "The Ransom of Red Chief",
+    "A Retrieved Reformation",
+    "The Last Leaf",
+    "The Handbook of Hymen",
+]
+
+
+def contents_book(tmp_path: Path) -> tuple[Path, list[list[Region]]]:
+    """A contents list of over 100 words with no heading and no page numbers (so the rules
+    take it for text), then two chapters; and the boxes a layout model gives its pages."""
+    contents = PageBuilder()
+    for entry in CONTENTS:
+        contents.line(entry)
+    first = PageBuilder()
+    first.heading("Chapter One")
+    first.paragraph(FIRST)
+    second = PageBuilder()
+    second.heading("Chapter Two")
+    second.paragraph(SECOND)
+    path = build_pdf(tmp_path / "contents.pdf", [contents.page, first.page, second.page])
+    top = PAGE_HEIGHT - MARGIN
+    chapter = [
+        box(Label.SECTION_HEADER, TEXT_LEFT, top - 40, TEXT_RIGHT, top + 4),
+        box(Label.TEXT, TEXT_LEFT, 380, TEXT_RIGHT, top - 42),
+    ]
+    index = box(Label.DOCUMENT_INDEX, TEXT_LEFT, 240, TEXT_RIGHT, top + 4)
+    return path, [[index], chapter, chapter]
+
+
+def test_a_document_index_box_makes_its_section_a_contents_list(tmp_path: Path) -> None:
+    """The model's "document index" label reaches cleanup, which then knows the list is
+    contents even without page numbers on its lines. Nothing is lost on the way: with front
+    matter kept, every entry is still read, in order."""
+    path, boxes = contents_book(tmp_path)
+
+    by_rules = clean(read_pdf(path))
+    layout = HeronLayout(FakeDetector(boxes))
+    book = read_pdf(path, layout=layout)
+    by_model = clean(book)
+    kept = clean(book, CleanupOptions(skip=frozenset()))
+
+    assert layout.fallbacks == []
+    assert by_rules.matter[0] is None  # read as text
+    assert by_model.matter[0] is Matter.CONTENTS
+    assert 0 in by_model.skipped
+    assert [c.title for c in by_model.book.chapters[1:]] == ["Chapter One", "Chapter Two"]
+    assert " ".join(kept.book.chapters[0].paragraphs).split() == " ".join(CONTENTS).split()
+
+
+def test_a_few_index_lines_inside_text_change_nothing(tmp_path: Path) -> None:
+    """Only a section that is mostly a document index is contents: a short list the model
+    marks inside a chapter's text leaves the chapter alone."""
+    page = PageBuilder()
+    page.heading("Chapter One")
+    page.paragraph(FIRST)
+    for entry in CONTENTS[:3]:
+        page.line(entry)
+    path = build_pdf(tmp_path / "list.pdf", [page.page])
+    top = PAGE_HEIGHT - MARGIN
+    boxes = [
+        box(Label.SECTION_HEADER, TEXT_LEFT, top - 40, TEXT_RIGHT, top + 4),
+        box(Label.TEXT, TEXT_LEFT, 450, TEXT_RIGHT, top - 42),
+        box(Label.DOCUMENT_INDEX, TEXT_LEFT, 380, TEXT_RIGHT, 449),
+    ]
+    layout = HeronLayout(FakeDetector([boxes]))
+
+    result = clean(read_pdf(path, layout=layout))
+
+    assert [block.document_index for block in layout.pages[0].blocks] == [False, False, True]
+    assert result.matter == (None,)
+    assert result.book.chapters[0].paragraphs[-1] == " ".join(CONTENTS[:3])
+
+
 # --- The check -----------------------------------------------------------------------------------
 
 
@@ -415,6 +536,92 @@ def test_heron_boxes_map_to_page_coordinates(tmp_path: Path) -> None:
         (Label.TEXT, 0, round(PAGE_HEIGHT / 2), round(PAGE_WIDTH / 2), round(PAGE_HEIGHT)),
         (Label.PAGE_HEADER, 0, round(PAGE_HEIGHT * 0.95), round(PAGE_WIDTH), round(PAGE_HEIGHT)),
     ]
+
+
+class FakeSession:
+    """Stands in for ONNX Runtime's session: keeps the picture it's given and hands back one
+    text box over the top left quarter of the 640 x 640 input."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self.inputs: list[Any] = []
+
+    def run(self, names: Any, feeds: dict[str, Any]) -> list[Any]:
+        self.inputs.append(feeds["images"])
+        labels = numpy.array([[9]])  # class 9 is text
+        boxes = numpy.array([[[0.0, 0.0, 320.0, 320.0]]])
+        return [labels, boxes, numpy.array([[0.9]])]
+
+
+@pytest.fixture
+def fake_model(monkeypatch: pytest.MonkeyPatch) -> heron.HeronModel:
+    """A HeronModel whose ONNX Runtime session is a FakeSession (no model file needed)."""
+    import onnxruntime
+
+    monkeypatch.setattr(onnxruntime, "InferenceSession", FakeSession)
+    return heron.HeronModel(Path("no-such-model.onnx"), threads=1)
+
+
+def test_heron_finds_boxes_on_a_page_with_no_text_layer(
+    tmp_path: Path, fake_model: heron.HeronModel
+) -> None:
+    """A scanned page is only a picture: the model still gets the page drawn, and its boxes
+    come back in page coordinates, for an OCR pass to read box by box."""
+    page = PageBuilder().picture(0, PAGE_HEIGHT / 2, PAGE_WIDTH / 2, PAGE_HEIGHT / 2).page
+    path = build_pdf(tmp_path / "scan.pdf", [page])
+    document = pdfium.PdfDocument(path)
+    pdf_page = document[0]
+    textpage = pdf_page.get_textpage()
+    assert _page_chars(textpage)[0] == []
+    textpage.close()
+
+    regions = fake_model.detect(pdf_page, PAGE_WIDTH, PAGE_HEIGHT)
+    pdf_page.close()
+    document.close()
+
+    session = fake_model._session
+    assert isinstance(session, FakeSession)
+    (pixels,) = session.inputs
+    assert pixels.shape == (1, 3, heron.SIZE, heron.SIZE) and pixels.dtype == numpy.uint8
+    assert pixels[0, :, 100, 100].max() < 255 and pixels[0, :, 500, 500].min() == 255
+    assert [(r.label, round(r.x0), round(r.y0), round(r.x1), round(r.y1)) for r in regions] == [
+        (Label.TEXT, 0, round(PAGE_HEIGHT / 2), round(PAGE_WIDTH / 2), round(PAGE_HEIGHT))
+    ]
+
+
+def test_heron_finds_boxes_on_a_page_picture(fake_model: heron.HeronModel) -> None:
+    """A picture of a page from elsewhere (an OCR pass's own scan): it's shrunk to the
+    model's size, and the boxes come back in its pixels, y going up as on a page."""
+    scan = numpy.full((1000, 800), 255, dtype=numpy.uint8)
+    scan[:500, :400] = 0  # the top left quarter is dark
+
+    regions = fake_model.detect_image(scan)
+
+    session = fake_model._session
+    assert isinstance(session, FakeSession)
+    (pixels,) = session.inputs
+    assert pixels.shape == (1, 3, heron.SIZE, heron.SIZE) and pixels.dtype == numpy.uint8
+    assert pixels[0, :, :320, :320].max() == 0 and pixels[0, :, 320:, :].min() == 255
+    assert [(r.label, r.x0, r.y0, r.x1, r.y1) for r in regions] == [
+        (Label.TEXT, 0.0, 500.0, 400.0, 1000.0)
+    ]
+    assert heron.pixel_box(regions[0], 800, 1000) == (0, 0, 400, 500)
+
+
+def test_a_page_picture_is_shrunk_by_averaging() -> None:
+    rng = numpy.random.default_rng(12)
+    picture = rng.integers(0, 256, (1280, 1920, 3), dtype=numpy.uint8)
+    expected = picture.reshape(640, 2, 640, 3, 3).mean(axis=(1, 3)).transpose(2, 0, 1)
+
+    shrunk = heron.shrink(picture)
+
+    assert shrunk.shape == (1, 3, heron.SIZE, heron.SIZE)
+    assert numpy.abs(shrunk[0].astype(float) - expected).max() <= 0.5
+    with_alpha = numpy.concatenate([picture, numpy.zeros((1280, 1920, 1), numpy.uint8)], axis=2)
+    assert (heron.shrink(with_alpha) == shrunk).all()
+    small = numpy.arange(20, dtype=numpy.uint8).reshape(4, 5) * 10  # grows: each pixel repeats
+    assert (heron.shrink(small)[0, 1, ::160, ::128] == small).all()
+    with pytest.raises(ValueError, match="uint8"):
+        heron.shrink(picture.astype(numpy.float32))
 
 
 @pytest.mark.integration

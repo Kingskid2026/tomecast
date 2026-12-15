@@ -318,6 +318,32 @@ def reading_order(regions: Sequence[Region], depth: int = 0) -> list[list[Region
     return columns
 
 
+def label_role(label: Label) -> Role:
+    """The role a box's text gets: footnote, caption (words drawn on a picture too), table,
+    heading (section headers and titles), or body (everything else, a document index too).
+    Page headers and footers are page furniture rather than a role."""
+    return _ROLES.get(label, Role.BODY)
+
+
+def page_order(regions: Sequence[Region]) -> list[Region]:
+    """A page's boxes in the order the AI pass reads them: page headers top to bottom, the
+    text in reading order (:func:`reading_order`), the footnotes in the same way, then the
+    page footers.
+
+    It needs only the boxes, so it also orders the boxes found on a scanned page that has no
+    text layer, for an OCR pass that reads the page box by box.
+    """
+    headers = [r for r in regions if r.label is Label.PAGE_HEADER]
+    footers = [r for r in regions if r.label is Label.PAGE_FOOTER]
+    notes = [r for r in regions if r.label is Label.FOOTNOTE]
+    flow = [r for r in regions if r.label not in _FURNITURE and r.label is not Label.FOOTNOTE]
+    ordered = sorted(headers, key=lambda r: (-r.y1, r.x0))
+    for group in (flow, notes):
+        ordered.extend(region for column in reading_order(group) for region in column)
+    ordered.extend(sorted(footers, key=lambda r: (-r.y1, r.x0)))
+    return ordered
+
+
 # --- Blocks ----------------------------------------------------------------------------------
 
 
@@ -464,7 +490,7 @@ def _column_blocks(
         lines = _group_lines(_segments(_chars(words_of[id(region)])))
         if not lines:
             continue
-        role = _ROLES.get(region.label, Role.BODY)
+        role = label_role(region.label)
         if role in (Role.TABLE, Role.HEADING):
             built = [_PageBlock(lines, page, unit, role=role)]
         else:
@@ -472,6 +498,7 @@ def _column_blocks(
             for block in built:
                 block.role = role
         for block in built:
+            block.document_index = region.label is Label.DOCUMENT_INDEX
             first = block.lines[0]
             if role is Role.FOOTNOTE:
                 # A note without its own label carries on the one before it.
