@@ -27,14 +27,16 @@ models=$(realpath "${4:?missing MODELS}")
 port=${PORT:-18080}
 read -ra docker <<<"${DOCKER:-docker}"
 name="llamacpp-smoke-$$"
-export VARIANT=$variant VULKAN_PREP=${VULKAN_PREP:-} EXPECT_DEVICE=${EXPECT_DEVICE:-false} PORT=$port
+VARIANT=$variant VULKAN_PREP=${VULKAN_PREP:-} EXPECT_DEVICE=${EXPECT_DEVICE:-false} PORT=$port
 
 # In the container: start the server, after checking the Vulkan build without and with a
 # Vulkan loader. ggml skips CPU-type Vulkan devices like lavapipe unless they're named in
 # GGML_VK_VISIBLE_DEVICES, so the test names device 0.
+# The values are passed explicitly, so they also arrive through "sudo docker".
 # shellcheck disable=SC2016 # the script runs in the container, with its own variables
-"${docker[@]}" run -d --name "$name" --network host -e VARIANT -e VULKAN_PREP -e EXPECT_DEVICE \
-    -e PORT -v "$engine:/engine:ro" -v "$models:/models:ro" "$image" sh -euc '
+"${docker[@]}" run -d --name "$name" --network host -e "VARIANT=$VARIANT" \
+    -e "VULKAN_PREP=$VULKAN_PREP" -e "EXPECT_DEVICE=$EXPECT_DEVICE" -e "PORT=$PORT" \
+    -v "$engine:/engine:ro" -v "$models:/models:ro" "$image" sh -euc '
     ldd --version | head -n1
     /engine/llama-server --version
     /engine/llama-quantize --help >/tmp/quantize 2>&1 || true
