@@ -10,27 +10,44 @@ the book from where the characters are:
    glyph of its own goes on its letter. TeX's prime, which reads "0" from its symbol font
    with no Unicode map, becomes a prime (U+2032), two of them side by side a double prime
    (U+2033), and that font's circle raised right after a digit a degree sign ("45°").
+   A drop cap (a large initial beside the first lines of a paragraph) joins the first word
+   of the first line.
 2. **Bands:** a short line on its own at the very top or bottom of a page (a running header,
    a footer, a page number) is kept apart, so cleanup can decide whether it's page furniture.
    A line in pieces with a wide gap between them ("12 ... THE GIFT OF THE MAGI") counts as
    short. A bare roman numeral at the top of a page that has its number in the footer, and
    that carries on the count of the numerals on lines of their own before it in its chapter
    ("III" after "II"), is a section number, so it's a heading in the chapter instead (or,
-   right over a chapter's title, the chapter's number: see 6).
-3. **Columns:** if the page's narrow segments leave a clear vertical gap down the middle, the
-   page has two columns. Lines that cross the gap (a title over both columns) split the page
-   into bands that are read in turn; within a two-column band the left column comes first.
-4. **Lines → blocks:** lines are grouped into blocks (paragraphs) by size changes, wide gaps
-   and indents. Small raised characters ("Della¹", "Della[1]") are footnote markers and get
+   right over a chapter's title, the chapter's number: see 7).
+3. **Margins:** line numbers and sidenotes printed in the margin beside the text are kept
+   apart from the lines they sit beside: numbers as page furniture, sidenotes as notes.
+   Words in the margin set on the baselines of the text's lines (a speaker's name, a stage
+   direction) are labels, read with the line they're on, and so are numbers there that
+   don't count up with the lines (a date or a chronology's years: line numbers that skip
+   lines count in fives) or that mostly start entries (a list's numbers). A label before a
+   line starts a block.
+4. **Columns:** clear vertical gaps that hardly any narrow segment covers split the page into
+   columns, two or more. Lines that cross a gap (a title over the columns, a short heading
+   centred over the gutter) split the page into bands that are read in turn; within a band
+   of columns they're read left to right, each top to bottom.
+5. **Lines → blocks:** lines are grouped into blocks (paragraphs) by size changes, wide
+   gaps, indents, a flush line after a short one that ended a sentence (where paragraphs
+   don't start with an indent), and a flush line after a centred title. A caption keeps just
+   its own lines: the lines it wraps onto (where it breaks a word, wraps after "the", "of"
+   or "and", or is set flush and wraps like a paragraph), but not the verse or text grouped
+   with it. Text set narrower than the column (beside a figure) isn't a run of one-line
+   paragraphs. Small raised characters ("Della¹", "Della[1]") are footnote markers and get
    wrapped in :data:`~tomecast.book.MARKER_START` and :data:`~tomecast.book.MARKER_END`,
    unless they are an exponent ("10⁶" reads "10^6"), the top of a stacked fraction ("8⁄9",
    with the fraction slash, which text prep always reads as a fraction), or a label in round
    brackets ("f⁽ᵏ⁾(x)" reads "f(k)(x)").
-5. **Roles:** small text at the foot of a page is a footnote if it shows it: it starts with a
-   raised marker, or with a plain label ("1. ") that a raised marker in the page's text or a
-   rule drawn above it confirms. Text noticeably larger than the body is a heading; rows of
-   three or more aligned cells are a table.
-6. **Chapters** come from the PDF's bookmarks (its outline) when it has them. A "Contents"
+6. **Roles:** small text at the foot of a page is a footnote if it shows it: it starts with
+   a raised marker, or with a plain label ("1. ", or "1The" as LibreOffice sets it) that a
+   raised marker in the page's text or a rule drawn above it confirms ("1A" only a raised
+   marker). Text noticeably larger than the body, or a centred title in body type, is a
+   heading; rows of three or more aligned cells are a table, but never cells of running text
+   (the lines of columns that share their baselines).
+7. **Chapters** come from the PDF's bookmarks (its outline) when it has them. A "Contents"
    heading partway through a bookmarked section starts a section of its own, which ends
    after its last entry when other text follows on the same page, or at the first page
    that isn't mostly entries. Otherwise a heading line starts a chapter: one in a noticeably
@@ -39,7 +56,7 @@ the book from where the characters are:
    title, or the dotted entry under it). A bare numeral right over a chapter's heading opens
    its title ("II. The Comb"). Short pages before the first chapter (title page, copyright
    page, contents) become sections of their own, so cleanup can spot them.
-7. **Project Gutenberg:** the header and license outside the ``*** START`` and ``*** END``
+8. **Project Gutenberg:** the header and license outside the ``*** START`` and ``*** END``
    markers are dropped, as the TXT and HTML readers do, with the chapters that hold nothing
    else.
 
@@ -61,7 +78,9 @@ pictures with no text layer), which need OCR, and PDFs whose pages are mostly se
 
 from __future__ import annotations
 
+import bisect
 import ctypes
+import dataclasses
 import itertools
 import math
 import re
@@ -93,6 +112,7 @@ from tomecast.cleanup import (
     CleanupOptions,
     carries_on,
     clean,
+    is_caption,
     is_chapter_heading,
     is_page_number,
     join_lines,
@@ -130,6 +150,13 @@ DEST_SLACK_EMS = 0.3  # a bookmark may point this far below the top of its headi
 PROSE_LINES = 3  # a body-size paragraph this long, after a table of contents, isn't part of it
 ENTRY_LOOKAHEAD = 3  # one-line blocks allowed between a "Chapter N" contents line and its entry
 PAGE_NUMBER_LIMIT = 999  # a bigger number is a page number only in a PDF with that many pages
+DROP_CAP_RATIO = 1.6  # an initial this many times the size of the text beside it is a drop cap
+MARGIN_GAP_EMS = 2.0  # a line number this far from its line's text is in the margin
+LABEL_BASELINE_EMS = 0.2  # a label in the margin is this close to a line's baseline
+TABLE_WORDS = 2.5  # cells of running text hold this many words or more, on average
+INDENT_EMS = 5.0  # a paragraph's first line is indented less than this; text set further in
+# is set narrower (beside a figure), or a quote
+LINE_NUMBER_STEP = 5  # line numbers not on every line come every fifth line (5, 10, 15)
 
 # Characters to read as something else, or not at all.
 _HYPHEN_CODES = {0x02, 0xFFFE}  # PDFium's marks for a hyphen at the end of a line
@@ -227,13 +254,24 @@ _FUNCTIONS = frozenset(
      "arcsin", "arccos", "arctan", "log", "ln", "exp")
 )  # fmt: skip
 _TRAILING_LETTERS = re.compile(r"[^\W\d_]+$")
-# A footnote's label: a raised marker, or a plain number or symbol ("1.", "12)", "*").
+# A footnote's label: a raised marker, or a plain number or symbol ("1.", "12)", "*"). A
+# number may also run straight into the note's first word, as LibreOffice sets a note's own
+# label on the baseline with no space after it: a capitalised word ("1The White Rabbit…",
+# "1“The…"), or the words "A" and "I" ("1A recent…", "1I have…"). Not another capital
+# letter: "3D models", "4K" and "2D figures" are words of their own.
 _RAISED_LABEL = re.compile(rf"^\s*{MARKER_START}([^{MARKER_END}]*){MARKER_END}")
-_PLAIN_LABEL = re.compile(r"^\s*(\d{1,3}|[*\u2020\u2021\u00a7\u00b6]+)[.)]?\s")
+_UPPER = "A-Z\u00c0-\u00d6\u00d8-\u00de"
+_LOWER = "a-z\u00df-\u00f6\u00f8-\u00ff"
+_RUN_IN_WORD = rf"[\"'\u2018\u201c]?[{_UPPER}][{_LOWER}]"
+_RUN_IN_LETTER = r"[AI]\s"
+_RUN_IN_WORD_START = re.compile(_RUN_IN_WORD)
+_PLAIN_LABEL = re.compile(
+    r"^\s*(\d{1,3}|[*\u2020\u2021\u00a7\u00b6]+)"
+    rf"(?:[.)]?\s|(?<=\d)(?={_RUN_IN_WORD}|{_RUN_IN_LETTER}))"
+)
 # A block that starts with either label. The AI layout pass (readers/pdf_layout.py) uses it for
 # the footnotes its model finds: a note without a label carries on the one before it.
 _NOTE_START = re.compile(f"{_RAISED_LABEL.pattern}|{_PLAIN_LABEL.pattern}")
-_WORD = re.compile(r"[^\W\d_]{2}")
 _SENTENCE_END = re.compile(r"[.!?\u2026:][\"'\u201d\u2019)\]]*$")
 _LETTER_RUN = re.compile(r"[^\W\d_]+")  # a run of letters
 # A line of a contents page ends in a page number: "Down the Rabbit-Hole . . . . 1", "Preface xi".
@@ -251,6 +289,20 @@ _CHAPTER_NUMBER = re.compile(
 _LAST_NUMBER = re.compile(r"(\d+)\s*$")
 # "II" or "II." on its own: a section's number, or a page's.
 _SECTION_NUMBER = re.compile(rf"(?:{ROMAN_PATTERN})\.?")
+# Words a caption's line can't end on, so the line under it carries it on: "Figure 2: The
+# Duchess, the cook and the" / "Cheshire Cat in the kitchen." Only articles, "of", joining
+# words and possessives, in lowercase: a word that can close a phrase ("by", "in", "over":
+# "the Rabbit hurrying by") or a label ("Plate A") isn't one.
+_CAPTION_GOES_ON = frozenset(
+    {"the", "an", "of", "and", "or", "nor", "its", "their", "our", "your", "&"}
+)
+_MARKER_SPAN = re.compile(f"{MARKER_START}[^{MARKER_END}]*{MARKER_END}")
+_LINE_NUMBER = re.compile(r"^[1-9][0-9]{0,3}$")
+_WORD = re.compile(r"[^\W\d_]{2,}")  # a word, not a symbol, a number or a variable
+_TITLE_WORD = re.compile(r"[^\W\d_]{3,}")  # a centred title has a word of three letters
+_FORMULA = re.compile(r"[=+<>\u2212\u00d7\u00f7\u2264\u2265]")  # a centred formula isn't one
+# A word that ends a sentence or clause: "pennies." "all," "Jim!" (not "6:30" or "$1.87").
+_CLAUSE_END = re.compile(r"[^\W\d_]{2,}[.,;:!?\u2026][\"'\u201d\u2019)\]]*(?:\s|$)")
 _JUNK_TITLE = re.compile(
     r"^(?:microsoft\s+word\s*-\s*|untitled\b)|\.(?:docx?|pdf|indd|tex|rtf)$", re.I
 )
@@ -934,6 +986,7 @@ class _Segment:
     x1: float = 0.0
     baseline: float = 0.0
     size: float = 0.0
+    label: bool = False  # words in the margin read with the line they're on (see _margin)
 
     def finish(self) -> _Segment:
         self.x0 = min(char.x0 for char in self.chars)
@@ -968,10 +1021,84 @@ def _segments(chars: Sequence[_Char]) -> list[_Segment]:
     return [segment.finish() for segment in segments]
 
 
+def _join_drop_caps(segments: Sequence[_Segment]) -> list[_Segment]:
+    """Join each drop cap to the first word of its paragraph.
+
+    A drop cap is a large initial (one to three characters, at least DROP_CAP_RATIO times the
+    size of the text beside it) whose top is level with the top of the paragraph's first
+    line, while its baseline sits on a later line: the "O" of "ONE dollar", beside "NE dollar"
+    and "sixty cents". Grouped by baseline it would start the wrong line ("O sixty cents"),
+    so it becomes the first character of the first line. The lines beside a drop cap are
+    indented to make room for it, so they're moved to start where it does: they aren't new
+    paragraphs.
+
+    A space comes after a drop cap only if the PDF has one there, or if the first line
+    starts a space further from it than the lines below it do: the cap is a word of its own
+    ("I" + "WAS born" reads "I WAS born"). With the lines beside it all set the same way,
+    nothing on the page tells "I" + "WAS" from "I" + "T was", so it joins the word.
+
+    An initial raised on the first line's baseline is joined to it too, as it's drawn: it's
+    set like any other letter on the line, so where the pen goes says whether a space
+    follows it (see :func:`_gap`).
+    """
+    result = list(segments)
+    joined_ids: set[int] = set()
+    for cap in segments:
+        text = "".join(char.text for char in cap.chars)
+        if (
+            id(cap) in joined_ids
+            or len(text) > 3
+            or not any(character.isalpha() for character in text)
+        ):
+            continue
+        beside = [
+            segment for segment in result
+            if segment is not cap and len(segment.chars) > 1
+            and DROP_CAP_RATIO * segment.size <= cap.size
+            and cap.x1 - 0.5 * segment.size <= segment.x0 <= cap.x1 + segment.size
+            and cap.baseline - 0.5 * segment.size <= segment.baseline < cap.baseline + cap.size
+        ]  # fmt: skip
+        if not beside:
+            continue
+        first = max(beside, key=lambda segment: segment.baseline)
+        level_tops = abs(
+            (cap.baseline + 0.7 * cap.size) - (first.baseline + 0.7 * first.size)
+        ) <= max(first.size, 0.15 * cap.size)
+        raised = abs(cap.baseline - first.baseline) <= 0.2 * first.size
+        if not (level_tops or raised):
+            continue
+        below = [s for s in beside if s is not first and s.baseline < first.baseline]
+        initial, chars = list(cap.chars), list(first.chars)
+        if not raised:
+            # The initial moves onto the first line, and ends where the line's text starts,
+            # so no space comes between them unless the PDF has one, or the first line
+            # starts a space (0.2 to 0.75 em) further from it than the lines below.
+            initial = [
+                _Char(char.text, char.x0, char.x1, first.baseline, char.size, char.space_before)
+                for char in cap.chars
+            ]
+            initial[-1].x1 = max(initial[-1].x1, first.chars[0].x0)
+            further = first.x0 - min((s.x0 for s in below), default=first.x0)
+            if 0.2 * first.size <= further <= 0.75 * first.size:
+                chars[0] = dataclasses.replace(chars[0], space_before=True)
+        joined = _Segment([*initial, *chars]).finish()
+        joined_ids.update((id(cap), id(first), id(joined)))
+        moved = {
+            id(segment): dataclasses.replace(segment, x0=min(segment.x0, cap.x0))
+            for segment in below
+        }
+        result = [
+            joined if segment is first else moved.get(id(segment), segment)
+            for segment in result
+            if segment is not cap
+        ]
+    return result
+
+
 @dataclass(slots=True)
 class _Line:
     text: str
-    x0: float
+    x0: float  # where the line's text starts and ends, not counting a label in the margin
     x1: float
     baseline: float
     size: float
@@ -997,10 +1124,11 @@ def _make_line(segments: list[_Segment]) -> _Line:
     size = _dominant_size(chars)
     main = [c.baseline for c in chars if abs(c.size - size) <= 0.1 * size]
     baseline = statistics.median(main) if main else segments[0].baseline
+    text = [segment for segment in segments if not segment.label] or segments
     return _Line(
         text=_line_text(segments, size, baseline),
-        x0=min(s.x0 for s in segments),
-        x1=max(s.x1 for s in segments),
+        x0=min(s.x0 for s in text),
+        x1=max(s.x1 for s in text),
         baseline=baseline,
         size=size,
         segments=segments,
@@ -1168,6 +1296,7 @@ class _PageBlock:
     furniture: bool = False  # a layout model marked it as a page header or footer
     document_index: bool = False  # a layout model marked it as a contents list or index
     section: bool = False  # a bare numeral that numbers a section (see _number_sections)
+    centred: bool = False  # a short centred title over flush text (see _unit_blocks)
 
     @property
     def size(self) -> float:
@@ -1298,16 +1427,19 @@ def _picture_share(page: Any, width: float, height: float) -> float:
 def _page_blocks(
     segments: list[_Segment], page: int, width: float, height: float
 ) -> list[_PageBlock]:
-    """Turn a page's segments into blocks in reading order: header, columns, footer."""
+    """Turn a page's segments into blocks in reading order: header, columns, margin, footer."""
     if not segments:
         return []
+    segments = _join_drop_caps(segments)
     page_lines = _group_lines(segments)
     band_size = statistics.median(line.size for line in page_lines)
     top, bottom = _bands(page_lines, band_size, height)
     banded = {id(s) for line in (top, bottom) if line is not None for s in line.segments}
-    rest = [segment for segment in segments if id(segment) not in banded]
+    margin, rest = _margin([segment for segment in segments if id(segment) not in banded])
 
-    table_rows = _table_rows(rest)
+    # Tables across the page are found before the columns, so that a table's own columns
+    # aren't taken for columns of text. Tables inside a column are found with the column.
+    table_rows = _table_rows(_group_lines(rest))
     tabled = {id(s) for row in table_rows for s in row}
     rest = [segment for segment in rest if id(segment) not in tabled]
 
@@ -1321,11 +1453,12 @@ def _page_blocks(
     for number, unit in enumerate(units, start=1):
         if number == table_unit:
             blocks.append(_table_block(table_rows, page, 0))
-        blocks.extend(_unit_blocks(_group_lines(unit), page, number))
+        blocks.extend(_column_blocks(unit, page, number))
     if table_rows and table_unit > len(units):
         blocks.append(_table_block(table_rows, page, 0))
+    blocks.extend(_margin_blocks(margin, page, len(units) + 1))
     if bottom is not None:
-        blocks.append(_PageBlock([bottom], page, len(units) + 1, Band.BOTTOM))
+        blocks.append(_PageBlock([bottom], page, len(units) + 2, Band.BOTTOM))
     return blocks
 
 
@@ -1392,93 +1525,572 @@ def _is_section_number(line: _Line, after: _Line | None, footer: _Line | None, s
     )
 
 
+# --- Margins ---------------------------------------------------------------------------------
+
+
+def _margin(segments: list[_Segment]) -> tuple[list[_Segment], list[_Segment]]:
+    """Split off what's printed in the margin beside the text: ``(margin, rest)``.
+
+    Two kinds of thing are, and both are kept out of the lines they sit beside:
+
+    * words or numbers in type smaller than the body's, wholly outside it (left of where
+      every line in body type starts, or right of where every one ends) and beside it (not
+      above or below it): sidenotes, and line numbers. Numbers are line numbers only if
+      they count up with the lines (see :func:`_counting_up`). A note of two lines or more
+      in the left margin is a sidenote too when it's clear of the lines on its own
+      baselines, though lines elsewhere on the page start further left (indented verse
+      higher up). One line there isn't: it may be a label beside indented verse;
+    * line numbers printed every few lines beside verse, even where other lines on the page
+      reach that far: see :func:`_line_numbers`.
+
+    Words in the margin set on the baselines of the text's lines are labels, not sidenotes:
+    a speaker's name hanging before a speech (in small capitals made by shrinking the type),
+    a stage direction set flush right beside a short line of verse. They're read with the
+    line they're on. A sidenote that runs over several lines is set closer than the text
+    (its type is smaller), so its lines drift off the text's baselines; a note whose every
+    line sits on one can't be told from a label, and is read with its lines too, so no text
+    is lost when notes are dropped. So is a number in the margin that isn't a line number
+    (a date beside a history's text), and a number hanging before its line's text that
+    isn't one (a chronology's year, a numbered list's item number). Whatever is read with
+    the text is marked as a label, so it doesn't move where its line starts or ends, and a
+    label before a line (a speaker's name, an entry's number) starts a new block.
+
+    Small type outside the text that holds more than a fifth of the page's characters is a
+    column of its own, not notes.
+    """
+    if len(segments) < 2:
+        return [], segments
+    size = _dominant_size([char for segment in segments for char in segment.chars])
+    body = [segment for segment in segments if segment.size >= 0.95 * size]
+    if not body:
+        return [], segments
+    left = min(segment.x0 for segment in body)
+    right = max(segment.x1 for segment in body)
+    top = max(segment.baseline for segment in body) + size
+    bottom = min(segment.baseline for segment in body) - size
+
+    # Where all the page's text starts: body type, and small type set wide too (a list of
+    # contents).
+    text_left = min([left, *(s.x0 for s in segments if s.x1 - s.x0 > 0.3 * (right - left))])
+
+    def outside(segment: _Segment) -> bool:
+        """Left of every line in body type, or right of every one."""
+        return segment.x1 <= left - 0.5 * size or segment.x0 >= right + 0.5 * size
+
+    def left_of_its_lines(segment: _Segment) -> bool:
+        """In the left margin (starting left of all the page's text), and ending before
+        the lines on its own baselines (or between them) start, though lines elsewhere
+        start further left: a sidenote beside prose may run past where indented verse
+        higher up the page starts."""
+        near = [s for s in body if abs(s.baseline - segment.baseline) < size]
+        start = min((s.x0 for s in near), default=left)
+        return segment.x0 < text_left - 0.5 * size and segment.x1 <= start - 0.5 * size
+
+    beside = [
+        segment for segment in segments
+        if segment.size < 0.95 * size and segment.x1 - segment.x0 <= 0.3 * (right - left)
+        and bottom <= segment.baseline <= top
+        and any(char.text.isalnum() for char in segment.chars)
+        and (outside(segment) or left_of_its_lines(segment))
+    ]  # fmt: skip
+    # Only a note of two lines or more is judged by the lines beside it. One line there may
+    # be a label hanging off a line's baseline ("Stanza I" beside indented verse), and lines
+    # elsewhere reach past it, so it's read with the text, as anything inside the text is.
+    beside = [
+        segment
+        for run in _margin_runs(beside)
+        for segment in run
+        if outside(segment) or len(run) > 1  # a number is a run of its own
+    ]
+    baselines = sorted(segment.baseline for segment in body)
+    grouped = _group_lines(body)  # top to bottom
+    body_lines = [line.baseline for line in grouped]
+    body_rows = [line.segments for line in grouped]
+
+    def on_a_line(segment: _Segment) -> bool:
+        at = bisect.bisect_left(baselines, segment.baseline - LABEL_BASELINE_EMS * size)
+        return at < len(baselines) and baselines[at] <= segment.baseline + LABEL_BASELINE_EMS * size
+
+    def row(segment: _Segment) -> int:
+        return min(range(len(body_lines)), key=lambda n: abs(body_lines[n] - segment.baseline))
+
+    notes: list[_Segment] = []
+    numbers: list[_Number] = []
+    for run in _margin_runs(beside):
+        text = _segment_text(run[0])
+        if _LINE_NUMBER.match(text):
+            at_end, at = run[0].x1 > right, row(run[0])
+            entry = _starts_entry(body_rows, at, body_rows[at][-1 if at_end else 0])
+            numbers.append(_Number(at_end, at, int(text), run[0], entry))
+        elif not text.isdigit() and not all(on_a_line(segment) for segment in run):
+            notes.extend(run)
+    margin = {id(segment) for segment in (*notes, *_counting_up(numbers))}
+    if sum(len(s.chars) for s in segments if id(s) in margin) > 0.2 * sum(
+        len(s.chars) for s in segments
+    ):
+        margin, beside = set(), []
+    # What's left beside the text is read with the line it's on: labels.
+    labels = {id(segment) for segment in beside if id(segment) not in margin}
+    rows = [line.segments for line in _group_lines([s for s in segments if id(s) not in margin])]
+    numbered, hanging = _line_numbers(rows)
+    margin.update(id(segment) for segment in numbered)
+    labels.update(id(segment) for segment in hanging)
+    return (
+        [segment for segment in segments if id(segment) in margin],
+        [
+            dataclasses.replace(segment, label=True) if id(segment) in labels else segment
+            for segment in segments
+            if id(segment) not in margin
+        ],
+    )
+
+
+def _line_numbers(
+    rows: Sequence[Sequence[_Segment]],
+) -> tuple[list[_Segment], list[_Segment]]:
+    """Line numbers beside verse, and the numbers hanging before lines that aren't line
+    numbers: ``(line numbers, hanging numbers)``.
+
+    Line numbers are numbers at the very start or end of a line, at least MARGIN_GAP_EMS
+    from the line's text, with nothing above or below them on the lines around, lined up
+    with each other and counting up down the page about as fast as the lines do (5, 10, 15
+    every fifth line; see :func:`_counting_up`). Two such numbers or more are needed. A
+    number on a row less than a line from the rows around it isn't one: the numerator or
+    denominator of a fraction at the end of a formula sits half a line above or below it.
+
+    The other numbers found at the start of a line, set apart from its text, hang before
+    it: a chronology's years, the numbers of a list's items. They're read with their line,
+    as labels (see :func:`_margin`).
+    """
+    candidates: list[_Number] = []
+    for index, row in enumerate(rows):
+        if len(row) < 2:
+            continue
+        neighbours = [rows[n] for n in (index - 1, index + 1) if 0 <= n < len(rows)]
+        if any(
+            abs(other[0].baseline - row[0].baseline) < 0.9 * max(s.size for s in row)
+            for other in neighbours
+        ):
+            continue
+        around = [
+            segment
+            for other in rows[max(0, index - 1) : index + 2]
+            if other is not row
+            for segment in other
+        ]
+        for at_end, number, text in ((False, row[0], row[1]), (True, row[-1], row[-2])):
+            digits = _segment_text(number)
+            gap = max(text.x0 - number.x1, number.x0 - text.x1)
+            if (
+                _LINE_NUMBER.match(digits)
+                and number.size <= 1.05 * text.size
+                and gap >= MARGIN_GAP_EMS * text.size
+                and all(_overlap(s, number) < 0.5 * (number.x1 - number.x0) for s in around)
+            ):
+                entry = _starts_entry(rows, index, text)
+                candidates.append(_Number(at_end, index, int(digits), number, entry))
+    found = _counting_up(candidates)
+    kept = {id(segment) for segment in found}
+    hanging = [c.segment for c in candidates if not c.at_end and id(c.segment) not in kept]
+    return found, hanging
+
+
+@dataclass(frozen=True, slots=True)
+class _Number:
+    """A number beside a line's text that may be a line number (see :func:`_counting_up`)."""
+
+    at_end: bool  # after the line's text (else before it)
+    row: int  # the line it's on, counted from the top
+    value: int
+    segment: _Segment
+    starts_entry: bool  # the text beside it starts an entry (see :func:`_starts_entry`)
+
+
+def _counting_up(candidates: Sequence[_Number]) -> list[_Segment]:
+    """The line numbers among ``candidates`` (top to bottom): two or more in a row on the
+    same side, lined up, counting up down the page about as fast as the rows do (5, 10, 15
+    every fifth row, or one on every row counting up by one). Numbers that skip rows count
+    in fives (LINE_NUMBER_STEP), as line numbers do: a chronology's years (1801, 1803, 1805
+    every other line) don't, so they're never line numbers, however their entries end.
+
+    A lone number isn't one, and neither are numbers that don't keep pace with the lines
+    (dates in the margin), or numbers that start entries: a chronology's years (1801, 1803,
+    1805 every other line) or a list's item numbers, hanging before their text. Line
+    numbers fall wherever the count takes them, as often in the middle of a sentence as at
+    its start, so a run is line numbers only if at least half of its numbers don't start an
+    entry. A run where more than half do is read with its lines, as text: one entry in a
+    chronology without its full stop, or an introduction that runs on into the first
+    entry, mustn't make its years line numbers.
+    """
+    found: list[_Segment] = []
+
+    def finish(run: Sequence[_Number]) -> None:
+        entries = sum(number.starts_entry for number in run)
+        if len(run) >= 2 and 2 * entries <= len(run):
+            found.extend(number.segment for number in run)
+
+    for side in (False, True):
+        run: list[_Number] = []
+        for number in candidates:
+            if number.at_end is not side:
+                continue
+            if run:
+                last = run[-1]
+                here, there = number.segment, last.segment
+                lined_up = min(abs(here.x0 - there.x0), abs(here.x1 - there.x1)) < here.size
+                step, rows = number.value - last.value, number.row - last.row
+                # A count up by one is a number on every line; on every other line it's
+                # a list's items, not lines. Line numbers that skip lines count in fives
+                # (5, 10, 15, or 10, 20, 30); years don't (1801, 1803, 1805).
+                in_step = (
+                    rows == 1
+                    if step == 1
+                    else step % LINE_NUMBER_STEP == 0
+                    and number.value % LINE_NUMBER_STEP == 0
+                    and last.value % LINE_NUMBER_STEP == 0
+                    and 0.5 * step <= rows <= 2.5 * step
+                )
+                if lined_up and in_step:
+                    run.append(number)
+                    continue
+                finish(run)
+            run = [number]
+        finish(run)
+    return found
+
+
+def _starts_entry(rows: Sequence[Sequence[_Segment]], index: int, text: _Segment) -> bool:
+    """Whether ``text``, on row ``index`` of ``rows`` (top to bottom), starts an entry: it
+    doesn't start in lowercase, and the line above it in its column ended a sentence, or
+    there's none (nothing within two lines above), or it's a heading over the entry, not a
+    line of text that runs on into it (see :func:`_heading_over`)."""
+    if _first_letter_is_lowercase(_segment_text(text)):
+        return False
+    for above in reversed(rows[:index]):
+        if min(segment.baseline for segment in above) - text.baseline > 2.2 * text.size:
+            break
+        column = [segment for segment in above if segment.x0 < text.x1 and segment.x1 > text.x0]
+        if column:
+            last = max(column, key=lambda s: s.x1)
+            if _heading_over(rows, above, last, index, text):
+                return True
+            end = _MARKER_SPAN.sub("", _segment_text(last))
+            return _SENTENCE_END.search(end.rstrip()) is not None
+    return True
+
+
+def _heading_over(
+    rows: Sequence[Sequence[_Segment]],
+    above: Sequence[_Segment],
+    last: _Segment,
+    index: int,
+    text: _Segment,
+) -> bool:
+    """Whether the row ``above`` the entry ``text`` (on row ``index`` of ``rows``), whose
+    segment over the entry that ends furthest right is ``last``, is a heading over it: in
+    other type than the entry ("Chief Events" in bigger type), or centred in the entry's
+    type ("CHRONOLOGY" in bold) when the entry's line isn't (in centred verse, every line
+    is). Centred is measured between the outermost segments in that type, the hanging
+    numbers included. That can take a line of text above for a heading, but the mistake
+    only keeps a number as text, never drops one."""
+    if abs(last.size - text.size) > 0.05 * text.size:
+        return True
+    same = [s for row in rows for s in row if abs(s.size - text.size) <= 0.05 * text.size]
+    left, right = min(s.x0 for s in same), max(s.x1 for s in same)
+    line = [segment for segment in rows[index] if segment.x1 > text.x0]  # not what hangs
+    return _is_centred(_make_line(list(above)), left, right) and not _is_centred(
+        _make_line(line), left, right
+    )
+
+
+def _margin_runs(segments: Sequence[_Segment]) -> list[list[_Segment]]:
+    """The margin's segments in runs, top to bottom: each line number on its own, and the
+    lines of each note, every one starting where the one above it does and a line or less
+    below it."""
+    runs: list[list[_Segment]] = []
+    for segment in sorted(segments, key=lambda s: (-s.baseline, s.x0)):
+        if not _segment_text(segment).isdigit():
+            for run in reversed(runs):
+                last = run[-1]
+                if (
+                    not _segment_text(last).isdigit()
+                    and abs(segment.x0 - last.x0) < 2 * segment.size
+                    and 0 < last.baseline - segment.baseline <= 1.8 * max(segment.size, last.size)
+                ):
+                    run.append(segment)
+                    break
+            else:
+                runs.append([segment])
+            continue
+        runs.append([segment])
+    return runs
+
+
+def _margin_blocks(segments: Sequence[_Segment], page: int, unit: int) -> list[_PageBlock]:
+    """The margin's blocks: each line number on its own, as page furniture (cleanup's page
+    numbers rule), and the sidenotes as notes, a block for each run of lines on one side."""
+    blocks: list[_PageBlock] = []
+    for run in _margin_runs(segments):
+        lines = [_make_line([segment]) for segment in run]
+        if lines[0].text.isdigit():
+            blocks.append(_PageBlock(lines, page, unit, Band.MARGIN))
+        else:
+            blocks.append(_PageBlock(lines, page, unit, role=Role.FOOTNOTE))
+    return blocks
+
+
+def _overlap(a: _Segment, b: _Segment) -> float:
+    """How far two segments overlap across the page."""
+    return max(0.0, min(a.x1, b.x1) - max(a.x0, b.x0))
+
+
+def _segment_text(segment: _Segment) -> str:
+    return _line_text([segment], segment.size, segment.baseline)
+
+
+# --- Columns ---------------------------------------------------------------------------------
+
+
 def _reading_units(segments: list[_Segment]) -> list[list[_Segment]]:
-    """Split the page body into units read one after another: one column at a time."""
+    """Split the page body into units read one after another: one column at a time.
+
+    Segments that cross a gutter (see :func:`_spans_gutter`) cut the page into bands, read
+    top to bottom; inside a band of columns the columns are read left to right.
+    """
     if not segments:
         return []
-    gutter = _gutter(segments)
-    if gutter is None:
+    gutters = _gutters(segments)
+    if not gutters:
         return [segments]
+    width = max(s.x1 for s in segments) - min(s.x0 for s in segments)
     units: list[list[_Segment]] = []
     region: list[_Segment] = []
-    region_is_columns: bool | None = None
+    region_is_columns = True
 
     def flush() -> None:
         if not region:
             return
-        if region_is_columns:
-            left = [s for s in region if s.x0 + s.x1 < 2 * gutter]
-            right = [s for s in region if s.x0 + s.x1 >= 2 * gutter]
-            units.extend(unit for unit in (left, right) if unit)
-        else:
+        if not region_is_columns:
             units.append(list(region))
+            return
+        columns: list[list[_Segment]] = [[] for _ in range(len(gutters) + 1)]
+        for segment in region:
+            columns[bisect.bisect(gutters, (segment.x0 + segment.x1) / 2)].append(segment)
+        units.extend(column for column in columns if column)
 
-    for segment in sorted(segments, key=lambda s: (-s.baseline, s.x0)):
-        crosses = segment.x0 < gutter - 1 and segment.x1 > gutter + 1
-        if region_is_columns is None or crosses != region_is_columns:
-            region_is_columns = not crosses
+    above: _Line | None = None  # the line just above, if it was read across the page
+    for line in _group_lines(segments):
+        across = _read_across(line.segments, gutters, width)
+        last = [s for s in line.segments if above is not None and _ends_paragraph(above, s)]
+        read_across = {id(segment) for segment in (*across, *last)}
+        for segment in line.segments:
+            is_columns = id(segment) not in read_across
+            if region and is_columns != region_is_columns:
+                flush()
+                region = []
+            region_is_columns = is_columns
             region.append(segment)
-            continue
-        flush()
-        region = [segment]
-        region_is_columns = not crosses
+        above = _make_line(across) if across else None
     flush()
     return units
 
 
-def _gutter(segments: Sequence[_Segment]) -> float | None:
-    """The x of the gap between two columns, or None for a one-column page.
+def _read_across(
+    segments: Sequence[_Segment], gutters: Sequence[float], width: float
+) -> list[_Segment]:
+    """The segments of a line that are read across the page, not in a column: those that span
+    a gutter, and any set just before or after one, with no gutter between (a label, like
+    "Figure 1." before its caption)."""
+    spanning = [segment for segment in segments if _spans_gutter(segment, gutters, width)]
+    return [
+        segment
+        for segment in segments
+        if any(
+            segment is span
+            or (
+                max(segment.x0, span.x0) - min(segment.x1, span.x1)
+                < 1.5 * max(segment.size, span.size)
+                and not any(
+                    min(segment.x1, span.x1) <= gutter <= max(segment.x0, span.x0)
+                    for gutter in gutters
+                )
+            )
+            for span in spanning
+        )
+    ]
 
-    Only "narrow" segments (less than 60% of the text width) count, so a title across both
-    columns doesn't hide the gap. The gap must be in the middle half of the text, most of the
-    page's text must be narrow, and each side must hold a fair share of it.
+
+def _ends_paragraph(above: _Line, segment: _Segment) -> bool:
+    """Whether ``segment`` is the short last line of a paragraph read across the page (a
+    caption's), set flush under ``above``, the paragraph's unfinished line before it."""
+    size = above.size
+    return (
+        _SENTENCE_END.search(above.text) is None
+        and _SENTENCE_END.search(_segment_text(segment)) is not None
+        and abs(segment.x0 - above.x0) < size
+        and abs(segment.size - size) <= 0.1 * size
+        and 0 < above.baseline - segment.baseline <= 1.6 * size
+        and segment.x1 < above.x1
+    )
+
+
+def _spans_gutter(segment: _Segment, gutters: Sequence[float], width: float) -> bool:
+    """Whether a segment spans a gutter, so it isn't in a column: a title over the columns
+    (60% of the text width or more), or one that reaches well into both sides of a gutter,
+    like a short heading centred over it. One that only pokes a little way across (a figure
+    label, a caption's last line) is in the column that holds most of it."""
+    length = segment.x1 - segment.x0
+    for gutter in gutters:
+        if segment.x0 < gutter - 1 and segment.x1 > gutter + 1:
+            reach = min(gutter - segment.x0, segment.x1 - gutter)
+            if length >= 0.6 * width or reach >= 0.25 * length:
+                return True
+    return False
+
+
+def _gutters(segments: Sequence[_Segment]) -> list[float]:
+    """The x of each gap between columns, left to right; none for a one-column page.
+
+    Only "narrow" segments (less than 60% of the text width) vote, so a title across the
+    columns doesn't hide a gap. Sweeping across the page, a gap is a stretch at least 0.6 em
+    wide, with text on both sides, that hardly any narrow segment covers: a few may cross it
+    (a short heading centred over the gutter, a figure label), so one of them can't hide it
+    either. Most of the page's text must be narrow, and each column must be a real column of
+    text (see :func:`_fair_columns`).
     """
     left = min(s.x0 for s in segments)
     right = max(s.x1 for s in segments)
     width = right - left
     if width <= 0:
-        return None
+        return []
     narrow = [s for s in segments if s.x1 - s.x0 < 0.6 * width]
     total = sum(len(s.chars) for s in segments)
     narrow_chars = sum(len(s.chars) for s in narrow)
     if len(narrow) < 6 or narrow_chars < 0.5 * total:
-        return None
-    # Gaps in the union of the narrow segments' spans, in the middle half of the text.
-    spans = sorted((s.x0, s.x1) for s in narrow)
-    best: tuple[float, float] | None = None
-    reach = spans[0][1]
-    for start, end in spans[1:]:
-        if start > reach:
-            low, high = max(reach, left + 0.25 * width), min(start, left + 0.75 * width)
-            if high - low > (best[1] - best[0] if best else 0.0):
-                best = (low, high)
-        reach = max(reach, end)
+        return []
     size = statistics.median(s.size for s in narrow)
-    if best is None or best[1] - best[0] < 0.6 * size:
-        return None
-    gutter = (best[0] + best[1]) / 2
-    left_chars = sum(len(s.chars) for s in narrow if s.x1 <= gutter)
-    right_chars = narrow_chars - left_chars
-    left_count = sum(1 for s in narrow if s.x1 <= gutter)
-    right_count = len(narrow) - left_count
-    if min(left_chars, right_chars) < 0.2 * narrow_chars or min(left_count, right_count) < 3:
-        return None
-    return gutter
+    crossing = max(1, len(narrow) // 25)  # the most narrow segments that may cross a gap
+    events = sorted([(s.x0, 1) for s in narrow] + [(s.x1, -1) for s in narrow])
+    gutters: list[float] = []
+    covered = 0  # how many narrow segments cover the stretch from ``position`` on
+    position = left
+    start: float | None = None  # where the stretch that few cover began
+    seen_text = False
+    for x, step in events:
+        if x > position:
+            if covered > crossing:
+                if start is not None and position - start >= 0.6 * size:
+                    gutters.append((start + position) / 2)
+                start, seen_text = None, True
+            elif start is None and seen_text:
+                start = position
+            position = x
+        covered += step
+    return _fair_columns(gutters, narrow, left, right)
 
 
-def _table_rows(segments: Sequence[_Segment]) -> list[list[_Segment]]:
+def _fair_columns(
+    gutters: list[float], narrow: Sequence[_Segment], left: float, right: float
+) -> list[float]:
+    """Drop gutters until every column between them is a real column of text. Each must:
+
+    * be at least half an even share of the text's width wide: with two columns, the gutter
+      is in the middle half of the text;
+    * hold at least 40% of an even share of the narrow segments' characters. Segments that
+      span a gutter are read across it (see :func:`_spans_gutter`), not in a column, so they
+      don't count;
+    * read as lines of text (see :func:`_holds_lines`), not as the symbols, fractions and
+      conditions scattered about display formulas.
+
+    A weak column is merged with its smaller neighbour. And a column of labels, each on the
+    baseline of a line in the column after it (speakers' names before their speeches, terms
+    before their definitions), is read line by line with that column, not on its own.
+    """
+    width = right - left
+    worded = {id(segment) for segment in narrow if _WORD.search(_segment_text(segment))}
+    while gutters:
+        columns: list[list[_Segment]] = [[] for _ in range(len(gutters) + 1)]
+        for segment in narrow:
+            if not _spans_gutter(segment, gutters, width):
+                columns[bisect.bisect(gutters, (segment.x0 + segment.x1) / 2)].append(segment)
+        edges = [left, *gutters, right]
+        chars = [sum(len(segment.chars) for segment in column) for column in columns]
+        share = 0.4 / len(columns) * sum(chars)
+        weak = [
+            n for n, column in enumerate(columns)
+            if chars[n] < share
+            or edges[n + 1] - edges[n] < 0.5 * width / len(columns)
+            or not _holds_lines(column, worded)
+        ]  # fmt: skip
+        if weak:
+            weakest = min(weak, key=lambda n: chars[n])
+            if weakest == 0:
+                del gutters[0]
+            elif weakest == len(gutters) or chars[weakest - 1] <= chars[weakest + 1]:
+                del gutters[weakest - 1]
+            else:
+                del gutters[weakest]
+            continue
+        labels = [n for n in range(len(gutters)) if _labels(columns[n], columns[n + 1])]
+        if not labels:
+            break
+        del gutters[labels[0]]
+    return gutters
+
+
+def _holds_lines(column: Sequence[_Segment], worded: set[int]) -> bool:
+    """Whether a column's segments read as lines of text: three lines or more, set a line
+    apart (stacked fractions and limits are closer), with a word of two letters or more in
+    at least half of them (the ids in ``worded``)."""
+    if 2 * sum(1 for segment in column if id(segment) in worded) < len(column):
+        return False
+    lines = _group_lines(column)
+    if len(lines) < 3:
+        return False
+    gaps = [above.baseline - below.baseline for above, below in itertools.pairwise(lines)]
+    return statistics.median(gaps) >= 0.9 * statistics.median(s.size for s in column)
+
+
+def _labels(column: Sequence[_Segment], after: Sequence[_Segment]) -> bool:
+    """Whether ``column`` holds labels for the lines of text in the column ``after`` it:
+    short entries beside longer ones (fewer than TABLE_WORDS words each on average, and
+    TABLE_WORDS or more), two in three of them or more on the baseline of a line there.
+    Columns of short entries side by side (a list of names set in columns) aren't labels."""
+
+    def words(segments: Sequence[_Segment]) -> float:
+        return sum(len(_segment_text(s).split()) for s in segments) / len(segments)
+
+    if words(column) >= TABLE_WORDS or words(after) < TABLE_WORDS:
+        return False
+    beside = sum(
+        1
+        for segment in column
+        if any(abs(entry.baseline - segment.baseline) < 0.4 * entry.size for entry in after)
+    )
+    return 3 * beside >= 2 * len(column)
+
+
+# --- Tables ----------------------------------------------------------------------------------
+
+
+def _table_rows(lines: Sequence[_Line]) -> list[list[_Segment]]:
     """Rows of a table: three or more rows in a row, each with three or more cells that
-    start where the cells of the other rows start."""
-    rows = [row.segments for row in _group_lines(segments) if len(row.segments) >= 3]
+    start where the cells of the other rows start.
+
+    The lines of columns that share their baselines line up like that too, so the cells of
+    a column of running text (see :func:`_is_running_text`) are never part of a table. The
+    rest of the cells are a table if they still make one.
+    """
+    rows = [line.segments for line in lines if len(line.segments) >= 3]
     if len(rows) < 3:
         return []
-    table: list[list[_Segment]] = []
-    run: list[list[_Segment]] = []
 
     def aligned(a: list[_Segment], b: list[_Segment]) -> int:
         size = max(s.size for s in (*a, *b))
         return sum(1 for s in a if any(abs(s.x0 - t.x0) < 0.5 * size for t in b))
 
+    runs: list[list[list[_Segment]]] = []
+    run: list[list[_Segment]] = []
     for row in rows:
         if (
             run
@@ -1488,11 +2100,54 @@ def _table_rows(segments: Sequence[_Segment]) -> list[list[_Segment]]:
             run.append(row)
             continue
         if len(run) >= 3:
-            table.extend(run)
+            runs.append(run)
         run = [row]
     if len(run) >= 3:
-        table.extend(run)
+        runs.append(run)
+    table: list[list[_Segment]] = []
+    for run in runs:
+        prose = _running_text_cells(run)
+        if not prose:
+            table.extend(run)
+            continue
+        cells = [cell for row in run for cell in row if id(cell) not in prose]
+        if cells:
+            table.extend(_table_rows(_group_lines(cells)))
     return table
+
+
+def _running_text_cells(rows: Sequence[Sequence[_Segment]]) -> set[int]:
+    """The cells (their ids) in the columns of ``rows`` that read as running text. A column
+    is the cells whose spans across the page overlap."""
+    columns: list[list[_Segment]] = []
+    reach = -math.inf
+    for cell in sorted((cell for row in rows for cell in row), key=lambda s: s.x0):
+        if columns and cell.x0 < reach:
+            columns[-1].append(cell)
+        else:
+            columns.append([cell])
+        reach = max(reach, cell.x1)
+    return {
+        id(cell)
+        for column in columns
+        if _is_running_text([_segment_text(cell) for cell in column])
+        for cell in column
+    }
+
+
+def _is_running_text(cells: Sequence[str]) -> bool:
+    """Whether a column of cells reads as running text rather than a column of a table:
+    TABLE_WORDS words a cell or more, and two in five cells or more that end a sentence or
+    clause, break a word at the end, or start in lowercase (carrying on the cell above)."""
+    if not cells:
+        return False
+    words = sum(len(cell.split()) for cell in cells) / len(cells)
+    running = sum(
+        1 for cell in cells
+        if _CLAUSE_END.search(cell) or cell.endswith(("-", "­"))
+        or _first_letter_is_lowercase(cell)
+    )  # fmt: skip
+    return words >= TABLE_WORDS and running >= 0.4 * len(cells)
 
 
 def _table_unit(units: Sequence[Sequence[_Segment]], rows: Sequence[Sequence[_Segment]]) -> int:
@@ -1511,53 +2166,358 @@ def _table_block(rows: Sequence[Sequence[_Segment]], page: int, unit: int) -> _P
     return _PageBlock(lines, page, unit, role=Role.TABLE)
 
 
+# --- Blocks ----------------------------------------------------------------------------------
+
+
+def _column_blocks(segments: Sequence[_Segment], page: int, unit: int) -> list[_PageBlock]:
+    """One column's blocks, with a table inside the column (if it has one) in its place."""
+    lines = _group_lines(segments)
+    rows = _table_rows(lines)
+    if not rows:
+        return _unit_blocks(lines, page, unit)
+    tabled = {id(cell) for row in rows for cell in row}
+    blocks = _unit_blocks(_group_lines([s for s in segments if id(s) not in tabled]), page, unit)
+    table_top = rows[0][0].baseline
+    at = next(
+        (n for n, block in enumerate(blocks) if block.lines[0].baseline < table_top), len(blocks)
+    )
+    blocks.insert(at, _table_block(rows, page, unit))
+    return blocks
+
+
 def _unit_blocks(lines: Sequence[_Line], page: int, unit: int) -> list[_PageBlock]:
     """Split one column's lines into blocks (paragraphs, headings, footnotes)."""
     if not lines:
         return []
-    left = min(line.x0 for line in lines)
-    right = max(line.x1 for line in lines)
+    # The column's edges are where its text in the main type size starts and ends, so a
+    # wider heading or a stray line of small print beside it doesn't move them.
+    sizes: Counter[float] = Counter()
+    for line in lines:
+        sizes[round(line.size, 1)] += len(line.text)
+    main_size = max(sizes.items(), key=lambda item: (item[1], item[0]))[0]
+    main = [line for line in lines if abs(line.size - main_size) <= 0.1 * main_size]
+    left = min(line.x0 for line in main)
+    right = max(line.x1 for line in main)
     pitches = [
         a.baseline - b.baseline
         for a, b in itertools.pairwise(lines)
         if abs(a.size - b.size) <= 0.1 * a.size and a.baseline > b.baseline
     ]
     pitch = statistics.median(pitches) if pitches else 1.25 * lines[0].size
+    # Justified text: most lines end where the next one does, so a line that ends short
+    # ended its paragraph (or was broken on purpose).
+    ends = [abs(a.x1 - b.x1) <= 0.5 * a.size for a, b in itertools.pairwise(lines)]
+    justified = bool(ends) and sum(ends) >= 0.5 * len(ends)
+    # Verse: most lines end where the next line's first word would still have fitted, so
+    # they're all broken on purpose, and a short one doesn't end a paragraph (a stanza).
+    fitted = [
+        a.x1 + 0.3 * a.size + _first_word_width(b) < right
+        for a, b in itertools.pairwise(lines)
+        if b.x0 <= left + 0.8 * b.size and 0 < a.baseline - b.baseline <= 1.4 * pitch
+    ]
+    verse = not justified and 2 * sum(fitted) > len(fitted)
+    # Paragraphs marked by an indented first line (a full line, with a flush one under it)
+    # aren't set flush, so a short line in them doesn't end one.
+    indents = any(
+        left + 0.8 * a.size < a.x0 < left + INDENT_EMS * a.size
+        and a.x1 >= right - 2.5 * a.size
+        and b.x0 <= left + 0.8 * b.size
+        and abs(a.size - b.size) <= 0.1 * a.size
+        and 0 < a.baseline - b.baseline <= 1.4 * pitch
+        for a, b in itertools.pairwise(main)
+    )
+    narrow = _narrower_lines(lines, left, pitch)
     blocks: list[_PageBlock] = []
     current: list[_Line] = []
     for line in lines:
-        if current and _starts_block(current, line, pitch, left, right):
+        if current and _starts_block(
+            current,
+            line,
+            pitch,
+            left,
+            right,
+            justified=justified,
+            verse=verse,
+            flush=not indents,
+            narrower=id(line) in narrow,
+        ):
             blocks.append(_PageBlock(current, page, unit))
             current = []
         current.append(line)
     if current:
         blocks.append(_PageBlock(current, page, unit))
+    blocks = _join_captions(blocks, left, right, main_size)
     for number, block in enumerate(blocks):
         first = block.lines[0]
         flush = first.x0 <= left + 0.8 * first.size
-        lowercase = _first_letter_is_lowercase(first.text)
-        block.continues = flush and (number == 0 or lowercase)
+        lowercase = _first_letter_is_lowercase(_text_without_labels(first))
+        block.continues = flush and (lowercase or (number == 0 and not _labelled(first)))
+        # A short centred title over flush text (in body type, with no space or indent to
+        # set it apart) is a heading; not a caption ("Fig. 3."), a formula, or the end of a
+        # centred paragraph (it would start in lowercase). The text under it is in its own
+        # type: a centred line over a bigger heading is a running head ("THE FOUR MILLION 1"
+        # over "CHAPTER I.").
+        following = blocks[number + 1].lines[0] if number + 1 < len(blocks) else None
+        text = block.text
+        block.centred = (
+            following is not None
+            and following.x0 <= left + 0.8 * following.size
+            and abs(following.size - first.size) <= 0.1 * first.size
+            and len(block.lines) <= 3
+            and all(_is_centred(line, left, right) for line in block.lines)
+            and len(text.split()) <= 12
+            and _TITLE_WORD.search(text) is not None
+            and _FORMULA.search(text) is None
+            and not text.endswith((",", ";"))
+            and not lowercase
+            and not is_caption(text)
+        )
     return blocks
 
 
 def _starts_block(
-    current: Sequence[_Line], line: _Line, pitch: float, left: float, right: float
+    current: Sequence[_Line],
+    line: _Line,
+    pitch: float,
+    left: float,
+    right: float,
+    *,
+    justified: bool,
+    verse: bool,
+    flush: bool,
+    narrower: bool,
 ) -> bool:
-    """Whether ``line`` starts a new block after the lines in ``current``."""
+    """Whether ``line`` starts a new block after the lines in ``current``.
+
+    Paragraphs set ``flush``, with no space between them (as browsers print web pages), are
+    told apart by their last line: one that ends a sentence well short of the right edge,
+    where text is justified, or (in ragged text) short enough that the next line's first
+    word would have fitted on it. Not in ``verse``, where every line is broken like that,
+    and not where paragraphs start with an indent.
+
+    A line set ``narrower`` than the column (see :func:`_narrower_lines`), as beside a
+    figure, ends short of the column's edge, and so does the line above it: that doesn't
+    make each one a paragraph.
+    """
     previous = current[-1]
     size = max(previous.size, line.size)
     if abs(previous.size - line.size) > 0.12 * size or line.text.startswith(MARKER_START):
         return True  # a change of type size, or a footnote starting with its marker
+    if _labelled(line) and not (
+        _SENTENCE_END.search(_MARKER_SPAN.sub("", previous.text)) is None
+        and _first_letter_is_lowercase(_text_without_labels(line))
+    ):
+        return True  # a label in the margin before the line, like a speaker's name
     gap = previous.baseline - line.baseline
     if gap > 1.4 * max(pitch, previous.size) + 1 or gap < -0.5 * size:
         return True
     indented = line.x0 > left + 0.8 * size
     if indented and line.x0 > previous.x0 + 0.8 * size:
         return True  # an indented first line after a full one
-    if indented and previous.x1 < right - 2.5 * size:
+    if indented and not narrower and previous.x1 < right - 2.5 * size:
         return True  # an indented line after a short one: one-line paragraphs, dialogue
+    if not indented and _is_centred(previous, left, right):
+        return True  # flush text after a centred title
+    # Where the paragraph's lines end: its own, once it has two (so text set narrower beside
+    # a figure isn't all short), else the column's.
+    edge = max(line.x1, *(before.x1 for before in current)) if len(current) > 1 else right
+    if (
+        flush
+        and not indented
+        and previous.x1 < edge - 2.5 * size
+        and (justified or (not verse and previous.x1 + 0.3 * size + _first_word_width(line) < edge))
+        and _SENTENCE_END.search(_MARKER_SPAN.sub("", previous.text))
+    ):
+        return True  # paragraphs set flush with no space between them: a short line ends one
     # Back to the margin after indented lines that weren't a first-line indent (a quote).
     return len(current) > 1 and line.x0 < previous.x0 - 0.8 * size
+
+
+def _narrower_lines(lines: Sequence[_Line], left: float, pitch: float) -> set[int]:
+    """The lines (by id) of text set narrower than the column, as beside a figure: three
+    lines or more in a row, a line apart and in one size, all starting further in than a
+    paragraph's first line is indented (INDENT_EMS) and level with each other (the first
+    may be indented from the rest). Centred lines, each starting somewhere else, aren't."""
+    narrow: set[int] = set()
+    run: list[_Line] = []
+
+    def finish() -> None:
+        if len(run) >= 3:
+            edge = statistics.median(line.x0 for line in run[1:])
+            level = [line for line in run[1:] if abs(line.x0 - edge) <= 0.5 * line.size]
+            if len(level) == len(run) - 1:
+                narrow.update(id(line) for line in level)
+
+    for line in lines:
+        deep = line.x0 >= left + INDENT_EMS * line.size
+        follows = bool(run) and (
+            abs(run[-1].size - line.size) <= 0.1 * line.size
+            and 0 < run[-1].baseline - line.baseline <= 1.4 * pitch
+        )
+        if deep and follows:
+            run.append(line)
+            continue
+        finish()
+        run = [line] if deep else []
+    finish()
+    return narrow
+
+
+def _join_captions(
+    blocks: Sequence[_PageBlock], left: float, right: float, main_size: float
+) -> list[_PageBlock]:
+    """Give each caption ("Figure 1: …") a block of its own lines, no more and no less: the
+    captions rule in cleanup leaves out the whole block that starts with the label.
+
+    A caption takes the lines after it one at a time, only while each carries it on (see
+    :func:`_caption_goes_on`): the next line in its block, then the first line of the next
+    block (a centred caption's shorter second line is indented from its first, so it starts
+    a block of its own). The first line that doesn't carry it on, and every line after it,
+    are read, in the block they were in. So lines grouped with a caption by mistake, like
+    centred verse set level under it or text set flush under a centred caption, aren't left
+    out with it. A block that isn't a caption as a whole (over CAPTION_MAX_WORDS) is read
+    whole by cleanup, so it stays as it is."""
+    edges = (left, right)
+    result: list[_PageBlock] = []
+    queue = list(reversed(blocks))  # popped from the end: in reading order
+    while queue:
+        block = queue.pop()
+        if not is_caption(block.text):
+            result.append(block)
+            continue
+        caption, rest, holder = block.lines[:1], block.lines[1:], block
+        while True:
+            # The caption's lines are set no wider than the block they're in: a caption
+            # beside a figure is set narrower than the column.
+            measure = max(line.x1 for line in holder.lines)
+            while rest and _caption_goes_on(caption, rest[0], edges, main_size, measure):
+                caption.append(rest.pop(0))
+            if rest or not queue:
+                break
+            after = queue[-1]
+            if not _caption_goes_on(caption, after.lines[0], edges, main_size, None):
+                break
+            queue.pop()
+            caption.append(after.lines[0])
+            rest, holder = after.lines[1:], after
+        result.append(replace(block, lines=caption))
+        if rest:
+            queue.append(replace(holder, lines=rest))  # read, as the block it was in
+    return result
+
+
+def _caption_goes_on(
+    caption: Sequence[_Line],
+    line: _Line,
+    edges: tuple[float, float],
+    main_size: float,
+    measure: float | None,
+) -> bool:
+    """Whether ``line`` is the next line of the caption whose lines so far are ``caption``,
+    in a column whose text runs between ``edges`` in ``main_size`` type. ``measure`` is
+    where the lines of the block that holds both end, if the caption's last line and
+    ``line`` were grouped in one block, else None.
+
+    A caption set as a paragraph, flush with the column's left edge, goes on to the line
+    flush under it in its block where its words go on (see :func:`_goes_on`) or its line
+    wrapped there: the line's first word wouldn't have fitted before the ``measure`` (give
+    or take an em: ragged lines aren't always broken as late as they could be). One that
+    ends shorter is finished, and text or verse set flush under it, in its type, is the
+    page's own. Otherwise (a centred caption, or a line the caption's block didn't take)
+    it goes on only as :func:`_carries_caption` says."""
+    left = edges[0]
+    last = caption[-1]
+    if measure is not None and last.x0 <= left + 0.8 * last.size:
+        room = measure - last.size - (last.x1 + 0.3 * last.size)
+        wrapped = _first_word_width(line) >= room
+        return line.x0 <= left + 0.8 * line.size and (_goes_on(last.text) or wrapped)
+    return _carries_caption(caption, line, edges, main_size)
+
+
+def _carries_caption(
+    caption: Sequence[_Line], line: _Line, edges: tuple[float, float], main_size: float
+) -> bool:
+    """Whether ``line``, right under a caption whose lines so far are ``caption``, carries
+    it on, in a column whose text runs between ``edges`` in ``main_size`` type.
+
+    Where it sits can't tell: centred verse or a motto set right under a caption, in its
+    type, looks just like the caption's next line, wherever the caption ends (a bare label,
+    "Plate IV.", or a line that reaches across the column), and a line joined to a caption
+    is left out with it. So the caption's own words must show it isn't finished: its last
+    line ends in a hyphen (a word broken in two) or in a word that can't end a caption
+    ("the", "of", "and": see :data:`_CAPTION_GOES_ON`). Nothing about the line under it is
+    enough, not even a lowercase start (a poem's first line may have one). A caption that
+    wraps anywhere else has the rest read on its own, out of place: a doubtful line read
+    rather than verse lost.
+
+    The line must also be in the caption's type size, right under it (a line apart, no
+    more), and clear of the column's left edge (text set flush there is the column's own,
+    even in lowercase), and either centred under the caption's last line or under a caption
+    set smaller than the text. And the two together must still be a caption to cleanup, or
+    cleanup would read the caption too. Only the line joins: the lines after it join only
+    while each carries the caption on in turn."""
+    left, right = edges
+    last = caption[-1]
+    size = last.size
+    centred = (
+        last.x0 > left + 0.8 * size
+        and last.x1 < right - 0.8 * size
+        and abs((line.x0 + line.x1) - (last.x0 + last.x1)) <= 2 * size
+    )
+    return (
+        _goes_on(last.text)
+        and is_caption(join_lines(before.text for before in caption))
+        and is_caption(join_lines(before.text for before in (*caption, line)))
+        and abs(line.size - size) <= 0.1 * size
+        and 0 < last.baseline - line.baseline <= 1.6 * size
+        and line.x0 > left + 0.8 * line.size
+        and (centred or size < 0.95 * main_size)
+    )
+
+
+def _goes_on(text: str) -> bool:
+    """Whether a caption's line can't be its last: it ends in a hyphen (a word broken over
+    the line) or in a word that always has more after it ("the", "of", "and")."""
+    text = _MARKER_SPAN.sub("", text).rstrip()
+    if text.endswith(("-", "\u00ad", "\u2010")):
+        return True
+    words = text.split()
+    return bool(words) and words[-1] in _CAPTION_GOES_ON
+
+
+def _labelled(line: _Line) -> bool:
+    """Whether a line of text starts with a label in the margin (see :func:`_margin`)."""
+    return line.segments[0].label and not all(segment.label for segment in line.segments)
+
+
+def _text_without_labels(line: _Line) -> str:
+    """The line's own text, without the labels in the margin beside it."""
+    text = [segment for segment in line.segments if not segment.label]
+    if not text or len(text) == len(line.segments):
+        return line.text
+    return _line_text(text, line.size, line.baseline)
+
+
+def _first_word_width(line: _Line) -> float:
+    """How wide the line's first word is (after a label in the margin, if it has one)."""
+    chars = next((s for s in line.segments if not s.label), line.segments[0]).chars
+    end = chars[0].x1
+    for before, char in itertools.pairwise(chars):
+        if char.space_before or _gap(before, char):
+            break
+        end = char.x1
+    return end - chars[0].x0
+
+
+def _is_centred(line: _Line, left: float, right: float) -> bool:
+    """Whether a line is centred between ``left`` and ``right``, well clear of both (more
+    than a paragraph indent) and not broken at a hyphen."""
+    before, after = line.x0 - left, right - line.x1
+    return (
+        min(before, after) > 3 * line.size
+        and abs(before - after) <= max(1.5 * line.size, 0.05 * (right - left))
+        and not line.text.endswith(("-", "\u00ad", "\u2010"))
+    )
 
 
 def _first_letter_is_lowercase(text: str) -> bool:
@@ -1722,7 +2682,7 @@ def _is_bare_numeral(block: _PageBlock) -> bool:
 def _is_heading(block: _PageBlock, body: float) -> bool:
     if len(block.lines) > 4 or len(block.text) > 200:
         return False
-    if block.size >= HEADING_RATIO * body:
+    if block.size >= HEADING_RATIO * body or block.centred:
         return True
     return len(block.lines) == 1 and is_chapter_heading(block.text)
 
@@ -1801,6 +2761,11 @@ def _first_note(
     evidence than a marker, so it confirms a plain label only if every label from there to
     the foot's end has a raised marker or number in the text too: "1 Annalen…" under
     "1905¹ and" is a note, but exercises "1.", "2.", "3." under "AB² is" stay text.
+
+    A label run into its first word (see :func:`_run_in`) is weaker still: it may be a word
+    of the text ("1A Baker Street", "2I and 2J"). A raised number that may be an exponent
+    never confirms one ("2The" under "a²"), and one run into "A" or "I" needs a raised
+    marker with its number in the text, as LibreOffice's notes have: a rule isn't enough.
     """
     markers, maybes = raised
 
@@ -1808,16 +2773,24 @@ def _first_note(
         over = foot[index - 1].lines[-1] if index else above
         return _ruled(foot[index], over, left, rules)
 
-    def pointed_at(label: tuple[str, bool] | None) -> bool:
-        return label is None or label[1] or label[0] in markers or label[0] in maybes
+    def pointed_at(block: _PageBlock) -> bool:
+        label = _note_label(block)
+        if label is None or label[1] or label[0] in markers:
+            return True
+        return label[0] in maybes and _run_in(block) is None
 
     def is_note(index: int) -> bool:
         label = _note_label(foot[index])
         if label is None:
             return False
-        if label[1] or label[0] in markers or ruled(index):
+        if label[1] or label[0] in markers:
             return True
-        return label[0] in maybes and all(pointed_at(_note_label(b)) for b in foot[index:])
+        run_in = _run_in(foot[index])
+        if run_in == "letter":
+            return False
+        if ruled(index):
+            return True
+        return run_in is None and label[0] in maybes and all(map(pointed_at, foot[index:]))
 
     for index, block in enumerate(foot):
         if _note_label(block) is not None:
@@ -1843,6 +2816,16 @@ def _note_label(block: _PageBlock) -> tuple[str, bool] | None:
     if plain is None or not _WORD.search(text, plain.end()):
         return None
     return plain.group(1), False
+
+
+def _run_in(block: _PageBlock) -> str | None:
+    """How a block's plain label runs into its first word, if it does: "word" for "1The…"
+    or "1“The…", "letter" for "1A…" or "1I…" (see :data:`_PLAIN_LABEL`), else None."""
+    text = block.lines[0].text
+    plain = _PLAIN_LABEL.match(text)
+    if plain is None or plain.end() > plain.end(1):
+        return None  # no label, or one set apart by a space, a stop or a bracket
+    return "word" if _RUN_IN_WORD_START.match(text, plain.end()) else "letter"
 
 
 def _marker_keys(marker: str) -> list[str]:
