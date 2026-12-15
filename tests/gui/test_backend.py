@@ -7,6 +7,7 @@ import contextlib
 import dataclasses
 import errno
 import hashlib
+import http.client
 import io
 import json
 import math
@@ -34,7 +35,7 @@ from tomecast import listen_back, machine, packaging, pronunciations
 from tomecast import voices as voices_module
 from tomecast.ai import cleanup_pass, llama
 from tomecast.ai.cleanup_pass import ServerFactory
-from tomecast.ai.judge import Message, Reply
+from tomecast.ai.judge import EditCheckError, JudgedBook, Message, Reply
 from tomecast.ai.llama import LlamaError
 from tomecast.audio import wav_info, write_silence
 from tomecast.book import Book, Chapter
@@ -5407,3 +5408,162 @@ def test_closing_the_window_stops_the_ai_passs_server_at_once(
     assert backend.worker_thread.isFinished()
     assert model.stopped == 1
     assert time.monotonic() - started < 5
+
+
+class BrokenAiModel(AiModel):
+    """A model whose connection breaks partway through its first reply, raising an error the
+    runner doesn't turn into its own (the review's probe)."""
+
+    def generate_json(
+        self, messages: Sequence[Message], schema: Mapping[str, object], max_tokens: int,
+        timeout: float,
+    ) -> Reply:  # fmt: skip
+        raise http.client.IncompleteRead(b"")
+
+
+def test_a_model_that_breaks_unexpectedly_turns_the_ai_pass_off_and_says_so(
+    qtbot: QtBot, make_backend: MakeBackend, ai_files: AiFiles, tmp_path: Path
+) -> None:
+    """The review's finding: an error the pass didn't expect left the window on "working",
+    with Choose a voice greyed out and Convert refused, until the user found Stop."""
+    model = BrokenAiModel()
+    backend = make_backend(ai_server=model)
+    _open(qtbot, backend, _book_with_stray_lines(tmp_path))
+    rules_alone = _speakable_texts(backend)
+    _tidy_up(qtbot, backend)
+    assert (backend.aiCleanup, backend.aiStep) == (False, "off")
+    assert "IncompleteRead" in backend.errorMessage and "rules alone" in backend.errorMessage
+    assert (model.started, model.stopped) == (1, 1)
+    assert _speakable_texts(backend) == rules_alone
+    backend.goTo("voice")
+    assert backend.screen == "voice"
+
+
+def test_an_error_the_worker_doesnt_expect_turns_the_ai_pass_off_and_says_so(
+    qtbot: QtBot,
+    make_backend: MakeBackend,
+    ai_files: AiFiles,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even an error that gets past the pass (the worker reports it as failed) turns the
+    switch off and lets the book go on with the rules alone."""
+
+    def run_pass(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("a bug in the pass")
+
+    monkeypatch.setattr(cleanup_pass, "run_pass", run_pass)
+    backend = make_backend(ai_server=AiModel())
+    _open(qtbot, backend, _book_with_stray_lines(tmp_path))
+    rules_alone = _speakable_texts(backend)
+    _tidy_up(qtbot, backend)
+    assert (backend.aiCleanup, backend.aiStep) == (False, "off")
+    assert backend.errorMessage == (
+        "Something went wrong: a bug in the pass. The AI pass is off, so the book is cleaned "
+        "by the rules alone."
+    )
+    assert _speakable_texts(backend) == rules_alone
+    backend.goTo("voice")
+    assert backend.screen == "voice"
+
+
+def test_choose_a_voice_and_convert_wait_for_lines_being_put_back(
+    qtbot: QtBot,
+    make_backend: MakeBackend,
+    ai_files: AiFiles,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The review's finding: Convert didn't wait for a Restore that was still being made on
+    the worker, so the audiobook left out lines the list said were put back."""
+    engines = Engines()
+    backend = make_backend(engines, ai_server=AiModel())
+    _open(qtbot, backend, _book_with_stray_lines(tmp_path))
+    rules_alone = _speakable_texts(backend)
+    _tidy_up(qtbot, backend)
+    release = threading.Event()
+    restore = JudgedBook.restore
+
+    def slow_restore(self: JudgedBook, places: frozenset[tuple[int, int]]) -> JudgedBook:
+        release.wait(10)  # a big book on a slow computer
+        return restore(self, places)
+
+    monkeypatch.setattr(JudgedBook, "restore", slow_restore)
+    backend.restoreAiLine(0)
+    assert backend.aiLeftOutLabel == "LEFT OUT BY THE AI PASS · 3 LINES · 3 PUT BACK"
+    backend.goTo("voice")
+    assert backend.screen == "chapters"  # waits for the book to be made again
+    backend.startConversion()
+    assert backend.screen == "chapters"  # and so does Convert
+
+    release.set()
+    qtbot.waitUntil(lambda: backend.screen == "voice")  # then it goes on by itself
+    assert _speakable_texts(backend) == rules_alone
+    backend.startConversion()
+    assert backend.screen == "converting"
+    qtbot.waitUntil(lambda: backend.screen != "converting", timeout=CONVERSION_TIMEOUT)
+    assert backend.screen == "done", backend.errorMessage
+    assert engines.texts == rules_alone
+    assert " ".join(engines.texts).count(AI_JUNK) == 3  # every line put back is spoken
+
+
+def test_a_restore_that_fails_leaves_the_book_and_the_list_as_they_were(
+    qtbot: QtBot,
+    make_backend: MakeBackend,
+    ai_files: AiFiles,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = make_backend(ai_server=AiModel())
+    _open(qtbot, backend, _book_with_stray_lines(tmp_path))
+    _tidy_up(qtbot, backend)
+    tidied = _speakable_texts(backend)
+
+    def broken_restore(self: JudgedBook, places: frozenset[tuple[int, int]]) -> JudgedBook:
+        raise EditCheckError("kept line 3 changed")
+
+    monkeypatch.setattr(JudgedBook, "restore", broken_restore)
+    backend.restoreAiLine(0)
+    backend.goTo("voice")  # waits, and doesn't go on once it fails
+    qtbot.waitUntil(lambda: backend.errorMessage != "")
+    assert backend.errorMessage == (
+        "Something went wrong: kept line 3 changed. The lines left out are as they were."
+    )
+    assert backend.aiLeftOut[0]["back"] is False
+    assert backend.aiLeftOutLabel == "LEFT OUT BY THE AI PASS · 3 LINES"
+    assert backend.screen == "chapters"
+    assert _speakable_texts(backend) == tidied
+    backend.goTo("voice")
+    assert backend.screen == "voice"
+
+
+def test_back_to_the_drop_screen_stops_the_ai_pass(
+    qtbot: QtBot,
+    make_backend: MakeBackend,
+    ai_files: AiFiles,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Back closes the book (as "Convert another" does): a pass that's running stops, with
+    its server, and the switch goes off."""
+    model = AiModel(block=True)
+    stopped: list[bool] = []
+
+    def stop_all_servers() -> None:  # as the real one: a request waiting on it ends at once
+        stopped.append(True)
+        model.release.set()
+
+    monkeypatch.setattr(llama, "stop_all_servers", stop_all_servers)
+    backend = make_backend(ai_server=model)
+    _open(qtbot, backend, _book_with_stray_lines(tmp_path))
+    backend.setAiCleanup(True)
+    backend.acceptAiDownload()
+    qtbot.waitUntil(model.asking.is_set)
+
+    backend.goTo("drop")
+    assert backend.screen == "drop"
+    assert (backend.aiCleanup, backend.aiStep, backend.aiProgressLabel) == (False, "off", "")
+    assert stopped == [True]
+    qtbot.waitUntil(lambda: model.stopped == 1)
+    qtbot.wait(100)  # the worker's (stopped) result arrives, and is dropped
+    assert (backend.aiCleanup, backend.aiStep, backend.errorMessage) == (False, "off", "")

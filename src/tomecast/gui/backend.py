@@ -705,6 +705,7 @@ class Backend(QObject):
         self._ai_groups: list[LeftOut] = []
         self._ai_restored: frozenset[tuple[int, int]] = frozenset()
         self._ai_restore_job: int | None = None
+        self._ai_then_voice = False  # Choose a voice was pressed while lines were put back
         self._refresh_ai_note()
 
         hints = QGuiApplication.styleHints()
@@ -936,6 +937,11 @@ class Backend(QObject):
             return
         if screen in ("voice", "names") and self._aiStep == "working":
             return  # Choose a voice waits for the AI pass
+        if screen == "voice" and self._ai_restore_job is not None:
+            # Lines are being put back (or left out again) on the worker: Choose a voice goes
+            # on once the book is made again, so the voice reads what the list shows.
+            self._ai_then_voice = True
+            return
         if screen == "voice" and self._aiStep == "consent":
             self.setAiCleanup(False)  # going on without saying yes to the download: not now
         if screen == "drop":
@@ -1225,6 +1231,7 @@ class Backend(QObject):
             self._screen == "converting"
             or self._loading  # a book is being read: the result would replace this one
             or self._aiStep == "working"
+            or self._ai_restore_job is not None  # the book is being made again
             or self._book is None
             or self._book_path is None
         ):
@@ -1552,6 +1559,24 @@ class Backend(QObject):
         elif job == self._convert_job:
             self._end_conversion()
             self._show("voice")
+        elif job == self._ai_job:
+            # Something the AI pass doesn't expect (it turns every error it knows into a
+            # note): the switch goes off, and the book is cleaned by the rules alone.
+            self._stop_ai()  # its server too, if one is still running
+            self._update("aiCleanup", False)
+            self._update("aiStep", "off")
+            self._refresh_ai_note()
+            message = (
+                f"{message.rstrip('.')}. The AI pass is off, so the book is cleaned by the "
+                "rules alone."
+            )
+        elif job == self._ai_restore_job:
+            # The book couldn't be made again: it stays as it was, and so does the list.
+            self._ai_restore_job = None
+            self._ai_then_voice = False
+            self._ai_restored = self._judged.restored if self._judged is not None else frozenset()
+            self._refresh_ai_list()
+            message = f"{message.rstrip('.')}. The lines left out are as they were."
         else:
             return  # a job the window no longer waits for
         self._update("errorMessage", message)
@@ -1706,6 +1731,7 @@ class Backend(QObject):
         self._ai_groups = []
         self._ai_restored = frozenset()
         self._ai_restore_job = None
+        self._ai_then_voice = False
         for name, value in (
             ("aiCleanup", False), ("aiStep", "off"), ("aiProgressLabel", ""),
             ("aiChaptersDone", 0), ("aiChaptersTotal", 0), ("aiLeftOut", []),
@@ -1782,10 +1808,19 @@ class Backend(QObject):
     @Slot(int, object)
     def _on_ai_restored(self, job: int, judged: JudgedBook) -> None:
         if job != self._ai_restore_job:
-            return  # a later click is on its way
+            return  # a later click is on its way, or the book was closed
         self._ai_restore_job = None
+        if self._screen == "converting":
+            # Never change the book being voiced (Convert waits for this, so it shouldn't
+            # happen): the list goes back to what the book has.
+            self._ai_restored = self._judged.restored if self._judged is not None else frozenset()
+            self._refresh_ai_list()
+            return
         self._judged = judged
         self._apply_cleanup(keep_selection=True)
+        if self._ai_then_voice:
+            self._ai_then_voice = False
+            self.goTo("voice")
 
     def _update(self, name: str, value: object) -> None:
         """Set the property ``name`` and emit ``<name>Changed`` if its value changed."""
