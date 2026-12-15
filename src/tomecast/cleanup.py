@@ -10,13 +10,15 @@ The rules (see "Cleanup" in docs/architecture.md):
 ``page-numbers``
     Page numbers and running headers and footers: a line on its own at the top or bottom of
     a page that is a page number ("12", "xiv", "Page 12 of 300"), or whose text (with digits
-    ignored) recurs in the same place on several pages. Only for books with pages (PDF).
+    ignored) recurs in the same place on several pages, and line numbers in the margin
+    beside the text. Only for books with pages (PDF).
 ``footnote-markers``
     Superscript footnote markers ("Della¹ counted" reads "Della counted").
 ``footnotes``
-    Footnote text: dropped (the default), read at the end of its chapter, or kept where
-    it was printed. A chapter that is nothing but notes (an "Endnotes" section) is dropped
-    whole, title and all, when its notes are, unless its title refers to a note.
+    Footnote text, and sidenotes in the margin: dropped (the default), read at the end of
+    its chapter, or kept where it was printed. A chapter that is nothing but notes (an
+    "Endnotes" section) is dropped whole, title and all, when its notes are, unless its
+    title refers to a note.
 ``links``
     Web addresses and email addresses.
 ``captions``
@@ -321,7 +323,8 @@ def _furniture_key(text: str) -> str:
 def _find_furniture(raw: Sequence[RawChapter]) -> set[tuple[int, int]]:
     """Find page numbers and running headers and footers, as (chapter, block) indices.
 
-    Only blocks the reader found on their own at the top or bottom of a page count. A block
+    Only blocks the reader found on their own at the top, bottom or side of a page count
+    (a line number in the margin is on its own at the side). A block
     is furniture if it's a page number, or if its text (digits ignored) is in the same band
     on at least three pages (two, in a book of four pages or fewer), or if a layout model
     marked it as a page header or footer (:attr:`Block.furniture`).

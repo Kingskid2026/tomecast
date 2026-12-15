@@ -124,12 +124,15 @@ _FONT_KEYS = {name: f"F{number}" for number, name in enumerate([*FONTS, *TYPESET
 
 @dataclass(frozen=True, slots=True)
 class Span:
-    """A run of text in one font. ``rise`` lifts it above the line, as superscripts are."""
+    """A run of text in one font. ``rise`` lifts it above the line, as superscripts are.
+    ``word_gap`` is the gap between words in the typeset fonts, in thousandths of an em:
+    wider than a space to justify a line (see :func:`justified_line`)."""
 
     text: str
     size: float = BODY_SIZE
     font: str = "regular"
     rise: float = 0.0
+    word_gap: float = _TYPESET_SPACE
 
 
 @dataclass(frozen=True, slots=True)
@@ -416,6 +419,25 @@ class PageBuilder:
         return self
 
 
+def typeset_width(text: str, size: float = BODY_SIZE) -> float:
+    """How wide ``text`` (printable ASCII) is set in a typeset font, from the first letter's
+    start to the last one's end, with the usual gaps between words."""
+    words = text.split(" ")
+    units = _TYPESET_LETTER * sum(map(len, words)) + _TYPESET_SPACE * (len(words) - 1)
+    return units / 1000 * size
+
+
+def justified_line(x: float, y: float, text: str, width: float, size: float = BODY_SIZE) -> Line:
+    """A line of ``text`` in the "typeset" font, its word gaps widened so that it fills
+    ``width`` exactly, as a justified line does."""
+    words = text.split(" ")
+    letters = _TYPESET_LETTER * sum(map(len, words))
+    gap = (width / size * 1000 - letters) / (len(words) - 1)
+    if not _TYPESET_SPACE <= gap < 1000:
+        raise ValueError(f"{text!r} can't be justified to {width} points")
+    return Line(x, y, (Span(text, size, "typeset", word_gap=gap),))
+
+
 def wrap(text: str, width: int = 62, *, hyphenate: bool = False) -> list[str]:
     """Break a paragraph into lines of about ``width`` characters (for long sample text).
 
@@ -462,17 +484,10 @@ def _tex_symbols(text: str, font: str) -> str:
     return text.translate({ord(char): code for char, code in _TEX_SYMBOL_CODES.items()})
 
 
-def typeset_width(text: str, size: float) -> float:
-    """How far ``text`` set in a typeset font moves the pen, in points (printable ASCII and
-    spaces only), so tests can place text exactly."""
-    letters = len(text) - text.count(" ")
-    return size * (letters * _TYPESET_LETTER + text.count(" ") * _TYPESET_SPACE) / 1000
-
-
-def _typeset_text(text: str) -> bytes:
+def _typeset_text(text: str, word_gap: float = _TYPESET_SPACE) -> bytes:
     """Text in a typeset font, as a TJ array: a ligature character is its glyph's code, and a
-    space is a gap the width of a space, as TeX leaves it. A glyph with kerns has them
-    around it."""
+    space is a gap the width of a space (or ``word_gap``), as TeX leaves it. A glyph with
+    kerns has them around it."""
     words = []
     for word in text.split(" "):
         parts: list[bytes] = []
@@ -496,7 +511,7 @@ def _typeset_text(text: str) -> bytes:
                 raise ValueError(f"the typeset fonts have no {character!r}")
         parts.append(b"<" + codes.hex().encode() + b">")
         words.append(b" ".join(parts))
-    return b"[" + f" -{_TYPESET_SPACE} ".encode().join(words) + b"] TJ"
+    return b"[" + f" -{word_gap:.2f} ".encode().join(words) + b"] TJ"
 
 
 def _typeset_font(objects: _Objects, ligatures: str, name: str | None = None) -> int:
@@ -577,7 +592,7 @@ def _content(page: PdfPage) -> bytes:
             parts.append(
                 f"/{_FONT_KEYS[span.font]} {span.size:.2f} Tf {span.rise:.2f} Ts ".encode()
                 + (
-                    _typeset_text(span.text)
+                    _typeset_text(span.text, span.word_gap)
                     if span.font in TYPESET_FONTS
                     else _pdf_string(_tex_symbols(span.text, span.font)) + b" Tj"
                 )
