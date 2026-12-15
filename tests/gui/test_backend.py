@@ -35,6 +35,7 @@ from tomecast.book import Book, Chapter
 from tomecast.cleanup import CleanupOptions, CleanupResult, Matter, clean, is_numbered_chapter
 from tomecast.convert import plan_chunks
 from tomecast.downloads import (
+    LOST_CARD_REASON,
     UPDATE_FAILED_NOTE,
     Asset,
     DownloadError,
@@ -4285,6 +4286,145 @@ def test_a_failure_after_the_card_was_lost_doesnt_roll_back(
     new_build = tmp_path / "data" / asset.path / asset.sha256[:12]
     assert build_in_use(asset, tmp_path / "data") == new_build  # not rolled back...
     assert failure(asset, tmp_path / "data") is None  # ...and not blamed
+
+
+# --- A build that loses the card on every book (#86) -------------------------------------------
+
+
+def _card_update(
+    tmp_path: Path, make_backend: MakeBackend, engines: Engines
+) -> tuple[Asset, Path, Path, Backend]:
+    """A graphics-card engine update that passes its check. Returns the asset, the old build,
+    the new one, and the window."""
+    asset, legacy = _engine_update(tmp_path)
+    backend = make_backend(
+        engines, gpu=True, assets=(asset,), engine_check=lambda r, g, c: lambda n, o: None
+    )
+    return asset, legacy, tmp_path / "data" / asset.path / asset.sha256[:12], backend
+
+
+def test_an_update_that_loses_the_card_on_three_books_is_rolled_back_in_the_window(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
+) -> None:
+    engines = Engines()
+    asset, legacy, new_build, backend = _card_update(tmp_path, make_backend, engines)
+    root = tmp_path / "data"
+    _open(qtbot, backend, _short_book(tmp_path))
+    books: list[list[str]] = []
+    for book in range(3):
+        before = len(engines.texts)
+        engines.lost_at = before + 1  # each book loses the card on its first piece
+
+        _convert(qtbot, backend)
+
+        assert backend.screen == "done"  # the book is made all the same...
+        assert DEVICE_LOST_NOTE in backend.warnings
+        assert engines.made[-1].pinned == {"engine": new_build}
+        books.append(engines.texts[before:])
+        if book < 2:
+            assert UPDATE_FAILED_NOTE not in backend.warnings
+            assert build_in_use(asset, root) == new_build  # the first two don't roll back
+            assert failure(asset, root) is None
+    assert books[2] == books[0]  # ...with every piece: nothing lost
+
+    assert backend.warnings[-1] == UPDATE_FAILED_NOTE  # the third
+    assert build_in_use(asset, root) == legacy
+    assert failure(asset, root) == LOST_CARD_REASON
+
+    engines.lost_at = None
+    _convert(qtbot, backend)  # the next book
+
+    assert backend.screen == "done"
+    assert engines.made[-1].pinned == {"engine": legacy}  # the build that worked on the card
+    assert UPDATE_FAILED_NOTE not in backend.warnings
+
+
+def test_books_that_fail_after_losing_the_card_count_too_in_the_window(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
+) -> None:
+    engines = Engines()
+    asset, legacy, new_build, backend = _card_update(tmp_path, make_backend, engines)
+    root = tmp_path / "data"
+    _open(qtbot, backend, _short_book(tmp_path))
+    for _ in range(2):
+        engines.lost_at = engines.fail_from = len(engines.texts) + 1  # then the CPU fails
+        _convert(qtbot, backend)
+        assert backend.screen == "voice"
+        assert UPDATE_FAILED_NOTE not in backend.errorMessage
+        assert build_in_use(asset, root) == new_build
+    engines.lost_at = engines.fail_from = len(engines.texts) + 1
+
+    _convert(qtbot, backend)
+
+    assert backend.screen == "voice"
+    assert backend.errorMessage.endswith(
+        f"{UPDATE_FAILED_NOTE} Start again to make the book with it."
+    )
+    assert build_in_use(asset, root) == legacy
+    assert failure(asset, root) == LOST_CARD_REASON
+
+    engines.lost_at = engines.fail_from = None
+    _convert(qtbot, backend)  # Start again
+
+    assert backend.screen == "done"
+    assert engines.made[-1].pinned == {"engine": legacy}
+
+
+def test_stopping_after_the_card_was_lost_doesnt_count(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
+) -> None:
+    engines = Engines()
+    asset, _, new_build, backend = _card_update(tmp_path, make_backend, engines)
+    engines.lost_at, engines.block_at = 1, 2  # the card is lost, then the user stops
+    _open(qtbot, backend, _short_book(tmp_path))
+    backend.goTo("voice")
+    backend.startConversion()
+    qtbot.waitUntil(engines.blocked.is_set)
+
+    backend.cancelConversion()
+    engines.release.set()
+    qtbot.waitUntil(lambda: bool(engines.made) and engines.made[0].closed)
+    qtbot.wait(300)
+
+    assert engines.made[0].device_lost
+    assert build_in_use(asset, tmp_path / "data") == new_build
+    assert "lost_card" not in _installed_state(tmp_path)["slots"]["engine"]
+
+
+def test_books_that_ran_out_of_graphics_memory_dont_count_in_the_window(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
+) -> None:
+    engines = Engines()
+    asset, _, new_build, backend = _card_update(tmp_path, make_backend, engines)
+    _open(qtbot, backend, _short_book(tmp_path))
+
+    for _ in range(3):
+        engines.oom_at = len(engines.texts) + 1
+        _convert(qtbot, backend)
+        assert backend.screen == "done"
+
+    assert UPDATE_FAILED_NOTE not in backend.warnings
+    assert build_in_use(asset, tmp_path / "data") == new_build
+    assert "lost_card" not in _installed_state(tmp_path)["slots"]["engine"]
+
+
+def test_a_proven_build_never_rolls_back_for_lost_cards_in_the_window(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
+) -> None:
+    engines = Engines()
+    asset, _, new_build, backend = _card_update(tmp_path, make_backend, engines)
+    _open(qtbot, backend, _short_book(tmp_path))
+    _convert(qtbot, backend)  # on the card throughout: proven
+    qtbot.waitUntil(lambda: _installed_state(tmp_path)["slots"]["engine"]["proven"] is True)
+
+    for _ in range(3):
+        engines.lost_at = len(engines.texts) + 1
+        _convert(qtbot, backend)
+        assert backend.screen == "done"
+
+    assert UPDATE_FAILED_NOTE not in backend.warnings
+    assert build_in_use(asset, tmp_path / "data") == new_build
+    assert "lost_card" not in _installed_state(tmp_path)["slots"]["engine"]
 
 
 def test_the_switch_is_said_even_if_the_cpus_first_try_fails(

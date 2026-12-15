@@ -17,8 +17,9 @@ There are two kinds of asset:
   SHA-256>/``, next to the build in use, and ``installed.json`` in the data folder records
   which build of each archive is in use. :func:`prepare` switches to a new build only after
   the self-checks of the voices that use it have passed; until then, and if one fails, the
-  build in use stays in use. A switched-to build that then fails a real run is rolled back
-  (:func:`roll_back`) until it has finished one (:func:`mark_proven`). Each archive usually
+  build in use stays in use. A switched-to build that then fails a real run, or loses the
+  graphics card on 3 books (:func:`lost_card`), is rolled back (:func:`roll_back`) until it
+  has finished one (:func:`mark_proven`). Each archive usually
   keeps two builds: the one in use, plus either the new one (if it is waiting or failed its
   check) or the previous one (to go back to); see :func:`_clean_up` for when it keeps three.
 
@@ -86,6 +87,10 @@ UPDATE_NO_SPACE_NOTE = (
     "The disk doesn't have enough free space for the voice engine update, so Tomecast kept "
     "using the previous version."
 )
+# A switched-to engine build that has lost the graphics card on this many books, without
+# finishing one on the card, is rolled back (lost_card(), #86).
+LOST_CARD_BOOKS = 3
+LOST_CARD_REASON = f"the graphics card stopped working on {LOST_CARD_BOOKS} books with it"
 
 
 class DownloadError(RuntimeError):
@@ -259,6 +264,10 @@ class _Slot:
     proven: bool = True
     # SHA-256 -> {"tomecast", "reason", "at" (seconds since 1970), "during" ("check"/"run")}
     failed: dict[str, dict[str, str]] = field(default_factory=dict)
+    # Books that lost the graphics card on `current` while it was unproven (#86, see
+    # lost_card()). Tomecast 0.2.x doesn't know the key: its save drops it, which only starts
+    # the count again.
+    lost_card: int = 0
 
 
 def data_dir() -> Path:
@@ -638,24 +647,73 @@ def roll_back(
         slots = _load(root)
         for name, folder in used.items():
             slot = slots.get(name)
-            if (
-                slot is None
-                or slot.current is None
-                or folder != root / slot.current
-                or slot.proven
-                or _chosen_by_newer(slot)
-                or not slot.previous
-                or not build_sha256(root / slot.previous)
-            ):
+            if slot is None or not _can_roll_back(slot, folder, root):
                 continue
-            bad = build_sha256(root / slot.current)
-            if bad is not None:
-                slot.failed[bad] = _failure_record(reason, during="run")
-            slot.current, slot.previous, slot.proven = slot.previous, None, True
+            _go_back(slot, root, reason)
             rolled = True
         if rolled:
             _save(root, slots)
     return rolled
+
+
+def lost_card(
+    root: Path,
+    used: Mapping[str, Path],
+    cancelled: IsCancelled | None = None,
+    *,
+    wait: float = ROLL_BACK_WAIT,
+) -> bool:
+    """A run lost the graphics card with the engine builds ``used`` (reset by its driver, or
+    the driver crashed), and finished or failed on the CPU: count it against each that
+    :func:`roll_back` could roll back (switched to by this Tomecast or an older one, and not
+    yet proven), and once one has lost the card on :data:`LOST_CARD_BOOKS` books, roll it
+    back as :func:`roll_back` does. True if anything was rolled back (#86).
+
+    One lost card is usually the driver's doing, so it's never blamed on the build at once.
+    But a build whose own graphics code loses the card does so on every book, and every book
+    is then made on the CPU, which never proves it, so it would stay in use for good. A book
+    that finishes on the card proves the build (:func:`mark_proven`), which ends the count.
+    If another Tomecast holds the install lock for more than ``wait`` seconds, nothing is
+    counted this time (False)."""
+    rolled = False
+    if not used:
+        return rolled  # the card wasn't lost: nothing to count, so no lock to wait for
+    with contextlib.suppress(_Busy), _locked(root, cancelled, wait):
+        slots = _load(root)
+        changed = False
+        for name, folder in used.items():
+            slot = slots.get(name)
+            if slot is None or not _can_roll_back(slot, folder, root):
+                continue
+            slot.lost_card += 1
+            changed = True
+            if slot.lost_card >= LOST_CARD_BOOKS:
+                _go_back(slot, root, LOST_CARD_REASON)
+                rolled = True
+        if changed:
+            _save(root, slots)
+    return rolled
+
+
+def _can_roll_back(slot: _Slot, folder: Path, root: Path) -> bool:
+    """``folder`` is ``slot``'s build in use, it hasn't finished a run yet, this Tomecast (or
+    an older one) chose it, and the build before it is still there to go back to."""
+    return (
+        slot.current is not None
+        and folder == root / slot.current
+        and not slot.proven
+        and not _chosen_by_newer(slot)
+        and bool(slot.previous)
+        and build_sha256(root / str(slot.previous)) is not None
+    )
+
+
+def _go_back(slot: _Slot, root: Path, reason: str) -> None:
+    """Make the previous build the one in use again, and record why the current one failed."""
+    bad = build_sha256(root / str(slot.current))
+    if bad is not None:
+        slot.failed[bad] = _failure_record(reason, during="run")
+    slot.current, slot.previous, slot.proven, slot.lost_card = slot.previous, None, True, 0
 
 
 def mark_proven(
@@ -678,7 +736,8 @@ def mark_proven(
         for name, folder in used.items():
             slot = slots.get(name)
             if slot and slot.current and folder == root / slot.current and not slot.proven:
-                slot.proven = changed = True
+                slot.proven, slot.lost_card = True, 0
+                changed = True
         if changed:
             _save(root, slots)
         proven = True
@@ -957,6 +1016,7 @@ def _effective(asset: Asset, root: Path, slots: Mapping[str, _Slot]) -> _Slot:
             recorded.chosen_by,
             recorded.proven,
             {sha: dict(record) for sha, record in recorded.failed.items()},
+            recorded.lost_card,
         )
     failed = {sha: dict(record) for sha, record in recorded.failed.items()}
     for found in _builds_on_disk(asset, root):
@@ -1001,8 +1061,15 @@ def _load(root: Path) -> dict[str, _Slot]:
             chosen_by=str(entry.get("chosen_by", "")),
             proven=entry.get("proven", True) is not False,
             failed=_failures(entry.get("failed")),
+            lost_card=_count(entry.get("lost_card")),
         )
     return slots
+
+
+def _count(value: object) -> int:
+    """``lost_card`` from installed.json: a whole number from 0 up, else 0 (missing, as an
+    older Tomecast saves it, or not a count)."""
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
 
 
 def _failures(value: object) -> dict[str, dict[str, str]]:
@@ -1029,6 +1096,7 @@ def _save(root: Path, slots: Mapping[str, _Slot]) -> None:
                 "chosen_by": slot.chosen_by,
                 "proven": slot.proven,
                 **({"failed": slot.failed} if slot.failed else {}),
+                **({"lost_card": slot.lost_card} if slot.lost_card else {}),
             }
             for name, slot in sorted(slots.items())
         },

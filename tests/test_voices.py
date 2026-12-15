@@ -313,3 +313,36 @@ def test_the_premium_voice_is_recommended_on_a_card_with_room_for_it() -> None:
     assert recommend(_machine(), _card(2 * GiB, 2 * GiB)).voice == "kokoro"
     assert recommend(_machine(), _card(8 * GiB, GiB)).voice == "kokoro"
     assert 4 * GiB == machine.PREMIUM_MIN_GPU_BYTES
+
+
+# --- Which build a lost graphics card counts against (#86) --------------------------------------
+
+
+def test_a_lost_card_counts_against_the_engine_build_alone(tmp_path: Path) -> None:
+    builds = {AUDIOCPP_VULKAN.slot: tmp_path / "engine", ESPEAK_NG.slot: tmp_path / "espeak"}
+    engine = audiocpp.AutoKokoro(tmp_path, use_gpu=True)
+    assert voices.lost_card_on(engine, builds) == {}  # the card was fine
+
+    engine.fell_back = engine.device_lost = True  # lost, and carried on on the CPU
+
+    assert voices.lost_card_on(engine, builds) == {AUDIOCPP_VULKAN.slot: tmp_path / "engine"}
+
+
+def test_a_lost_card_isnt_counted_after_running_out_of_memory_or_without_one(
+    tmp_path: Path,
+) -> None:
+    builds = {AUDIOCPP_VULKAN.slot: tmp_path / "engine", ESPEAK_NG.slot: tmp_path / "espeak"}
+    short_of_memory = audiocpp.AutoKokoro(tmp_path, use_gpu=True)
+    short_of_memory.fell_back = short_of_memory.device_lost = short_of_memory.out_of_memory = True
+    card_off = audiocpp.AutoKokoro(tmp_path, use_gpu=False)
+
+    assert voices.lost_card_on(short_of_memory, builds) == {}
+    assert voices.lost_card_on(card_off, builds) == {}
+
+
+def test_a_lost_card_under_the_premium_voice_is_never_counted(tmp_path: Path) -> None:
+    builds = {AUDIOCPP_VULKAN.slot: tmp_path / "engine"}
+    engine = ming.AutoMing(tmp_path, use_gpu=True, if_card_fails="cpu")
+    engine.fell_back = engine.device_lost = True  # as the premium voice on the CPU leaves it
+
+    assert voices.lost_card_on(engine, builds) == {}
