@@ -1002,3 +1002,55 @@ def test_contents_entries_with_lines_between_dont_start_chapters_in_a_pdf(
     assert [c.title for c in result.book.chapters] == ["CONTENTS", "CHAPTER I.", "CHAPTER II."]
     assert result.matter == (Matter.CONTENTS, None, None)
     _assert_voiced(result, *texts)
+
+
+@pytest.mark.parametrize(
+    "title",
+    ["A Scandal in Bohemia", "A Scandal in Bohemia and Other Stories", "Arthur Conan Doyle"],
+)
+def test_a_short_opening_with_prose_under_the_book_s_title_is_read(title: str) -> None:
+    """A short opening section titled as the book (or with part of its title, or its
+    author's name) is a title page, unless it has a paragraph of prose: then it's the text
+    under the title, as a fact sheet sets its opening paragraph, and it's read. A half-title
+    page without prose is still front matter."""
+    opening = SCANDAL.rsplit(" He was, I take it", 1)[0]  # 76 words
+    assert len(opening.split()) < FRONT_MATTER_WORDS
+    book = _book(
+        (title, (opening,)),
+        ("II", (LONG,)),
+        title="A Scandal in Bohemia",
+        authors=("Arthur Conan Doyle",),
+    )
+    half_title = _book(
+        ("A Scandal in Bohemia", ("Arthur Conan Doyle",)),
+        ("I", (LONG,)),
+        title="A Scandal in Bohemia",
+        authors=("Arthur Conan Doyle",),
+    )
+
+    result = clean(book)
+
+    assert result.matter == (None, None)
+    _assert_voiced(result, opening)
+    assert clean(half_title).matter == (Matter.FRONT, None)
+
+
+def test_an_empty_opening_section_titled_in_lowercase_is_read() -> None:
+    """A PDF reader can take a line carried on from the line before for a heading ("called to
+    order by the Speaker.", in type bigger than a page of small print). The section it
+    starts may have no text of its own, but its title isn't a title page's: it starts in
+    lowercase. It's read, not skipped as empty front matter. An empty section titled with a
+    credit line ("by Lewis Carroll") still is front matter."""
+    book = _book(
+        ("Congressional Record", ()),
+        ("called to order by the Speaker.", ()),
+        ("PRAYER", (LONG,)),
+        title="Congressional Record",
+    )
+    credit = _book(("by Lewis Carroll", ()), ("I", (LONG,)), title="Alice")
+
+    result = clean(book)
+
+    assert result.matter == (Matter.FRONT, None, None)
+    assert result.book.chapters[1].title == "called to order by the Speaker."
+    assert clean(credit).matter == (Matter.FRONT, None)

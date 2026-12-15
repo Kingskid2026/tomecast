@@ -10,13 +10,15 @@ The rules (see "Cleanup" in docs/architecture.md):
 ``page-numbers``
     Page numbers and running headers and footers: a line on its own at the top or bottom of
     a page that is a page number ("12", "xiv", "Page 12 of 300"), or whose text (with digits
-    ignored) recurs in the same place on several pages. Only for books with pages (PDF).
+    ignored) recurs in the same place on several pages, and line numbers in the margin
+    beside the text. Only for books with pages (PDF).
 ``footnote-markers``
     Superscript footnote markers ("Della¹ counted" reads "Della counted").
 ``footnotes``
-    Footnote text: dropped (the default), read at the end of its chapter, or kept where
-    it was printed. A chapter that is nothing but notes (an "Endnotes" section) is dropped
-    whole, title and all, when its notes are, unless its title refers to a note.
+    Footnote text, and sidenotes in the margin: dropped (the default), read at the end of
+    its chapter, or kept where it was printed. A chapter that is nothing but notes (an
+    "Endnotes" section) is dropped whole, title and all, when its notes are, unless its
+    title refers to a note.
 ``links``
     Web addresses and email addresses.
 ``captions``
@@ -321,7 +323,8 @@ def _furniture_key(text: str) -> str:
 def _find_furniture(raw: Sequence[RawChapter]) -> set[tuple[int, int]]:
     """Find page numbers and running headers and footers, as (chapter, block) indices.
 
-    Only blocks the reader found on their own at the top or bottom of a page count. A block
+    Only blocks the reader found on their own at the top, bottom or side of a page count
+    (a line number in the margin is on its own at the side). A block
     is furniture if it's a page number, or if its text (digits ignored) is in the same band
     on at least three pages (two, in a book of four pages or fewer), or if a layout model
     marked it as a page header or footer (:attr:`Block.furniture`).
@@ -1030,10 +1033,14 @@ def _kind_by_title(chapter: Chapter, book_title: str, book_words: int) -> Matter
             return kind if _looks_like(kind, chapter, book_words) else None
     if words >= FRONT_MATTER_WORDS:
         return None  # a preface, an essay or a story, whatever its title
-    if _SHORT_FRONT_TITLE.search(chapter.title) or (
-        _comparable(chapter.title) and _comparable(chapter.title) == _comparable(book_title)
-    ):
+    if _SHORT_FRONT_TITLE.search(chapter.title):
         return Matter.FRONT
+    if (
+        _comparable(chapter.title)
+        and _comparable(chapter.title) == _comparable(book_title)
+        and not _has_prose(chapter)
+    ):
+        return Matter.FRONT  # a half-title page, not the text's opening paragraph under it
     return None
 
 
@@ -1100,16 +1107,21 @@ def _is_short_preface(chapter: Chapter) -> bool:
 def _front_by_look(chapter: Chapter, book_title: str, authors: Sequence[str]) -> Matter | None:
     """What a short section in the opening run is, when its title and text don't say outright.
 
-    It's front matter if it's empty or untitled, if it reads like a title page (its title is
-    the book's title or part of it, the author's name or a credit line such as "by Lewis
-    Carroll"; it opens with the book's title, the author or "BY MARK TWAIN"), or if it's an
-    e-book producer's note. A section that opens with a heading the reader missed
-    ("CONTENTS") is what the heading says. Anything else, such as a short poem or prologue,
-    is part of the book.
+    It's front matter if it's empty or untitled (not when its title starts in lowercase and
+    isn't a credit line: that's text carried on from a line before, taken for a heading), if
+    it reads like a title page (its title is the book's title or part of it, the author's
+    name or a credit line such as "by Lewis Carroll"; it opens with the book's title, the
+    author or "BY MARK TWAIN"), or if it's an e-book producer's note. A section that opens
+    with a heading the reader missed ("CONTENTS") is what the heading says. A section with a
+    paragraph of prose doesn't read like a title page, whatever its title: a fact sheet's
+    opening paragraph under its title is its text. Anything else, such as a short poem or
+    prologue, is part of the book.
     """
     if _words(chapter) >= FRONT_MATTER_WORDS:
         return None
     if not chapter.title or _words(chapter) == 0:
+        if _starts_lowercase(chapter.title) and not _is_credit(chapter.title):
+            return None  # text carried on from the line before, read as a title: not one
         return Matter.FRONT
     opening = chapter.paragraphs[0]
     if len(opening.split()) <= 4:
@@ -1118,6 +1130,8 @@ def _front_by_look(chapter: Chapter, book_title: str, authors: Sequence[str]) ->
             return kind
     if _PRODUCER_NOTE.search(" ".join((chapter.title, *chapter.paragraphs))):
         return Matter.FRONT
+    if _has_prose(chapter):
+        return None  # a title page has no paragraph of prose: this is the text's opening
     book = _word_list(book_title)
     names = [name for name in map(_word_list, authors) if name]
     title = _word_list(chapter.title)

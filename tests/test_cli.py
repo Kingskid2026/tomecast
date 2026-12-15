@@ -1206,6 +1206,28 @@ def test_convert_cleanup_options(tmp_path: Path, capsys: pytest.CaptureFixture[s
     )
 
 
+def test_convert_says_what_cleanup_left_out_when_it_leaves_nothing_to_read(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A book whose text cleanup leaves all out isn't a book with no text: the error says
+    what was left out."""
+    page = PageBuilder()
+    for cells in [("Item", "Cost", "Day"), ("Combs", "$1.87", "Monday"),
+                  ("Chain", "$21", "Tuesday"), ("Hair", "$20", "Friday")]:  # fmt: skip
+        for column, cell in enumerate(cells):
+            page.line(cell, y=page.y, x=72 + column * 110)
+        page.y -= 14
+    book = build_pdf(tmp_path / "prices.pdf", [page.page])
+
+    assert cli.main(["convert", str(book)]) == 1
+
+    err = capsys.readouterr().err
+    assert "no readable text" not in err
+    assert "nothing is left to read in prices.pdf" in err
+    assert "Left out: tables (1)." in err
+    assert not (tmp_path / "prices.m4b").exists()
+
+
 def test_convert_rejects_an_unknown_footnote_choice(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
