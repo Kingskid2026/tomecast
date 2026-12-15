@@ -1,0 +1,60 @@
+# The Great Gatsby, F. Scott Fitzgerald (1925, public domain in the US since 2021), the Standard Ebooks EPUB, read with Tomecast's EPUB reader: the imprint, the dedication and the epigraph (sections of their own, which the cleanup rules leave out as front matter), then two passages of chapter IX: Wolfshiem's letter, signed "Yours truly" and "Meyer Wolfshiem", and young Gatz's schedule and resolves, one short line per paragraph, with times and ditto marks. Every line of the schedule is the book's own text.
+# Columns: gold label (keep, drop, chapter_start, either), whether Tomecast's cleanup
+# rules already remove the line (rules) or not (-), the line. Labelled by hand.
+either	rules	Imprint
+drop	rules	This ebook is the product of many hours of hard work by volunteers for Standard Ebooks, and builds on the hard work of other literature lovers made possible by the public domain.
+drop	rules	This particular ebook is based on a transcription from Faded Page and on digital scans from the Internet Archive.
+drop	rules	The source text and artwork in this ebook are believed to be in the United States public domain; that is, they are believed to be free of copyright restrictions in the United States. They may still be copyrighted in other countries, so users located outside of the United States must check their local laws before using this ebook. The creators of, and contributors to, this ebook dedicate their contributions to the worldwide public domain via the terms in the CC0 1.0 Universal Public Domain Dedication. For full license information, see the Uncopyright at the end of this ebook.
+drop	rules	Standard Ebooks is a volunteer-driven project that produces ebook editions of public domain literature using modern typography, technology, and editorial standards, and distributes them free of cost. You can download this and other ebooks carefully produced for true book lovers at standardebooks.org.
+either	rules	Dedication
+keep	rules	Once again to Zelda
+either	rules	Epigraph
+keep	rules	Then wear the gold hat, if that will move her; If you can bounce high, bounce for her too, Till she cry “Lover, gold-hatted, high-bouncing lover, I must have you!”
+keep	rules	Thomas Parke d’Invilliers
+keep	-	I went back to the drawing-room and thought for an instant that they were chance visitors, all these official people who suddenly filled it. But, though they drew back the sheet and looked at Gatsby with shocked eyes, his protest continued in my brain:
+keep	-	“Look here, old sport, you’ve got to get somebody for me. You’ve got to try hard. I can’t go through this alone.”
+keep	-	Someone started to ask me questions, but I broke away and going upstairs looked hastily through the unlocked parts of his desk﻿—he’d never told me definitely that his parents were dead. But there was nothing﻿—only the picture of Dan Cody, a token of forgotten violence, staring down from the wall.
+keep	-	Next morning I sent the butler to New York with a letter to Wolfshiem, which asked for information and urged him to come out on the next train. That request seemed superfluous when I wrote it. I was sure he’d start when he saw the newspapers, just as I was sure there’d be a wire from Daisy before noon﻿—but neither a wire nor Mr. Wolfshiem arrived; no one arrived except more police and photographers and newspaper men. When the butler brought back Wolfshiem’s answer I began to have a feeling of defiance, of scornful solidarity between Gatsby and me against them all.
+keep	-	Dear Mr. Carraway. This has been one of the most terrible shocks of my life to me I hardly can believe it that it is true at all. Such a mad act as that man did should make us all think. I cannot come down now as I am tied up in some very important business and cannot get mixed up in this thing now. If there is anything I can do a little later let me know in a letter by Edgar. I hardly know where I am when I hear about a thing like this and am completely knocked down and out.
+keep	-	Yours truly
+keep	-	Meyer Wolfshiem
+keep	-	and then hasty addenda beneath:
+keep	-	Let me know about the funeral etc do not know his family at all.
+keep	-	When the phone rang that afternoon and Long Distance said Chicago was calling I thought this would be Daisy at last. But the connection came through as a man’s voice, very thin and far away.
+keep	-	“Jimmy sent it to me. I think it’s a very pretty picture. It shows up well.”
+keep	-	“Very well. Had you seen him lately?”
+keep	-	“He come out to see me two years ago and bought me the house I live in now. Of course we was broke up when he run off from home, but I see now there was a reason for it. He knew he had a big future in front of him. And ever since he made a success he was very generous with me.”
+keep	-	He seemed reluctant to put away the picture, held it for another minute, lingeringly, before my eyes. Then he returned the wallet and pulled from his pocket a ragged old copy of a book called Hopalong Cassidy.
+keep	-	“Look here, this is a book he had when he was a boy. It just shows you.”
+keep	-	He opened it at the back cover and turned it around for me to see. On the last flyleaf was printed the word schedule, and the date September 12, 1906. And underneath:
+keep	-	Rise from bed
+keep	-	6:00
+keep	-	a.m.
+keep	-	Dumbbell exercise and wall-scaling
+keep	-	6:15﻿–﻿6:30
+either	-	”
+keep	-	Study electricity, etc.
+keep	-	7:15﻿–﻿8:15
+either	-	”
+keep	-	Work
+keep	-	8:30﻿–﻿4:30
+keep	-	p.m.
+keep	-	Baseball and sports
+keep	-	4:30﻿–﻿5:00
+either	-	”
+keep	-	Practise elocution, poise and how to attain it
+keep	-	5:00﻿–﻿6:00
+either	-	”
+keep	-	Study needed inventions
+keep	-	7:00﻿–﻿9:00
+either	-	”
+keep	-	General Resolves
+keep	-	No wasting time at Shafters or [a name, indecipherable]
+keep	-	No more smokeing or chewing.
+keep	-	Bath every other day
+keep	-	Read one improving book or magazine per week
+keep	-	Save $5.00 [crossed out] $3.00 per week
+keep	-	Be better to parents
+keep	-	“I came across this book by accident,” said the old man. “It just shows you, don’t it?”
+keep	-	“It just shows you.”
+keep	-	“Jimmy was bound to get ahead. He always had some resolves like this or something. Do you notice what he’s got about improving his mind? He was always great for that. He told me I et like a hog once, and I beat him for it.”

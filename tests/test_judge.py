@@ -10,7 +10,15 @@ from pathlib import Path
 import pytest
 
 from tomecast.ai.judge import (
+    CONTENTS_ENTRY,
+    CONTENTS_HEADING,
+    EDITORS_NOTE,
     EXAMPLE,
+    INSIDE_NOTE,
+    NO_WORDS,
+    PAGE_NUMBER,
+    PRODUCERS_NOTE,
+    RUNNING_HEADER,
     SYSTEM_PROMPT,
     Edit,
     EditCheckError,
@@ -29,27 +37,32 @@ from tomecast.ai.judge import (
     chapters_from,
     check_chapters,
     check_edit,
+    check_raw_chapters,
     edge_ranges,
     judge_book,
     judge_lines,
+    junk_signs,
     looks_like_contents_entry,
     looks_like_heading,
     looks_like_sentence,
+    looks_like_title,
     max_tokens,
     messages,
     parse_reply,
     preview,
     prompt,
+    raw_chapters_from,
     request_timeout,
     requests,
     schema,
 )
-from tomecast.book import Book, Chapter
+from tomecast.book import Band, Block, Book, Chapter, RawChapter, Role
+from tomecast.cleanup import CleanupOptions, clean
 
 # Public domain: O. Henry, "The Gift of the Magi" (1905), with the junk a PDF or a scanned
 # text leaves behind.
 STORY = (
-    "THE GIFT OF THE MAGI",  # 0 running header
+    "[Illustration: Della at the mirror]",  # 0 an illustration note
     "One dollar and eighty-seven cents. That was all. And sixty cents of it was in pennies.",
     "12",  # 2 page number
     "Pennies saved one and two at a time by bulldozing the grocer and the vegetable man and "
@@ -180,7 +193,7 @@ def test_max_tokens_is_enough_to_label_every_line_with_the_longest_label() -> No
 def test_prompt_numbers_lines_from_one_shortens_long_ones_and_says_which_to_label() -> None:
     text = prompt(STORY, [1, 3, 5, 6], JudgeOptions(preview_chars=60))
     lines = text.splitlines()
-    assert lines[0] == "[1] THE GIFT OF THE MAGI"
+    assert lines[0] == "[1] [Illustration: Della at the mirror]"
     assert lines[2] == "[3] 12"
     assert lines[3].startswith("[4] Pennies saved one and two") and lines[3].endswith(" …")
     assert len(lines[3]) < 70
@@ -201,13 +214,22 @@ def test_preview_leaves_out_emphasis_marks_but_not_underscores_in_words() -> Non
     assert preview("___", 160) == "___"  # nothing else on the line: shown as it is
 
 
+def asked_lines(lines: Sequence[str], options: JudgeOptions | None = None) -> list[int]:
+    """The lines (0-based) the model would be asked about."""
+    signs = junk_signs(lines)
+    return [i for i, line in enumerate(lines) if can_change(line, signs[i], options or OPTIONS)]
+
+
+OPTIONS = JudgeOptions()
+
+
 def test_the_chat_is_instructions_then_the_worked_example_then_the_lines() -> None:
     options = JudgeOptions()
     chat = messages(STORY, [1, 3], options)
     assert [message["role"] for message in chat] == ["system", "user", "assistant", "user"]
     assert chat[0]["content"] == SYSTEM_PROMPT
     example_lines = [line for line, _ in EXAMPLE]
-    asked = [i + 1 for i, line in enumerate(example_lines) if can_change(line, options)]
+    asked = [i + 1 for i in asked_lines(example_lines)]
     assert chat[1]["content"] == prompt(example_lines, asked, options)
     assert chat[3]["content"] == prompt(STORY, [1, 3], options)
     # The example's answer is itself a valid reply, labelling each line it asks about.
@@ -227,7 +249,7 @@ def test_the_worked_example_shows_each_label_and_survives_the_guards() -> None:
     edit = apply_verdicts(lines, verdicts)
     assert edit.refused == ()  # the example never asks for something the guards refuse
     # Every line it labels drop or chapter_start is one the model would be asked about.
-    assert all(can_change(lines[i], JudgeOptions()) for i in verdicts)
+    assert set(verdicts) <= set(asked_lines(lines))
 
 
 # --- which lines are asked about ---
@@ -237,11 +259,16 @@ def test_the_worked_example_shows_each_label_and_survives_the_guards() -> None:
     ("line", "asked"),
     [
         ("12", True),  # a page number
-        ("THE GIFT OF THE MAGI", True),  # a running header
+        ("THE GIFT OF THE MAGI", True),  # it could be a heading
         ("CHAPTER II.", True),  # a heading: it could start a chapter
         ("CHAPTER I. The Rabbit Hole.", True),  # a heading, even one that ends like a sentence
         ("[Illustration]", True),
         ("* * *", True),
+        ("Transcriber's Note", True),
+        ("And the sky was blue", False),  # a line of verse: no sign of junk, not a heading
+        ("Because I could not stop for Death", False),
+        ("Oh my God", False),
+        ("Yes", False),
         ("So Della did it.", False),  # a sentence: never dropped, never a heading
         ("“Yes.”", False),
         ("", False),
@@ -251,7 +278,7 @@ def test_the_worked_example_shows_each_label_and_survives_the_guards() -> None:
     ],
 )
 def test_only_lines_the_guards_could_let_change_are_asked_about(line: str, asked: bool) -> None:
-    assert can_change(line, JudgeOptions()) is asked
+    assert (asked_lines([line]) == [0]) is asked
 
 
 def test_every_line_worth_asking_about_is_asked_once_in_order_with_context() -> None:
@@ -272,7 +299,7 @@ def test_every_line_worth_asking_about_is_asked_once_in_order_with_context() -> 
 
 
 def test_requests_keep_what_they_ask_about_within_the_window() -> None:
-    lines = [f"Line {i}" for i in range(250)]  # every line could be junk
+    lines = [f"Page {i}" for i in range(250)]  # every line is a page number
     found = requests(lines, JudgeOptions(window_lines=100, context_lines=0))
     assert [len(request.asked) for request in found] == [100, 100, 50]
     assert [i for request in found for i in request.asked] == list(range(250))
@@ -313,7 +340,7 @@ def test_a_drop_on_a_long_line_is_refused_and_the_line_kept() -> None:
 def test_the_drop_limit_counts_words() -> None:
     options = JudgeOptions(max_drop_words=3)
     edit = apply_verdicts(STORY, {0: Verdict.DROP, 7: Verdict.DROP}, options)
-    assert edit.dropped == ()  # "THE GIFT OF THE MAGI" is 5 words, "So Della did it." is 4
+    assert edit.dropped == ()  # the note is 5 words, "So Della did it." is 4
     edit = apply_verdicts(STORY, {2: Verdict.DROP, 4: Verdict.DROP}, options)
     assert edit.dropped == (2, 4)
 
@@ -377,17 +404,217 @@ def test_check_edit_catches_a_dropped_index_that_doesnt_exist() -> None:
         check_edit(Edit(STORY, (Section(None, STORY),), (99,), ()))
 
 
+# --- signs of junk: only these lines can be dropped ---
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        # Short lines of real text the model labels drop (the review of PR #63): verse, headings
+        # inside a chapter, a letter's greeting and closing, a dedication, short dialogue.
+        "Because I could not stop for Death",
+        "He kindly stopped for me",
+        "And the sky was blue",
+        "The Pool of Tears",
+        "PROLOGUE",
+        "Epilogue",
+        "Acknowledgements",
+        "Dear Sir",
+        "Your loving son",
+        "To my mother",
+        "Oh my God",
+        "Never again",
+        "Yes",
+        # From the EPUBs in the gold set.
+        "Success is counted sweetest",
+        "Once again to Zelda",
+        "Yours truly",
+        "Meyer Wolfshiem",
+        "Your affectionate brother, R. Walton",
+        "6:00",
+        "Work",
+        "General Resolves",
+        "MUNICIPAL ELECTIONS",
+        "DEATH OF A LADY AT SYDNEY PARADE",
+        "THE DEATH OF PARNELL 6th October 1891",  # ends in a year, not a page number
+        "Psalm 23",  # one line ending in a number isn't a contents list
+        "Then he fell ill",  # "ill" isn't a roman numeral
+        "VIVID",
+        "[Exeunt]",  # a stage direction in brackets isn't an editor's note
+    ],
+)
+def test_a_short_real_line_is_never_dropped_whatever_the_model_says(line: str) -> None:
+    lines = ["It was a dark and stormy night.", line, "The rain fell in torrents."]
+    edit = apply_verdicts(lines, {1: Verdict.DROP})
+    assert edit.dropped == ()
+    assert spoken(edit) == lines
+
+
+def test_the_reviews_lines_all_at_once_are_kept() -> None:
+    lines = [
+        "Because I could not stop for Death",
+        "He kindly stopped for me",
+        "And the sky was blue",
+        "The Pool of Tears",
+        "PROLOGUE",
+        "Epilogue",
+        "Acknowledgements",
+        "Dear Sir",
+        "Your loving son",
+        "To my mother",
+        "Oh my God",
+        "Never again",
+        "Yes",
+    ]
+    edit = apply_verdicts(lines, dict.fromkeys(range(len(lines)), Verdict.DROP))
+    assert edit.dropped == ()
+    assert all(r.reason.startswith("nothing marks it as junk") for r in edit.refused)
+    # The model isn't even asked about the lines of verse: only about the lines that could
+    # be headings, since they could start a chapter.
+    assert [lines[i] for i in asked_lines(lines)] == [
+        "The Pool of Tears",
+        "PROLOGUE",
+        "Epilogue",
+        "Acknowledgements",
+        "Dear Sir",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("line", "sign"),
+    [
+        ("12", PAGE_NUMBER),
+        ("xiv", PAGE_NUMBER),
+        ("- 12 -", PAGE_NUMBER),
+        ("Page 12", PAGE_NUMBER),
+        ("[12]", PAGE_NUMBER),
+        ("* * *", NO_WORDS),
+        ("]", NO_WORDS),
+        ("†", NO_WORDS),
+        ("CONTENTS", CONTENTS_HEADING),
+        ("Table of Contents", CONTENTS_HEADING),
+        ("List of Illustrations", CONTENTS_HEADING),
+        ("[Illustration]", EDITORS_NOTE),
+        ("[Illustration:", EDITORS_NOTE),
+        ("[_Copyright 1894 by George Allen._]]", EDITORS_NOTE),
+        ("TRANSCRIBER'S NOTE", PRODUCERS_NOTE),
+        ("End of Project Gutenberg's Tom Swift, by Victor Appleton", PRODUCERS_NOTE),
+        ("Preface .... xi", CONTENTS_ENTRY),  # dot leaders: an entry on its own
+        ("1776", None),  # a year, not a page number
+        ("6:00", None),
+        ("Psalm 23", None),
+        ("THE GIFT OF THE MAGI", None),
+        ("Epilogue", None),
+        ("", None),
+    ],
+)
+def test_signs_of_junk_on_a_line_alone(line: str, sign: str | None) -> None:
+    assert junk_signs([line]) == (sign,)
+
+
+def test_a_contents_entry_needs_other_entries_near_it() -> None:
+    lines = ["CONTENTS", "Down the Rabbit-Hole 1", "The Pool of Tears 11", "Text.", "Psalm 23"]
+    assert junk_signs(lines)[:3] == (CONTENTS_HEADING, CONTENTS_ENTRY, CONTENTS_ENTRY)
+    alone = ["Text."] * 6 + ["Psalm 23"] + ["Text."] * 6
+    assert set(junk_signs(alone)) == {None}
+    # Under a chapter titled "Contents", the first entries are in its list.
+    assert junk_signs(["The Gift 1", "Text."], title="Contents") == (CONTENTS_ENTRY, None)
+    assert junk_signs(["The Gift 1", "Text."], title="Chapter One") == (None, None)
+
+
+def test_a_running_header_needs_a_page_number_and_to_come_up_again_and_again() -> None:
+    page = ["It was a dark and stormy night."] * 6  # far enough apart not to be a list
+    lines = [
+        "The Pool of Tears",  # the real heading: no page number, so never a running header
+        *page,
+        "THE POOL OF TEARS 13",
+        *page,
+        "14 THE POOL OF TEARS",
+        *page,
+        "THE POOL OF TEARS 15",
+    ]
+    signs = junk_signs(lines)
+    assert [(lines[i], sign) for i, sign in enumerate(signs) if sign] == [
+        ("THE POOL OF TEARS 13", RUNNING_HEADER),
+        ("14 THE POOL OF TEARS", RUNNING_HEADER),
+        ("THE POOL OF TEARS 15", RUNNING_HEADER),
+    ]
+    assert set(junk_signs(lines[:8])) == {None}  # twice isn't enough
+    # Counted across a whole book, it's a running header even if each chapter has one.
+    assert junk_signs(["THE POOL OF TEARS 13"], {"the pool of tears": 3}) == (RUNNING_HEADER,)
+    # A word and a number that come up again and again are numbered headings.
+    psalms = [line for n in (1, 2, 3) for line in (f"Psalm {n}", *page)]
+    assert set(junk_signs(psalms)) == {None}
+    short_psalms = [
+        "Psalm 117",
+        "O praise the LORD, all ye nations.",
+        "Psalm 118",
+        "O give thanks.",
+    ]
+    assert set(junk_signs(short_psalms)) == {None}
+
+
+def test_the_lines_inside_an_editors_note_split_over_lines() -> None:
+    lines = ["[Illustration:", "The White Rabbit", "]", "Down, down, down."]
+    assert junk_signs(lines) == (EDITORS_NOTE, INSIDE_NOTE, NO_WORDS, None)
+    lines = ["[Illustration:", "Alice", "“Who are you?” ]", "Text."]
+    assert junk_signs(lines)[1:3] == (INSIDE_NOTE, INSIDE_NOTE)
+    # With no closing bracket soon after, the lines after it are the book's own.
+    lines = ["[Illustration:", "And the sky was blue", "Text.", "More.", "Then more.", "]"]
+    assert junk_signs(lines)[1] is None
+    # A note that isn't an editor's ("[Published in") marks nothing.
+    lines = ['[Published in "A Masque of Poets"', "at the request of a friend.]"]
+    assert junk_signs(lines) == (None, None)
+
+
+@pytest.mark.parametrize(
+    ("line", "title"),
+    [
+        ("THE POOL OF TEARS", True),
+        ("The Pool of Tears", True),
+        ("Down the Rabbit-Hole", True),
+        ("Advice from a Caterpillar", True),
+        ("Epilogue", True),
+        ("Alice’s Evidence", True),
+        ("And the sky was blue", False),
+        ("Because I could not stop for Death", False),
+        ("Rise from bed", False),
+        ("12", False),
+        ("", False),
+    ],
+)
+def test_looks_like_title(line: str, title: bool) -> None:
+    assert looks_like_title(line) is title
+
+
+def test_a_line_of_verse_cant_start_a_chapter() -> None:
+    lines = ["Text.", "And the sky was blue", "More text."]
+    edit = apply_verdicts(lines, {1: Verdict.CHAPTER_START})
+    assert edit.starts == ()
+    assert edit.refused[0].reason.startswith("it isn't set like a heading")
+
+
+def test_check_edit_catches_a_dropped_line_with_no_sign_of_junk() -> None:
+    lines = ("Text.", "Dear Sir", "More text.")
+    kept = Section(None, ("Text.", "More text."))
+    with pytest.raises(EditCheckError, match="no sign of junk"):
+        check_edit(Edit(lines, (kept,), (1,), (), signs=(None, None, None)))
+    with pytest.raises(EditCheckError, match="no sign of junk"):
+        check_edit(Edit(lines, (kept,), (1,), ()))  # no signs at all
+    check_edit(Edit(lines, (kept,), (1,), (), signs=(None, PAGE_NUMBER, None)))
+
+
 # --- asking the model ---
 
 NO_CONTEXT = JudgeOptions(context_lines=0)
 
 
 def test_judge_lines_maps_request_numbers_back_to_the_whole_text() -> None:
-    lines = [f"Line {i}" for i in range(5)]
+    lines = [f"Page {i}" for i in range(5)]
     model = FakeModel([{"drop": [2]}, {"drop": [1], "chapter_start": [2]}])
     verdicts = judge_lines(lines, model, JudgeOptions(window_lines=3, context_lines=0))
     assert verdicts == {1: Verdict.DROP, 3: Verdict.DROP, 4: Verdict.CHAPTER_START}
-    assert model.prompts[1] == "[1] Line 3\n[2] Line 4\n\nLabel lines 1, 2."
+    assert model.prompts[1] == "[1] Page 3\n[2] Page 4\n\nLabel lines 1, 2."
     assert [model.asked(i) for i in range(2)] == [[1, 2, 3], [1, 2]]
 
 
@@ -406,7 +633,7 @@ def test_judge_lines_shows_context_but_only_asks_about_short_non_sentences() -> 
 
 
 def test_a_bad_reply_is_asked_again_then_the_lines_are_kept() -> None:
-    lines = ["a", "b"]
+    lines = ["12", "* * *"]
     model = FakeModel(["oops", '{"1": "drop", "2": "keep"}'])
     stats = Stats()
     assert judge_lines(lines, model, stats=stats) == {0: Verdict.DROP}
@@ -420,7 +647,7 @@ def test_a_bad_reply_is_asked_again_then_the_lines_are_kept() -> None:
 
 
 def test_a_timed_out_request_is_kept_and_the_next_one_is_asked() -> None:
-    lines = [f"Line {i}" for i in range(6)]
+    lines = [f"Page {i}" for i in range(6)]
     model = FakeModel([{"drop": [1]}, ModelTimeout("slow"), {"drop": [2]}])
     stats = Stats()
     verdicts = judge_lines(lines, model, JudgeOptions(window_lines=2, context_lines=0), stats)
@@ -430,7 +657,7 @@ def test_a_timed_out_request_is_kept_and_the_next_one_is_asked() -> None:
 
 
 def test_timeouts_in_a_row_stop_the_pass_with_what_it_had_so_far() -> None:
-    lines = [f"Line {i}" for i in range(8)]
+    lines = [f"Page {i}" for i in range(8)]
     model = FakeModel([{"drop": [1]}, ModelTimeout("slow"), ModelTimeout("slow")])
     with pytest.raises(JudgeStopped, match="took too long 2 times in a row") as stopped:
         judge_lines(lines, model, JudgeOptions(window_lines=2, context_lines=0))
@@ -439,7 +666,7 @@ def test_timeouts_in_a_row_stop_the_pass_with_what_it_had_so_far() -> None:
 
 
 def test_a_timeout_between_answers_doesnt_count_towards_stopping() -> None:
-    lines = [f"Line {i}" for i in range(8)]
+    lines = [f"Page {i}" for i in range(8)]
     model = FakeModel([ModelTimeout("slow"), {}, ModelTimeout("slow"), {"drop": [2]}])
     verdicts = judge_lines(lines, model, JudgeOptions(window_lines=2, context_lines=0))
     assert verdicts == {7: Verdict.DROP}
@@ -448,7 +675,7 @@ def test_a_timeout_between_answers_doesnt_count_towards_stopping() -> None:
 def test_a_model_that_stops_working_stops_the_pass() -> None:
     model = FakeModel([{"drop": [1]}, ModelError("llama-server isn't running")])
     with pytest.raises(JudgeStopped, match="stopped working") as stopped:
-        judge_lines(["a", "b", "c"], model, JudgeOptions(window_lines=2, context_lines=0))
+        judge_lines(["12", "13", "14"], model, JudgeOptions(window_lines=2, context_lines=0))
     assert stopped.value.verdicts == {0: Verdict.DROP}
 
 
@@ -474,7 +701,7 @@ def test_the_time_limit_grows_with_the_request_and_follows_measured_speeds() -> 
 def test_judge_lines_passes_the_time_limit_to_the_model() -> None:
     model = FakeModel([{}, {}])
     judge_lines(
-        [f"Line {i}" for i in range(4)], model, JudgeOptions(window_lines=2, context_lines=0)
+        [f"Page {i}" for i in range(4)], model, JudgeOptions(window_lines=2, context_lines=0)
     )
     assert all(timeout >= JudgeOptions().min_timeout for timeout in model.timeouts)
 
@@ -568,7 +795,7 @@ def test_edge_ranges_count_paragraphs_across_chapters() -> None:
 
 def test_check_chapters_catches_a_lost_title() -> None:
     chapter = Chapter("Contents", ("The Gift 1", "Text."))
-    edit = apply_verdicts(chapter.paragraphs, {0: Verdict.DROP})
+    edit = apply_verdicts(chapter.paragraphs, {0: Verdict.DROP}, title=chapter.title)
     assert chapters_from(chapter, edit) == [Chapter("Contents", ("Text.",))]
     with pytest.raises(EditCheckError):
         check_chapters(chapter, edit, [Chapter("", ("Text.",))])
@@ -654,8 +881,13 @@ def test_looks_like_sentence(line: str, sentence: bool) -> None:
 def test_a_short_sentence_is_never_dropped_unless_the_guard_is_off() -> None:
     edit = apply_verdicts(STORY, {7: Verdict.DROP})
     assert edit.dropped == () and edit.refused[0].reason == "it looks like a sentence"
+    # With the guard off, a sentence still needs a sign of junk to go.
     edit = apply_verdicts(STORY, {7: Verdict.DROP}, JudgeOptions(keep_sentences=False))
-    assert edit.dropped == (7,)
+    assert edit.dropped == () and edit.refused[0].reason.startswith("nothing marks it as junk")
+    lines = [STORY[1], "Copyright, 1916,"]
+    assert apply_verdicts(lines, {1: Verdict.DROP}).dropped == ()
+    edit = apply_verdicts(lines, {1: Verdict.DROP}, JudgeOptions(keep_sentences=False))
+    assert edit.dropped == (1,)
 
 
 @pytest.mark.parametrize(
@@ -707,7 +939,7 @@ def test_a_chapter_start_on_a_contents_entry_or_a_sentence_is_refused(
         ("F. W. P.", True),
         ("---Thomas Wentworth Higginson", True),
         ("\u2014Shakespeare.", True),
-        ("THE GIFT OF THE MAGI", False),
+        ("[Illustration]", False),
         ("- 12 -", False),
         ("* * *", False),
     ],
@@ -732,14 +964,14 @@ def test_the_title_under_a_chapter_heading_is_never_dropped() -> None:
     lines = ["Text.", "IV", "THE RABBIT SENDS IN A LITTLE BILL"]  # a number the model found
     edit = apply_verdicts(lines, {1: Verdict.CHAPTER_START, 2: Verdict.DROP})
     assert edit.dropped == ()
-    # A page number in figures doesn't name the line after it: that's a running header.
-    lines = ["Text.", "1", "THE GIFT OF THE MAGI", "More text."]
+    # A page number in figures doesn't name the line after it.
+    lines = ["Text.", "1", "TRANSCRIBER'S NOTE", "More text."]
     assert apply_verdicts(lines, {1: Verdict.DROP, 2: Verdict.DROP}).dropped == (1, 2)
     # A chapter's own title counts as the heading before its first line.
     edit = apply_verdicts(["A NARROW ESCAPE", "Text."], {0: Verdict.DROP}, title="CHAPTER I.")
     assert edit.dropped == ()
-    # Under a heading that has a name already, a short line can go (a running header).
-    lines = ["I. A SCANDAL IN BOHEMIA", "THE ADVENTURES OF SHERLOCK HOLMES", "Text."]
+    # Under a heading that has a name already, a short line with a sign of junk can go.
+    lines = ["I. A SCANDAL IN BOHEMIA", "TRANSCRIBER'S NOTE", "Text."]
     assert apply_verdicts(lines, {1: Verdict.DROP}).dropped == (1,)
     edit = apply_verdicts(STORY, {0: Verdict.DROP}, title="The Gift of the Magi")
     assert edit.dropped == (0,)
@@ -747,8 +979,9 @@ def test_the_title_under_a_chapter_heading_is_never_dropped() -> None:
     lines = ["CHAPTER II.", "[Illustration]", "Text.", "CHAPTER III.", "14"]
     edit = apply_verdicts(lines, {1: Verdict.DROP, 4: Verdict.DROP})
     assert edit.dropped == (1, 4)
-    edit = apply_verdicts(["The Gift 1", "Text."], {0: Verdict.DROP}, title="CHAPTER I.")
-    assert edit.dropped == (0,)
+    lines = ["The Gift 1", "The Combs 9", "Text."]
+    edit = apply_verdicts(lines, {0: Verdict.DROP, 1: Verdict.DROP}, title="CHAPTER I.")
+    assert edit.dropped == (0, 1)
 
 
 def test_the_rest_of_a_sentence_on_its_own_line_is_never_dropped() -> None:
@@ -756,6 +989,92 @@ def test_the_rest_of_a_sentence_on_its_own_line_is_never_dropped() -> None:
     assert looks_like_sentence("smiles, with sniffles predominating")
     assert not looks_like_sentence("xiv")  # a page number in lowercase roman numerals
     assert not looks_like_sentence("p")
+
+
+# --- books with a layout (PDF) ---
+
+
+def laid_out_book() -> Book:
+    """A book as the PDF reader makes it: its layout in ``raw``, and ``chapters`` built from
+    the layout with every block kept."""
+    blocks = (
+        Block(("TRANSCRIBER'S NOTE",), page=0),
+        Block(("One dollar and eighty-seven cents. That was all",), page=0),
+        Block(("12",), page=0, band=Band.BOTTOM),
+        Block(("and sixty cents of it was in pennies.",), page=1, continues=True),
+        Block(("CHAPTER II.",), page=1),
+        Block(("There was clearly nothing to do but flop down on the couch.",), page=1),
+        Block(("So Della did it.",), role=Role.BODY, page=1),
+    )
+    raw = (RawChapter("The Gift of the Magi", blocks),)
+    found = clean(Book("T", (), None, (), None, raw), CleanupOptions.keep_everything())
+    return Book("T", (), None, found.book.chapters, None, raw)
+
+
+def test_a_book_with_a_layout_keeps_the_judges_edits_through_cleanup() -> None:
+    """Cleanup rebuilds a PDF's chapters from its layout, so the edits go into the layout."""
+    book = laid_out_book()
+    assert "TRANSCRIBER'S NOTE" in clean(book).book.chapters[0].paragraphs  # the rules miss it
+    model = FakeModel([{"drop": [1], "chapter_start": [5]}])
+    judged = judge_book(book, model)
+    assert judged.dropped == 1 and judged.refused == 0
+    assert model.asked() == [1, 3, 5]  # the note, the page number and the heading
+    # The judged book's layout has the edits, so cleanup keeps them.
+    cleaned = clean(judged.book).book
+    spoken_text = [p for chapter in cleaned.chapters for p in chapter.spoken_paragraphs()]
+    assert spoken_text == [
+        "The Gift of the Magi",
+        "One dollar and eighty-seven cents. That was all and sixty cents of it was in pennies.",
+        "CHAPTER II.",
+        "There was clearly nothing to do but flop down on the couch.",
+        "So Della did it.",
+    ]  # the rules still remove the page number, and join the paragraph it split
+    # Its chapters are rebuilt from the edited layout, as the PDF reader builds them.
+    found = clean(Book("T", (), None, (), None, judged.book.raw), CleanupOptions.keep_everything())
+    assert judged.book.chapters == found.book.chapters
+    # Every block kept is the very block it was, page, band and all.
+    kept = [block for chapter in judged.book.raw for block in chapter.blocks]
+    assert [id(block) for block in kept] == [
+        id(block) for i, block in enumerate(book.raw[0].blocks) if i not in {0, 4}
+    ]
+
+
+def test_a_book_without_a_layout_has_none_after_the_judge() -> None:
+    chapter = Chapter("The Gift of the Magi", ("TRANSCRIBER'S NOTE", "Text."))
+    judged = judge_book(Book("T", (), None, (chapter,)), FakeModel([DROP_EVERYTHING]))
+    assert judged.book.raw == ()
+    assert clean(judged.book).book.chapters[0].paragraphs == ("Text.",)
+
+
+def test_check_raw_chapters_catches_a_changed_or_lost_block() -> None:
+    raw = laid_out_book().raw[0]
+    lines = [" ".join(block.lines) for block in raw.blocks]
+    edit = apply_verdicts(lines, {0: Verdict.DROP}, title=raw.title)
+    made = raw_chapters_from(raw, edit)
+    check_raw_chapters(raw, edit, made)
+    assert made == [RawChapter(raw.title, raw.blocks[1:])]
+    changed = Block(("One dollar and eighty-seven cents.",), page=0)
+    with pytest.raises(EditCheckError):
+        check_raw_chapters(raw, edit, [RawChapter(raw.title, (changed, *raw.blocks[2:]))])
+    with pytest.raises(EditCheckError):
+        check_raw_chapters(raw, edit, [RawChapter(raw.title, raw.blocks[2:])])
+    with pytest.raises(EditCheckError):
+        check_raw_chapters(raw, edit, [RawChapter("Another title", raw.blocks[1:])])
+
+
+def test_judge_book_counts_running_headers_across_the_whole_book() -> None:
+    chapters = tuple(
+        Chapter(f"Chapter {i}", (f"Text {i}.", f"THE GIFT OF THE MAGI {10 + i}", f"More {i}."))
+        for i in range(3)
+    )
+    judged = judge_book(Book("T", (), None, chapters), FakeModel([DROP_EVERYTHING] * 3))
+    assert judged.dropped == 3  # once a chapter, three times in the book
+    alone = judge_book(Book("T", (), None, chapters[:1]), FakeModel([DROP_EVERYTHING]))
+    assert alone.dropped == 0  # once in the book: no sign of a running header
+
+
+def test_edge_ranges_count_the_blocks_of_a_book_with_a_layout() -> None:
+    assert edge_ranges(laid_out_book(), 2) == [[range(0, 2), range(5, 7)]]
 
 
 # --- the gold set (tests/data/judge, public-domain books, labelled by hand) ---
@@ -787,26 +1106,28 @@ def test_the_gold_files_are_well_formed() -> None:
             assert line.strip(), (path.name, "no blank lines")
 
 
-def test_a_model_that_drops_every_gold_line_loses_no_sentence_of_the_books() -> None:
-    """The worst case, on real books: the guards alone decide. Every line of real text that
-    reads as a sentence stays; the only real lines that can go are short ones with no
-    sentence in them (a dedication)."""
+def test_a_model_that_drops_every_gold_line_loses_no_real_line_of_the_books() -> None:
+    """The worst case, on real books: the guards alone decide. No line of real text goes,
+    not even a short one with no sentence in it (a dedication, a line of verse in an EPUB, a
+    heading inside a chapter), because none of them has a sign of junk."""
     lost: list[str] = []
+    junk = removed = 0
     for path in gold_files():
         rows = read_gold(path)
         lines = [line for _, _, line in rows]
         edit = apply_verdicts(lines, dict.fromkeys(range(len(lines)), Verdict.DROP))
-        for index in edit.dropped:
-            label, _, line = rows[index]
-            assert label != "chapter_start", line  # a heading is never dropped
-            if label == "keep":
-                assert not looks_like_sentence(line), line
-                assert len(line.split()) <= JudgeOptions().max_drop_words
-                lost.append(line)
-    # A dedication's lines: short, no sentence, so only the model can keep them. (A play's
-    # stage directions, "[_Exit Ghost._]", are sentences in brackets, poem titles under their
-    # numbers are headings, and "F. W. P." is a signature, so the guards keep those.)
-    assert sorted(lost) == ["From Her Boy", "To Alison Cunningham"]
+        lost += [
+            f"{path.stem}: {rows[index][2]}"
+            for index in edit.dropped
+            if rows[index][0] in {"keep", "chapter_start"}
+        ]
+        junk += sum(1 for label, by_rules, _ in rows if label == "drop" and not by_rules)
+        removed += sum(
+            1 for index in edit.dropped if rows[index][0] == "drop" and not rows[index][1]
+        )
+    assert lost == []
+    # It still removes a good part of the junk the cleanup rules miss.
+    assert removed >= 26 and removed / junk > 0.3
 
 
 def test_a_chapter_name_under_its_number_survives_in_a_book() -> None:
