@@ -23,9 +23,10 @@ the book from where the characters are:
    heading partway through a bookmarked section starts a section of its own, which ends
    after its last entry when other text follows on the same page, or at the first page
    that isn't mostly entries. Otherwise a heading line starts a chapter: one in a noticeably
-   larger font than the body, or one that reads "Chapter N" on its own. Short pages before
-   the first chapter (title page, copyright page, contents) become sections of their own, so
-   cleanup can spot them.
+   larger font than the body, or one that reads "Chapter N" on its own, except an entry on a
+   contents page (many of its lines end in a page number, and so does the line after its own
+   title, or the dotted entry under it). Short pages before the first chapter (title page,
+   copyright page, contents) become sections of their own, so cleanup can spot them.
 7. **Project Gutenberg:** the header and license outside the ``*** START`` and ``*** END``
    markers are dropped, as the TXT and HTML readers do, with the chapters that hold nothing
    else.
@@ -93,6 +94,8 @@ SIDEWAYS_SHARE = 0.2  # refuse a PDF if more of its text than this is set sidewa
 OUTLINE_LEVELS = 2  # bookmark levels used as chapters (chapters, and sections in them)
 DEST_SLACK_EMS = 0.3  # a bookmark may point this far below the top of its heading's line
 PROSE_LINES = 3  # a body-size paragraph this long, after a table of contents, isn't part of it
+ENTRY_LOOKAHEAD = 3  # one-line blocks allowed between a "Chapter N" contents line and its entry
+PAGE_NUMBER_LIMIT = 999  # a bigger number is a page number only in a PDF with that many pages
 
 # Characters to read as something else, or not at all.
 _HYPHEN_CODES = {0x02, 0xFFFE}  # PDFium's marks for a hyphen at the end of a line
@@ -154,6 +157,19 @@ _NOTE_START = re.compile(
     rf"^\s*(?:{MARKER_START}|(?:\d{{1,3}}|[*\u2020\u2021\u00a7\u00b6]+)[.)]?\s)"
 )
 _SENTENCE_END = re.compile(r"[.!?\u2026:][\"'\u201d\u2019)\]]*$")
+# A line of a contents page ends in a page number: "Down the Rabbit-Hole . . . . 1", "Preface xi".
+_CONTENTS_LINE = re.compile(r"[^\W\d_].*?(?:\.\s*\.|\s)\s*(?:\d{1,4}|[ivxlc]{1,6})\s*$", re.I)
+# A contents entry with dot leaders ends in a page number: "The Gift . . . . 3", "Preface . . .
+# v". Stricter than _CONTENTS_LINE, so a line of text ending in "I" or "civil" isn't one.
+_DOTTED_ENTRY = re.compile(r"[^\W\d_].*?\.\s*\.\s*(?:\d{1,4}|[ivxlc]{1,6})\s*$", re.I)
+# What follows "Chapter N" (_CHAPTER_NUMBER) on a line that is a contents entry: a title and a
+# page number ("CHAPTER II. The Watch . . . 7", "CHAPTER IV. The Combs 11") or dot leaders and
+# one ("Chapter 3 . . . 9"). The chapter's own number ("CHAPTER 1") isn't a page number.
+_ENTRY_REST = re.compile(r"(?:[^\W\d_].*?\s\d{1,4}|\.\s*\.\s*(?:\d{1,4}|[ivxlc]{1,6}))\s*$", re.I)
+_CHAPTER_NUMBER = re.compile(
+    rf"^\s*(?:chapter|chap\.|part|book|stave)\s+{NUMBER_PATTERN}\b", re.IGNORECASE
+)
+_LAST_NUMBER = re.compile(r"(\d+)\s*$")
 _JUNK_TITLE = re.compile(
     r"^(?:microsoft\s+word\s*-\s*|untitled\b)|\.(?:docx?|pdf|indd|tex|rtf)$", re.I
 )
@@ -250,7 +266,9 @@ def _read_document(document: Any, path: Path, layout: PageLayout | None = None) 
             f"Most of the text on {_page_list(private_pages)} is in private-use characters, "
             "which mean something only to the font that draws them, so it's left out."
         )
-    starts = _outline_starts(document, pages, blocks) or _heading_starts(blocks, body_size)
+    starts = _outline_starts(document, pages, blocks) or _heading_starts(
+        blocks, body_size, len(pages)
+    )
     blocks, starts = _without_gutenberg_boilerplate(blocks, starts)
     raw = _assemble(blocks, starts, pages, body_size)
     title, authors = _metadata(document, path)
@@ -1148,15 +1166,79 @@ def _block_at(
     return first_on_page[min(later)][0] if later else None
 
 
-def _heading_starts(blocks: Sequence[_PageBlock], body: float) -> list[_Start]:
+def _ends_in_page_number(pattern: re.Pattern[str], text: str, pages: int) -> bool:
+    """Whether ``text`` matches ``pattern``, which ends in a page number, and that number can
+    be a page of this PDF of ``pages`` pages: any number up to PAGE_NUMBER_LIMIT, a bigger one
+    only if the PDF is that long. So the years ending the rows of a list of dates ("Born at
+    Stratford 1564") or a chapter's title ("The Treaty of 1815") aren't page numbers."""
+    if not pattern.search(text):
+        return False
+    number = _LAST_NUMBER.search(text)
+    return number is None or int(number.group(1)) <= max(pages, PAGE_NUMBER_LIMIT)
+
+
+def _contents_pages(blocks: Sequence[_PageBlock], pages: int) -> set[int]:
+    """The pages that read like a table of contents: at least three of their lines, and at
+    least a third (an entry can take two lines: "CHAPTER I." over "The Gift . . . 3"), end in
+    a page number (see _ends_in_page_number)."""
+    lines: Counter[int] = Counter()
+    entries: Counter[int] = Counter()
+    for block in blocks:
+        if block.band is not None:
+            continue
+        for line in block.lines:
+            if any(character.isalpha() for character in line.text):
+                lines[block.page] += 1
+                entries[block.page] += _ends_in_page_number(_CONTENTS_LINE, line.text, pages)
+    return {page for page, count in entries.items() if count >= 3 and 3 * count >= lines[page]}
+
+
+def _is_contents_entry(blocks: Sequence[_PageBlock], index: int, pages: int) -> bool:
+    """Whether the "Chapter N" line ``blocks[index]``, on a contents page, is an entry.
+
+    It is if, after its "Chapter N" part, it ends in a page number ("CHAPTER II. The Watch
+    . . . 7", "Chapter 3 . . . 9"), or if an entry with dot leaders comes under it ("CHAPTER
+    I." over "The Gift . . . 3"), with at most ENTRY_LOOKAHEAD one-line blocks between them
+    ("PART I." over "NUMBER AND MAGNITUDE.", a "PAGE" label). So a chapter's heading on a page
+    that looks like contents because of a list of dates stays a heading: its own number
+    ("CHAPTER 1") isn't a page number, a paragraph under it ends the search, and the rows of
+    the list ("Born at Stratford 1564") have no dot leaders. A year isn't a page number either
+    (see _ends_in_page_number), so "CHAPTER IV. The Treaty of 1815" is a heading.
+    """
+    heading = blocks[index]
+    rest = _CHAPTER_NUMBER.sub("", heading.text, count=1)
+    if _ends_in_page_number(_ENTRY_REST, rest, pages):
+        return True
+    between = 0
+    for block in blocks[index + 1 :]:
+        if block.page != heading.page:
+            return False
+        if block.band is not None:
+            continue
+        if _ends_in_page_number(_DOTTED_ENTRY, block.lines[-1].text, pages):
+            return True
+        if len(block.lines) > 1 or between == ENTRY_LOOKAHEAD:
+            return False
+        between += 1
+    return False
+
+
+def _heading_starts(blocks: Sequence[_PageBlock], body: float, pages: int) -> list[_Start]:
     """Chapter starts at large headings and "Chapter N" lines. A run of headings (with only
-    page headers between them) makes one title: "Chapter One. The Gift"."""
+    page headers between them) makes one title: "Chapter One. The Gift". A "Chapter N" line
+    that is an entry on a contents page ("CHAPTER I." over "The Gift . . . 3") isn't a start.
+    ``pages`` is the PDF's number of pages."""
+    contents = _contents_pages(blocks, pages)
     starts: list[_Start] = []
     index = 0
     while index < len(blocks):
         block = blocks[index]
         starts_chapter = block.role is Role.HEADING and (
-            block.size >= CHAPTER_RATIO * body or is_chapter_heading(block.text)
+            block.size >= CHAPTER_RATIO * body
+            or (
+                is_chapter_heading(block.text)
+                and not (block.page in contents and _is_contents_entry(blocks, index, pages))
+            )
         )
         if not starts_chapter:
             index += 1
