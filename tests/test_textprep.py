@@ -203,6 +203,14 @@ def test_ranges_and_phone_numbers(written: str, spoken: str) -> None:
         ("1/100 of a second", "one one hundredth of a second"),
         ("6 9/13 and 4 7/12 and 6 10/32", "six and nine thirteenths and four and seven twelfths "
          "and six and ten thirty-seconds"),
+        # "of" or a unit after it still makes a fraction after "than" or "over".
+        ("more than 5/12 of the land", "more than five twelfths of the land"),
+        ("over 11/12 of the votes", "over eleven twelfths of the votes"),
+        ("under 3/16", "under three sixteenths"),
+        # A unit outweighs a word like "on"; and 13/16 or 5/32 can't be dates.
+        ("on 3/16 inch plywood", "on three sixteenths inch plywood"),
+        ("on 13/16", "on thirteen sixteenths"),
+        ("since 5/32 of it", "since five thirty-seconds of it"),
     ],
 )  # fmt: skip
 def test_bigger_denominators_are_fractions_where_the_context_says_so(
@@ -223,8 +231,17 @@ def test_bigger_denominators_are_fractions_where_the_context_says_so(
         ("13/45", "thirteen slash forty-five"),
         ("Exposure 1/125 at f/8.", "Exposure one slash one hundred twenty-five at f/8."),
         ("a 1/125 chance", "a one slash one hundred twenty-five chance"),
+        # A word like "on" before it outweighs "of" after it, and words that often come
+        # before a date too ("than", "around") don't make it a fraction.
+        ("On 12/25 of that year we married.", "On December twenty-fifth of that year we married."),
+        ("no later than 11/30 this year", "no later than November thirtieth this year"),
+        ("We meet around 12/25 every year.", "We meet around December twenty-fifth every year."),
+        ("over 12/25 and under 11/30", "over December twenty-fifth and under November thirtieth"),
+        ("just 12/25", "just December twenty-fifth"),
+        ("Born 11/16 in the city, died 3/16.", "Born November sixteenth in the city, died March "
+         "sixteenth."),
     ],
-)
+)  # fmt: skip
 def test_without_that_context_a_bigger_denominator_reads_as_before(
     written: str, spoken: str
 ) -> None:
@@ -271,6 +288,11 @@ def test_mixed_fractions_written_with_a_hyphen(written: str, spoken: str) -> Non
         ("a call for 300-1200 volunteers", "a call for three hundred to one thousand two hundred "
          "volunteers"),
         ("the number of men, 500-1000,", "the number of men, five hundred to one thousand,"),
+        # Before a word like "men" it's a count, even after "number".
+        ("Their number was 500-1000 men.",
+         "Their number was five hundred to one thousand men."),
+        ("the number, 300-1200 soldiers,",
+         "the number, three hundred to one thousand two hundred soldiers,"),
     ],
 )  # fmt: skip
 def test_a_range_is_not_a_phone_number(written: str, spoken: str) -> None:
@@ -293,6 +315,9 @@ def test_a_range_is_not_a_phone_number(written: str, spoken: str) -> None:
          "four"),
         ("It was 555-0123.", "It was five five five, zero one two three."),
         ("Call (555) 123-4567.", "Call five five five, one two three, four five six seven."),
+        ("Reach me at 555-1234 tonight.", "Reach me at five five five, one two three four "
+         "tonight."),
+        ("Write to us at 555-1234.", "Write to us at five five five, one two three four."),
     ],
 )  # fmt: skip
 def test_phone_numbers_are_still_read_digit_by_digit(written: str, spoken: str) -> None:
@@ -311,6 +336,12 @@ def test_phone_numbers_are_still_read_digit_by_digit(written: str, spoken: str) 
         ("about 1 250 000 people", "about one million two hundred fifty thousand people"),
         ("10 000 men marched.", "ten thousand men marched."),
         ("from 10 000 to 20 000", "from ten thousand to twenty thousand"),
+        ("10 000-20 000 men", "ten thousand to twenty thousand men"),
+        ("2 500 - 3 000 men", "two thousand five hundred to three thousand men"),
+        ("1 100 000 men", "one million one hundred thousand men"),
+        # After a month, a group that starts with 0 can't be a year.
+        ("In May 10 000 men marched.", "In May ten thousand men marched."),
+        ("He paid $10 000 for it.", "He paid ten thousand dollars for it."),
         ("10 000–20 000 men", "ten thousand to twenty thousand men"),
         ("It fell to -10 000 metres.", "It fell to minus ten thousand metres."),
         ("A population of 1,00,000.", "A population of one hundred thousand."),
@@ -338,6 +369,28 @@ def test_other_ways_of_writing_numbers(written: str, spoken: str) -> None:
         # More groups than the trillions: a table of numbers, not one number.
         ("Row: 101 202 303 404 505 606.", "Row: one hundred one two hundred two three hundred "
          "three four hundred four five hundred five six hundred six."),
+        # From Milman's edition of Gibbon (Gutenberg #25717): a date and its year...
+        ("of Yesdegird dates from his accession, June 16 632.",
+         "of Yesdegird dates from his accession, June sixteenth six hundred thirty-two."),
+        # ...two page ranges...
+        ("in his Pindar, vol. ii. p. 86-96 243-248]",
+         "in his Pindar, vol. ii. page eighty-six to ninety-six two hundred forty-three to two "
+         "hundred forty-eight]"),
+        # ...and footnote marks after a comma, a colon, a semicolon or a word.
+        ("first Christians of Jerusalem, 3 311 they resigned",
+         "first Christians of Jerusalem, three three hundred eleven they resigned"),
+        ("duke of Trebizond: 21 211 his birth", "duke of Trebizond: twenty-one two hundred eleven "
+         "his birth"),
+        ("the son of Othman: 42 421 he subdued", "the son of Othman: forty-two four hundred "
+         "twenty-one he subdued"),
+        ("the Roman Cæsar 58 581 But the strength", "the Roman Cæsar fifty-eight five hundred "
+         "eighty-one But the strength"),
+        ("under its outworks; 43 431 the theatres", "under its outworks; forty-three four hundred "
+         "thirty-one the theatres"),
+        # Numbers counted one by one.
+        ("Rooms 101 102 103 were let.",
+         "Rooms one hundred one one hundred two one hundred three were let."),
+        ("pages 650 651", "pages six hundred fifty six hundred fifty-one"),
     ],
 )  # fmt: skip
 def test_numbers_that_only_look_grouped_stay_apart(written: str, spoken: str) -> None:
@@ -363,6 +416,10 @@ def test_numbers_that_only_look_grouped_stay_apart(written: str, spoken: str) ->
         ("1,000½", "one thousand and a half"),
         ("R2½", "R2 one half"),
         ("4½d.", "four and a half d."),
+        # An ordinal ending after it is dropped, as after 2/3rds: The Wealth of Nations (#3300).
+        ("four s. ⅘ths of our present money", "four s. four fifths of our present money"),
+        ("⅓rd of it", "one third of it"),
+        ("½the", "one half the"),
     ],
 )
 def test_every_vulgar_fraction_is_said(written: str, spoken: str) -> None:
@@ -397,7 +454,14 @@ def test_enclosed_numbers_are_said(written: str, spoken: str) -> None:
         ("He was 5′ 10″ tall.", "He was five feet ten inches tall."),
         ("He was 5′10″ tall.", "He was five feet ten inches tall."),
         ("a 1′ rule and a 1″ nail", "a one foot rule and a one inch nail"),
-        ("a 5/16″ bolt", "a five sixteenths inches bolt"),
+        # Less than one inch is said "inch": "a five-sixteenths-inch bolt".
+        ("a 5/16″ bolt", "a five sixteenths inch bolt"),
+        ("a ½″ pipe", "a one half inch pipe"),
+        ("a 1½″ pipe", "a one and a half inches pipe"),
+        ("2½″ of rain", "two and a half inches of rain"),
+        # The second number of a size may follow its "x".
+        ("He measured 3″x5″ cards.", "He measured three inches x five inches cards."),
+        ("3″ × 5″ cards", "three inches × five inches cards"),
         ("at 40° 30′ 15″ N", "at forty° thirty minutes fifteen seconds N"),
         ("at 51° 1′ N", "at fifty-one° one minute N"),
         # A prime before a letter is an apostrophe, not feet.
@@ -710,6 +774,8 @@ def test_every_word_around_a_date_is_said_once() -> None:
         "Ranges: " + " and ".join(f"{n % 900 + 100}-3456" for n in range(10_000)),
         "Primes: " + ",".join(str(n % 30 + 1) for n in range(10_000)) + "\u2032",
         "Lakhs: " + ",".join("11" for _ in range(10_000)) + ",111",
+        "Spaced: " + " ".join(f"{n % 90 + 10} 000-{n % 900 + 100} 000" for n in range(10_000)),
+        "Notes: " + " ".join(f"June {n % 89 + 10} {n % 89 + 10}1 -" for n in range(10_000)),
     ],
     ids=[
         "commas",
@@ -724,6 +790,8 @@ def test_every_word_around_a_date_is_said_once() -> None:
         "ranges",
         "primes",
         "lakhs",
+        "spaced ranges",
+        "footnote marks",
     ],
 )
 def test_a_long_paragraph_is_prepared_in_time_that_grows_with_its_length(paragraph: str) -> None:
@@ -1364,6 +1432,10 @@ SAMPLE_PARAGRAPHS = [
     "The 10 000 men ate 2/3rds of it; a population of 1,00,000.",
     "Add ⅙ cup of sugar, 1⅕ cups of flour, then do step ① and step ⑵ twice.",
     "He was 5′ 10″ tall at 40° 30′ 15″ N, where it was 5℃.",
+    # The review of those fixes: Milman's Gibbon, The Wealth of Nations and made-up ones.
+    "His accession, June 16 632. Pindar, vol. ii. p. 86-96 243-248. Jerusalem, 3 311 they.",
+    "Rooms 101 102 103 were let for four s. ⅘ths, or 10 000-20 000 men; a 5/16″ x 3″x5″ card.",
+    "On 12/25 of that year, no later than 11/30, their number was 500-1000 men.",
 ]
 
 
@@ -1381,7 +1453,7 @@ def test_every_input_word_is_in_the_output_or_has_a_known_expansion(paragraph: s
     expansions = {
         "dr", "mr", "mrs", "ms", "st", "jr", "sr", "e", "g", "i", "etc", "vs", "approx", "fig",
         "p", "pp", "no", "nos", "ch", "a", "m", "d", "b", "c", "th", "nd", "rd", "s", "x",
-        "km", "ave", "et", "al", "cf", "vol", "chap", "rds",
+        "km", "ave", "et", "al", "cf", "vol", "chap", "rds", "ths",
     }  # fmt: skip
     prepared_words = set("".join(c if c.isalpha() else " " for c in say(paragraph)).lower().split())
     for word in "".join(c if c.isalpha() else " " for c in paragraph).split():

@@ -13,6 +13,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections.abc import Callable
+from itertools import pairwise
 
 # --- Number words ---------------------------------------------------------------------------
 
@@ -848,11 +849,13 @@ _PHONE = re.compile(
     r"|(?<![\w-])(?P<local>\d{3}-\d{4})(?![\w-])"
 )
 # 555-1234 is a phone number after a word like these ("Call 555-1234", "Tel. 555-1234", "his
-# number was 555-1234", "call me at 555-1234") or another phone number ("(555) 123-4567 or
-# 555-1234"); anywhere else it's a range: "500-1000 feet", "the Viking age, 793-1066".
+# number was 555-1234", "call me at 555-1234"), after "me at" or "us at" ("Reach me at
+# 555-1234") or after another phone number ("(555) 123-4567 or 555-1234"); anywhere else, or
+# before a word like "men" ("Their number was 500-1000 men"), it's a range: "500-1000 feet",
+# "the Viking age, 793-1066".
 _PHONE_BEFORE = re.compile(
     r"(?:\b(?i:call(?:ed|ing|s)?|dial(?:l?ed|l?ing|s)?|(?:tele)?phon(?:e[ds]?|ing)|tel|fax|"
-    r"ring|rang|cell|mobile|ext|extension|number)\b\.?"
+    r"ring|rang|cell|mobile|ext|extension|number)\b\.?|\b(?i:me|us)\s+(?i:at)\b"
     r"|\(\d{3}\)\s?\d{3}-\d{4}|\d{3}[-. ]\d{3}[-. ]\d{4})"
     r"(?:[\s:,#()]+(?:(?i:me|us|him|her|them|at|on|is|was|or|and|number|no)\b\.?|\d{3}-\d{4}))"
     r"{0,3}[\s:,#()]*$"
@@ -892,18 +895,21 @@ _FRACTION_UNITS = frozenset(
         "deep high broad diameter"
     ).split()
 )
-# Before a/b, these make it a fraction ("about 5/12", "a 3/16 bit")...
+# Before a/b, these make it a fraction ("about 5/12", "a 3/16 bit"). Words that often come
+# before a date too ("than", "around", "over", "under", "just": "no later than 11/30") aren't
+# here: after them, "of" or a unit still makes a fraction ("more than 5/12 of the land").
 _FRACTION_BEFORE = frozenset(
     (
-        "a an about nearly almost only just roughly approximately some over under than exactly "
-        "barely fully nigh around another times plus minus"
+        "a an about nearly almost only roughly approximately some exactly barely fully nigh "
+        "another times plus minus"
     ).split()
 )
-# ...and these a date: "on 3/16", "Monday, 3/16".
+# ...and these a date: "on 3/16", "Monday, 3/16", "On 12/25 of that year", "Born 11/16".
+# Only a unit after it makes it a fraction anyway: "on 3/16 inch plywood".
 _DATE_BEFORE = frozenset(
     (
-        "on dated date since until till til monday tuesday wednesday thursday friday saturday "
-        "sunday mon tue tues wed thu thur thurs fri sat sun"
+        "on dated date since until till til born died monday tuesday wednesday thursday "
+        "friday saturday sunday mon tue tues wed thu thur thurs fri sat sun"
     ).split()
 )
 _UNIT_AFTER = re.compile(r"(?:\s+|-)(?P<word>[^\W\d_]+)(?P<dot>\.)?")
@@ -916,7 +922,11 @@ _VULGAR = {
     "⅒": (1, 10), "↉": (0, 3),
 }  # fmt: skip
 _VULGAR_CHARACTERS = "".join(_VULGAR)
-_VULGAR_FRACTION = re.compile(rf"(?:(?<![\w.,/])(?P<w>{_NUMBER})\s?)?(?P<f>[{_VULGAR_CHARACTERS}])")
+# An ordinal ending after it is dropped, as after a/b: "⅘ths" is "four fifths".
+_VULGAR_FRACTION = re.compile(
+    rf"(?:(?<![\w.,/])(?P<w>{_NUMBER})\s?)?(?P<f>[{_VULGAR_CHARACTERS}])"
+    r"(?:(?:st|nd|rd|th)s?(?!\w))?"
+)
 _SLASHED = re.compile(r"(?<![\w/.$])(?P<a>\d+)/(?P<b>\d+)(?:/(?P<c>\d+))?(?![\w/]|\.\d)")
 _RANGE = re.compile(
     rf"{_NOT_AFTER}(?P<a>{_NUMBER})\s?[\u2013-]\s?(?P<b>{_NUMBER})(?![\w]|[.,]\d|-\d)"
@@ -1011,22 +1021,26 @@ def _fraction_words(numerator: int, denominator: int) -> str:
     return f"{cardinal(numerator)} {ordinal(denominator)}{'' if numerator == 1 else 's'}"
 
 
-def _is_fraction_here(text: str, match: re.Match[str], denominator: int) -> bool:
+def _is_fraction_here(text: str, match: re.Match[str], numerator: int, denominator: int) -> bool:
     """True if ``a/b``, whose denominator is too big to be a fraction everywhere, is one here
-    rather than a date: before a unit or "of" ("7/16 inch", "5/12 of the land"), after a word
-    like "about" or "a" ("a 3/16 bit"), or with an inch-size denominator and no word like "on"
-    before it ("3/16"). Otherwise "on 12/25" and "5/12 was" stay dates."""
+    rather than a date: before a unit ("7/16 inch"), before "of" or after a word like "about"
+    or "a" ("5/12 of the land", "a 3/16 bit") unless a word like "on" comes before it, or with
+    an inch-size denominator and no word like "on" before it ("3/16"). Otherwise "on 12/25",
+    "On 12/25 of that year" and "5/12 was" stay dates."""
     after = _UNIT_AFTER.match(text, match.end())
-    if after is not None:
-        word = after["word"].lower()
-        if word in _FRACTION_UNITS or (word == "in" and after["dot"]):  # "7/16 in."
-            return True
-    if denominator > _MAX_DENOMINATOR:
-        return False
+    word_after = after["word"].lower() if after is not None else ""
+    if word_after in _FRACTION_UNITS and word_after != "of":
+        return True
+    if word_after == "in" and after is not None and after["dot"]:  # "7/16 in."
+        return True
     before = text[max(0, match.start() - 24) : match.start()]
     found = _WORD_JUST_BEFORE.search(before)
     previous = found["word"].lower() if found else ""
-    if previous in _DATE_BEFORE:
+    if previous in _DATE_BEFORE and numerator <= 12 and _valid_day(denominator):
+        return False  # "On 12/25 of that year": a word like "on" outweighs "of"
+    if word_after == "of":
+        return True
+    if denominator > _MAX_DENOMINATOR:
         return False
     if previous in _FRACTION_BEFORE or _OPERATOR_BEFORE.search(before):
         return True
@@ -1073,7 +1087,7 @@ def _fractions(text: str) -> str:
         if (
             denominator <= _ALWAYS_A_FRACTION
             or (possible and match["suffix"])  # "2/3rds", "1/16th"
-            or (possible and _is_fraction_here(match.string, match, denominator))
+            or (possible and _is_fraction_here(match.string, match, numerator, denominator))
         ):
             return _fraction_words(numerator, denominator)
         return match.group(0)
@@ -1107,8 +1121,10 @@ def _phone_numbers(text: str) -> str:
             # A range never starts a number with 0; a phone number may: 555-0123.
             leading_zero = "0" in (local[0], local[4])
             before = match.string[max(0, match.start() - 40) : match.start()]
-            if not leading_zero and _PHONE_BEFORE.search(before) is None:
-                return local  # a range, for _ranges: "500-1000 feet"
+            after = _NEXT_WORD.match(match.string, match.end())
+            counted = after is not None and after.group(1).lower() in _QUANTITY_WORDS
+            if not leading_zero and (counted or _PHONE_BEFORE.search(before) is None):
+                return local  # a range, for _ranges: "500-1000 feet", "number was 500-1000 men"
         groups = re.findall(r"\d+", match.group(0))
         return ", ".join(digit_words(group) for group in groups)
 
@@ -1153,6 +1169,50 @@ _SPACE_GROUPED = re.compile(
 # one of these, or nothing. In "...the Roman roads. 89 891 The use" (a footnote mark, then the
 # note's number), 89 891 isn't eighty-nine thousand.
 _BEFORE_SPACE_GROUPS = ",;:([\u2014\u2013$£€¥\"'\u201c\u2018-\u2212+~"
+# Ranges: "86-96 243-248" is two page ranges, but "10 000-20 000" is one range of grouped
+# numbers. A number grouped with ordinary spaces next to a range's dash is one only if the
+# number on the dash's other side is grouped too.
+_GROUPED = rf"\d{{1,3}}(?:[ {_GROUP_SPACES}]\d{{3}})+"
+_DASH_BEFORE = re.compile(r"\d\s?[-\u2013]\s?$")
+_GROUPED_DASH_BEFORE = re.compile(rf"(?<![\d{_GROUP_SPACES}]){_GROUPED}\s?[-\u2013]\s?$")
+_DASH_AFTER = re.compile(r"\s?[-\u2013]\s?\d")
+_GROUPED_DASH_AFTER = re.compile(rf"\s?[-\u2013]\s?{_GROUPED}(?!\d)")
+
+
+def _is_one_spaced_number(text: str, match: re.Match[str]) -> bool:
+    """True if the digits grouped with ordinary spaces at ``match`` are one number ("The
+    10 000 men") rather than several that happen to have spaces between them: after a full
+    stop, a day and a year after a month ("his accession, June 16 632"), next to a range of
+    numbers that aren't grouped ("p. 86-96 243-248"), a footnote mark and its note's number
+    ("Jerusalem, 3 311 they", "Othman: 42 421 he"), or numbers counted one by one ("Rooms
+    101 102 103")."""
+    start, end = match.start(), match.end()
+    index = start
+    while index > 0 and text[index - 1].isspace():
+        index -= 1
+    previous = text[index - 1] if index > 0 else ""
+    if previous and not (previous.isalpha() or previous in _BEFORE_SPACE_GROUPS):
+        return False
+    groups = re.split(rf"[ {_GROUP_SPACES}]", match.group(0))
+    window = max(0, start - 24)
+    if (
+        len(groups) == 2
+        and _valid_day(int(groups[0]))
+        and not groups[1].startswith("0")  # no year does: "In May 10 000 men marched"
+        and _MONTH_BEFORE.search(text, window, start)
+    ):
+        return False  # a day and a year
+    if _DASH_BEFORE.search(text, max(0, start - 3), start) and not _GROUPED_DASH_BEFORE.search(
+        text, window, start
+    ):
+        return False
+    if _DASH_AFTER.match(text, end) and not _GROUPED_DASH_AFTER.match(text, end):
+        return False
+    # A footnote mark and its note's number, as Milman's edition of Gibbon prints them.
+    if len(groups) == 2 and groups[1].startswith(groups[0]):
+        return False
+    values = [int(group) for group in groups]
+    return not (len(groups[0]) == 3 and all(b == a + 1 for a, b in pairwise(values)))
 
 
 def _grouped_numbers(text: str) -> str:
@@ -1160,13 +1220,8 @@ def _grouped_numbers(text: str) -> str:
 
     def replace(match: re.Match[str]) -> str:
         number = match.group(0)
-        if " " in number:
-            index = match.start()
-            while index > 0 and match.string[index - 1].isspace():
-                index -= 1
-            previous = match.string[index - 1] if index > 0 else ""
-            if previous and not (previous.isalpha() or previous in _BEFORE_SPACE_GROUPS):
-                return number
+        if " " in number and not _is_one_spaced_number(match.string, match):
+            return number
         return re.sub(rf"[ {_GROUP_SPACES}]", ",", number)
 
     return _SPACE_GROUPED.sub(replace, text)
@@ -1176,10 +1231,13 @@ _DEGREE_SIGNS = {"\u2103": "degrees Celsius", "\u2109": "degrees Fahrenheit"}  #
 _DEGREE_SIGN = re.compile(f"[{''.join(_DEGREE_SIGNS)}]")
 # A prime (U+2032) or double prime (U+2033) after a number: feet and inches, or minutes and
 # seconds of arc after degrees. eSpeak says neither mark, so 5 feet 10 inches was "five ten".
+# The second number of a size like 3″x5″ may follow its "x".
 _PRIME = re.compile(
-    rf"(?<![\w.,/])(?P<n>\d+(?:[.,/]\d+)*[{_VULGAR_CHARACTERS}]?|[{_VULGAR_CHARACTERS}])"
+    r"(?:(?<![\w.,/])|(?<=[\u2032\u2033][xX]))"
+    rf"(?P<n>\d+(?:[.,/]\d+)*[{_VULGAR_CHARACTERS}]?|[{_VULGAR_CHARACTERS}])"
     r"\s?(?P<mark>[\u2032\u2033])"
 )
+_PROPER_FRACTION = re.compile(r"(?P<n>\d+)/(?P<d>\d+)")
 # Right after a degree, or a degree and minutes, primes are an angle's.
 _ANGLE_BEFORE = re.compile(r"°\s*(?:\d+(?:\.\d+)?\s?['\u2032]\s*)?$")
 _PRIME_UNITS = {
@@ -1201,7 +1259,14 @@ def _degrees_and_primes(text: str) -> str:
         before = match.string[max(0, match.start() - 16) : match.start()]
         angle = _ANGLE_BEFORE.search(before) is not None
         one, many = _PRIME_UNITS[match["mark"], angle]
-        spoken = f"{match['n']} {one if match['n'] == '1' else many}"
+        number = match["n"]
+        fraction = _PROPER_FRACTION.fullmatch(number)
+        # One, or less than one: "1″" is "1 inch", and so are "5/16″" and "½″"
+        # ("five sixteenths inch"); "1½″" is "inches".
+        single = number == "1" or number in _VULGAR
+        if fraction is not None and int(fraction["n"]) < int(fraction["d"]):
+            single = True
+        spoken = f"{number} {one if single else many}"
         return _apart(match.string, match.start(), match.end(), spoken)
 
     def degrees(match: re.Match[str]) -> str:
