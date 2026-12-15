@@ -1,0 +1,182 @@
+# Poems by Emily Dickinson (1890-1896), Project Gutenberg ebook 12242, read from its EPUB with Tomecast's EPUB reader, which gives one line of verse per paragraph: the transcriber's note, the title page and the contents (sections of their own, which the cleanup rules leave out as front matter), then the First Series: its title page, preface, poems I-X of "I. Life", and poems XXVI-XXVIII of "IV. Time and Eternity" ("The Chariot"). Chapter titles are lines of their own. Most lines of verse have no full stop, and the poems' numbers and titles are the book's own text.
+# Columns: gold label (keep, drop, chapter_start, either), whether Tomecast's cleanup
+# rules already remove the line (rules) or not (-), the line. Labelled by hand.
+drop	rules	TRANSCRIBER'S NOTE
+drop	rules	As is well documented, Emily Dickinson's poems were edited in these early editions by her friends, better to fit the conventions of the times. In particular, her dashes, often small enough to appear as dots, became commas and semi-colons.
+drop	rules	In the second series of poems published, a facsimile of her handwritten poem which her editors titled "Renunciation" is given, and comparing this to the printed version gives a flavor of the changes made in these early editions.
+drop	rules	—-JT
+either	rules	POEMS
+either	rules	by EMILY DICKINSON
+drop	rules	Contents
+drop	rules	First Series
+drop	rules	Second Series
+drop	rules	Third Series
+drop	rules	Index of First Lines
+chapter_start	-	First Series
+either	-	Edited by two of her friends
+either	-	MABEL LOOMIS TODD and T.W. HIGGINSON
+either	-	PREFACE.
+keep	-	The verses of Emily Dickinson belong emphatically to what Emerson long since called "the Poetry of the Portfolio,"—something produced absolutely without the thought of publication, and solely by way of expression of the writer's own mind. Such verse must inevitably forfeit whatever advantage lies in the discipline of public criticism and the enforced conformity to accepted ways. On the other hand, it may often gain something through the habit of freedom and the unconventional utterance of daring thoughts. In the case of the present author, there was absolutely no choice in the matter; she must write thus, or not at all. A recluse by temperament and habit, literally spending years without setting her foot beyond the doorstep, and many more years during which her walks were strictly limited to her father's grounds, she habitually concealed her mind, like her person, from all but a very few friends; and it was with great difficulty that she was persuaded to print, during her lifetime, three or four poems. Yet she wrote verses in great abundance; and though brought curiously indifferent to all conventional rules, had yet a rigorous literary standard of her own, and often altered a word many times to suit an ear which had its own tenacious fastidiousness.
+keep	-	Miss Dickinson was born in Amherst, Mass., Dec. 10, 1830, and died there May 15, 1886. Her father, Hon. Edward Dickinson, was the leading lawyer of Amherst, and was treasurer of the well-known college there situated. It was his custom once a year to hold a large reception at his house, attended by all the families connected with the institution and by the leading people of the town. On these occasions his daughter Emily emerged from her wonted retirement and did her part as gracious hostess; nor would any one have known from her manner, I have been told, that this was not a daily occurrence. The annual occasion once past, she withdrew again into her seclusion, and except for a very few friends was as invisible to the world as if she had dwelt in a nunnery. For myself, although I had corresponded with her for many years, I saw her but twice face to face, and brought away the impression of something as unique and remote as Undine or Mignon or Thekla.
+keep	-	This selection from her poems is published to meet the desire of her personal friends, and especially of her surviving sister. It is believed that the thoughtful reader will find in these pages a quality more suggestive of the poetry of William Blake than of anything to be elsewhere found,—flashes of wholly original and profound insight into nature and life; words and phrases exhibiting an extraordinary vividness of descriptive and imaginative power, yet often set in a seemingly whimsical or even rugged frame. They are here published as they were written, with very few and superficial changes; although it is fair to say that the titles have been assigned, almost invariably, by the editors. In many cases these verses will seem to the reader like poetry torn up by the roots, with rain and dew and earth still clinging to them, giving a freshness and a fragrance not otherwise to be conveyed. In other cases, as in the few poems of shipwreck or of mental conflict, we can only wonder at the gift of vivid imagination by which this recluse woman can delineate, by a few touches, the very crises of physical or mental struggle. And sometimes again we catch glimpses of a lyric strain, sustained perhaps but for a line or two at a time, and making the reader regret its sudden cessation. But the main quality of these poems is that of extraordinary grasp and insight, uttered with an uneven vigor sometimes exasperating, seemingly wayward, but really unsought and inevitable. After all, when a thought takes one's breath away, a lesson on grammar seems an impertinence. As Ruskin wrote in his earlier and better days, "No weight nor mass nor beauty of execution can outweigh one grain or fragment of thought."
+keep	-	—-Thomas Wentworth Higginson
+keep	-	This is my letter to the world, That never wrote to me, — The simple news that Nature told, With tender majesty. Her message is committed To hands I cannot see; For love of her, sweet countrymen, Judge tenderly of me!
+chapter_start	-	I. LIFE.
+keep	-	I.
+keep	-	SUCCESS.
+either	-	[Published in "A Masque of Poets"
+either	-	at the request of "H.H.," the author's
+either	-	fellow-townswoman and friend.]
+keep	-	Success is counted sweetest
+keep	-	By those who ne'er succeed.
+keep	-	To comprehend a nectar
+keep	-	Requires sorest need.
+keep	-	Not one of all the purple host
+keep	-	Who took the flag to-day
+keep	-	Can tell the definition,
+keep	-	So clear, of victory,
+keep	-	As he, defeated, dying,
+keep	-	On whose forbidden ear
+keep	-	The distant strains of triumph
+keep	-	Break, agonized and clear!
+keep	-	II.
+keep	-	Our share of night to bear,
+keep	-	Our share of morning,
+keep	-	Our blank in bliss to fill,
+keep	-	Our blank in scorning.
+keep	-	Here a star, and there a star,
+keep	-	Some lose their way.
+keep	-	Here a mist, and there a mist,
+keep	-	Afterwards — day!
+keep	-	III.
+keep	-	ROUGE ET NOIR.
+keep	-	Soul, wilt thou toss again?
+keep	-	By just such a hazard
+keep	-	Hundreds have lost, indeed,
+keep	-	But tens have won an all.
+keep	-	Angels' breathless ballot
+keep	-	Lingers to record thee;
+keep	-	Imps in eager caucus
+keep	-	Raffle for my soul.
+keep	-	IV.
+keep	-	ROUGE GAGNE.
+keep	-	'T is so much joy! 'T is so much joy!
+keep	-	If I should fail, what poverty!
+keep	-	And yet, as poor as I
+keep	-	Have ventured all upon a throw;
+keep	-	Have gained! Yes! Hesitated so
+keep	-	This side the victory!
+keep	-	Life is but life, and death but death!
+keep	-	Bliss is but bliss, and breath but breath!
+keep	-	And if, indeed, I fail,
+keep	-	At least to know the worst is sweet.
+keep	-	Defeat means nothing but defeat,
+keep	-	No drearier can prevail!
+keep	-	And if I gain, — oh, gun at sea,
+keep	-	Oh, bells that in the steeples be,
+keep	-	At first repeat it slow!
+keep	-	For heaven is a different thing
+keep	-	Conjectured, and waked sudden in,
+keep	-	And might o'erwhelm me so!
+keep	-	V.
+keep	-	Glee! The great storm is over!
+keep	-	Four have recovered the land;
+keep	-	Forty gone down together
+keep	-	Into the boiling sand.
+keep	-	Ring, for the scant salvation!
+keep	-	Toll, for the bonnie souls, —
+keep	-	Neighbor and friend and bridegroom,
+keep	-	Spinning upon the shoals!
+keep	-	How they will tell the shipwreck
+keep	-	When winter shakes the door,
+keep	-	Till the children ask, "But the forty?
+keep	-	Did they come back no more?"
+keep	-	Then a silence suffuses the story,
+keep	-	And a softness the teller's eye;
+keep	-	And the children no further question,
+keep	-	And only the waves reply.
+keep	-	VI.
+keep	-	If I can stop one heart from breaking,
+keep	-	I shall not live in vain;
+keep	-	If I can ease one life the aching,
+keep	-	Or cool one pain,
+keep	-	Or help one fainting robin
+keep	-	Unto his nest again,
+keep	-	I shall not live in vain.
+keep	-	VII.
+keep	-	ALMOST!
+keep	-	Within my reach!
+keep	-	I could have touched!
+keep	-	I might have chanced that way!
+keep	-	Soft sauntered through the village,
+keep	-	Sauntered as soft away!
+keep	-	So unsuspected violets
+keep	-	Within the fields lie low,
+keep	-	Too late for striving fingers
+keep	-	That passed, an hour ago.
+keep	-	VIII.
+keep	-	A wounded deer leaps highest,
+keep	-	I've heard the hunter tell;
+keep	-	'T is but the ecstasy of death,
+keep	-	And then the brake is still.
+keep	-	The smitten rock that gushes,
+keep	-	The trampled steel that springs;
+keep	-	A cheek is always redder
+keep	-	Just where the hectic stings!
+keep	-	Mirth is the mail of anguish,
+keep	-	In which it cautions arm,
+keep	-	Lest anybody spy the blood
+keep	-	And "You're hurt" exclaim!
+keep	-	IX.
+keep	-	The heart asks pleasure first,
+keep	-	And then, excuse from pain;
+keep	-	And then, those little anodynes
+keep	-	That deaden suffering;
+keep	-	And then, to go to sleep;
+keep	-	And then, if it should be
+keep	-	The will of its Inquisitor,
+keep	-	The liberty to die.
+keep	-	X.
+keep	-	IN A LIBRARY.
+keep	-	A precious, mouldering pleasure 't is
+keep	-	XXVI.
+keep	-	Two swimmers wrestled on the spar
+keep	-	Until the morning sun,
+keep	-	When one turned smiling to the land.
+keep	-	O God, the other one!
+keep	-	The stray ships passing spied a face
+keep	-	Upon the waters borne,
+keep	-	With eyes in death still begging raised,
+keep	-	And hands beseeching thrown.
+keep	-	XXVII.
+keep	-	THE CHARIOT.
+keep	-	Because I could not stop for Death,
+keep	-	He kindly stopped for me;
+keep	-	The carriage held but just ourselves
+keep	-	And Immortality.
+keep	-	We slowly drove, he knew no haste,
+keep	-	And I had put away
+keep	-	My labor, and my leisure too,
+keep	-	For his civility.
+keep	-	We passed the school where children played,
+keep	-	Their lessons scarcely done;
+keep	-	We passed the fields of gazing grain,
+keep	-	We passed the setting sun.
+keep	-	We paused before a house that seemed
+keep	-	A swelling of the ground;
+keep	-	The roof was scarcely visible,
+keep	-	The cornice but a mound.
+keep	-	Since then 't is centuries; but each
+keep	-	Feels shorter than the day
+keep	-	I first surmised the horses' heads
+keep	-	Were toward eternity.
+keep	-	XXVIII.
+keep	-	She went as quiet as the dew
+keep	-	From a familiar flower.
+keep	-	Not like the dew did she return
+keep	-	At the accustomed hour!
+keep	-	She dropt as softly as a star
+keep	-	From out my summer's eve;
+keep	-	Less skilful than Leverrier
+keep	-	It's sorer to believe!
+keep	-	XXIX.

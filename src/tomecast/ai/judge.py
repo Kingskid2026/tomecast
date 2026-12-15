@@ -1,11 +1,12 @@
 """Judgment calls by a small local model: which lines to drop and where chapters start.
 
-The model never writes book text, and it's only asked about lines it could change. Only short
-lines that don't read as sentences can be dropped or start a chapter (the guards below), so
-those are the only lines it labels; every other line is kept without asking. Each request
-shows a run of numbered lines, with a few lines of context around the ones asked about, and
-the model answers with **one label per line asked about, keyed by its number**, as JSON
-that llama.cpp forces into a fixed schema::
+The model never writes book text, and it's only asked about lines it could change. A line can
+only be dropped if something on it marks it as junk a narrator skips (its "sign", see
+:func:`junk_signs`), and only short headings can start a chapter, so those are the only lines
+it labels; every other line is kept without asking. Each request shows a run of numbered
+lines, with a few lines of context around the ones asked about, and the model answers with
+**one label per line asked about, keyed by its number**, as JSON that llama.cpp forces into a
+fixed schema::
 
     {"1": "drop", "3": "chapter_start", "4": "keep"}
 
@@ -19,16 +20,21 @@ byte-for-byte the line it was, in the same order, and the only lines missing mus
 ones dropped. So a model mistake can at worst drop a whole line, and the guards below limit
 which lines it may drop:
 
+- **Only a line with a sign of junk can be dropped.** The model can't tell a short line of
+  real text (a line of verse, a dedication, "Dear Sir", "Epilogue") from junk, so its "drop"
+  only counts on a line that is plainly junk on its own: a page number ("12", "xiv"), a line
+  with no words ("* * *"), the heading of a contents list or a list of illustrations, an
+  entry in one ("I. Down the Rabbit-Hole 1", next to other entries), a running header with a
+  page number that comes up again and again ("THE POOL OF TEARS 13"), an editor's note in
+  brackets ("[Illustration:" and the lines inside it), or an ebook producer's note
+  ("Transcriber's note", "Project Gutenberg"). The model decides which of those really are
+  junk; on every other line, a "drop" is refused.
 - **Only short lines can be dropped.** A drop on a line longer than
-  :attr:`JudgeOptions.max_drop_words` words is refused (the line is kept) and reported. Page
-  numbers, running headers, contents entries and footnote markers are short; a paragraph of
-  the story is not. So the worst a confused model can do is drop a short line.
+  :attr:`JudgeOptions.max_drop_words` words is refused (the line is kept) and reported.
 - **Sentences are never dropped**, however short: a line with lowercase letters that ends like
   a sentence or a piece of one (".", "!", "?", "…", ",", ":", ";", a dash, maybe inside
   quotes), or opens with a quotation mark, such as "“Yes.”" or "“But your client—”", is
-  kept (:func:`looks_like_sentence`). Junk rarely looks like that: page numbers and contents
-  entries end in a number, running headers have no punctuation, and notes like
-  "[Illustration]" end in a bracket.
+  kept (:func:`looks_like_sentence`), even if it has a sign of junk.
 - **Chapter headings are never dropped**: a line the cleanup rules read as a chapter heading
   ("CHAPTER II.", "I. A SCANDAL IN BOHEMIA"), a capital roman numeral alone, or a play's act
   or scene is kept, since its words are spoken (:func:`looks_like_heading`). So is the name
@@ -36,8 +42,9 @@ which lines it may drop:
   Higginson").
 - **Only short headings can start a chapter.** A chapter start is refused on a blank line, a
   long line, a line that reads as a sentence, a contents entry (a title followed by a page
-  number, such as "Heading to Chapter IV. 18"), a note in brackets ("[Illustration:") and a
-  line of fewer than 4 letters ("OF"), unless the rules read it as a heading ("II").
+  number, such as "Heading to Chapter IV. 18"), a note in brackets ("[Illustration:"), a
+  line of fewer than 4 letters ("OF") and a line that isn't in capitals or title case (a
+  line of verse), unless the rules read it as a heading ("II").
 - **Anything unexpected keeps the text.** A reply that isn't valid JSON or has the wrong
   keys is asked again, then those lines are kept as they were. A request that takes too long
   is given up and its lines kept (:func:`request_timeout`); if that keeps happening, or the
@@ -46,23 +53,31 @@ which lines it may drop:
 
 Long lines are shortened in the prompt (:attr:`JudgeOptions.preview_chars`), which keeps the
 prompt small, but the edits are always made on the full, original lines.
+
+A book with a layout (a PDF: :attr:`Book.raw`) is judged block by block, and the edits are
+made to its layout, because :func:`tomecast.cleanup.clean` rebuilds such a book's chapters
+from the layout. So the judge runs after reading and before cleanup for every format.
 """
 
 from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections import Counter
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Protocol
 
-from tomecast.book import Book, Chapter
+from tomecast.book import MARKER_END, MARKER_START, Block, Book, Chapter, RawChapter
 from tomecast.cleanup import (
     NUMBER_PATTERN,
+    CleanupOptions,
+    clean,
     is_chapter_heading,
     is_numbered_chapter,
     is_page_number,
+    join_lines,
 )
 
 
@@ -178,6 +193,7 @@ class Edit:
     dropped: tuple[int, ...]  # 0-based, ascending
     starts: tuple[int, ...]  # 0-based, ascending: the lines that became headings
     refused: tuple[Refusal, ...] = ()
+    signs: tuple[str | None, ...] = ()  # each line's sign of junk (:func:`junk_signs`)
 
 
 @dataclass(slots=True)
@@ -264,7 +280,6 @@ EXAMPLE: tuple[tuple[str, Verdict], ...] = (
     ("The White Rabbit", Verdict.DROP),
     ("]", Verdict.DROP),
     ("2", Verdict.DROP),
-    ("ALICE’S ADVENTURES IN WONDERLAND", Verdict.DROP),  # noqa: RUF001
     ("Down, down, down.", Verdict.KEEP),
     ("* * * * *", Verdict.DROP),
     ("“Curiouser and curiouser!” cried Alice.", Verdict.KEEP),
@@ -295,11 +310,14 @@ _LABELS = frozenset(verdict.value for verdict in Verdict)
 
 # Gutenberg-style emphasis ("_never_"), which only distracts the model.
 _EMPHASIS = re.compile(r"(?<![^\W_])_+|_+(?![^\W_])")
+# Footnote markers a reader wrapped in tomecast.book's private-use marks ("Della1").
+_MARKERS = re.compile(f"{MARKER_START}[^{MARKER_END}]*{MARKER_END}|[{MARKER_START}{MARKER_END}]")
 
 
 def preview(line: str, limit: int) -> str:
     """How a line is shown to the model: emphasis marks left out, whitespace collapsed, and
     shortened to about ``limit`` characters."""
+    line = _MARKERS.sub("", line)
     flat = " ".join(_EMPHASIS.sub("", line).split()) or " ".join(line.split())
     if len(flat) <= limit:
         return flat
@@ -323,13 +341,19 @@ def answer(labels: Mapping[int, Verdict]) -> str:
     return json.dumps({str(number): label.value for number, label in labels.items()})
 
 
-def can_change(line: str, options: JudgeOptions) -> bool:
+def can_change(line: str, sign: str | None, options: JudgeOptions) -> bool:
     """Whether the guards could let the model change this line, so it's worth asking about:
-    a short line that doesn't read as a sentence (it could be dropped), or a short heading
-    (it could start a chapter). Every other line is kept without asking."""
+    a short line with a sign of junk that doesn't read as a sentence (it could be dropped),
+    or a short line that could be a heading (it could start a chapter). ``sign`` is the
+    line's sign of junk (:func:`junk_signs`). Every other line is kept without asking."""
     if not line.strip() or words(line) > max(options.max_drop_words, options.max_heading_words):
         return False
-    return not looks_like_sentence(line) or looks_like_heading(line)
+    could_drop = (
+        sign is not None
+        and words(line) <= options.max_drop_words
+        and not (options.keep_sentences and looks_like_sentence(line))
+    )
+    return could_drop or (words(line) <= options.max_heading_words and _start_refusal(line) is None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -340,14 +364,18 @@ class Request:
     asked: tuple[int, ...]  # 0-based indices into the lines, all in ``shown``, ascending
 
 
-def requests(lines: Sequence[str], options: JudgeOptions) -> list[Request]:
+def requests(
+    lines: Sequence[str], options: JudgeOptions, signs: Sequence[str | None] | None = None
+) -> list[Request]:
     """Group the lines worth asking about (:func:`can_change`) into requests.
 
     Lines asked about together span at most ``window_lines`` lines, and are close enough that
     their context runs together; each request shows ``context_lines`` lines before and after
-    them. Every line worth asking about is asked about exactly once, in order.
+    them. Every line worth asking about is asked about exactly once, in order. ``signs`` are
+    the lines' signs of junk (worked out from the lines alone when not given).
     """
-    asked = [index for index, line in enumerate(lines) if can_change(line, options)]
+    signs = junk_signs(lines) if signs is None else signs
+    asked = [index for index, line in enumerate(lines) if can_change(line, signs[index], options)]
     gap = 2 * options.context_lines + 1  # further apart than this, the context wouldn't touch
     groups: list[list[int]] = []
     for index in asked:
@@ -371,7 +399,8 @@ def requests(lines: Sequence[str], options: JudgeOptions) -> list[Request]:
 def _example(options: JudgeOptions) -> list[dict[str, str]]:
     """The worked example as a user message and the assistant's answer."""
     lines = [line for line, _ in EXAMPLE]
-    asked = [index for index, line in enumerate(lines) if can_change(line, options)]
+    signs = junk_signs(lines)
+    asked = [i for i, line in enumerate(lines) if can_change(line, signs[i], options)]
     labels = {index + 1: EXAMPLE[index][1] for index in asked}
     return [
         {"role": "user", "content": prompt(lines, list(labels), options)},
@@ -512,9 +541,12 @@ def looks_like_signature(line: str) -> bool:
     return bool(_SIGNATURE.match(line))
 
 
+# A page number in a contents list or on a page: up to 3 figures (4 are more likely a year,
+# as in "THE DEATH OF PARNELL 6th October 1891"), or a lowercase roman numeral. A capital one
+# numbers a chapter ("PART II"), and only real numerals count, so "ill" and "civil" don't.
+_PAGE_FIGURE = r"(?:\d{1,3}|(?=[ivxlc])c{0,3}(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3}))"
 # A title, then dots or a space, then a page number: "Mr. and Mrs. Bennet 5", "Preface .... xi".
-# Roman page numbers are lowercase; a capital one ends a heading ("PART II").
-_CONTENTS_ENTRY = re.compile(r"[^\W\d_].*?(?:\.{2,}|\s)\s*(?:\d{1,4}|[ivxlc]{1,6})\s*$")
+_CONTENTS_ENTRY = re.compile(rf"[^\W\d_].*?(?:\.{{2,}}|\s)\s*{_PAGE_FIGURE}\s*$")
 
 
 def looks_like_contents_entry(line: str) -> bool:
@@ -581,48 +613,242 @@ def _names_a_chapter(
     )
 
 
+# --- Signs of junk: the only lines that may be dropped ---
+
+# What marks a line as junk a narrator skips. A line with none of these is never dropped,
+# whatever the model says: short real lines (a line of verse, a dedication, "Dear Sir",
+# "Epilogue") look like junk to the model, but have none of these.
+PAGE_NUMBER = "a page number"
+NO_WORDS = "a line with no words"
+CONTENTS_HEADING = "the heading of a contents list"
+CONTENTS_ENTRY = "an entry in a contents list"
+RUNNING_HEADER = "a running header with a page number"
+EDITORS_NOTE = "an editor's note in brackets"
+INSIDE_NOTE = "a line inside an editor's note in brackets"
+PRODUCERS_NOTE = "an ebook producer's note"
+
+# A page number on its own: "12", "xiv", "- 12 -", "Page 12", "p. 12", "[12]", "Page 3 of 9".
+_PAGE_LINE = re.compile(
+    rf"^[\s\-\u2013\u2014(\[|]*(?:(?i:page)\s+|[Pp]\.\s*)?{_PAGE_FIGURE}"
+    r"(?:\s+of\s+\d{1,5})?[\s\-\u2013\u2014)\]|]*$"
+)
+# The heading of a contents list or a list of illustrations.
+_CONTENTS_HEADING = re.compile(
+    r"^\s*(?:(?:table\s+of\s+)?contents|(?:list\s+of\s+)?(?:illustrations|plates|figures|maps))"
+    r"\s*[.:]?\s*$",
+    re.IGNORECASE,
+)
+# Dots between a title and its page number: "Preface .... xi", "I. One Dollar ........ 1".
+_LEADERS = re.compile(rf"(?:\.\s?){{3,}}\s*{_PAGE_FIGURE}\s*$")
+# A page number at the start or end of a line with words: "12 THE GIFT", "THE GIFT 13".
+_NUMBERED_LINE = re.compile(rf"^\s*{_PAGE_FIGURE}\s+[^\W\d_]|[^\W\d_].*\s{_PAGE_FIGURE}\s*$")
+# What ebook producers and transcribers add: "Transcriber's Note", "End of Project
+# Gutenberg's …", "Produced by …", copyright lines and web addresses.
+_PRODUCERS_NOTE = re.compile(
+    r"gutenberg|transcriber|proof-?read|\be-?text\b|\be-?book\b|\bproduced\s+by\b|"
+    r"\bcopyright\b|all\s+rights\s+reserved|\bisbn\b|https?://|www\.",
+    re.IGNORECASE,
+)
+_ROMAN_WORD = re.compile(r"\b[ivxlcdm]+\b")
+# How far apart two contents entries may be and still be one list, and how often a running
+# header must come up (its words, numbers ignored) to count as one.
+_ENTRY_NEIGHBOURS = 5
+_HEADER_REPEATS = 3
+# The most lines after "[Illustration:" before its closing "]" for them to count as inside it.
+_NOTE_LINES = 4
+
+
+def plain(line: str) -> str:
+    """A line without the footnote markers a reader wrapped in private-use marks."""
+    return _MARKERS.sub("", line)
+
+
+def _note_opens(text: str) -> bool:
+    """Whether the line opens an editor's note in brackets: "[Illustration", "[_Copyright"."""
+    return text.startswith("[") and bool(_EDITORS_NOTE.match(_EMPHASIS.sub("", text[1:]).lstrip()))
+
+
+def header_key(line: str) -> str:
+    """A line's words with numbers (figures or roman), case and punctuation ignored, so a
+    running header with different page numbers ("12 THE GIFT", "THE GIFT 13") is one key."""
+    folded = re.sub(r"\d+", " ", plain(line).casefold())
+    folded = _ROMAN_WORD.sub(" ", folded)
+    return " ".join(re.sub(r"[\W_]+", " ", folded).split())
+
+
+def header_counts(lines: Iterable[str]) -> Counter[str]:
+    """How often each :func:`header_key` comes up, for spotting running headers."""
+    return Counter(key for key in map(header_key, lines) if key)
+
+
+def junk_signs(
+    lines: Sequence[str], repeats: Mapping[str, int] | None = None, *, title: str = ""
+) -> tuple[str | None, ...]:
+    """For each line, what marks it as junk a narrator skips, or None if nothing does.
+
+    Only a line with a sign may be dropped (the model decides whether it really is junk), and
+    then only if no other guard keeps it. The signs: a page number ("12", "xiv", "[12]"); a
+    line with no letters or figures ("* * *", "]"); the heading of a contents list or a list
+    of illustrations; an entry in one, with dot leaders or with another entry within 5 lines
+    ("I. Down the Rabbit-Hole 1", "“The arrival” 9"); a running header with a page number
+    whose words come up at least 3 times ("THE POOL OF TEARS 13"); an editor's note in
+    brackets ("[Illustration]", "[_Copyright 1894 by George Allen._]"), and the lines inside
+    one that's split over lines, up to its "]"; and an ebook producer's or transcriber's note.
+
+    A running header must have more than one word, since a word and a number that come up
+    again and again are numbered headings ("Psalm 23", "Day 3"), and two entries next to
+    each other must have different words.
+
+    ``repeats`` counts each line's :func:`header_key` across the whole book; without it, the
+    lines given are counted. ``title`` is the title of the chapter the lines are in: when
+    it's "Contents", the entries at the top of the chapter are in a contents list too.
+    """
+    texts = [plain(line).strip() for line in lines]
+    keys = [header_key(text) for text in texts]
+    counts = header_counts(texts) if repeats is None else repeats
+    entries = [
+        bool(_CONTENTS_HEADING.match(text)) or looks_like_contents_entry(text) for text in texts
+    ]
+    listed = bool(_CONTENTS_HEADING.match(plain(title).strip()))  # the title heads a list
+    signs: list[str | None] = []
+    for index, text in enumerate(texts):
+        near = range(
+            max(0, index - _ENTRY_NEIGHBOURS), min(len(texts), index + _ENTRY_NEIGHBOURS + 1)
+        )
+        if not text:
+            sign = None
+        elif _PAGE_LINE.match(text):
+            sign = PAGE_NUMBER
+        elif not any(char.isalnum() for char in text):
+            sign = NO_WORDS
+        elif _CONTENTS_HEADING.match(text):
+            sign = CONTENTS_HEADING
+        elif _note_opens(text):
+            sign = EDITORS_NOTE
+        elif _PRODUCERS_NOTE.search(text):
+            sign = PRODUCERS_NOTE
+        elif looks_like_contents_entry(text) and (
+            _LEADERS.search(text)
+            or (listed and index < _ENTRY_NEIGHBOURS)
+            # Another entry close by, with other words: "Psalm 117" and "Psalm 118", two short
+            # psalms' headings, aren't a contents list.
+            or any(entries[other] and keys[other] != keys[index] for other in near)
+        ):
+            sign = CONTENTS_ENTRY
+        elif (
+            _NUMBERED_LINE.search(text)
+            and len(keys[index].split()) > 1  # "Psalm 23", "Day 3": numbered headings
+            and counts.get(keys[index], 0) >= _HEADER_REPEATS
+        ):
+            sign = RUNNING_HEADER
+        else:
+            sign = None
+        signs.append(sign)
+    # The lines of a note split over lines ("[Illustration:", "The White Rabbit", "]"), when
+    # its closing bracket comes soon after it.
+    for index, text in enumerate(texts):
+        if not _note_opens(text) or "]" in text:
+            continue
+        for after in range(index + 1, min(len(texts), index + 1 + _NOTE_LINES)):
+            if texts[after].startswith("["):
+                break
+            if "]" in texts[after]:
+                for inside in range(index + 1, after + 1):
+                    signs[inside] = signs[inside] or INSIDE_NOTE
+                break
+    return tuple(signs)
+
+
+# Words a title leaves in lowercase: "Down the Rabbit-Hole", "Advice from a Caterpillar".
+_SMALL_WORDS = frozenset({
+    "a", "an", "and", "as", "at", "but", "by", "de", "del", "der", "des", "di", "du", "en",
+    "for", "from", "in", "into", "la", "le", "nor", "of", "on", "onto", "or", "over", "the",
+    "to", "up", "upon", "van", "von", "vs", "with", "y"
+})  # fmt: skip
+
+
+def looks_like_title(line: str) -> bool:
+    """Whether a line is set like a heading: in capitals ("THE POOL OF TEARS"), or in title
+    case ("Down the Rabbit-Hole", "The Pool of Tears"). A line of verse or prose, in
+    sentence case ("And the sky was blue"), isn't."""
+    text = _EMPHASIS.sub("", plain(line)).strip()
+    if not any(char.isalpha() for char in text):
+        return False
+    if not any(char.islower() for char in text):
+        return True
+    named = [word.strip("\"'“”‘’()[]") for word in text.split()]  # noqa: RUF001
+    named = [word for word in named if any(char.isalpha() for char in word)]
+    return all(
+        not word[0].isalpha()
+        or word[0].isupper()
+        or (position > 0 and word.casefold() in _SMALL_WORDS)
+        for position, word in enumerate(named)
+    )
+
+
+def _start_refusal(line: str) -> str | None:
+    """Why a chapter can't start at this line, or None if it can (length aside)."""
+    if not line.strip():
+        return "a blank line can't be a heading"
+    if looks_like_heading(line):
+        return None
+    if looks_like_contents_entry(line):
+        return "it looks like a contents entry"
+    if looks_like_sentence(line):
+        return "it reads as a sentence, not a heading"
+    if line.strip()[0] in "[(":
+        return "a note in brackets isn't a heading"
+    if sum(char.isalpha() for char in line) < 4:
+        return "it's too short to be a heading"
+    if not looks_like_title(line):
+        return "it isn't set like a heading (in capitals or title case)"
+    return None
+
+
 def guard(
     lines: Sequence[str],
     verdicts: Mapping[int, Verdict],
     options: JudgeOptions,
     *,
     title: str = "",
+    signs: Sequence[str | None] | None = None,
 ) -> tuple[dict[int, Verdict], list[Refusal]]:
     """Refuse the verdicts that could lose real text or make a bad chapter. Refused lines
-    are kept as they are. ``title`` is the chapter title the lines come under, if any."""
+    are kept as they are. ``title`` is the chapter title the lines come under, if any, and
+    ``signs`` the lines' signs of junk (:func:`junk_signs`, worked out from the lines alone
+    when not given)."""
+    signs = junk_signs(lines, title=title) if signs is None else signs
     allowed: dict[int, Verdict] = {}
     refused: list[Refusal] = []
     for index in sorted(verdicts):
         verdict = verdicts[index]
         line = lines[index]
         count = words(line)
-        if verdict is Verdict.DROP and count > options.max_drop_words:
-            refused.append(Refusal(index, verdict, f"{count} words is too long to drop"))
-        elif verdict is Verdict.DROP and options.keep_sentences and looks_like_sentence(line):
-            refused.append(Refusal(index, verdict, "it looks like a sentence"))
-        elif verdict is Verdict.DROP and looks_like_heading(line):
-            refused.append(Refusal(index, verdict, "it looks like a chapter heading"))
-        elif verdict is Verdict.DROP and _names_a_chapter(lines, verdicts, index, title):
-            refused.append(Refusal(index, verdict, "it's the title under a chapter heading"))
-        elif verdict is Verdict.DROP and looks_like_signature(line):
-            refused.append(Refusal(index, verdict, "it looks like a signature"))
-        elif verdict is Verdict.CHAPTER_START and not line.strip():
-            refused.append(Refusal(index, verdict, "a blank line can't be a heading"))
-        elif verdict is Verdict.CHAPTER_START and count > options.max_heading_words:
-            refused.append(Refusal(index, verdict, f"{count} words is too long for a heading"))
-        elif verdict is Verdict.CHAPTER_START and not looks_like_heading(line):
-            if looks_like_contents_entry(line):
-                refused.append(Refusal(index, verdict, "it looks like a contents entry"))
-            elif looks_like_sentence(line):
-                refused.append(Refusal(index, verdict, "it reads as a sentence, not a heading"))
-            elif line.strip()[0] in "[(":
-                refused.append(Refusal(index, verdict, "a note in brackets isn't a heading"))
-            elif sum(char.isalpha() for char in line) < 4:
-                refused.append(Refusal(index, verdict, "it's too short to be a heading"))
+        reason: str | None = None
+        if verdict is Verdict.DROP:
+            if count > options.max_drop_words:
+                reason = f"{count} words is too long to drop"
+            elif options.keep_sentences and looks_like_sentence(line):
+                reason = "it looks like a sentence"
+            elif looks_like_heading(line):
+                reason = "it looks like a chapter heading"
+            elif _names_a_chapter(lines, verdicts, index, title):
+                reason = "it's the title under a chapter heading"
+            elif looks_like_signature(line):
+                reason = "it looks like a signature"
+            elif signs[index] is None:
+                reason = "nothing marks it as junk (a page number, a contents entry, a note…)"
+        elif verdict is Verdict.CHAPTER_START:
+            if count > options.max_heading_words:
+                reason = f"{count} words is too long for a heading"
             else:
-                allowed[index] = verdict
-        elif verdict is not Verdict.KEEP:
+                reason = _start_refusal(line)
+        else:
+            continue
+        if reason is None:
             allowed[index] = verdict
+        else:
+            refused.append(Refusal(index, verdict, reason))
     return allowed, refused
 
 
@@ -632,17 +858,22 @@ def apply_verdicts(
     options: JudgeOptions | None = None,
     *,
     title: str = "",
+    signs: Sequence[str | None] | None = None,
 ) -> Edit:
     """Make the edits: leave out dropped lines and split at chapter starts.
 
     The verdicts go through :func:`guard` first, and the result through :func:`check_edit`,
     so this never returns an edit that changes a kept line. ``title`` is the chapter title
     the lines come under, if any: a chapter start on the first line would only repeat it,
-    so it's refused.
+    so it's refused. ``signs`` are the lines' signs of junk (:func:`junk_signs`, worked out
+    from the lines alone when not given).
     """
     options = options or JudgeOptions()
     original = tuple(lines)
-    allowed, refused = guard(original, verdicts, options, title=title)
+    signs = tuple(junk_signs(original, title=title) if signs is None else signs)
+    if len(signs) != len(original):
+        raise ValueError(f"{len(signs)} signs for {len(original)} lines")
+    allowed, refused = guard(original, verdicts, options, title=title, signs=signs)
     if title and allowed.get(0) is Verdict.CHAPTER_START:
         del allowed[0]
         refused.append(Refusal(0, Verdict.CHAPTER_START, "the chapter already starts here"))
@@ -667,6 +898,7 @@ def apply_verdicts(
         dropped=tuple(i for i in sorted(allowed) if allowed[i] is Verdict.DROP),
         starts=tuple(i for i in sorted(allowed) if allowed[i] is Verdict.CHAPTER_START),
         refused=tuple(sorted(refused, key=lambda refusal: refusal.line)),
+        signs=signs,
     )
     check_edit(edit, options)
     return edit
@@ -682,8 +914,9 @@ def check_edit(edit: Edit, options: JudgeOptions | None = None) -> None:
 
     Rebuilds the text from the sections (each heading, then its lines) and compares it, line
     by line and byte by byte, with the original minus the dropped lines. Also checks that
-    every dropped line was short enough to drop, and that every word of the original is
-    either kept or in a dropped line.
+    every dropped line was short enough to drop, wasn't a sentence or a heading, and had a
+    sign of junk (:attr:`Edit.signs`), and that every word of the original is either kept or
+    in a dropped line.
 
     Raises:
         EditCheckError: if any of that doesn't hold.
@@ -713,6 +946,8 @@ def check_edit(edit: Edit, options: JudgeOptions | None = None) -> None:
             raise EditCheckError(f"line {index + 1} is a sentence, so it can't be dropped")
         if looks_like_heading(line):
             raise EditCheckError(f"line {index + 1} is a chapter heading, so it can't be dropped")
+        if len(edit.signs) != len(edit.original) or edit.signs[index] is None:
+            raise EditCheckError(f"line {index + 1} had no sign of junk, so it can't be dropped")
     before = [word for line in edit.original for word in line.split()]
     after = [word for line in rebuilt for word in line.split()]
     gone = [word for index in edit.dropped for word in edit.original[index].split()]
@@ -725,10 +960,14 @@ def judge_lines(
     model: JsonModel,
     options: JudgeOptions | None = None,
     stats: Stats | None = None,
+    *,
+    signs: Sequence[str | None] | None = None,
 ) -> dict[int, Verdict]:
     """Ask the model about the lines worth asking about, a request at a time (see
     :func:`requests`). Returns its verdicts by 0-based index (unguarded:
     :func:`apply_verdicts` applies the guards). Lines it isn't asked about are kept.
+    ``signs`` are the lines' signs of junk (:func:`junk_signs`, worked out from the lines
+    alone when not given).
 
     A request whose replies keep failing, or that times out, gets no verdicts, so its lines
     are kept, and the next request is asked.
@@ -741,7 +980,7 @@ def judge_lines(
     stats = stats if stats is not None else Stats()
     verdicts: dict[int, Verdict] = {}
     timeouts_in_a_row = 0
-    for request in requests(lines, options):
+    for request in requests(lines, options, signs):
         shown = [lines[index] for index in request.shown]
         numbers = [index - request.shown.start + 1 for index in request.asked]
         chat = messages(shown, numbers, options)
@@ -789,7 +1028,8 @@ def judge_lines(
 
 @dataclass(frozen=True, slots=True)
 class JudgedBook:
-    """A book after the judge, with each chapter's edit (in the original chapter order).
+    """A book after the judge, with each chapter's edit (in the original chapter order: the
+    chapters of :attr:`Book.raw` for a book with a layout).
 
     ``stopped`` is set, to a message for the user, when the AI pass stopped early; the
     chapters it didn't reach are as they were.
@@ -842,17 +1082,81 @@ def check_chapters(before: Chapter, edit: Edit, after: Sequence[Chapter]) -> Non
         raise EditCheckError(f"the chapters made from {before.title!r} don't match its text")
 
 
+def block_text(block: Block) -> str:
+    """A block of a book's layout as the judge reads it: one line, without footnote markers."""
+    return plain(join_lines(block.lines))
+
+
+def raw_chapters_from(chapter: RawChapter, edit: Edit) -> list[RawChapter]:
+    """The chapters of a book's layout that one chapter becomes, judged block by block
+    (``edit.original`` holds :func:`block_text` of each block). Dropped blocks are left out,
+    and each chapter start begins a new chapter titled by its block's text; every other block
+    is kept as it is, page, band and role included, so cleanup still sees the layout."""
+    dropped, starts = set(edit.dropped), set(edit.starts)
+    parts: list[tuple[str, list[Block]]] = [(chapter.title, [])]
+    for index, block in enumerate(chapter.blocks):
+        if index in dropped:
+            continue
+        if index in starts:
+            parts.append((edit.original[index], []))
+        else:
+            parts[-1][1].append(block)
+    if not parts[0][0] and not parts[0][1]:
+        parts.pop(0)
+    return [RawChapter(title, tuple(blocks)) for title, blocks in parts]
+
+
+def check_raw_chapters(before: RawChapter, edit: Edit, after: Sequence[RawChapter]) -> None:
+    """Prove the layout's chapters made from ``before`` hold exactly its blocks minus the
+    dropped ones, in order and unchanged, with the chapter starts' text as titles.
+
+    Raises:
+        EditCheckError: if a block or a title changed, moved or went missing.
+    """
+    dropped, starts = set(edit.dropped), set(edit.starts)
+    if len(edit.original) != len(before.blocks):
+        raise EditCheckError(f"the edit of {before.title!r} isn't one line per block")
+    expected: list[str | Block] = [before.title] if before.title else []
+    for index, block in enumerate(before.blocks):
+        if index in starts:
+            expected.append(edit.original[index])
+        elif index not in dropped:
+            expected.append(block)
+    got: list[str | Block] = []
+    for chapter in after:
+        if chapter.title:
+            got.append(chapter.title)
+        got.extend(chapter.blocks)
+    same = len(got) == len(expected) and all(
+        (a is b) if isinstance(a, Block) else (isinstance(b, str) and _same(a, b))
+        for a, b in zip(got, expected, strict=True)
+    )
+    if not same:
+        raise EditCheckError(f"the layout made from {before.title!r} doesn't match its blocks")
+
+
+def judged_lines(book: Book) -> list[tuple[str, tuple[str, ...]]]:
+    """Each chapter's title and the lines the judge reads in it: its paragraphs, or for a
+    book with a layout (:attr:`Book.raw`), the text of each block of the layout."""
+    if book.raw:
+        return [
+            (chapter.title, tuple(block_text(block) for block in chapter.blocks))
+            for chapter in book.raw
+        ]
+    return [(chapter.title, chapter.paragraphs) for chapter in book.chapters]
+
+
 def edge_ranges(book: Book, edges: int | None) -> list[list[range]]:
-    """Which paragraphs of each chapter to judge: the first and last ``edges`` paragraphs of
-    the whole book, counted across chapters, or every paragraph when ``edges`` is None or the
-    book is that short. Front matter, "About the author", previews of other books and the
-    real start of chapter 1 are near the ends."""
-    counts = [len(chapter.paragraphs) for chapter in book.chapters]
+    """Which lines of each chapter to judge (:func:`judged_lines`): the first and last
+    ``edges`` lines of the whole book, counted across chapters, or every line when ``edges``
+    is None or the book is that short. Front matter, "About the author", previews of other
+    books and the real start of chapter 1 are near the ends."""
+    counts = [len(lines) for _, lines in judged_lines(book)]
     total = sum(counts)
     if edges is None or total <= 2 * edges:
         return [[range(count)] if count else [] for count in counts]
     result: list[list[range]] = []
-    start = 0  # the chapter's first paragraph, counted across the book
+    start = 0  # the chapter's first line, counted across the book
     for count in counts:
         parts: list[range] = []
         if start < edges:
@@ -877,48 +1181,78 @@ def judge_book(
     *,
     edges: int | None = None,
 ) -> JudgedBook:
-    """Run the judge over the chapters' paragraphs and rebuild the book from the edits.
+    """Run the judge over the book and rebuild it from the edits. Run it on the book as its
+    reader made it, before :func:`tomecast.cleanup.clean`.
 
-    Each chapter is judged on its own, its paragraphs as the numbered lines. With ``edges``,
-    only the first and last ``edges`` paragraphs of the book are judged (see
+    Each chapter is judged on its own, its paragraphs as the numbered lines. A book with a
+    layout (a PDF) is judged on its layout (:attr:`Book.raw`), one line per block, and the
+    edits are made there: :func:`tomecast.cleanup.clean` rebuilds such a book's chapters
+    from its layout, so edits made only to ``chapters`` would be lost. Its ``chapters`` are
+    then rebuilt from the edited layout, as its reader builds them. Running headers are
+    counted across the whole book (:func:`junk_signs`).
+
+    With ``edges``, only the first and last ``edges`` lines of the book are judged (see
     :func:`edge_ranges`); the rest are kept as they are. Every result is checked
-    (:func:`check_edit` and :func:`check_chapters`) before it's used.
+    (:func:`check_edit`, and :func:`check_chapters` or :func:`check_raw_chapters`) before
+    it's used.
 
     The AI pass never stops the conversion: if the model keeps timing out or stops working,
     the chapters judged so far keep their edits, the rest are kept as they were, and
     :attr:`JudgedBook.stopped` says why.
     """
     options = options or JudgeOptions()
+    units = judged_lines(book)
+    repeats = header_counts(
+        [title for title, _ in units] + [line for _, lines in units for line in lines]
+    )
     chapters: list[Chapter] = []
+    layout: list[RawChapter] = []
     edits: list[Edit] = []
     stopped: str | None = None
-    for number, (chapter, parts) in enumerate(
-        zip(book.chapters, edge_ranges(book, edges), strict=True)
+    for number, ((title, lines), parts) in enumerate(
+        zip(units, edge_ranges(book, edges), strict=True)
     ):
+        signs = junk_signs(lines, repeats, title=title)
         verdicts: dict[int, Verdict] = {}
         for part in parts:
             if stopped is not None:
                 break
             try:
-                lines = chapter.paragraphs[part.start : part.stop]
-                found = judge_lines(lines, model, options, stats)
+                found = judge_lines(
+                    lines[part.start : part.stop],
+                    model,
+                    options,
+                    stats,
+                    signs=signs[part.start : part.stop],
+                )
             except JudgeStopped as error:
                 stopped = str(error)
                 found = error.verdicts
             verdicts.update({part.start + index: verdict for index, verdict in found.items()})
-        edit = apply_verdicts(chapter.paragraphs, verdicts, options, title=chapter.title)
-        made = chapters_from(chapter, edit)
-        check_chapters(chapter, edit, made)
-        chapters.extend(made)
+        edit = apply_verdicts(lines, verdicts, options, title=title, signs=signs)
+        if book.raw:
+            made_raw = raw_chapters_from(book.raw[number], edit)
+            check_raw_chapters(book.raw[number], edit, made_raw)
+            layout.extend(made_raw)
+        else:
+            made = chapters_from(book.chapters[number], edit)
+            check_chapters(book.chapters[number], edit, made)
+            chapters.extend(made)
         edits.append(edit)
         if progress is not None:
-            progress(number + 1, len(book.chapters))
+            progress(number + 1, len(units))
     judged = Book(
         title=book.title,
         authors=book.authors,
         language=book.language,
         chapters=tuple(chapters),
         cover=book.cover,
-        raw=book.raw,
+        raw=tuple(layout),
     )
+    if book.raw:
+        # The chapters as found, from the edited layout: what the PDF reader makes.
+        found_chapters = clean(judged, CleanupOptions.keep_everything()).book.chapters
+        judged = Book(
+            judged.title, judged.authors, judged.language, found_chapters, judged.cover, judged.raw
+        )
     return JudgedBook(judged, tuple(edits), stopped)
