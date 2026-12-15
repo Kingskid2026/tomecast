@@ -7,6 +7,7 @@ Slow work (reading a book, voicing a preview, converting) runs on the
 
 from __future__ import annotations
 
+import errno
 import itertools
 import math
 import os
@@ -69,7 +70,7 @@ from tomecast.hardware import short_name, vulkan_possible
 from tomecast.machine import recommend, scan_machine
 from tomecast.names import Name
 from tomecast.packaging import portable_name
-from tomecast.pronunciations import book_list_path
+from tomecast.pronunciations import NOT_UTF8, book_list_path
 from tomecast.readers import FORMATS, SUFFIXES
 from tomecast.speed import Speeds
 from tomecast.textprep import TextPrep
@@ -269,6 +270,33 @@ def name_rows(names: Sequence[Name]) -> list[dict[str, Any]]:
              "meterLit": lit}
         )  # fmt: skip
     return rows
+
+
+def unreadable_lists(lists: FixLists | None) -> str:
+    """The banner's sentences for pronunciation lists that exist but couldn't be read (their
+    fixes are left out), so it's said when the book opens, not after the conversion. ``""``
+    when both were read. The book's list is named by its file name, since it sits next to the
+    book; the one for every book by its path in the data folder."""
+    if lists is None:
+        return ""
+    book, every = lists.file("book"), lists.file("all")
+    # The words the system uses for these now (they follow its language, as the problem does).
+    denied = {os.strerror(number).lower() for number in (errno.EACCES, errno.EPERM)}
+    sentences = []
+    for file, shown in ((book, book.path.name), (every, str(every.path))):
+        if file.problem is None or not file.path.name:  # read, or no file (no book open)
+            continue
+        if file.problem == NOT_UTF8:
+            advice = "Save it as UTF-8 text"
+        elif file.problem in denied:
+            advice = "Check its permissions"
+        else:  # a folder with that name, say
+            advice = "Make sure it's a text file you can open"
+        sentences.append(
+            f"Tomecast couldn't read {shown} ({file.problem}), so its fixes won't be used. "
+            f"{advice}, then open the book again."
+        )
+    return " ".join(sentences)
 
 
 def _local_path(url: QUrl | str) -> Path | None:
@@ -1011,6 +1039,8 @@ class Backend(QObject):
         self._update("bookLoaded", True)
         self._update("loading", False)
         self._show("chapters")
+        if problem := unreadable_lists(read.fixes):
+            self._update("errorMessage", problem)
 
     @Slot(str, bool)
     def _on_device(self, description: str, asked: bool) -> None:

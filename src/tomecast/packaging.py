@@ -61,7 +61,19 @@ _FFMETADATA_SPECIAL = re.compile(r"[=;#\\\n]")
 
 
 class PackagingError(RuntimeError):
-    """Raised when the audiobook can't be built: bad input audio, a bad cover, or ffmpeg failed."""
+    """Raised when the audiobook can't be built: bad input audio, a bad cover, or ffmpeg failed.
+
+    When ffmpeg itself failed, ``exit_code`` is its exit code and ``log_tail`` its last lines
+    of output (both also in the message), so the window can say what went wrong in a sentence
+    without reading the message. Otherwise both are ``None``.
+    """
+
+    def __init__(
+        self, message: str, *, exit_code: int | None = None, log_tail: str | None = None
+    ) -> None:
+        super().__init__(message)
+        self.exit_code = exit_code
+        self.log_tail = log_tail
 
 
 class OutputExistsError(PackagingError):
@@ -807,9 +819,11 @@ def _encode(command: list[str], chapters: Sequence[_PlannedChapter], *, log_path
             process.stdin.close()  # a no-op unless streaming stopped part way
 
     if return_code != 0 or not fed_everything:
+        tail = _tail(log_path, _STDERR_TAIL_LINES)
         raise PackagingError(
-            f"ffmpeg failed (exit code {return_code}). Its last lines of output:\n"
-            f"{_tail(log_path, _STDERR_TAIL_LINES)}"
+            f"ffmpeg failed (exit code {return_code}). Its last lines of output:\n{tail}",
+            exit_code=return_code,
+            log_tail=tail,
         )
 
 

@@ -12,13 +12,19 @@ stop when the thread that started it exits (see ``_stop_with_parent`` in
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
+import http.client
+import logging
+import os
 import shutil
+import ssl
 import tempfile
 import threading
 import time
+import urllib.error
 import wave
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal, Protocol
@@ -723,7 +729,7 @@ class ConversionWorker(QObject):
             EngineError, MissingAudioError, PackagingError, CoverageError, DownloadError,
             WorkFolderBusy, OSError, wave.Error, ming.CardStopped,
         ) as error:  # fmt: skip
-            message = _as_sentence(str(error))
+            message = failure_sentence(error, job.output.parent, self._root)
             # A switched-to update that crashes (or makes no usable audio) on its first book.
             # Not when the run was stopped: a stopped engine says nothing about the build.
             # Nor after the graphics card ran out of memory: other programs using it did that,
@@ -963,3 +969,117 @@ def preview_file(cache: Path, voice: str, speed: float, text: str) -> Path:
     """Where the preview for this voice, speed and text is cached."""
     key = hashlib.sha256(f"{voice}|{speed:.2f}|{text}".encode()).hexdigest()[:24]
     return cache / f"{key}.wav"
+
+
+# --- What the banner says when a conversion fails --------------------------------------------
+
+_log = logging.getLogger(__name__)
+
+# errno values that mean the disk (or the user's share of it) is full.
+_DISK_FULL = frozenset({errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)})
+# What ffmpeg prints for those (its log is all the window gets from it).
+_FFMPEG_DISK_FULL = ("No space left on device", "Disk quota exceeded")
+_BOOK_FOLDER = "the book's folder"
+_DATA_FOLDER = "Tomecast's data folder"
+
+
+def failure_sentence(error: BaseException, book_folder: Path, data_folder: Path) -> str:
+    """The banner's message for a conversion that stopped with ``error``.
+
+    A full disk, ffmpeg failing and a download that couldn't connect each get one plain
+    sentence that says what happened and what to do; the error's full text (ffmpeg's last
+    lines, say) goes to the log on stderr instead. Anything else is the error's own message
+    as a sentence. ``book_folder`` is where the audiobook is written, ``data_folder`` is
+    Tomecast's own (the work folders and downloads).
+    """
+    sentence = _plain_failure(error, book_folder, data_folder)
+    if sentence is None:
+        return _as_sentence(str(error))
+    _log.error("The conversion stopped: %s", error)
+    return sentence
+
+
+def _plain_failure(error: BaseException, book_folder: Path, data_folder: Path) -> str | None:
+    ffmpeg = error if isinstance(error, PackagingError) and error.exit_code is not None else None
+    full = _disk_full(error)
+    if full is not None or (
+        ffmpeg is not None and any(words in (ffmpeg.log_tail or "") for words in _FFMPEG_DISK_FULL)
+    ):
+        place = _place_of(full, book_folder, data_folder) if full is not None else None
+        if place is None:
+            # No file named: ffmpeg writes the audiobook into the book's folder, and what
+            # Tomecast writes itself (the voiced pieces, downloads) goes into its data folder.
+            packaging = isinstance(error, PackagingError)
+            place = (_BOOK_FOLDER, book_folder) if packaging else (_DATA_FOLDER, data_folder)
+        label, folder = place
+        where = f"for {label} ({folder})" if label else f"in {folder}"
+        return f"There isn't enough free space {where}. Free some space, then press Start again."
+    if ffmpeg is not None:
+        return (
+            "Tomecast couldn't put the audiobook together "
+            f"(ffmpeg stopped with exit code {ffmpeg.exit_code})."
+        )
+    if isinstance(error, DownloadError) and error.asset_name:
+        cause = error.__cause__
+        if isinstance(cause, urllib.error.HTTPError):  # it connected, and the server said no
+            return (
+                f"Tomecast couldn't download the {error.asset_name}: the server answered with "
+                f"error {cause.code}. Try again later."
+            )
+        if isinstance(
+            cause,
+            urllib.error.URLError | http.client.HTTPException | ConnectionError | TimeoutError
+            | ssl.SSLError,
+        ):  # fmt: skip
+            return (
+                f"Tomecast couldn't download the {error.asset_name}. Check the internet "
+                "connection, then press Start again."
+            )
+    return None
+
+
+def _disk_full(error: BaseException) -> OSError | None:
+    """The "no space left" error in ``error``'s chain, if there is one."""
+    for link in _chain(error):
+        if isinstance(link, OSError) and link.errno in _DISK_FULL:
+            return link
+    return None
+
+
+def _chain(error: BaseException) -> Iterator[BaseException]:
+    """``error``, then what caused it, and so on (as a traceback shows them)."""
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        yield current
+        if current.__cause__ is not None or current.__suppress_context__:
+            current = current.__cause__
+        else:
+            current = current.__context__
+
+
+def _place_of(error: OSError, book_folder: Path, data_folder: Path) -> tuple[str, Path] | None:
+    """Which folder ran out of space, from the file the error names: the book's folder or the
+    data folder (the one deeper down, if one is inside the other), else the file's own folder.
+    ``None`` if it names no file."""
+    for name in (error.filename, error.filename2):
+        if not isinstance(name, str | bytes | os.PathLike):
+            continue  # None, or a file descriptor
+        path = Path(os.fsdecode(name))
+        inside = [
+            (label, folder)
+            for label, folder in ((_BOOK_FOLDER, book_folder), (_DATA_FOLDER, data_folder))
+            if _is_inside(path, folder)
+        ]
+        if inside:
+            return max(inside, key=lambda place: len(place[1].parts))
+        return "", path.parent
+    return None
+
+
+def _is_inside(path: Path, folder: Path) -> bool:
+    try:
+        return path.is_relative_to(folder) or path.resolve().is_relative_to(folder.resolve())
+    except (OSError, RuntimeError):  # a link loop, say
+        return False

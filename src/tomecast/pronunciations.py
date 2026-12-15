@@ -61,6 +61,8 @@ from tomecast.textprep_en import EXPANDED_ABBREVIATIONS, starts_with_numeral
 
 GLOBAL_FILE_NAME = "pronunciations.txt"
 BOOK_FILE_SUFFIX = ".pronunciations.txt"
+# Why a list file couldn't be read, when its bytes aren't UTF-8 (see unreadable_reason).
+NOT_UTF8 = "it isn't UTF-8 text"
 
 _SEPARATOR = re.compile(r"\s*(?:→|->)\s*")
 _COMMENT = re.compile(r"(?:^|\s)#.*$")
@@ -368,14 +370,24 @@ def read_list(path: Path) -> str:
     return path.read_text(encoding="utf-8-sig")
 
 
+def unreadable_reason(error: OSError | UnicodeDecodeError) -> str:
+    """Why a list file couldn't be read, in a few plain words: ``"permission denied"``, or
+    :data:`NOT_UTF8` (saved in another encoding, such as Latin-1 from a Windows editor)."""
+    if isinstance(error, UnicodeDecodeError):
+        return NOT_UTF8
+    return error.strerror.lower() if error.strerror else str(error)
+
+
 def load(path: Path) -> tuple[Pronunciations, list[str]]:
-    """Read a list file. A missing file is an empty list; an unreadable one is a warning."""
+    """Read a list file. A missing file is an empty list; an unreadable one is a warning that
+    names the file and says why in plain words."""
     try:
         text = read_list(path)
     except FileNotFoundError:
         return Pronunciations(), []
     except (OSError, UnicodeDecodeError) as error:
-        return Pronunciations(), [f"couldn't read {path}: {error}"]
+        reason = unreadable_reason(error)
+        return Pronunciations(), [f"couldn't read {path} ({reason}), so its fixes aren't used"]
     return parse(text, source=path.name)
 
 

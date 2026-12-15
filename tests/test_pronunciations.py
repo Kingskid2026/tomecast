@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import pytest
@@ -459,6 +460,37 @@ def test_load_reports_an_unreadable_file(tmp_path: Path) -> None:
     found, warnings = pronunciations.load(path)
     assert len(found) == 0
     assert "couldn't read" in warnings[0]
+
+
+def test_an_unreadable_list_is_noted_in_plain_words(tmp_path: Path) -> None:
+    """The note (on the done screen, and after "Note:" on the command line) names the file
+    and says why, not "'utf-8' codec can't decode byte 0xe9 in position 21"."""
+    data = tmp_path / "data"
+    data.mkdir()
+    book = tmp_path / "story.epub"
+    own = pronunciations.book_list_path(book)
+    own.write_bytes("Rowan -> ro-an\nZoë -> zo-ee\n".encode("latin-1"))
+
+    combined, warnings = pronunciations.load_for_book(data, book)
+
+    assert len(combined) == 0
+    assert warnings == [f"couldn't read {own} (it isn't UTF-8 text), so its fixes aren't used"]
+
+
+@pytest.mark.posix_only
+def test_a_list_that_may_not_be_read_is_noted_in_plain_words(tmp_path: Path) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("root can read any file")
+    path = tmp_path / "pronunciations.txt"
+    path.write_text("Rowan → ro-an\n", encoding="utf-8")
+    path.chmod(0)
+    try:
+        assert pronunciations.load(path) == (
+            Pronunciations(),
+            [f"couldn't read {path} (permission denied), so its fixes aren't used"],
+        )
+    finally:
+        path.chmod(0o644)
 
 
 def test_the_books_own_list_wins_over_the_global_one(tmp_path: Path) -> None:
