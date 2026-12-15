@@ -247,11 +247,14 @@ class LlamaServer:
 
         Raises:
             LlamaServerError: if it can't be started, exits, or isn't ready within
-                ``config.start_timeout`` seconds (it's stopped first).
+                ``config.start_timeout`` seconds (it's stopped first), or if it was aborted
+                before it started (:meth:`abort`, until :meth:`stop`): a Cancel that came
+                first doesn't wait for the model to load.
         """
         if self._process is not None:
             return
-        self._aborted = False
+        if self._aborted:
+            raise LlamaServerError("llama-server was stopped")
         self.port = _free_port()
         self._key = secrets.token_urlsafe(32)
         if self.config.log is not None:
@@ -283,7 +286,8 @@ class LlamaServer:
             raise
 
     def stop(self) -> None:
-        """Stop the server and wait for it to exit. Safe to call more than once."""
+        """Stop the server and wait for it to exit. Safe to call more than once. A stopped
+        server can be started again, even after :meth:`abort`."""
         with self._lock:
             process, self._process = self._process, None
         with _RUNNING_LOCK:
@@ -291,10 +295,12 @@ class LlamaServer:
         if process is not None:
             _end(process)
         self._forget_log()
+        self._aborted = False
 
     def abort(self) -> None:
-        """Kill the server now, from any thread: a request in progress fails. :meth:`stop`
-        still tidies up afterwards."""
+        """Kill the server now, from any thread: a request in progress fails, and so does
+        :meth:`start` if it hasn't started yet (it never loads the model). :meth:`stop` still
+        tidies up afterwards."""
         self._aborted = True
         with self._lock:
             process = self._process
