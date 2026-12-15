@@ -1,15 +1,13 @@
-"""What the judge downloads: llama.cpp's official CPU build and the model files, pinned.
+"""What the judge downloads: Tomecast's llama.cpp CPU build and the model file, pinned.
 
-Data only, like :mod:`tomecast.manifest`. These aren't in ``manifest.ASSETS`` yet, so
-``tomecast doctor`` and a normal conversion never fetch them; they move there when the AI
-pass is wired into the window and the terminal command.
+Data only, like :mod:`tomecast.manifest`. These aren't in ``manifest.ASSETS``, so ``tomecast
+doctor`` and a normal conversion never fetch them; the model's pin moves to the manifest
+when the AI pass is wired into the window and the terminal command.
 
-- **llama.cpp:** the official prebuilt ``ubuntu-x64`` CPU build from ggml-org's releases. Its
-  programs need glibc 2.34 and the system's libstdc++ from GCC 12 or newer (``GLIBCXX_3.4.30``,
-  checked with ``objdump -T``), the same glibc floor as Tomecast's window. It holds CPU
-  kernels for every x86-64 level and picks the best one at run time. LFM3 needs b11960 or
-  newer; the NVFP4 file (not used) needs b12088. The SHA-256 is the digest GitHub publishes
-  for the release asset.
+- **llama.cpp:** Tomecast's own CPU build of llama.cpp v1.1.1 (``manifest.LLAMACPP_CPU``,
+  built on glibc 2.28 for the AI add-ons; see docs/architecture.md, section 9). It holds CPU
+  kernels for every x86-64 level and picks the best one at run time. LFM3 needs llama.cpp
+  b11960 or newer; v1.1.1 is b12977.
 - **LFM3-1.7B QAD-Q4_0:** Liquid AI's own file, trained to recover 4-bit losses (QAD). LFM
   Open License v1.0: commercial use is only licensed for a person or company with **under
   US$10M annual revenue**; non-commercial use has no cap. Downloaded by the user, on first
@@ -23,25 +21,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from tomecast.downloads import Asset
+from tomecast.manifest import LLAMACPP_CPU, LLAMACPP_SERVER
 
-LLAMA_CPP_BUILD = "b12282"
-
-LLAMA_CPP_CPU = Asset(
-    id="llama-cpp-cpu",
-    name=f"llama.cpp {LLAMA_CPP_BUILD} (CPU)",
-    url=(
-        f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_CPP_BUILD}/"
-        f"llama-{LLAMA_CPP_BUILD}-bin-ubuntu-x64.tar.gz"
-    ),
-    sha256="26f7e67260769ea02db1972b0536cc881b5f13fc30a1caecd8cb3f070c9d5200",
-    size=23_283_478,
-    path="engines/llama-cpp-cpu",
-    archive="tar.gz",
-    opt_in=True,
-)
-
-# The program inside the archive, relative to the extracted build folder.
-LLAMA_SERVER = f"llama-{LLAMA_CPP_BUILD}/llama-server"
+# The program the judge runs, in the extracted build folder (``LLAMACPP_CPU.path``).
+LLAMA_SERVER = LLAMACPP_SERVER
 
 LFM3_QAD_Q4_0 = Asset(
     id="lfm3-1.7b-qad-q4_0",
@@ -56,7 +39,7 @@ LFM3_QAD_Q4_0 = Asset(
     opt_in=True,
 )
 
-JUDGE_ASSETS: tuple[Asset, ...] = (LLAMA_CPP_CPU, LFM3_QAD_Q4_0)
+JUDGE_ASSETS: tuple[Asset, ...] = (LLAMACPP_CPU, LFM3_QAD_Q4_0)
 
 
 @dataclass(frozen=True, slots=True)
