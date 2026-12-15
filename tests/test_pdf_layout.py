@@ -500,6 +500,34 @@ def test_the_check_catches_a_lost_word(tmp_path: Path) -> None:
         check_words(words, result)
 
 
+MONOSPACED_LINES = (
+    "posted at http://pglaf.org/fundraising. You may copy it, give it",
+    "away or re-use it, email business@pglaf.org (801) 596-1887.",
+)
+
+
+def test_monospaced_words_are_cut_where_the_lines_put_spaces(tmp_path: Path) -> None:
+    """In monospaced text the ink gaps inside a word are wide, but the reader's lines don't
+    put spaces there. Cutting words at them ("http:", "//pglaf", ".") made the check fail,
+    and the page went to the rules."""
+    page = PageBuilder()
+    page.paragraph(MONOSPACED_LINES, font="mono")
+    path = build_pdf(tmp_path / "mono.pdf", [page.page])
+    document = pdfium.PdfDocument(path)
+    textpage = document[0].get_textpage()
+    chars = _page_chars(textpage)[0]
+    textpage.close()
+    document.close()
+    layout = HeronLayout(FakeDetector([[box(Label.TEXT, 0, 0, 2 * PAGE_WIDTH, PAGE_HEIGHT)]]))
+
+    book = read_pdf(path, layout=layout)
+
+    assert [word.text for word in page_words(chars)] == " ".join(MONOSPACED_LINES).split()
+    assert layout.fallbacks == []
+    assert book.chapters[0].paragraphs == (" ".join(MONOSPACED_LINES),)
+    assert "".join(word.text for word in page_words(chars)) == "".join(char.text for char in chars)
+
+
 def test_a_page_the_model_fails_on_is_read_by_the_rules(tmp_path: Path) -> None:
     path = build_pdf(tmp_path / "story.pdf", [story_page()])
     layout = HeronLayout(BrokenDetector())
