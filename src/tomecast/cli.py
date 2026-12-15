@@ -1511,8 +1511,10 @@ def _ai_cleanup(book: Book, root: Path, *, assume_yes: bool) -> Book:
         return answer.strip().lower() in {"y", "yes"}
 
     stream: TextIO = sys.stderr
+    printer = _DownloadPrinter()
 
     def started() -> None:
+        printer.end_line()
         print(f"Tidying up with AI ({cleanup_pass.MODEL_NAME}, on this computer)…")
 
     def chapter_done(done: int, total: int) -> None:
@@ -1526,10 +1528,11 @@ def _ai_cleanup(book: Book, root: Path, *, assume_yes: bool) -> Book:
         book,
         root,
         consent=consent,
-        on_download=_download_printer,
+        on_download=printer,
         progress=chapter_done,
         on_start=started,
     )
+    printer.end_line()  # a download that stopped partway: the note goes on a line of its own
     if result.judged is not None:
         left_out = result.judged.dropped
         print(f"The AI pass left out {_plural(left_out, 'line')}.")
