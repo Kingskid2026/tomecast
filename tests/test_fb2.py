@@ -1,7 +1,9 @@
 """Tests for the FB2 reader. Every book is built on the fly by ``format_factory``."""
 
 import time
+import tracemalloc
 from pathlib import Path
+from typing import NoReturn
 
 import pytest
 from format_factory import (
@@ -23,7 +25,8 @@ from format_factory import (
 
 from tomecast.book import MARKER_END, MARKER_START, Block, Role
 from tomecast.cleanup import CleanupOptions, clean
-from tomecast.readers import InvalidEbookError, read_fb2
+from tomecast.readers import InvalidEbookError, _markup, fb2, read_fb2
+from tomecast.readers._markup import MAX_TAGS
 from tomecast.readers.fb2 import MAX_DEPTH, parse_fb2
 
 
@@ -904,6 +907,84 @@ def test_a_file_too_large_to_read_safely_is_refused(
 
     with pytest.raises(InvalidEbookError, match="too large"):
         read_fb2(path)
+
+
+def test_a_book_with_more_tags_than_is_safe_is_refused_before_it_is_parsed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A 60 MB FB2 of "<p>a<emphasis>b</emphasis></p>" took 15 s and 1.7 GB to read, as two
+    # million paragraphs. Its tags are now counted first, and such a book is refused quickly.
+    data = fb2_document("<section>" + "<p>a<emphasis>b</emphasis></p>" * 500_001 + "</section>")
+    assert data.count(b"<") > MAX_TAGS
+    path = _write(tmp_path, data)
+
+    def not_parsed(**_: object) -> NoReturn:
+        raise AssertionError("the book was parsed")
+
+    monkeypatch.setattr(fb2, "xml_parser", not_parsed)
+    started = time.monotonic()
+    tracemalloc.start()
+    try:
+        with pytest.raises(
+            InvalidEbookError, match=r"^book\.fb2 has more text than Tomecast can read safely$"
+        ):
+            read_fb2(path)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert time.monotonic() - started < 5
+    assert peak < 6 * len(data)  # a few copies of the file; its paragraphs took 10 times
+
+
+def test_a_book_within_the_tag_limit_is_read_whole(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = fb2_document(fb2_sections(CHAPTERS))
+    monkeypatch.setattr(_markup, "MAX_TAGS", data.count(b"<"))
+
+    book = read_fb2(_write(tmp_path, data))
+
+    assert not set(sentences_of(expected_source_text())) - spoken_sentences(book)
+    monkeypatch.setattr(_markup, "MAX_TAGS", data.count(b"<") - 1)
+    with pytest.raises(InvalidEbookError, match="more text than Tomecast can read safely"):
+        read_fb2(_write(tmp_path, data))
+
+
+def test_a_book_with_more_attributes_than_is_safe_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Each attribute takes about 240 bytes once parsed, many times its own size, so a file
+    # with millions of them in a few tags is refused too.
+    body = fb2_sections(CHAPTERS).replace("<p>", '<p id="p" style="s">')
+    data = fb2_document(body)
+    monkeypatch.setattr(fb2, "MAX_ATTRIBUTES", data.count(b"="))
+
+    book = read_fb2(_write(tmp_path, data))
+
+    assert not set(sentences_of(expected_source_text())) - spoken_sentences(book)
+    monkeypatch.setattr(fb2, "MAX_ATTRIBUTES", data.count(b"=") - 1)
+    with pytest.raises(InvalidEbookError, match="more text than Tomecast can read safely"):
+        read_fb2(_write(tmp_path, data))
+
+
+def test_a_book_no_larger_than_the_file_limit_is_never_too_much_markup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An FB2 is one file, its pictures in it, so an EPUB's limits on the bytes of one markup
+    # file and of a book's markup don't apply: the limit on the file's size does, whatever its
+    # encoding. Its text is counted as it's parsed, in UTF-8, where a Windows-1252 curly quote
+    # or ellipsis (one byte in the file) takes three.
+    monkeypatch.setattr(_markup, "MAX_DOCUMENT_BYTES", 1_000)
+    monkeypatch.setattr(_markup, "MAX_BOOK_MARKUP_BYTES", 1_000)
+    monkeypatch.setattr(_markup, "MAX_FILE_BYTES", 20_000)
+    paragraph = "“…”" * 300
+    data = fb2_document(fb2_sections([("Quotes", [paragraph] * 20)]), encoding="cp1252")
+    assert len(data) <= 20_000 < len(data.decode("cp1252").encode()) / 2.5
+
+    book = read_fb2(_write(tmp_path, data))
+
+    assert paragraphs_of(book) == [[paragraph] * 20]
 
 
 def test_a_picture_larger_than_a_parser_text_limit_does_not_stop_the_book(

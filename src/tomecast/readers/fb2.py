@@ -28,7 +28,8 @@ named entities (``&nbsp;``, ``&mdash;``), which converters often write though XM
 define them, are put in as their characters before parsing (see
 :func:`~tomecast.readers._markup.expand_html_entities`); any other is refused. A
 picture is one base64 text, which can be larger than libxml2's usual 10 MB limit for a text,
-so that limit is lifted: the whole file is still capped at 64 MB, and nesting deeper than 256
+so that limit is lifted: the whole file is still capped at 64 MB, its tags and attributes are
+counted before it's parsed and limited (see :func:`parse_fb2`), and nesting deeper than 256
 levels (libxml2's usual cap) is refused.
 """
 
@@ -49,9 +50,11 @@ from tomecast.book import MARKER_END, MARKER_START, Book, Cover, RawChapter, Rol
 from tomecast.book import Block as LaidOutBlock
 from tomecast.chunking import normalize_whitespace
 from tomecast.cleanup import CleanupOptions, clean
+from tomecast.readers import _markup
 from tomecast.readers._markup import (
     Block,
     ChapterStart,
+    MarkupBudget,
     child_elements,
     descendants,
     element_text,
@@ -77,6 +80,15 @@ _AUTHOR_PARTS = ("first-name", "middle-name", "last-name")
 # The deepest nesting read: libxml2's usual cap, which the huge-text parser raises to 2048.
 # The reader recurses once per level, so this keeps it well within Python's recursion limit.
 MAX_DEPTH = 256
+# The limit on an FB2's attributes, besides MarkupBudget's on tags. An FB2 is one file, parsed
+# whole with its pictures in it (base64 text), so like a DOCX it's limited as a whole: its
+# markup may be as large as the file may be, and it's the attributes that are limited, since
+# each takes about 240 bytes once parsed.
+MAX_ATTRIBUTES = 2_500_000  # counted by their "="
+# The markup is counted as it's parsed, in UTF-8, which can take up to this many bytes for each
+# byte of the file (a curly quote is one byte in Windows-1252, and three in UTF-8). So the limit
+# on its bytes refuses nothing the limit on the file's size lets through.
+_UTF8_BYTES_PER_BYTE = 3
 # The text of a note reference, its label: a number ("12", "3a", "¹²"), symbols ("*", "†",
 # "**"), a roman numeral up to 39 ("iv", "xii") or a single letter, maybe in brackets ("[12]",
 # "(a)", "*)"). Any other text that links to a note ("Paris", "the remarks on the voyage") is
@@ -124,7 +136,8 @@ def read_fb2(path: Path) -> Book:
 
     Raises:
         InvalidEbookError: if the file isn't well-formed FictionBook XML, defines entities, is
-            too large or too deeply nested to read safely, or has no readable text.
+            too large, has too much markup or is too deeply nested to read safely, or has no
+            readable text.
         OSError: if the file itself can't be opened.
     """
     root = parse_fb2(read_limited(path), path.name)
@@ -177,8 +190,16 @@ def read_fb2(path: Path) -> Book:
 
 
 def parse_fb2(data: bytes, name: str) -> etree._Element:
-    """Parse FB2 bytes safely and check that they are a FictionBook."""
+    """Parse FB2 bytes safely and check that they are a FictionBook.
+
+    The markup is counted before it's parsed, and a book with more tags or attributes than is
+    safe to parse is refused (see :class:`~tomecast.readers._markup.MarkupBudget`).
+    """
     source = expand_html_entities(readable_source(data)).encode("utf-8")
+    largest = _UTF8_BYTES_PER_BYTE * _markup.MAX_FILE_BYTES
+    MarkupBudget(
+        name, max_document_bytes=largest, max_bytes=largest, max_attributes=MAX_ATTRIBUTES
+    ).take(name, source)
     try:
         root = etree.fromstring(source, xml_parser(encoding="utf-8", huge_tree=True))
     except etree.XMLSyntaxError as error:
