@@ -178,7 +178,7 @@ def clean(book: Book, options: CleanupOptions | None = None) -> CleanupResult:
         raw=book.raw,
         warnings=book.warnings,
     )
-    matter = _find_matter(chapters, book.title, chapter_lines, index_lines)
+    matter = _find_matter(chapters, book.title, chapter_lines, index_lines, authors=book.authors)
     skipped = frozenset(i for i, kind in enumerate(matter) if kind in options.skip)
     for index in sorted(skipped):
         kind = matter[index]
@@ -190,7 +190,7 @@ def clean(book: Book, options: CleanupOptions | None = None) -> CleanupResult:
 def find_matter(book: Book) -> tuple[Matter | None, ...]:
     """Which of ``book``'s chapters are front or back matter (see :class:`Matter`)."""
     lines = [list(chapter.paragraphs) for chapter in book.chapters]
-    return _find_matter(book.chapters, book.title, lines)
+    return _find_matter(book.chapters, book.title, lines, authors=book.authors)
 
 
 _Log = list[tuple[str, str, int | None]]  # (rule, text, page)
@@ -511,19 +511,47 @@ NUMBER_PATTERN = rf"(?:\d+|{_ROMAN}|(?:{_NUMBER_WORD})(?:[- ](?:{_NUMBER_WORD}))
 _NUMBERED_HEADING = re.compile(
     rf"^\s*(?:chapter|chap\.|part|book|stave|letter)\s+{NUMBER_PATTERN}\b", re.IGNORECASE
 )
-# A title that is only a number, or starts with one followed by punctuation: "3", "IV. Pig".
+# A title that is only a number, or starts with one followed by punctuation: "3", "IV. Pig",
+# "2.1 Scope".
 _BARE_NUMBER = re.compile(r"^\s*(?:\d+|[IVXLCDM]+)(?:[.:)]|\s*$)")
-# A whole line that is a chapter heading: "Chapter 3", "CHAPTER III. The Pool of Tears".
+# A number, a space and a title: "1 Purpose". A Roman numeral isn't enough, because "I
+# Remember" is a title. A title page can read like this ("12 Years a Slave", "100 Poems"), so
+# in a book these count only if two sections after the first are titled this way.
+_NUMBER_AND_TITLE = re.compile(r"^\s*\d{1,3}\s+[^\W\d_]")
+# A whole line that is a chapter heading: "Chapter 3", "CHAPTER I.", "CHAPTER III. The Pool of
+# Tears".
 _HEADING_LINE = re.compile(
     rf"^\s*(?:chapter|chap\.|part|book|stave)\s+{NUMBER_PATTERN}"
-    r"(?:\s*$|\s*[.:\u2014\u2013-]\s*\S.{0,80}$)",
+    r"(?:\s*[.:]?\s*$|\s*[.:\u2014\u2013-]\s*\S.{0,80}$)",
     re.IGNORECASE,
 )
 
 
 def is_numbered_chapter(title: str) -> bool:
-    """True for titles like "Chapter 3", "CHAPTER III. Pig and Pepper" or "IV."."""
-    return bool(_NUMBERED_HEADING.match(title) or _BARE_NUMBER.match(title))
+    """True for titles like "Chapter 3", "CHAPTER III. Pig and Pepper", "IV." or "1 Purpose"."""
+    return bool(
+        _NUMBERED_HEADING.match(title)
+        or _BARE_NUMBER.match(title)
+        or _NUMBER_AND_TITLE.match(title)
+    )
+
+
+def _numbered_chapters(chapters: Sequence[Chapter]) -> list[int]:
+    """Where ``chapters`` has numbered chapters (see :func:`is_numbered_chapter`). A title like
+    "1 Purpose" counts only if at least two sections after the first are titled that way, so
+    a title page called "12 Years a Slave" doesn't turn off the search for front matter."""
+    titled = [
+        index
+        for index, chapter in enumerate(chapters)
+        if index and _NUMBER_AND_TITLE.match(chapter.title)
+    ]
+    return [
+        index
+        for index, chapter in enumerate(chapters)
+        if _NUMBERED_HEADING.match(chapter.title)
+        or _BARE_NUMBER.match(chapter.title)
+        or (len(titled) >= 2 and index in titled)
+    ]
 
 
 def is_chapter_heading(line: str) -> bool:
@@ -537,7 +565,14 @@ def is_chapter_heading(line: str) -> bool:
 
 # --- Front and back matter -----------------------------------------------------------------
 
-# Sections shorter than this, before the first numbered chapter, count as front matter.
+# Front matter is only looked for in the opening part of a book: before its first numbered
+# chapter or, in a book without numbered chapters, in the first OPENING_SECTIONS sections of
+# its first half. A short section whose title and text don't say what it is counts only in
+# the opening run (the sections before the first one of the book itself, within the first
+# OPENING_SECTIONS), and only if it looks like front matter (see _front_by_look).
+OPENING_SECTIONS = 10
+# Sections shorter than this can be front matter by their look, or by a weak title (an edition
+# note, an epigraph, the book's own title).
 FRONT_MATTER_WORDS = 100
 # Copyright pages, "Also by" lists and preview introductions are short.
 SHORT_SECTION_WORDS = 400
@@ -556,11 +591,31 @@ _TITLES: dict[Matter, re.Pattern[str]] = {
         r"first\s+chapter\s+of)\b",
         re.IGNORECASE,
     ),
-    Matter.FRONT: re.compile(
-        r"\b(?:title\s*page|half[\s-]*title|dedication|edition|imprint|frontispiece)\b",
-        re.IGNORECASE,
+    Matter.FRONT: re.compile(  # under SHORT_SECTION_WORDS
+        r"\b(?:title\s*page|half[\s-]*title|dedication|frontispiece)\b", re.IGNORECASE
     ),
 }
+# Titles of front matter that is under FRONT_MATTER_WORDS: a long section called "Preface to
+# the Second Edition" is a preface.
+_SHORT_FRONT_TITLE = re.compile(
+    r"\b(?:editions?|epigraphs?|transcriber[\u2019']?s\s+notes?|(?:front|main|back)\s+matter)\b|"
+    r"^\W*(?:list\s+of\s+(?:the\s+)?)?(?:illustrations|plates)\W*$",
+    re.IGNORECASE,
+)
+# A title page's credit line: "BY MARK TWAIN", "Translated by Isabel F. Hapgood".
+_CREDIT = re.compile(
+    r"^\W*((?:translated|edited|illustrated|written|compiled)\s+)?(by)\b(.*)$",
+    re.IGNORECASE | re.DOTALL,
+)
+_NAME_PARTICLES = frozenset({"and", "of", "de", "van", "von", "der", "da", "du", "la", "le"})
+# An e-book producer's note: a Project Gutenberg header, a transcriber's note.
+_PRODUCER_NOTE = re.compile(
+    r"\bproject\s+gutenberg\b|\be-?books?\b|\btranscriber\b|\bdistributed\s+proofread",
+    re.IGNORECASE,
+)
+_EDGE_PUNCTUATION = re.compile(r"^[\W_]+|[\W_]+$")
+# A chapter's entry in a list of chapters: "CHAPTER 1.", "CHAPTER II", "Chap. IV".
+_CHAPTER_ENTRY = re.compile(r"\bchap(?:ter|\.)\s+(?:\d+|[ivxlcdm]+)\b", re.IGNORECASE)
 _COPYRIGHT_TEXT = re.compile(
     r"\ball\s+rights\s+reserved\b|\bcopyright\s*(?:\u00a9|\(c\))?\s*\d{4}|\u00a9\s*\d{4}|"
     r"\bISBN\b|\bprinted\s+in\s+the\b|\blibrary\s+of\s+congress\b",
@@ -611,10 +666,102 @@ def _comparable(text: str) -> str:
 
 
 def _kind_by_title(chapter: Chapter, book_title: str) -> Matter | None:
+    words = _words(chapter)
     for kind, pattern in _TITLES.items():
         if kind is not Matter.PREVIEW and pattern.search(chapter.title):
+            if kind is Matter.FRONT and words >= SHORT_SECTION_WORDS:
+                return None  # a long section isn't a title page or a dedication
             return kind
-    if chapter.title and _comparable(chapter.title) == _comparable(book_title):
+    if words >= FRONT_MATTER_WORDS:
+        return None  # a preface, an essay or a story, whatever its title
+    if _SHORT_FRONT_TITLE.search(chapter.title) or (
+        _comparable(chapter.title) and _comparable(chapter.title) == _comparable(book_title)
+    ):
+        return Matter.FRONT
+    return None
+
+
+def _is_bare_title(title: str, book_title: str) -> bool:
+    """Whether ``title`` is nothing but a name for front matter: "Contents.", "Frontispiece",
+    "Main Matter", "Copyright", or the book's own title on a half-title page. Not "The Law of
+    Copyright" or "A Dedication", which can be an essay's or a poem's."""
+    name = _EDGE_PUNCTUATION.sub("", title)
+    if _comparable(name) == _comparable(book_title):
+        return True
+    return any(pattern.fullmatch(name) for pattern in (*_TITLES.values(), _SHORT_FRONT_TITLE))
+
+
+def _word_list(text: str) -> list[str]:
+    return re.findall(r"[^\W_]+", text.casefold())
+
+
+def _within(part: Sequence[str], whole: Sequence[str]) -> bool:
+    """Whether ``part`` (two words or more) is a run of words in ``whole``."""
+    size = len(part)
+    return size >= 2 and any(whole[i : i + size] == part for i in range(len(whole) - size + 1))
+
+
+def _is_credit(line: str) -> bool:
+    """A title page's credit line: "BY MARK TWAIN", "Translated by Isabel F. Hapgood", "BY".
+    Not "By morning, the snow had stopped." or "By the Sea"."""
+    match = _CREDIT.match(line)
+    if match is None:
+        return False
+    names = match.group(3).split()
+    return len(names) <= 6 and all(
+        name.lstrip("(\"'\u201c\u2018")[:1].isupper() or name in _NAME_PARTICLES for name in names
+    )
+
+
+def _is_credit_title(title: str, names: Sequence[Sequence[str]]) -> bool:
+    """A section titled with a credit line: "by Lewis Carroll" (as Project Gutenberg sets a
+    title page), "Translated by Isabel F. Hapgood", or "BY MARK TWAIN" naming the author. A
+    poem called "By Moonlight" or "BY THE SEA" isn't one."""
+    match = _CREDIT.match(title)
+    if match is None or not _is_credit(title):
+        return False
+    role, by, credited = match.groups()
+    return bool(role) or by == "by" or _word_list(credited) in names
+
+
+def _lists_chapters(chapter: Chapter) -> bool:
+    """Whether a section is mostly a list of chapters ("CHAPTER 1. Loomings. CHAPTER 2. The
+    Carpet-Bag."): a contents page without page numbers, often after a title page. At least
+    three entries, and one for every 15 words."""
+    entries = sum(len(_CHAPTER_ENTRY.findall(paragraph)) for paragraph in chapter.paragraphs)
+    return entries >= 3 and entries * 15 >= _words(chapter)
+
+
+def _front_by_look(chapter: Chapter, book_title: str, authors: Sequence[str]) -> Matter | None:
+    """What a short section in the opening run is, when its title and text don't say outright.
+
+    It's front matter if it's empty or untitled, if it reads like a title page (its title is
+    the book's title or part of it, the author's name or a credit line such as "by Lewis
+    Carroll"; it opens with the book's title, the author or "BY MARK TWAIN"), or if it's an
+    e-book producer's note. A section that opens with a heading the reader missed
+    ("CONTENTS") is what the heading says. Anything else, such as a short poem or prologue,
+    is part of the book.
+    """
+    if _words(chapter) >= FRONT_MATTER_WORDS:
+        return None
+    if not chapter.title or _words(chapter) == 0:
+        return Matter.FRONT
+    opening = chapter.paragraphs[0]
+    if len(opening.split()) <= 4:
+        kind = _kind_by_title(Chapter(opening, ()), book_title)
+        if kind is not None:
+            return kind
+    if _PRODUCER_NOTE.search(" ".join((chapter.title, *chapter.paragraphs))):
+        return Matter.FRONT
+    book = _word_list(book_title)
+    names = [name for name in map(_word_list, authors) if name]
+    title = _word_list(chapter.title)
+    if _within(title, book) or _within(book, title) or title in names:
+        return Matter.FRONT
+    if _is_credit_title(chapter.title, names):
+        return Matter.FRONT
+    first = _word_list(opening)
+    if (first and first == book) or first in names or _is_credit(opening):
         return Matter.FRONT
     return None
 
@@ -647,39 +794,57 @@ def _find_matter(
     book_title: str,
     lines: Sequence[Sequence[str]],
     listed: Sequence[Sequence[str]] | None = None,
+    authors: Sequence[str] = (),
 ) -> tuple[Matter | None, ...]:
     """Flag the front and back matter among ``chapters``.
 
-    Front matter is looked for before the first numbered chapter ("Chapter 1", "IV."): a
-    section is front matter if its title or text says what it is (contents, copyright,
-    "Also by", title page, dedication…) or if it's under 100 words. Back matter is looked for
-    after the last numbered chapter: index, "Also by", copyright, and previews of another
-    book, which run from their introduction ("Read on for an excerpt…") to the end. In a
-    book without numbered chapters, only the opening and closing runs of such sections
-    count. A book that would be all front and back matter has none.
+    Front matter is looked for in the opening part: before the first numbered chapter
+    ("Chapter 1", "IV.", "1 Purpose") or, in a book without numbered chapters, in the first
+    OPENING_SECTIONS sections of its first half. There a section is front matter if its
+    title says what it is (contents, copyright, "Also by", title page, dedication…; the
+    weaker titles only for short sections), or its text does (copyright notice, contents
+    lines…). In a book without numbered chapters, both count only in the opening run (the
+    sections before the first one that is part of the book), except a title that is all a
+    name for front matter ("Contents", "Frontispiece."), which counts anywhere in the
+    opening part. In the opening run, a section under 100 words is also front matter if it
+    looks it (see _front_by_look); a short poem or prologue is kept. Back matter is looked
+    for after the last numbered chapter: index, "Also by", copyright, and previews of
+    another book, which run from their introduction ("Read on for an excerpt…") to the end.
+    In a book without numbered chapters, only the closing run of such sections counts. A
+    book that would be all front and back matter has none.
 
     ``listed`` holds, for each chapter, the lines a layout model marked as a contents list
     or index: most of a section's lines marked so make it contents (or an index, at the back).
+    ``authors`` are the book's authors, for title pages that name them.
     """
     count = len(chapters)
     kinds: list[Matter | None] = [None] * count
     marked = listed if listed is not None else [()] * count
-    numbered = [i for i, chapter in enumerate(chapters) if is_numbered_chapter(chapter.title)]
+    numbered = _numbered_chapters(chapters)
     first = numbered[0] if numbered else None
     last = numbered[-1] if numbered else None
 
-    for index, chapter in enumerate(chapters):
-        if first is not None and index >= first:
-            break
-        kind = _kind_by_title(chapter, book_title) or _kind_by_text(
-            chapter, lines[index], front=True, listed=marked[index]
-        )
-        if kind is None and _words(chapter) < FRONT_MATTER_WORDS:
-            kind = Matter.FRONT
+    run = True  # still in the opening run: every section so far is front matter
+    for index in range(first if first is not None else min(count, OPENING_SECTIONS)):
+        if first is None and not run and index >= count // 2:
+            break  # without numbered chapters, the opening part is in the first half
+        chapter = chapters[index]
+        kind = _kind_by_title(chapter, book_title)
+        if first is None and not run:
+            # Past the opening run only a title that is all a name for front matter counts
+            # ("Frontispiece.", "Index of First Lines"): an essay called "The Law of
+            # Copyright", or a poem called "A Dedication", is the book's.
+            if kind is not Matter.INDEX and not _is_bare_title(chapter.title, book_title):
+                kind = None
+        elif kind is None:
+            kind = _kind_by_text(chapter, lines[index], front=True, listed=marked[index])
+            if kind is None and _lists_chapters(chapter):
+                kind = Matter.CONTENTS
+        if kind is None and run and index < OPENING_SECTIONS:
+            kind = _front_by_look(chapter, book_title, authors)
         if kind is Matter.INDEX:  # an index can't come first
             kind = Matter.CONTENTS
-        if first is None and kind is None:
-            break  # without numbered chapters, only the opening run can be front matter
+        run = run and kind is not None  # a section of the book itself ends the opening run
         kinds[index] = kind
 
     story_start = next((i for i, kind in enumerate(kinds) if kind is None), count)
