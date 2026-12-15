@@ -1097,6 +1097,17 @@ def _is_short_preface(chapter: Chapter) -> bool:
     return 0 < words < FRONT_MATTER_WORDS and bool(_WRITTEN_TO_BE_READ.match(chapter.title))
 
 
+def _holds_prose(chapter: Chapter) -> bool:
+    """Whether a section holds a paragraph of the book's own: FRONT_MATTER_WORDS words or more
+    with no copyright notice in it. The Scarlet Letter's plain text opens with its copyright
+    lines and the author's 250-word preface in one section, and the preface must be read; a
+    copyright page's long paragraphs are its notices ("All rights reserved. No part of…")."""
+    return any(
+        len(paragraph.split()) >= FRONT_MATTER_WORDS and not _COPYRIGHT_NOTICE.search(paragraph)
+        for paragraph in chapter.paragraphs
+    )
+
+
 def _front_by_look(chapter: Chapter, book_title: str, authors: Sequence[str]) -> Matter | None:
     """What a short section in the opening run is, when its title and text don't say outright.
 
@@ -1132,13 +1143,13 @@ def _front_by_look(chapter: Chapter, book_title: str, authors: Sequence[str]) ->
 
 
 def _says_copyright(chapter: Chapter, *, front: bool) -> bool:
-    """Whether a short section's text says it's a copyright page. A notice or an ISBN does.
-    Where it was printed and the Library of Congress's data are only signs, which a note or
+    """Whether a short section's text says it's a copyright page. A notice or an ISBN does,
+    unless the section also holds a paragraph of the book's own (see _holds_prose). Where it was printed and the Library of Congress's data are only signs, which a note or
     an afterword can mention too: they count in a section without a paragraph of prose, and
     after the story it takes both, or a printer's line that is all the section says."""
     text = " ".join(chapter.paragraphs)
     if _COPYRIGHT_NOTICE.search(text):
-        return True
+        return not _holds_prose(chapter)
     if _has_prose(chapter):
         return False
     signs = sum(1 for sign in (_PRINTED_IN, _LIBRARY_OF_CONGRESS) if sign.search(text))

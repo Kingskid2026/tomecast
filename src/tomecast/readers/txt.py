@@ -106,10 +106,14 @@ _LAST_WORD = re.compile(r"[^\W\d_]+$")
 _FIRST_WORD = re.compile(r"[^\W\d_]+")
 
 # Project Gutenberg's plain-text markup. An underscore at a word's edge is italics ("_The
-# Times._"), and eSpeak reads "._" as "dot"; so is one between a number and letters ("the
-# 1_st_", read "one saint"). One between letters ("snake_case"), alone, or in a run ("Mr.
-# ____", a blank) is text. "M^{r.}" is a raised "r." ("Mr."); "10^{6}" is a power.
-_ITALIC_MARK = re.compile(r"(?<!\w)_(?=[^\s_])|(?<=[^\s_])_(?!\w)|(?<=\d)_(?=[^\W\d_])")
+# Times._"), and eSpeak reads "._" as "dot"; so is one between a number and letters when the
+# next underscore ends the italics ("the 1_st_", read "one saint", "6_th October_ 1891"). One
+# between letters ("snake_case") or between a number and letters with no italics' end after
+# them ("h2_chapters"), alone, or in a run ("Mr. ____", a blank) is text. "M^{r.}" is a
+# raised "r." ("Mr."); "10^{6}" is a power.
+_ITALIC_MARK = re.compile(
+    r"(?<!\w)_(?=[^\s_])|(?<=[^\s_])_(?!\w)|(?<=\d)_(?=[^\W\d_][^_]*(?<=[^\s_])_(?!\w))"
+)
 _RAISED_LETTERS = re.compile(r"(?<=[^\W_])\^\{([^\W\d_](?:[^\W\d_]|[.'\u2019]){0,5})\}")
 # An illustration, as Gutenberg marks one: "[Illustration: caption]". Its caption may run over
 # blank lines, and it's joined into one paragraph across them when its bracket closes within
@@ -786,9 +790,10 @@ def _contents_of_titles(lines: Sequence[str], listed: set[int]) -> tuple[list[_C
     to where its first entry comes again (the first story's heading straight after it). Its
     entries are looked for after it, in order, each as a heading: a line with blank lines
     around it that says the same, ignoring case, punctuation and a page number after the entry,
-    and that starts with a capital letter, not a quotation mark. An entry that isn't found is
-    skipped. When at least two entries are found, and at least half of those up to the last
-    one found, the list is contents up to that entry, and each heading found starts a chapter.
+    and that starts with a capital letter, and with a quotation mark only if the entry does. An
+    entry that isn't found is skipped. When at least two entries are found, and at least half of
+    those up to the last one found, the list is contents up to that entry (and the parts
+    listed under it), and each heading found starts a chapter.
     """
     starts = [
         index
@@ -807,7 +812,12 @@ def _contents_of_titles(lines: Sequence[str], listed: set[int]) -> tuple[list[_C
             continue
         last = max(named)
         if len(named) >= 2 and len(named) * 2 >= sum(1 for entry in main if entry <= last):
-            found.append(_Contents(heading, entries[0], last))
+            end = last
+            for entry in entries[entries.index(last) + 1 :]:
+                if entry in main:
+                    break
+                end = entry  # a part listed under the last entry found ("Darzee's Chant")
+            found.append(_Contents(heading, entries[0], end))
             headings.update(named.values())
     return found, headings
 
@@ -850,8 +860,11 @@ def _named_headings(
     lines: Sequence[str], entries: Sequence[int], where: range, listed: set[int]
 ) -> dict[int, int]:
     """The heading each contents entry names, found in order among the lines ``where``: the
-    first one after the heading of the entry before (see :func:`_contents_of_titles`)."""
-    candidates: dict[str, list[int]] = {}
+    first one after the heading of the entry before (see :func:`_contents_of_titles`). A
+    heading in quotation marks (The Jungle Book's "“Tiger! Tiger!”") only stands for an entry
+    in them too, so "“Grace!”" said in a story isn't the heading of a story called "Grace"."""
+    plain: dict[str, list[int]] = {}  # each title's lines, in order
+    quoted: dict[str, list[int]] = {}  # the same, for lines that open with a quotation mark
     for index in where:
         stripped = lines[index].strip()
         if (
@@ -860,20 +873,22 @@ def _named_headings(
             and len(stripped) <= _MAX_CHAPTER_LINE
             and _blank(lines, index - 1)
             and _blank(lines, index + 1)
-            and stripped[0] not in _OPENING_QUOTES
             and not next((c for c in stripped if c.isalpha()), "a").islower()
         ):
-            candidates.setdefault(_title_key(stripped), []).append(index)
+            titles = quoted if stripped[0] in _OPENING_QUOTES else plain
+            titles.setdefault(_title_key(stripped), []).append(index)
     named: dict[int, int] = {}
     after = where.start - 1
     for entry in entries:
         stripped = lines[entry].strip()
         keys = {_title_key(stripped), _title_key(_PAGE_NUMBER.sub("", stripped))} - {""}
+        pools = (plain, quoted) if stripped[0] in _OPENING_QUOTES else (plain,)
         places = [
-            places[position]
+            found[position]
+            for pool in pools
             for key in keys
-            if (places := candidates.get(key))
-            and (position := bisect.bisect_right(places, after)) < len(places)
+            if (found := pool.get(key))
+            and (position := bisect.bisect_right(found, after)) < len(found)
         ]
         if places:
             named[entry] = after = min(places)
