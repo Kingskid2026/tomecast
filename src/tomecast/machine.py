@@ -93,9 +93,12 @@ def scan_machine(*, meminfo: Path | None = None, power_supply: Path | None = Non
     return Machine(cpu_count(), read_memory(meminfo), read_power(power_supply))
 
 
-def cpu_count() -> int:
-    """The logical CPUs this process may run on (2 if that can't be told)."""
-    if sys.platform == "win32":  # no sched_getaffinity there
+def cpu_count(platform: str | None = None) -> int:
+    """The logical CPUs this process may run on (2 if that can't be told).
+
+    `platform` stands in for `sys.platform`, so tests can take the Windows branch.
+    """
+    if (platform or sys.platform) == "win32":  # no sched_getaffinity there
         return os.cpu_count() or 2
     try:
         return len(os.sched_getaffinity(0)) or 2

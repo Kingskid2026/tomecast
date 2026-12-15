@@ -1,5 +1,4 @@
 import os
-import sys
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -422,8 +421,7 @@ def test_cpu_count_is_at_least_one_here() -> None:
 
 
 def test_cpu_count_on_windows_is_the_systems_count(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(sys, "platform", "win32")  # the branch Windows takes, on any system
     monkeypatch.setattr(os, "cpu_count", lambda: 6)
-    assert machine.cpu_count() == 6
+    assert machine.cpu_count(platform="win32") == 6  # the branch Windows takes, on any system
     monkeypatch.setattr(os, "cpu_count", lambda: None)
-    assert machine.cpu_count() == 2
+    assert machine.cpu_count(platform="win32") == 2

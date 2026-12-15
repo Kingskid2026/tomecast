@@ -50,8 +50,14 @@ function Install-Tomecast {
         # can affect this session.
         & powershell -NoProfile -ExecutionPolicy Bypass -Command `
             "irm https://astral.sh/uv/$UvVersion/install.ps1 | iex"
-        $Uv = Join-Path $HOME '.local\bin\uv.exe'
-        if ($LASTEXITCODE -ne 0 -or -not (Test-Path $Uv)) {
+        # Where uv's installer may have put it, in the order install.sh checks (installed_uv).
+        $uvDirs = @($env:UV_INSTALL_DIR, $env:CARGO_DIST_FORCE_INSTALL_DIR, $env:UV_UNMANAGED_INSTALL,
+            $env:XDG_BIN_HOME)
+        if ($env:XDG_DATA_HOME) { $uvDirs += Join-Path $env:XDG_DATA_HOME '..\bin' }
+        $uvDirs += Join-Path $HOME '.local\bin'
+        $Uv = $uvDirs | Where-Object { $_ } | ForEach-Object { Join-Path $_ 'uv.exe' } |
+            Where-Object { Test-Path $_ } | Select-Object -First 1
+        if ($LASTEXITCODE -ne 0 -or -not $Uv) {
             throw 'tomecast-install: error: uv did not install correctly. See https://docs.astral.sh/uv/ for help.'
         }
     }
