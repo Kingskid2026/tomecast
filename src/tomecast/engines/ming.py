@@ -114,8 +114,10 @@ MAX_CHARS = 200  # the same cap as Kokoro's: complete up to 350, so well clear o
 MAX_SPEED = 2.0  # all of it is the packager's atempo, which goes up to 2.0
 # Fewer flow steps: our own patch, in Tomecast's engine builds from audiocpp-v0.9.8-tc1 (not
 # upstream). 5 uniform Euler steps measured 6.5x real time against 4.2x for upstream's 10 on
-# CUDA, with the closest spectrum of every reduced setting and words lost within a chunk or
-# two of the default. Used only once manifest.AUDIOCPP_MING_FLOW_STEPS says so.
+# CUDA, with the closest spectrum of every reduced setting. On Vulkan with the 0.9.8-tc1 build
+# (2026-12-15), they ran at 3.1x against 1.8x on the RTX PRO 1000 and 1.6x against 0.9x on the
+# Radeon 860M, losing the same words as 10 steps (fewer on the 860M), with every frequency band
+# within 0.7 dB. Used while manifest.AUDIOCPP_MING_FLOW_STEPS says the pinned build reads them.
 FLOW_SETTINGS = {"AUDIOCPP_MING_FLOW_STEPS": "5", "AUDIOCPP_MING_FLOW_SCHEDULE": "uniform"}
 CAPPED_NOTE = "The premium voice goes up to 2\u00d7, so this book is made at 2\u00d7."
 
@@ -248,13 +250,16 @@ def work_key(voice: str) -> str:
     before the check (keyed ``off``, or without it) are never reused as if they had been.
     (The speed isn't in it: the premium voice always speaks at 1.0 and the whole book is
     stretched afterwards, so a book resumes at any speed.)"""
+    return f"{MODEL_ID}/{voice}/{flow_key()}/spoken-check=on"
+
+
+def flow_key() -> str:
+    """The flow steps Ming takes, as work-folder and speed keys name them:
+    ``"flow=5-uniform"``, or ``"flow=default"`` (upstream's 10)."""
     steps = flow_settings()
-    flow = (
-        f"{steps['AUDIOCPP_MING_FLOW_STEPS']}-{steps['AUDIOCPP_MING_FLOW_SCHEDULE']}"
-        if steps
-        else "default"
-    )
-    return f"{MODEL_ID}/{voice}/flow={flow}/spoken-check=on"
+    if not steps:
+        return "flow=default"
+    return f"flow={steps['AUDIOCPP_MING_FLOW_STEPS']}-{steps['AUDIOCPP_MING_FLOW_SCHEDULE']}"
 
 
 def _checked_speed(speed: float) -> float:
@@ -319,6 +324,13 @@ class MingServer(KokoroServer):
     def tempo(self) -> float:
         """All of the speed, applied by the packager."""
         return self._speed
+
+    @property
+    def speed_tag(self) -> str:
+        """What keeps the premium voice's measured speeds apart (:mod:`tomecast.speed`): the
+        model and its flow steps, which change its speed on the same build and card. (Once
+        Kokoro has taken over, ``MODEL_ID`` is Kokoro's and Kokoro's own speeds are used.)"""
+        return f"{MODEL_ID}/{flow_key()}"
 
     @property
     def listen_back(self) -> bool:

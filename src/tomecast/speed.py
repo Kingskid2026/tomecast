@@ -275,10 +275,14 @@ def _key_of(engine: KokoroServer) -> str:
 
 
 def _model_suffix(engine: KokoroServer) -> str:
-    """``""`` for Kokoro (so its keys are as before), ``"/ming"`` for another voice, which has
-    speeds of its own on the same build and device."""
+    """``""`` for Kokoro (so its keys are as before); for another voice, which has speeds of
+    its own on the same build and device, its ``speed_tag`` if it has one, else its model:
+    ``"/ming/flow=5-uniform"``. The premium voice's tag holds its flow steps, which change its
+    speed on the same build (about 1.7x), so a speed measured with other steps isn't used."""
     model = getattr(engine, "MODEL_ID", KokoroServer.MODEL_ID)
-    return "" if model == KokoroServer.MODEL_ID else f"/{model}"
+    if model == KokoroServer.MODEL_ID:
+        return ""
+    return f"/{getattr(engine, 'speed_tag', model)}"
 
 
 def probe(

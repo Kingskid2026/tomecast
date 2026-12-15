@@ -92,9 +92,10 @@ DOWNLOAD_NOTE = "STARTING DOWNLOADS THE VOICE ONCE · {mb} MB"
 # When everything missing is a newer build of an engine that's installed (Start checks it
 # before using it, and keeps the old one if it doesn't work here).
 UPDATE_NOTE = "STARTING DOWNLOADS A VOICE ENGINE UPDATE · {mb} MB"
-# The premium voice's speed until a book has measured it here: Ming through Vulkan on the
-# maintainer's NVIDIA laptop card (local/ming-test/report.md). Kokoro's default is the CPU's.
-DEFAULT_PREMIUM_SPEEDUP = 1.8
+# The premium voice's speed until a book has measured it here: Ming through Vulkan with 5 flow
+# steps on the maintainer's NVIDIA laptop card (3.0-3.1x, 2026-12-15; 1.6x on the Radeon 860M).
+# Kokoro's default is the CPU's.
+DEFAULT_PREMIUM_SPEEDUP = 3.0
 # When the premium voice is among the missing files (it's opt-in: Start with a premium voice
 # chosen is the asking).
 PREMIUM_DOWNLOAD_NOTE = (

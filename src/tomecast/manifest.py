@@ -33,12 +33,12 @@ AUDIOCPP_VERSION = "0.9.8"
 AUDIOCPP_BUILD = f"audiocpp-v{AUDIOCPP_VERSION}-tc1"
 # Whether that build reads Tomecast's Ming flow-step settings (AUDIOCPP_MING_FLOW_STEPS and
 # AUDIOCPP_MING_FLOW_SCHEDULE, our own patch to Ming's flow head; upstream always takes 10
-# steps). The 0.9.8 -tc1 build carries the patch, but this stays False until fewer steps are
-# measured with the listen-back check on Vulkan (5 steps were measured on CUDA with 0.9.4
-# only). Ming is told to take fewer steps only when it's True, because an engine that
-# ignores the settings would voice at the default while the work folder said otherwise (see
-# tomecast.engines.ming).
-AUDIOCPP_MING_FLOW_STEPS = False
+# steps). The 0.9.8 -tc1 build carries the patch. On Vulkan with the listen-back check
+# (2026-12-15), 5 uniform steps were 1.7x as fast as 10 on both graphics cards here, and lost
+# the same words. Set it to False for a build without the patch: Ming is told to take fewer
+# steps only when it's True, and the setting is part of the work folder's key and of Ming's
+# measured speed (see tomecast.engines.ming).
+AUDIOCPP_MING_FLOW_STEPS = True
 _ENGINE_DOWNLOADS = "https://github.com/Kingskid2026/tomecast/releases/download"
 
 

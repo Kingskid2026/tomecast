@@ -9,6 +9,7 @@ import pytest
 from epub_factory import NavPoint, Page, build_epub
 from fake_engine import write_fake_server
 
+from tomecast import manifest
 from tomecast.audio import wav_info
 from tomecast.convert import convert_book, plan_chunks
 from tomecast.downloads import Cancelled
@@ -17,6 +18,7 @@ from tomecast.engines.audiocpp import AUDIOCPP_CPU, AUDIOCPP_VULKAN, EngineError
 from tomecast.engines.ming import AutoMing, MingServer
 from tomecast.manifest import ASSETS, MING_Q8, RECOGNISER
 from tomecast.readers import read_book
+from tomecast.speed import engine_speed
 
 _DEVICES = json.dumps(
     {
@@ -110,27 +112,74 @@ def test_ming_needs_no_espeak(tmp_path: Path, fake_server: Path) -> None:
     assert not any(name.startswith("AUDIOCPP_ESPEAK") for name in environment)
 
 
+def test_the_pinned_build_takes_five_uniform_flow_steps() -> None:
+    # Measured on Vulkan with the listen-back check (2026-12-15): about 1.7x as fast as
+    # upstream's 10, losing the same words. The pinned build carries the patch.
+    assert manifest.AUDIOCPP_MING_FLOW_STEPS
+    assert ming.flow_settings() == {
+        "AUDIOCPP_MING_FLOW_STEPS": "5",
+        "AUDIOCPP_MING_FLOW_SCHEDULE": "uniform",
+    }
+
+
 def test_fewer_flow_steps_only_with_an_engine_build_that_reads_them(
     tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with _server(tmp_path, fake_server):
         pass
-    monkeypatch.setattr(ming, "AUDIOCPP_MING_FLOW_STEPS", True)  # once it's turned on
+    monkeypatch.setattr(ming, "AUDIOCPP_MING_FLOW_STEPS", False)  # a build without the patch
     with _server(tmp_path, fake_server):
         pass
-    before, after = (start["env"] for start in _events(tmp_path, "start"))
-    assert isinstance(before, dict)
-    assert isinstance(after, dict)
-    assert "AUDIOCPP_MING_FLOW_STEPS" not in before
-    assert after["AUDIOCPP_MING_FLOW_STEPS"] == "5"
-    assert after["AUDIOCPP_MING_FLOW_SCHEDULE"] == "uniform"
+    patched, unpatched = (start["env"] for start in _events(tmp_path, "start"))
+    assert isinstance(patched, dict)
+    assert isinstance(unpatched, dict)
+    assert patched["AUDIOCPP_MING_FLOW_STEPS"] == "5"
+    assert patched["AUDIOCPP_MING_FLOW_SCHEDULE"] == "uniform"
+    assert not any(name.startswith("AUDIOCPP_MING_FLOW") for name in unpatched)
+
+
+def test_kokoro_never_gets_the_flow_steps(tmp_path: Path, fake_server: Path) -> None:
+    # After a takeover, the same engine runs Kokoro: its server isn't told about Ming's steps.
+    engine = AutoMing(tmp_path / "data", executable=fake_server, use_gpu=False, startup_timeout=20)
+    with engine:
+        engine._become_kokoro()
+        engine.close()
+        engine._start_kokoro()
+    first, kokoro = (start["env"] for start in _events(tmp_path, "start"))
+    assert isinstance(first, dict)
+    assert isinstance(kokoro, dict)
+    assert first["AUDIOCPP_MING_FLOW_STEPS"] == "5"
+    assert not any(name.startswith("AUDIOCPP_MING_FLOW") for name in kokoro)
 
 
 def test_the_flow_steps_are_part_of_the_work_folder_key(monkeypatch: pytest.MonkeyPatch) -> None:
-    default = ming.work_key("UK_George")
-    monkeypatch.setattr(ming, "AUDIOCPP_MING_FLOW_STEPS", True)
-    assert ming.work_key("UK_George") != default
+    five = ming.work_key("UK_George")
+    assert "/flow=5-uniform/" in five
+    monkeypatch.setattr(ming, "AUDIOCPP_MING_FLOW_STEPS", False)
+    assert ming.work_key("UK_George") == "ming/UK_George/flow=default/spoken-check=on"
+    assert ming.work_key("UK_George") != five
     assert ming.work_key("UK_George") != ming.work_key("US_Emma")
+
+
+def test_a_speed_measured_with_other_flow_steps_isnt_used(
+    tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 10 steps are about 1.7x slower than 5 on the same build and card, so a speed measured
+    # with one setting would give the other wrong estimates. Kokoro's keys are as before.
+    root = tmp_path / "data"
+    told: list[str] = []
+    with _server(tmp_path, fake_server) as engine:
+        assert engine_speed(root, engine, measuring=lambda: told.append("5")) is not None
+        assert engine_speed(root, engine, measuring=lambda: told.append("5 again")) is not None
+    monkeypatch.setattr(ming, "AUDIOCPP_MING_FLOW_STEPS", False)
+    with _server(tmp_path, fake_server) as engine:
+        assert engine_speed(root, engine, measuring=lambda: told.append("10")) is not None
+    assert told == ["5", "10"]  # measured once per setting
+    keys = json.loads((root / "speeds.json").read_text())["speeds"]
+    assert sorted(key.split("/", 3)[-1] for key in keys) == [
+        "ming/flow=5-uniform",
+        "ming/flow=default",
+    ]
 
 
 def test_unknown_voices_languages_and_speeds_are_refused(tmp_path: Path, fake_server: Path) -> None:
