@@ -2406,8 +2406,8 @@ def test_exponents_and_fractions_are_kept(tmp_path: Path) -> None:
 def test_exponents_and_stacked_fractions_are_said_as_they_are_written(tmp_path: Path) -> None:
     """Through text prep, a stacked fraction is a fraction whatever its numbers: an improper
     one, or one over more than 10, is not a month and a day ("x is 3/2" was "x is March
-    second"). An exponent's "^" (silent in eSpeak) is left as it is, and its numbers read as
-    numbers: nothing turns into a date or goes missing."""
+    second"). An exponent's "^" (silent in eSpeak) is said as a power ("x squared"), and its
+    numbers read as numbers: nothing turns into a date or goes missing."""
     page = PageBuilder()
     page.paragraph(["The flat measured 10^6^ square inches, and if y = x^2^ then the rent",
                     "grew as the square of the floor, while AB^2^ = AC^2^ + BC^2^."])  # fmt: skip
@@ -2420,10 +2420,10 @@ def test_exponents_and_stacked_fractions_are_said_as_they_are_written(tmp_path: 
     rules = rules_for("en")
     said = [rules.body(paragraph) for _, paragraphs in spoken(result) for paragraph in paragraphs]
     assert said == [
-        "The flat measured ten^six square inches, and if y = x^two then the rent grew as the "
-        "square of the floor, while AB^two = AC^two + BC^two. so that x is three halves, and "
-        "while y is eleven sixteenths, of the whole length, and z is seven thirds, and the rent "
-        "rose by three and a half dollars."
+        "The flat measured ten to the power of six square inches, and if y = x squared then "
+        "the rent grew as the square of the floor, while AB squared = AC squared + BC squared. "
+        "so that x is three halves, and while y is eleven sixteenths, of the whole length, and "
+        "z is seven thirds, and the rent rose by three and a half dollars."
     ]
     assert result.removed == ()
 
