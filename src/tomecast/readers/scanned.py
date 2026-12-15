@@ -17,7 +17,9 @@ A scanned PDF's pages are pictures. Tomecast reads them like this:
    which grows to take in the part that stuck out (unless a box beside it holds that part).
    Paragraphs that follow each other closely in a column can be read as one box
    (``merge_area``): fewer, bigger reads. The less sure header and footer lines of a page are
-   stacked into one picture and read in one go (:func:`read_together`).
+   stacked into one picture and read in one go (:func:`read_together`). Printed lines that lie
+   outside every box (:func:`unboxed_text`: a paragraph or heading the layout model missed,
+   or a page of text it took for a picture) aren't read, so their page is flagged.
 4. **One block at a time.** Each box is cut from the page drawn at 144 dpi (as MiniCPM-OCR's
    own tools draw PDF pages), with a little margin, and read by the OCR model (MiniCPM-OCR 1.0
    on llama.cpp: :mod:`tomecast.llama_ocr`) behind the small :class:`BlockReader` interface.
@@ -25,7 +27,8 @@ A scanned PDF's pages are pictures. Tomecast reads them like this:
    starts repeating itself, or writes more than the box could hold, it's stopped. A reply far
    shorter than the box's printed lines (:func:`fewest_chars`) means the model stopped early:
    the lines are counted and measured from the ink (:func:`printed_lines`), and a reply for a
-   box of many lines must get past about the first third of them.
+   box of many lines must get past about the first third of them. An empty reply for a box
+   with printed lines (a heading, say) fails too.
    Either way the box is read again at a raised temperature; if that fails too, the box is
    split at its emptiest row and each half is read. If that fails as well, the block keeps
    the most text it got and the page is flagged: :class:`ScannedText` refuses flagged pages
@@ -106,8 +109,9 @@ CHAR_SLACK = 200
 # BODY_SHARE stays well under 1 for text in capitals, typewritten (Courier: 0.9 to 1.04,
 # measured on drawn pages), or in Chinese or Japanese, which have about one character per
 # line height, so it can't be raised much further. Tables and contents lists, with their
-# white space, need only SPARSE_SHARE. Boxes shorter than SHORT_MIN line heights (a page number, an
-# ornament) and lines thinner than SHORT_LINE points (a rule) aren't checked.
+# white space, need only SPARSE_SHARE. Boxes shorter than SHORT_MIN line heights (a heading, a
+# page number) need only some text: an empty reply fails. Lines thinner than SHORT_LINE points
+# (a rule) aren't checked.
 SHORT_SHARE = 0.35
 BODY_SHARE = 0.6
 BODY_LINES = 5
@@ -115,9 +119,24 @@ SPARSE_SHARE = 0.1
 SHORT_MIN = 12.0
 SHORT_LINE = 4.0
 MAX_TOKENS = 4096
+# Text the layout model put in no box isn't read, so a page with printed lines outside every
+# box (read, picture or furniture) is named as read only in part (:func:`unboxed_text`): at
+# least UNBOXED_MARKS marks in them, so a stray page number ("[16]", "- 16 -"), an ornament or
+# a row of stars isn't enough, but a heading ("CHAPTER IV") or a line of text is. Ink within
+# UNBOXED_EDGE of the page's edge (a share of its size) is the scan's border; runs of ink
+# taller than UNBOXED_TALLEST points are pictures or shadows, and runs more than
+# UNBOXED_SOLID ink are bars and blots, not type. A page whose ink threshold is under
+# UNBOXED_INK has dark paper (a cloth cover, a photograph), where ink can't be told from the
+# paper's grain, so it isn't checked. On a 284-page Internet Archive scan (1906), Heron left
+# no printed line out: the most found on a page was one mark, and both covers are dark.
+UNBOXED_MARKS = 6
+UNBOXED_EDGE = 0.02
+UNBOXED_TALLEST = 72.0
+UNBOXED_SOLID = 0.6
+UNBOXED_INK = 64
 INK_SHARE = 0.6  # a pixel is ink if it's darker than this share of the paper's brightness
 LIVE_AFTER = 2  # pages read before the time left comes from this machine's own timing
-PIPELINE_VERSION = "3"  # part of the cache key: bump it when reading changes
+PIPELINE_VERSION = "4"  # part of the cache key: bump it when reading changes
 # Paragraphs in a column are read as one box up to this many square points: about a million
 # pixels at 144 dpi, within the nine tiles of about 448 x 448 MiniCPM-OCR cuts a picture
 # into, so the text isn't shrunk. Measured on a 1906 book: the same accuracy as box by box,
@@ -521,17 +540,19 @@ _RUNNING = frozenset({Label.TEXT, Label.LIST_ITEM, Label.FOOTNOTE})
 
 
 def fewest_chars(region: Region, lines: int, line_height: float, full: float) -> int:
-    """The fewest characters a reply for ``region`` should have, or 0 if it's too small to
-    tell. ``lines``, ``line_height`` (points) and ``full`` (full lines) are the box's printed
-    lines as :func:`printed_lines` measures them.
+    """The fewest characters a reply for ``region`` should have. ``lines``, ``line_height``
+    (points) and ``full`` (full lines) are the box's printed lines as :func:`printed_lines`
+    measures them.
 
-    Fewer means the model stopped early and text is missing (see :data:`SHORT_SHARE`).
+    Fewer means the model stopped early and text is missing (see :data:`SHORT_SHARE`). A box
+    with printed lines too short to tell how much they hold (a heading, a page number) should
+    still have something: 1. A box with none (or only a rule) may have nothing: 0.
     """
     if lines <= 0 or line_height < SHORT_LINE:
         return 0
     span = full * (region.x1 - region.x0) / line_height  # printed text, in line heights
     if span < SHORT_MIN:
-        return 0
+        return 1  # an empty reply for printed text means the model read nothing there
     if region.label in _SPARSE:
         share = SPARSE_SHARE
     elif region.label in _RUNNING and lines >= BODY_LINES:
@@ -546,6 +567,8 @@ def short_reason(text: str, least: int) -> str | None:
     written = len(text.strip())
     if written >= least:
         return None
+    if not written:
+        return "it read nothing in a box with printed lines"
     return f"it stopped early ({written} characters for a box that should hold {least} or more)"
 
 
@@ -809,6 +832,64 @@ def printed_lines(image: PageImage, box: tuple[int, int, int, int]) -> Printed:
     return Printed(len(lines), float(usual), full)
 
 
+# --- Text the layout model left out ----------------------------------------------------------
+
+
+class Unboxed(NamedTuple):
+    """Printed lines found outside every box of a page (:func:`unboxed_text`)."""
+
+    lines: int  # how many
+    marks: int  # the separate marks (letters, or words whose letters touch) in them
+
+
+def unboxed_text(
+    image: PageImage, boxes: Sequence[tuple[int, int, int, int]], scale: float
+) -> Unboxed:
+    """The printed lines of ``image`` that lie outside every one of ``boxes`` (pixels): text
+    the layout model didn't put in a box, so it isn't read.
+
+    The ink outside the boxes, and away from the page's edge (:data:`UNBOXED_EDGE`: a scan's
+    border or the shadow of its binding), is cut into runs of inked rows. A run is a line if
+    it's as tall as a line of type can be (:data:`SHORT_LINE` to :data:`UNBOXED_TALLEST`
+    points), and isn't solid (a bar, a blot: more than :data:`UNBOXED_SOLID` of it is ink).
+    Its marks are the pieces of ink with white between them, across the run: a word's letters,
+    a page number's digits, an ornament's one or two pieces.
+    """
+    width, height = image.width, image.height
+    table = _ink_table(image.ink)
+    mask = bytearray(width * height)
+    edge_x, edge_y = int(UNBOXED_EDGE * width), int(UNBOXED_EDGE * height)
+    for row in range(edge_y, height - edge_y):
+        green = row * image.stride + 1
+        ink = image.pixels[green : green + width * 3 : 3].translate(table)
+        mask[row * width + edge_x : (row + 1) * width - edge_x] = ink[edge_x : width - edge_x]
+    for box in boxes:
+        x0, y0, x1, y1 = image.clamp(box)
+        empty = bytes(x1 - x0)
+        for row in range(y0, y1):
+            mask[row * width + x0 : row * width + x1] = empty
+    counts = [mask.count(1, row * width, (row + 1) * width) for row in range(height)]
+    shortest, tallest = SHORT_LINE * scale, UNBOXED_TALLEST * scale
+    lines = marks = 0
+    start: int | None = None
+    for row, count in enumerate([*counts, 0]):
+        if count and start is None:
+            start = row
+        elif not count and start is not None:
+            run, start = (start, row), None
+            if not shortest <= run[1] - run[0] <= tallest:
+                continue
+            across = 0
+            for inked in range(*run):
+                across |= int.from_bytes(mask[inked * width : (inked + 1) * width])
+            pieces = re.findall(rb"\x01+", across.to_bytes(width))
+            area = (run[1] - run[0]) * sum(len(piece) for piece in pieces)
+            if area and sum(counts[run[0] : run[1]]) <= UNBOXED_SOLID * area:
+                lines += 1
+                marks += len(pieces)
+    return Unboxed(lines, marks)
+
+
 # --- Reading a page --------------------------------------------------------------------------
 
 
@@ -821,18 +902,20 @@ class ScannedPage:
     left: tuple[tuple[str, float], ...] = ()  # (label, score) of boxes not read
     seconds: float = 0.0
     layout_failed: str | None = None  # the layout model failed: the whole page was one block
+    missed: str | None = None  # printed lines outside every box, so not read (_left_out_lines)
 
     @property
     def problem(self) -> str | None:
         """Why some of the page's text may be missing, if it may be."""
         problems = [block.problem for block in self.blocks if block.problem]
-        return problems[0] if problems else None
+        return problems[0] if problems else self.missed
 
     def to_json(self) -> dict[str, Any]:
         return {
             "page": self.page,
             "seconds": self.seconds,
             "layout_failed": self.layout_failed,
+            "missed": self.missed,
             "left": [list(item) for item in self.left],
             "blocks": [
                 {
@@ -889,6 +972,8 @@ class ScannedPage:
                 left=tuple((str(label), float(score)) for label, score in data["left"]),
                 seconds=float(data["seconds"]),
                 layout_failed=str(data["layout_failed"]) if data["layout_failed"] else None,
+                # Not in pages saved before pipeline 4 (scripts/ocr_bench.py's old runs).
+                missed=str(data["missed"]) if data.get("missed") else None,
             )
         except (KeyError, IndexError, TypeError, ValueError) as error:
             raise ValueError(f"not a scanned page: {error}") from error
@@ -916,18 +1001,22 @@ def read_page(
             left, bottom, right, top = (float(value) for value in page.get_cropbox())
             regions = [Region(Label.TEXT, 0.0, left, bottom, right, top)]
         planned, left_out = plan_page(regions, merge_area=merge_area)
-        if not planned:
-            return ScannedPage(
-                index,
-                (),
-                tuple((r.label.value, r.score) for r in left_out),
-                time.monotonic() - started,
-                layout_failed,
-            )
         image = render_page(page, index, scale)
         to_pixel = _page_to_pixel(page, image.width, image.height)
+        drawn = _drawn_text(page)
     finally:
         page.close()
+
+    missed = _left_out_lines(image, to_pixel, [*regions, *drawn], planned, scale)
+    if not planned:  # nothing to read: the model never sees the page, so it can't invent text
+        return ScannedPage(
+            index,
+            (),
+            tuple((r.label.value, r.score) for r in left_out),
+            time.monotonic() - started,
+            layout_failed,
+            missed,
+        )
 
     # The printed lines of each box (not its margin), to tell a reply that stopped early.
     printed = [printed_lines(image, pixel_box(to_pixel, item.region, 0.0)) for item in planned]
@@ -977,6 +1066,48 @@ def read_page(
         tuple((r.label.value, r.score) for r in left_out),
         time.monotonic() - started,
         layout_failed,
+        missed,
+    )
+
+
+def _drawn_text(page: Any) -> list[Region]:
+    """Where the page's own visible text is (a stamp on a scan, pdf-PDF-14), as boxes: the PDF
+    holds it as text, so it isn't printed lines of the scan that the layout model left out.
+    (An earlier OCR's text layer is drawn invisible, so it's no ink, and isn't counted.)"""
+    boxes = []
+    for obj in page.get_objects(filter=(pdfium_c.FPDF_PAGEOBJ_TEXT,), max_depth=3):
+        mode = pdfium_c.FPDFTextObj_GetTextRenderMode(obj.raw)
+        if mode == pdfium_c.FPDF_TEXTRENDERMODE_INVISIBLE:
+            continue
+        left, bottom, right, top = (float(value) for value in obj.get_bounds())
+        boxes.append(Region(Label.TEXT, 1.0, left, bottom, right, top))
+    return boxes
+
+
+def _left_out_lines(
+    image: PageImage,
+    to_pixel: Callable[[float, float], tuple[float, float]],
+    regions: Sequence[Region],
+    planned: Sequence[Planned],
+    scale: float,
+) -> str | None:
+    """Why some of the page's printed text wasn't read, if some wasn't: printed lines outside
+    every box (:func:`unboxed_text`), as the layout model leaves out a paragraph or a heading
+    now and then. Pictures and furniture count as boxes, but on a page with nothing to read,
+    a picture the layout model isn't sure of (under :data:`FURNITURE_SCORE`) doesn't: a faint
+    or decorated page of text can be taken for one."""
+    if image.ink < UNBOXED_INK:
+        return None
+    boxes = [*regions, *(item.region for item in planned)]
+    if not planned:
+        boxes = [r for r in boxes if r.label is not Label.PICTURE or r.score >= FURNITURE_SCORE]
+    found = unboxed_text(image, [pixel_box(to_pixel, r, CROP_MARGIN) for r in boxes], scale)
+    if found.marks < UNBOXED_MARKS:
+        return None
+    if found.lines == 1:
+        return "the layout model left a printed line out of its boxes, so it wasn't read"
+    return (
+        f"the layout model left {found.lines} printed lines out of its boxes, so they weren't read"
     )
 
 
@@ -1160,7 +1291,8 @@ class ScannedText:
             which = f"page {numbers}" if len(flagged) == 1 else f"pages {numbers}{more}"
             raise OcrProblem(
                 f"Some pages couldn't be read cleanly ({which}): the OCR model kept repeating "
-                "itself or stopped early, so text may be missing there",
+                "itself or stopped early, or the layout model left printed lines out, so text "
+                "may be missing there",
                 flagged,
             )
 

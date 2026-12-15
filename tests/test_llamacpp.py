@@ -200,6 +200,20 @@ def test_a_missing_program_is_an_error(tmp_path: Path) -> None:
         LlamaServer(_config(executable=tmp_path / "nowhere")).start()
 
 
+def test_a_server_aborted_before_it_starts_never_loads_the_model(tmp_path: Path) -> None:
+    """A Cancel can land between making the server and starting it: then it isn't started at
+    all (loading the model would only keep the user waiting). Once stopped, it can start."""
+    server = _server(tmp_path)
+    server.abort()
+    with pytest.raises(LlamaServerError, match="was stopped"):
+        server.start()
+    assert server.pid is None and not (tmp_path / "record.jsonl").exists()
+    server.stop()
+    with server:
+        assert server.running
+    assert len(_records(tmp_path)) == 1  # started once, after the stop
+
+
 def test_aborting_stops_a_reply_part_way_as_an_error(tmp_path: Path) -> None:
     pieces = json.dumps(["and the "] * 2000)
     with _server(tmp_path, FAKE_PIECES=pieces, FAKE_DELAY="0.01") as server:
