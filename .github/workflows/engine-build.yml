@@ -6,10 +6,10 @@ name: Engine build
 # Tomecast's own opt-in patches from .github/patches/audiocpp/ (see build-audiocpp.sh).
 #
 # - Pull requests that change the build: build and check it, publish nothing.
-# - A pushed tag like audiocpp-v0.9.4-tc1: build from scratch (no caches), attest where each
+# - A pushed tag like audiocpp-v0.9.8-tc1: build from scratch (no caches), attest where each
 #   tarball came from, and publish them as a release of this repo (never marked "latest",
 #   so the app's own releases are unaffected). Tomecast then pins their URLs and SHA-256s
-#   in src/tomecast/engines/audiocpp.py. Bump the -tcN suffix for each new build.
+#   in src/tomecast/manifest.py. Bump the -tcN suffix for each new build.
 #
 # The tag must not look like the app's release tags (v0.1.0), which release-please owns.
 
@@ -31,8 +31,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  AUDIOCPP_VERSION: "0.9.4"
-  AUDIOCPP_COMMIT: f7ac446fb75e594a6913c846bea6c85b637f6ac0 # tag v0.9.4
+  AUDIOCPP_VERSION: "0.9.8"
+  AUDIOCPP_COMMIT: 423d43fc58b0ba993bbf23348b1bf2176c6f9c26 # tag v0.9.8
   # quay.io/pypa/manylinux_2_28_x86_64, 2026-11-01: AlmaLinux 8.10, glibc 2.28, gcc-toolset-14
   BUILD_IMAGE: quay.io/pypa/manylinux_2_28_x86_64@sha256:7e41b1c7fd64dfc69703a1124b43c404382973ee06ec5d764b85c34d2221fded
 

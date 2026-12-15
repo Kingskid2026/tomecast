@@ -33,7 +33,7 @@ set -euo pipefail
 variant=${1:?usage: build-audiocpp.sh cpu|vulkan SOURCE OUTPUT}
 src=$(realpath "${2:?missing SOURCE}")
 out=${3:?missing OUTPUT}
-: "${AUDIOCPP_VERSION:?set AUDIOCPP_VERSION, e.g. 0.9.4}"
+: "${AUDIOCPP_VERSION:?set AUDIOCPP_VERSION, e.g. 0.9.8}"
 : "${AUDIOCPP_COMMIT:?set AUDIOCPP_COMMIT to the full commit SHA of that release}"
 case "$variant" in cpu | vulkan) ;; *) echo "unknown variant: $variant" >&2 && exit 2 ;; esac
 jobs=$(nproc)
@@ -98,7 +98,7 @@ cp "$(gcc -print-file-name=libgomp.a)" "$static_libs/"
 cmake_args=(
     -DCMAKE_BUILD_TYPE=Release
     -DAUDIOCPP_VERSION="$AUDIOCPP_VERSION"
-    # Upstream's release options (.github/workflows/release.yml at v0.9.4).
+    # Upstream's release options (.github/workflows/release.yml, the same from v0.9.4 to v0.9.8).
     -DAUDIOCPP_DEPLOYMENT_BUILD=ON
     -DAUDIOCPP_BUILD_NATIVE_MODEL_MANAGER=ON
     -DENGINE_ENABLE_LLAMAFILE=ON

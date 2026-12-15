@@ -1,4 +1,6 @@
-Tomecast's patch to audio.cpp v0.9.4: an opt-in, faster flow sampler for Ming-3.0-tts.
+Tomecast's patch to audio.cpp v0.9.8: an opt-in, faster flow sampler for Ming-3.0-tts.
+Written for v0.9.4. The file it changes is the same in v0.9.8 (blob fef2d70), so it applies
+unchanged.
 
 This is Tomecast's own change, not upstream's (https://github.com/0xShug0/audio.cpp).
 .github/scripts/build-audiocpp.sh applies it with `git apply` to both engine builds (CPU and
