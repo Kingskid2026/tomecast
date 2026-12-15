@@ -224,6 +224,9 @@ _DAY_FIRST = re.compile(
     rf"(?P<month>{_MONTH_FULL}|(?:{_MONTH_SHORT})\.)(?:,?\s+(?P<year>\d{{4}})\b(?![,.]\d))?"
 )
 _DAY_LIST_ITEM = re.compile(r"(\d{1,2}(?:st|nd|rd|th)?)")
+_FIRST_LISTED_DAY = re.compile(r"\d{1,2}(?:st|nd|rd|th)?\D*")  # the day and its separator
+# A month right before a list of days: in "April 2 - 3 May" the 2 is April's.
+_MONTH_BEFORE = re.compile(rf"\b(?:{_MONTH_FULL}|(?:{_MONTH_SHORT})\b\.?)\s+$")
 _DASHES = ("-", "\u2013")
 # Words that already give "21 May" its article, so it gets no "the" of its own: "a 4th of July
 # picnic" is "a fourth of July picnic". After any other word it still gets one, as before:
@@ -233,6 +236,11 @@ _DATE_DETERMINERS = frozenset(
     "the a an any another no every each this next last same my your his our their its".split()
 )
 _WORDS_BEFORE = re.compile(r"(?:\b(?P<previous>[^\W\d_]+)\s+)?\b(?P<word>[^\W\d_]+)\s+$")
+# What comes before a word that starts a sentence: nothing, a full stop and a space, or an
+# opening quote or bracket.
+_SENTENCE_START_BEFORE = re.compile(
+    rf"(?:^|[.!?][{re.escape(_CLOSERS)}]*\s|[{re.escape(_OPENERS)}])[\s{re.escape(_OPENERS)}]*$"
+)
 
 
 def _has_determiner(text: str, start: int) -> bool:
@@ -243,6 +251,9 @@ def _has_determiner(text: str, start: int) -> bool:
     word, previous = found["word"].lower(), (found["previous"] or "").lower()
     if word not in _DATE_DETERMINERS:
         return False
+    if found["word"] == "A":  # "Plan A 4 May": a capital A inside a sentence is a label
+        word_start = found.start("word")
+        return _SENTENCE_START_BEFORE.search(text, max(0, word_start - 40), word_start) is not None
     return not (word == "last" and previous in {"at", "long"})
 
 
@@ -304,8 +315,13 @@ def _dates(text: str) -> str:
         day = int(match["day"])
         if not _valid_day(day):
             return match.group(0)
-        kept, start = "", match.start()
-        listed = _spoken_day_list(match["days"], day, bool(match["suffix"]))
+        kept, days, start = "", match["days"], match.start()
+        first = _FIRST_LISTED_DAY.match(days)
+        if first and _MONTH_BEFORE.search(match.string, max(0, start - 20), start):
+            # "April 2 - 3 May", "May 3 and 4 June": the first day goes with the month before
+            # it, which says it, and only the days after it are listed before this month.
+            kept, days, start = first.group(0), days[first.end() :], start + first.end()
+        listed = _spoken_day_list(days, day, bool(match["suffix"]))
         if listed is None:  # only the last day is part of the date
             kept, listed, start = match["days"], "", match.start("day")
         month = MONTHS[_month_number(match["month"]) - 1]

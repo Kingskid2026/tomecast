@@ -304,7 +304,7 @@ def test_ordinal_dates_say_every_word_once(written: str, spoken: str) -> None:
 @pytest.mark.parametrize(
     "word",
     ["the", "a", "an", "any", "another", "no", "every", "each", "this", "next", "last", "same",
-     "my", "your", "his", "our", "their", "its", "This", "EVERY", "A"],
+     "my", "your", "his", "our", "their", "its", "This", "EVERY"],
 )  # fmt: skip
 def test_a_determiner_is_the_dates_article(word: str) -> None:
     written = f"We met {word} 4 July."
@@ -328,11 +328,62 @@ def test_a_determiner_is_the_dates_article(word: str) -> None:
         ("At last 4 July came.", "At last the fourth of July came."),
         ("At long last 4 July came.", "At long last the fourth of July came."),
         ("bathe 4 July", "bathe the fourth of July"),  # "the" inside a word doesn't count
+        # A capital A inside a sentence is a label, not the article "a".
+        ("Plan A 4 May was set.", "Plan A the fourth of May was set."),
+        ("Vitamin A 4 May", "Vitamin A the fourth of May"),
+        ("See Appendix A 21 May.", "See Appendix A the twenty-first of May."),
+        ("We met A 4 July.", "We met A the fourth of July."),
     ],
 )  # fmt: skip
 def test_a_word_that_may_not_be_a_determiner_keeps_the_dates_article(
     written: str, spoken: str
 ) -> None:
+    prepared = TextPrep.for_language("en").body(written)
+    assert prepared == spoken
+    _no_word_doubled_or_lost(written, prepared)
+
+
+# A capital A that starts a sentence is the article "a".
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        ("A 4th of July party.", "A fourth of July party."),
+        ("He left. A 4th of July party followed.", "He left. A fourth of July party followed."),
+        ("Why not? A 4 July picnic.", "Why not? A fourth of July picnic."),
+        ('He said, "A 4th of July party."', 'He said, "A fourth of July party."'),
+        ('He left. "A 4th of July party."', 'He left. "A fourth of July party."'),
+        ("(A 4th of July party.)", "(A fourth of July party.)"),
+    ],
+)
+def test_a_capital_a_starting_a_sentence_is_the_dates_article(written: str, spoken: str) -> None:
+    prepared = TextPrep.for_language("en").body(written)
+    assert prepared == spoken
+    _no_word_doubled_or_lost(written, prepared)
+
+
+# A day right after a month goes with that month, so only the days after it are listed before
+# the next month: "April 2 - 3 May" is the second of April to the third of May.
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        ("Rain fell from April 2 - 3 May.", "Rain fell from April second - the third of May."),
+        ("Between May 3 and 4 June we waited.",
+         "Between May third and the fourth of June we waited."),
+        ("From June 30 and 1 July.", "From June thirtieth and the first of July."),
+        ("Apr. 2 - 3 May", "April second - the third of May"),
+        ("Apr 2-3 May", "April second-the third of May"),
+        ("Sept. 30th\u20131st Oct.", "September thirtieth\u2013the first of October"),
+        ("April 30, 1 and 2 May", "April thirtieth, the first and second of May"),
+        ("Sept. 30, 1 and 2 Oct. 1815",
+         "September thirtieth, the first and second of October, eighteen fifteen"),
+        ("April 30, 12, 4 May", "April thirtieth, twelve, the fourth of May"),
+        # Not right after a month: the days are all this month's.
+        ("In April, 2 and 3 May came.", "In April, the second and third of May came."),
+        ("April the 2nd and 3rd May", "April the second and third of May"),
+        ("April 1815 2 and 3 May", "April eighteen fifteen the second and third of May"),
+    ],
+)  # fmt: skip
+def test_a_day_right_after_a_month_is_that_months(written: str, spoken: str) -> None:
     prepared = TextPrep.for_language("en").body(written)
     assert prepared == spoken
     _no_word_doubled_or_lost(written, prepared)
@@ -381,7 +432,7 @@ def test_a_range_is_two_days(written: str, spoken: str) -> None:
 # Words that come before a date in books, and the ways a date is written, for the test below.
 _BEFORE_A_DATE = [
     "", "He left.", "On", "It rained on", "the", "Every", "every other", "a", "An", "any",
-    "that", "her", "at last", "Monday,", "from the 1st to", "By",
+    "that", "her", "at last", "Monday,", "from the 1st to", "By", "April", "Sept.",
 ]  # fmt: skip
 _WRITTEN_DATES = [
     "21 May", "21st May", "21st of May", "the 21st of May", "The 21 May", "11th of May",
