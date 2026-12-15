@@ -187,6 +187,7 @@ class LlamaServer:
         self._process: subprocess.Popen[bytes] | None = None
         self._base_url = ""
         self._log_file: Path | None = None
+        self._own_log = False  # the log is a temporary file this server made, removed on stop
 
     @property
     def pid(self) -> int | None:
@@ -208,18 +209,21 @@ class LlamaServer:
     def start(self) -> None:
         """Start the server and wait until the model is loaded.
 
+        Without a ``log``, the server's output goes to a temporary file that :meth:`stop`
+        removes.
+
         Raises:
             LlamaError: if it exits or doesn't get ready in time.
         """
         port = _free_port()
         self._base_url = f"http://127.0.0.1:{port}"
         if self._log is not None:
-            self._log_file = self._log
+            self._log_file, self._own_log = self._log, False
         else:
             with tempfile.NamedTemporaryFile(
                 prefix="tomecast-llama-", suffix=".log", delete=False
             ) as handle:
-                self._log_file = Path(handle.name)
+                self._log_file, self._own_log = Path(handle.name), True
         command = server_command(
             self.executable,
             self.model,
@@ -235,7 +239,9 @@ class LlamaServer:
         deadline = time.monotonic() + self._startup_timeout
         while time.monotonic() < deadline:
             if self._process.poll() is not None:
-                raise LlamaError(f"llama-server stopped while starting:\n{self._tail()}")
+                tail = self._tail()
+                self.stop()
+                raise LlamaError(f"llama-server stopped while starting:\n{tail}")
             if self._ready():
                 return
             time.sleep(0.25)
@@ -255,16 +261,18 @@ class LlamaServer:
         return self._log_file.read_text("utf-8", "replace")[-2000:]
 
     def stop(self) -> None:
-        """Stop the server (and wait for it to exit)."""
+        """Stop the server (and wait for it to exit), and remove its temporary log."""
         process, self._process = self._process, None
-        if process is None or process.poll() is not None:
-            return
-        process.terminate()
-        try:
-            process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        if self._own_log and self._log_file is not None:
+            self._log_file.unlink(missing_ok=True)
+            self._log_file, self._own_log = None, False
 
     def generate_json(
         self,
