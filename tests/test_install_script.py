@@ -6,10 +6,14 @@ and a tomecast command that pipx or pip installed."""
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import os
 import re
 import shutil
 import subprocess
+import sys
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -204,6 +208,215 @@ def test_ci_can_still_point_the_installer_at_a_checkout(tmp_path: Path) -> None:
 
     assert run.returncode == 0, run.stdout + run.stderr
     assert _install_calls(tmp_path)[0].endswith(" --refresh-package tomecast /src/tomecast")
+
+
+# #122: the installer asked uv for plain `tomecast>=0.2`, and --force rebuilds the tool with
+# only that, so running it again to update took away the layout extra (ONNX Runtime) a user had
+# added. --ai-layout then stopped with "needs the layout extra". It now reads the extras from
+# uv's record of the install and asks for them again.
+
+# uv's record of the install (`uv-receipt.toml` in the tool's folder), as uv 0.13.7 writes it
+# for `uv tool install --python 3.14 'tomecast[layout]>=0.3'`, with `{requirements}` for the
+# line that varies. test_reads_the_extras_from_the_record_uv_itself_writes checks the format.
+RECEIPT = """\
+[tool]
+{requirements}
+python = "3.14"
+entrypoints = [
+    {{ name = "tomecast", install-path = "/home/u/.local/bin/tomecast", from = "tomecast" }},
+]
+"""
+
+
+def _receipt(tmp_path: Path, requirements: str) -> Path:
+    """Write uv's record of the install where the fake uv's tool folder is."""
+    receipt = tmp_path / "tools-uv" / "tomecast" / "uv-receipt.toml"
+    receipt.parent.mkdir(parents=True, exist_ok=True)
+    receipt.write_text(RECEIPT.format(requirements=requirements), encoding="utf-8")
+    return receipt
+
+
+@pytest.mark.parametrize(
+    ("requirements", "package"),
+    [
+        (
+            'requirements = [{ name = "tomecast", extras = ["layout"], specifier = ">=0.3" }]',
+            "tomecast[layout]>=0.2",
+        ),
+        # With `--with`, uv writes each requirement on a line of its own.
+        (
+            "requirements = [\n"
+            '    { name = "tomecast", extras = ["layout", "ocr"], specifier = ">=0.2" },\n'
+            '    { name = "rich" },\n'
+            "]",
+            "tomecast[layout,ocr]>=0.2",
+        ),
+        # Installed from a checkout, then updated from PyPI.
+        (
+            'requirements = [{ name = "tomecast", extras = ["layout"], directory = "/src/t" }]',
+            "tomecast[layout]>=0.2",
+        ),
+        # No extras: what the installer itself asks for.
+        ('requirements = [{ name = "tomecast", specifier = ">=0.2" }]', PACKAGE),
+        ('requirements = [{ name = "tomecast" }]', PACKAGE),
+    ],
+)
+def test_an_update_keeps_the_extras_tomecast_was_installed_with(
+    tmp_path: Path, requirements: str, package: str
+) -> None:
+    _receipt(tmp_path, requirements)
+
+    run = _run_installer(tmp_path, {})
+
+    assert run.returncode == 0, run.stdout + run.stderr
+    calls = _install_calls(tmp_path)
+    assert len(calls) == 1
+    assert calls[0].endswith(f" {INSTALL_FLAGS} --refresh-package tomecast {package}")
+    extras = package.partition("[")[2].partition("]")[0]
+    if extras:
+        assert f"keeping its optional extras: {extras}" in run.stdout
+    else:
+        assert "keeping" not in run.stdout
+
+
+def test_an_older_uv_gets_the_extras_too(tmp_path: Path) -> None:
+    _receipt(tmp_path, 'requirements = [{ name = "tomecast", extras = ["layout"] }]')
+
+    run = _run_installer(tmp_path, {"FAKE_OLD_UV": "1"})
+
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert _install_calls(tmp_path)[-1].endswith(f" {INSTALL_FLAGS} tomecast[layout]>=0.2")
+
+
+@pytest.mark.parametrize(
+    "requirements",
+    [
+        # Anything but plain names is left out, all of them with it: the requirement can't be
+        # changed through the record, and uv isn't given one it would refuse.
+        'requirements = [{ name = "tomecast", extras = ["layout]>=0.0.1 ; python_version<\'3"] }]',
+        'requirements = [{ name = "tomecast", extras = ["layout", "x$(touch pwned)"] }]',
+        'requirements = [{ name = "tomecast", extras = ["layout", "lay out"] }]',
+        'requirements = [{ name = "tomecast", extras = ["layout", "lay\\"out"] }]',
+        'requirements = [{ name = "tomecast", extras = ["layöut"] }]',
+        'requirements = [{ name = "tomecast", extras = ["-layout"] }]',
+        'requirements = [{ name = "tomecast", extras = ["layout_"] }]',
+        'requirements = [{ name = "tomecast", extras = [""] }]',
+        'requirements = [{ name = "tomecast", extras = [] }]',
+        "requirements = [{ name = \"tomecast\", extras = ['layout'] }]",
+        'requirements = [{ name = "tomecast", extras = ["layout" }]',
+        'requirements = [{ name = "tomecast", extras = "layout" }]',
+        # Another package's extras, or a list that isn't the requirements.
+        "requirements = [\n"
+        '    { name = "tomecast" },\n'
+        '    { name = "tomecast-voices", extras = ["layout"] },\n'
+        "]",
+        'requirements = [{ name = "tomecast" }]\n'
+        "constraints = [\n"
+        '    { name = "tomecast", extras = ["layout"] },\n'
+        "]",
+        'requirements = [{ name = "tomecast" }]\n# { name = "tomecast", extras = ["layout"] }',
+    ],
+)
+def test_extras_that_arent_plain_names_are_left_out(tmp_path: Path, requirements: str) -> None:
+    _receipt(tmp_path, requirements)
+
+    run = _run_installer(tmp_path, {})
+
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert _install_calls(tmp_path)[0].endswith(f" {PACKAGE}")
+    assert "keeping" not in run.stdout
+    assert run.stderr == ""
+    assert not list(tmp_path.rglob("pwned"))
+
+
+@pytest.mark.parametrize("damage", ["folder", "unreadable", "binary", "empty"])
+def test_a_missing_or_damaged_record_means_no_extras(tmp_path: Path, damage: str) -> None:
+    receipt = tmp_path / "tools-uv" / "tomecast" / "uv-receipt.toml"
+    receipt.parent.mkdir(parents=True)
+    if damage == "folder":
+        receipt.mkdir()
+    elif damage == "unreadable":
+        _receipt(tmp_path, 'requirements = [{ name = "tomecast", extras = ["layout"] }]')
+        receipt.chmod(0)
+        if os.access(receipt, os.R_OK):
+            pytest.skip("root can read it anyway")
+    elif damage == "binary":
+        receipt.write_bytes(bytes(range(256)) * 8)
+    else:
+        receipt.write_bytes(b"")
+
+    run = _run_installer(tmp_path, {})
+
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert _install_calls(tmp_path)[0].endswith(f" {PACKAGE}")
+    assert run.stderr == ""
+
+
+def test_ci_s_checkout_is_installed_as_given_whatever_the_record_says(tmp_path: Path) -> None:
+    _receipt(tmp_path, 'requirements = [{ name = "tomecast", extras = ["layout"] }]')
+
+    run = _run_installer(tmp_path, {"TOMECAST_PACKAGE": "/src/tomecast"})
+
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert _install_calls(tmp_path)[0].endswith(" --refresh-package tomecast /src/tomecast")
+
+
+def _wheel(folder: Path, version: str) -> None:
+    """A made-up ``tomecast`` wheel with a ``layout`` extra and a command, for real uv."""
+    folder.mkdir(parents=True, exist_ok=True)
+    info = f"tomecast-{version}.dist-info"
+    files = {
+        "tomecast/__init__.py": "def main() -> None:\n    pass\n",
+        f"{info}/METADATA": (
+            f"Metadata-Version: 2.1\nName: tomecast\nVersion: {version}\nProvides-Extra: layout\n"
+        ),
+        f"{info}/WHEEL": "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\n"
+        "Tag: py3-none-any\n",
+        f"{info}/entry_points.txt": "[console_scripts]\ntomecast = tomecast:main\n",
+    }
+    with zipfile.ZipFile(folder / f"tomecast-{version}-py3-none-any.whl", "w") as wheel:
+        record = []
+        for name, text in files.items():
+            data = text.encode()
+            digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=")
+            record.append(f"{name},sha256={digest.decode()},{len(data)}")
+            wheel.writestr(name, data)
+        wheel.writestr(f"{info}/RECORD", "\n".join([*record, f"{info}/RECORD,,"]) + "\n")
+
+
+@pytest.mark.skipif(shutil.which("uv") is None, reason="needs uv")
+def test_reads_the_extras_from_the_record_uv_itself_writes(tmp_path: Path) -> None:
+    """Real uv (offline, from a made-up wheel) installs ``tomecast[layout]``, and the
+    installer finds the extra in the record uv wrote: the format above is uv's own."""
+    uv = shutil.which("uv")
+    assert uv is not None
+    _wheel(tmp_path / "wheels", "0.3.0")
+    installed = subprocess.run(
+        [
+            uv, "tool", "install", "--offline", "--no-config", "--no-index",
+            "--find-links", str(tmp_path / "wheels"), "--python", sys.executable,
+            "tomecast[layout]>=0.3",
+        ],
+        env={
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": str(tmp_path / "home"),
+            "UV_TOOL_DIR": str(tmp_path / "tools-uv"),
+            "UV_TOOL_BIN_DIR": str(tmp_path / "uv-bin"),
+            "UV_CACHE_DIR": str(tmp_path / "uv-cache"),
+        },
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )  # fmt: skip
+    assert installed.returncode == 0, installed.stdout + installed.stderr
+    receipt = tmp_path / "tools-uv" / "tomecast" / "uv-receipt.toml"
+    assert 'extras = ["layout"]' in receipt.read_text(encoding="utf-8")
+
+    run = _run_installer(tmp_path, {})
+
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert _install_calls(tmp_path)[0].endswith(" --refresh-package tomecast tomecast[layout]>=0.2")
 
 
 def test_fails_plainly_if_uv_still_comes_back_with_an_early_preview(tmp_path: Path) -> None:

@@ -339,9 +339,8 @@ def test_without_the_layout_extra_the_banner_says_how_to_add_it(
 
     backend.setAiLayout(True)
 
-    assert backend.errorMessage == LAYOUT_EXTRA_MISSING.format(
-        command="uv tool install 'tomecast[layout]'"
-    )
+    assert backend.errorMessage == LAYOUT_EXTRA_MISSING.format(command=no_extra.install_extra)
+    assert " 'tomecast[layout]>=" in backend.errorMessage
     assert backend.aiLayout is False
     assert backend.aiLayoutBusy is False
     assert fake_pass.made == []

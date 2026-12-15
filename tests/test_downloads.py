@@ -28,6 +28,7 @@ from tomecast.downloads import (
     UPDATE_FAILED_NOTE,
     UPDATE_NO_SPACE_NOTE,
     UPDATE_NOT_DOWNLOADED_NOTE,
+    AddOn,
     Asset,
     Cancelled,
     CheckResult,
@@ -1834,3 +1835,67 @@ def test_an_update_that_fills_the_disk_keeps_the_old_build_and_says_so(
 
     assert prepared.notes == (UPDATE_NO_SPACE_NOTE,)
     assert _version(root, new) == "v1"
+
+
+# --- The command that adds an add-on's extra (#122) ------------------------------------------
+# It was `uv tool install 'tomecast[layout]'`: no Python and no version floor. Fedora's own uv
+# would rebuild Tomecast on the distro's Python, and where the extra can't be installed (ONNX
+# Runtime has no build for 3.15 yet) uv quietly picked an older Tomecast without it.
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _extra_command(
+    monkeypatch: pytest.MonkeyPatch, *, version: str, python: tuple[int, int], extra: str = "layout"
+) -> str:
+    monkeypatch.setattr(downloads, "__version__", version)
+    running = types.SimpleNamespace(major=python[0], minor=python[1])
+    monkeypatch.setattr(downloads, "sys", types.SimpleNamespace(version_info=running))
+    return AddOn("x", "--x", (), "MIT", extra, ("x",)).install_extra
+
+
+@pytest.mark.parametrize(
+    ("version", "python", "command"),
+    [
+        ("0.3.0", (3, 14), "--python 3.14 'tomecast[layout]>=0.3'"),
+        # The Python it runs on, so uv keeps its environment and only adds the extra.
+        ("0.3.2", (3, 12), "--python 3.12 'tomecast[layout]>=0.3'"),
+        ("0.3.0", (3, 13), "--python 3.13 'tomecast[layout]>=0.3'"),
+        # Newer than ONNX Runtime has builds for: the installer's Python.
+        ("0.4.1", (3, 15), "--python 3.14 'tomecast[layout]>=0.4'"),
+        ("1.10.0", (3, 16), "--python 3.14 'tomecast[layout]>=1.10'"),
+        ("0.3.1.dev4+g1234abc", (3, 14), "--python 3.14 'tomecast[layout]>=0.3'"),
+    ],
+)
+def test_the_command_that_adds_an_extra_keeps_uvs_python_and_a_version_floor(
+    monkeypatch: pytest.MonkeyPatch, version: str, python: tuple[int, int], command: str
+) -> None:
+    assert _extra_command(monkeypatch, version=version, python=python) == (
+        f"uv tool install --managed-python {command}"
+    )
+
+
+def test_an_add_on_without_an_extra_has_no_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _extra_command(monkeypatch, version="0.3.0", python=(3, 14), extra="") == ""
+
+
+def test_the_newest_python_in_the_command_is_the_installers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    installer = (ROOT / "install.sh").read_text(encoding="utf-8")
+    match = re.search(r'^PYTHON_VERSION="([0-9.]+)"$', installer, re.MULTILINE)
+    assert match is not None
+
+    command = _extra_command(monkeypatch, version="0.3.0", python=(3, 99))
+
+    assert f" --python {match.group(1)} " in command
+
+
+def test_the_readme_gives_the_same_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The README's command is what Tomecast 0.3 prints on the installer's Python."""
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+
+    command = _extra_command(monkeypatch, version="0.3.0", python=(3, 14))
+
+    assert f"```sh\n{command}\n```" in readme
+    assert "uv tool install 'tomecast[" not in readme

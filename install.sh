@@ -31,8 +31,9 @@ MIN_VERSION="0.2"
 PYTHON_VERSION="3.14"
 # Qt (PySide6) needs it; README.md lists the distros that have it.
 MIN_GLIBC="2.34"
-# CI points this at a local checkout to test unreleased code.
-PACKAGE="${TOMECAST_PACKAGE:-tomecast>=$MIN_VERSION}"
+# CI points this at a local checkout to test unreleased code. Otherwise it's Tomecast from PyPI,
+# with the extras it was installed with (see installed_extras).
+PACKAGE="${TOMECAST_PACKAGE:-}"
 HELP="https://github.com/Kingskid2026/tomecast#install"
 
 say() { printf 'tomecast-install: %s\n' "$1"; }
@@ -143,6 +144,64 @@ if [ -e "$BIN_DIR/tomecast" ] || [ -L "$BIN_DIR/tomecast" ]; then
     fi
 else
     say "installing Tomecast"
+fi
+
+# The extras (such as layout, for --ai-layout) of the Tomecast that uv installed, from uv's
+# record of the install, so that updating doesn't take them away: --force below rebuilds the
+# tool with only what it's asked for. uv 0.13.7 writes the line as
+#   requirements = [{ name = "tomecast", extras = ["layout"], specifier = ">=0.2" }]
+# or, with other requirements, each on a line of its own below "requirements = [".
+# Prints them comma-separated, or nothing if there's no record, it lists none, or any of them
+# isn't a plain name (so the record can't change what's installed).
+installed_extras() {
+    receipt="$TOOL_DIR/tomecast/uv-receipt.toml"
+    [ -f "$receipt" ] && [ -r "$receipt" ] || return 0
+    ours='{ name = "tomecast", extras = ['
+    # Listed in full: a range such as a-z can take in other letters in some locales.
+    plain=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789
+    in_requirements=false
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            "requirements = ["*) in_requirements=true ;;
+            " "*) ;; # inside the list on the lines above
+            *) in_requirements=false ;;
+        esac
+        [ "$in_requirements" = true ] || continue
+        case "$line" in
+            *"$ours"*"]"*) ;;
+            *) continue ;;
+        esac
+        list="${line#*"$ours"}"
+        list="${list%%]*}"
+        extras=""
+        while [ -n "$list" ]; do
+            item="${list%%,*}"
+            case "$list" in
+                *,*) list="${list#*,}" ;;
+                *) list="" ;;
+            esac
+            item="${item# }"
+            case "$item" in
+                \"?*\") item="${item#\"}" ;;
+                *) return 0 ;;
+            esac
+            item="${item%\"}"
+            case "$item" in
+                [!"$plain"]* | *[!"$plain"] | *[!"$plain"_-]*) return 0 ;;
+            esac
+            extras="${extras:+$extras,}$item"
+        done
+        printf '%s\n' "$extras"
+        return 0
+    done <"$receipt"
+}
+
+if [ -z "$PACKAGE" ]; then
+    extras="$(installed_extras)" || extras=""
+    PACKAGE="tomecast${extras:+[$extras]}>=$MIN_VERSION"
+    if [ -n "$extras" ]; then
+        say "keeping its optional extras: $extras"
+    fi
 fi
 
 # Install and update in one: --force builds the tool's environment afresh, so an install on
