@@ -1651,3 +1651,94 @@ def test_the_names_screen_in_the_light_theme(app_window: Window, messages: Messa
     app_window.click("namePlay0")
     assert app_window.get("namePlay0").property("ink") == QColor("#4A5CF2")
     assert_clean(messages)
+
+
+# --- Tidy up with AI (mockups/0.3.0/ai-pass-A.html, design 1A) --------------------------------
+
+
+def _ai_blocks(app_window: Window) -> dict[str, bool]:
+    return {
+        name: bool(app_window.get(name).isVisible())
+        for name in ("aiNote", "aiConsent", "aiProgress", "aiLeftOut")
+    }
+
+
+@pytest.mark.parametrize("width", [1200, 400])
+def test_tidy_up_with_ai_shows_each_state_under_the_switches(
+    app_window: Window, messages: Messages, width: int
+) -> None:
+    app_window.window.resize(width, 780)
+    page = app_window.show("chapters")
+    backend = app_window.backend
+    assert _ai_blocks(app_window) == {
+        "aiNote": True, "aiConsent": False, "aiProgress": False, "aiLeftOut": False
+    }  # fmt: skip
+    assert app_window.text("aiNote") == demo_backend.AI_NOTE_DOWNLOAD
+    assert app_window.get("aiCleanupSwitch").property("checked") is False
+
+    # The first tick: what it does, the model, its size and its licence.
+    app_window.click("aiCleanupSwitch")
+    assert ("setAiCleanup", (True,)) in backend.calls
+    assert _ai_blocks(app_window)["aiConsent"] and not _ai_blocks(app_window)["aiNote"]
+    assert app_window.text("aiExplanation") == demo_backend.AI_EXPLANATION
+    assert app_window.text("aiModelLine") == demo_backend.AI_MODEL_LINE
+    assert app_window.text("aiLicenceLine") == demo_backend.AI_LICENCE_LINE
+    assert sticks_out(page, width) == []
+    app_window.click("aiLicenceButton")
+    assert ("openAiLicence", ()) in backend.calls
+    app_window.click("aiNotNowButton")
+    assert ("setAiCleanup", (False,)) in backend.calls
+    assert _ai_blocks(app_window)["aiNote"]
+
+    # Download and tidy up: one dot per chapter, Stop, and Choose a voice waits.
+    app_window.click("aiCleanupSwitch")
+    app_window.click("aiDownloadButton")
+    assert ("acceptAiDownload", ()) in backend.calls
+    assert _ai_blocks(app_window)["aiProgress"]
+    assert app_window.text("aiProgressLabel").startswith("AI PASS · CHAPTER 4 OF ")
+    dots = app_window.get("aiDots")
+    assert dots.property("count") == backend.property("aiChaptersTotal")
+    assert dots.property("lit") == 3
+    assert app_window.get("chooseVoiceButton").property("enabled") is False
+    assert sticks_out(page, width) == []
+    app_window.click("aiStopButton")
+    assert ("stopAiCleanup", ()) in backend.calls
+    assert app_window.get("chooseVoiceButton").property("enabled") is True
+
+    # What it left out, each with Restore (or Leave out, once put back).
+    backend.set_ai_step("done")
+    app_window.settle()
+    assert _ai_blocks(app_window)["aiLeftOut"]
+    assert app_window.text("aiLeftOutLabel") == "LEFT OUT BY THE AI PASS · 37 LINES · 1 PUT BACK"
+    assert app_window.text("aiLeftOutText0") == "[Illustration]"
+    assert app_window.text("aiRestore0") == "Restore"
+    assert app_window.text("aiRestore5") == "Leave out"
+    assert sticks_out(page, width) == []
+    app_window.click("aiRestore0")
+    assert ("restoreAiLine", (0,)) in backend.calls
+    assert app_window.text("aiRestore0") == "Leave out"
+    app_window.click("aiRestore5")
+    assert ("leaveOutAiLine", (5,)) in backend.calls
+    assert app_window.text("aiRestore5") == "Restore"
+    app_window.click("aiHideButton")
+    assert ("setAiListShown", (False,)) in backend.calls
+    assert not app_window.get("aiLeftOutRow0").isVisible()
+    assert app_window.text("aiHideButton") == "Show"
+    assert_clean(messages)
+
+
+def test_a_long_left_out_list_shows_its_first_lines(app_window: Window, messages: Messages) -> None:
+    app_window.show("chapters")
+    backend = app_window.backend
+    backend.set_ai_step("done")
+    rows = [{"text": f"Line {n}", "count": "1×", "where": "DOWN THE RABBIT-HOLE",
+             "back": False} for n in range(12)]  # fmt: skip
+    backend._set("aiLeftOut", rows)
+    app_window.settle()
+    assert app_window.find("aiLeftOutRow7") is not None
+    assert app_window.find("aiLeftOutRow8") is None
+    assert app_window.text("aiShowAll") == "Show all 12 lines"
+    app_window.click("aiShowAll")
+    assert app_window.find("aiLeftOutRow11") is not None
+    assert app_window.text("aiShowAll") == "Show fewer"
+    assert_clean(messages)
