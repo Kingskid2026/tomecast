@@ -11,7 +11,8 @@ name: Integration
 # so it runs only when the engine, the conversion or the packaging changes: any of Tomecast's
 # code but the window's own (gui/, which `tomecast convert` never loads), install.sh, and
 # the dependencies (and so each release, which bumps pyproject.toml). It also runs every
-# week, because the fedora and archlinux images move on without a change here.
+# week, because the fedora and archlinux images, and what PyPI serves, move on without a
+# change here.
 
 on:
   pull_request:
@@ -29,6 +30,7 @@ on:
       - .github/scripts/make_test_book.py
       - .github/scripts/check_audiobook.py
       - .github/scripts/voice_on_vulkan.py
+      - .github/scripts/check-managed-python.sh
   push:
     branches: [main]
     paths: *paths
@@ -104,7 +106,10 @@ jobs:
             prep: apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null
           - image: fedora:43
             prep: "true"
-          - image: fedora:44 # the base of Bazzite
+          # Bazzite follows Fedora's releases: 44, then 45 (Python 3.14, then 3.15).
+          - image: fedora:44
+            prep: "true"
+          - image: fedora:45
             prep: "true"
           - image: archlinux:latest
             prep: "true"
@@ -162,4 +167,30 @@ jobs:
             python="$("$HOME/.local/bin/uv" tool dir)/tomecast/bin/python"
             XDG_DATA_HOME=/data GGML_VK_VISIBLE_DEVICES=0 \
               "$python" /tmp/tomecast/.github/scripts/voice_on_vulkan.py /tmp/voiced
+          '
+
+  pypi:
+    # What a user gets: install.sh from this checkout, with Tomecast from PyPI (no
+    # TOMECAST_PACKAGE), on Debian 12 with its own python3 (3.11, too old for Tomecast). PyPI
+    # still has two early previews, 0.0.1 and 0.0.2, that run on 3.11; uv picked them there
+    # until install.sh asked for 0.2 or newer on uv's own Python.
+    name: Install from PyPI on debian:12 with python3
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install from PyPI and check the version and the Python
+        run: |
+          docker run --rm -v "$PWD:/src:ro" debian:12 sh -euc '
+            apt-get update -qq
+            apt-get install -y -qq curl ca-certificates python3 >/dev/null
+            sh /src/install.sh
+            floor=$(sed -n "s/^MIN_VERSION=\"\(.*\)\"$/\1/p" /src/install.sh)
+            [ -n "$floor" ]
+            version=$("$HOME/.local/bin/tomecast" --version)
+            echo "$version (at least $floor)"
+            printf "%s\n%s\n" "$floor" "${version##* }" | sort --version-sort --check=quiet
+            sh /src/.github/scripts/check-managed-python.sh
           '

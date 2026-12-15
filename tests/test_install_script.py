@@ -1,11 +1,13 @@
-"""install.sh, run against stand-ins for curl, uv's installer, uv and Tomecast (no network).
+"""install.sh, run against stand-ins for curl, ldd, uv's installer, uv and Tomecast (no network).
 
 CI also runs the real script in clean distro containers; these cover what those don't: the
-folders a user can choose for uv."""
+folders a user can choose for uv, old glibc and musl, an early preview coming back from PyPI,
+and a tomecast command that pipx or pip installed."""
 
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -15,7 +17,8 @@ import pytest
 # install.sh is Linux's installer (install.ps1 is Windows'), and these run it with sh.
 pytestmark = pytest.mark.posix_only
 
-INSTALL_SH = Path(__file__).resolve().parent.parent / "install.sh"
+ROOT = Path(__file__).resolve().parent.parent
+INSTALL_SH = ROOT / "install.sh"
 
 # What uv's own installer (0.13.7, the one install.sh pins) does with its install folder: the
 # first of these that is set, else ~/.local/bin (see its --help).
@@ -31,17 +34,39 @@ chmod +x "$dir/uv"
 echo "installed uv into $dir"
 """
 
+# Like uv: a tool's command is a link into its folder under `uv tool dir`, and without
+# --force, uv won't overwrite a command that it didn't install.
 FAKE_UV = """\
 #!/bin/sh
-echo "$0 $*" >> "$FAKE_LOG"
+echo "${UV_PYTHON_PREFERENCE:-}|${UV_PYTHON_DOWNLOADS:-} $0 $*" >> "$FAKE_LOG"
 case "$*" in
     --version) echo "uv 0.13.7" ;;
     "tool list") ;;
     "tool install"*)
-        mkdir -p "$FAKE_TOOL_BIN"
-        cp "$FAKE_TOMECAST" "$FAKE_TOOL_BIN/tomecast"
-        chmod +x "$FAKE_TOOL_BIN/tomecast"
+        env="$FAKE_TOOL_DIR/tomecast/bin/tomecast" command="$FAKE_TOOL_BIN/tomecast"
+        case " $* " in
+            # An older uv that doesn't know this option.
+            *" --refresh-package "*)
+                if [ -n "${FAKE_OLD_UV:-}" ]; then echo "error: unexpected argument" >&2; exit 2; fi
+                ;;
+        esac
+        if [ -n "${FAKE_NO_SOLUTION:-}" ]; then echo "error: no solution" >&2; exit 1; fi
+        case " $* " in
+            *" --force "*) ;;
+            *)
+                if [ -e "$command" ] && [ "$(readlink "$command")" != "$env" ]; then
+                    echo "error: Executable already exists: tomecast (use --force)" >&2
+                    exit 2
+                fi
+                ;;
+        esac
+        mkdir -p "$FAKE_TOOL_DIR/tomecast/bin" "$FAKE_TOOL_BIN"
+        cp "$FAKE_TOMECAST" "$env"
+        chmod +x "$env"
+        rm -f "$command"
+        ln -s "$env" "$command"
         ;;
+    "tool dir") echo "$FAKE_TOOL_DIR" ;;
     "tool dir --bin") echo "$FAKE_TOOL_BIN" ;;
     "tool update-shell") ;;
     *) echo "fake uv: unexpected arguments: $*" >&2; exit 2 ;;
@@ -51,41 +76,68 @@ esac
 FAKE_TOMECAST = """\
 #!/bin/sh
 case "$1" in
-    --version) echo "tomecast 9.9.9" ;;
+    --version) echo "tomecast ${FAKE_TOMECAST_VERSION:-9.9.9}" ;;
     desktop-entry) ;;
 esac
 """
 
+# glibc's ldd prints its version on the first line; musl's prints this, on stderr, and fails.
+GLIBC_LDD = '#!/bin/sh\necho "ldd (GNU libc) ${FAKE_GLIBC:-2.42}"\necho "Copyright (C) 2025"\n'
+MUSL_LDD = '#!/bin/sh\necho "musl libc (x86_64)" >&2\necho "Version 1.2.5" >&2\nexit 1\n'
+
+# What install.sh asks uv for, on PyPI: Tomecast 0.2 or newer, on uv's own Python 3.14.
+PACKAGE = "tomecast>=0.2"
+INSTALL_FLAGS = "tool install --force --upgrade --python 3.14"
+# How the fake uv logs UV_PYTHON_PREFERENCE and UV_PYTHON_DOWNLOADS: only uv's own Python, which
+# it may download (Fedora's packaged uv is set to prefer the system's, and not to download).
+MANAGED = "only-managed|automatic"
+
 
 def _script(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text)
     path.chmod(0o755)
     return path
 
 
-def _run_installer(tmp_path: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+def _run_installer(
+    tmp_path: Path,
+    env: dict[str, str],
+    *,
+    ldd: str | None = GLIBC_LDD,
+    path_before: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
     """Run install.sh with only the tools it needs on PATH, so the computer's own uv (if it
-    has one) isn't found and the script installs the fake one."""
-    tools = tmp_path / "tools"
-    tools.mkdir()
-    for tool in ["sh", "uname", "grep", "cat", "mkdir", "chmod", "cp"]:
+    has one) isn't found and the script installs the fake one. Runs in the same ``tmp_path``
+    share a home folder and uv's folders, as runs on one computer do."""
+    runs = tmp_path / "runs"
+    runs.mkdir(exist_ok=True)
+    run_dir = runs / str(len(list(runs.iterdir())))
+    tools = run_dir / "tools"
+    tools.mkdir(parents=True)
+    for tool in ["sh", "grep", "cat", "mkdir", "chmod", "cp", "head", "readlink", "ln", "rm"]:
         real = shutil.which(tool)
         assert real is not None, tool
         (tools / tool).symlink_to(real)
+    _script(tools / "uname", "#!/bin/sh\necho Linux\n")
     _script(tools / "curl", '#!/bin/sh\ncat "$FAKE_UV_INSTALLER"\n')
-    fakes = tmp_path / "fakes"
+    if ldd is not None:
+        _script(tools / "ldd", ldd)
+    fakes = run_dir / "fakes"
     fakes.mkdir()
     (fakes / "uv-installer.sh").write_text(FAKE_UV_INSTALLER)
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(exist_ok=True)
+    path = f"{path_before}:{tools}" if path_before else str(tools)
     return subprocess.run(
         ["sh", str(INSTALL_SH)],
         env={
             "HOME": str(home),
-            "PATH": str(tools),
+            "PATH": path,
             "FAKE_UV_INSTALLER": str(fakes / "uv-installer.sh"),
             "FAKE_UV": str(_script(fakes / "uv", FAKE_UV)),
             "FAKE_TOMECAST": str(_script(fakes / "tomecast", FAKE_TOMECAST)),
+            "FAKE_TOOL_DIR": str(tmp_path / "tools-uv"),
             "FAKE_TOOL_BIN": str(tmp_path / "tool-bin"),
             "FAKE_LOG": str(tmp_path / "uv.log"),
             **env,
@@ -96,6 +148,15 @@ def _run_installer(tmp_path: Path, env: dict[str, str]) -> subprocess.CompletedP
         timeout=30,
         check=False,
     )
+
+
+def _uv_calls(tmp_path: Path) -> list[str]:
+    log = tmp_path / "uv.log"
+    return log.read_text().splitlines() if log.exists() else []
+
+
+def _install_calls(tmp_path: Path) -> list[str]:
+    return [line for line in _uv_calls(tmp_path) if " tool install " in line]
 
 
 @pytest.mark.parametrize(
@@ -121,8 +182,9 @@ def test_installs_uv_and_then_tomecast_with_it_wherever_uv_went(
     assert "done! tomecast 9.9.9 is installed." in run.stdout
     uv = tmp_path / uv_folder / "uv"
     assert uv.is_file()
-    log = (tmp_path / "uv.log").read_text().splitlines()
-    assert f"{uv} tool install --refresh-package tomecast tomecast" in log
+    assert _install_calls(tmp_path) == [
+        f"{MANAGED} {uv} {INSTALL_FLAGS} --refresh-package tomecast {PACKAGE}"
+    ]
 
 
 def test_says_so_when_uv_didnt_install(tmp_path: Path) -> None:
@@ -131,3 +193,206 @@ def test_says_so_when_uv_didnt_install(tmp_path: Path) -> None:
     assert run.returncode == 1
     assert "uv did not install correctly" in run.stderr
     assert not (tmp_path / "uv.log").exists()
+
+
+# INST-1 and INST-3: PyPI still has 0.0.1 and 0.0.2, which run on Python 3.11 and need no Qt.
+# Without a floor, uv quietly fell back to 0.0.2 on Debian 12 (python3 3.11) and on glibc 2.28.
+
+
+def test_ci_can_still_point_the_installer_at_a_checkout(tmp_path: Path) -> None:
+    run = _run_installer(tmp_path, {"TOMECAST_PACKAGE": "/src/tomecast"})
+
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert _install_calls(tmp_path)[0].endswith(" --refresh-package tomecast /src/tomecast")
+
+
+def test_fails_plainly_if_uv_still_comes_back_with_an_early_preview(tmp_path: Path) -> None:
+    run = _run_installer(tmp_path, {"FAKE_TOMECAST_VERSION": "0.0.2"})
+
+    assert run.returncode == 1
+    assert "done!" not in run.stdout
+    assert "uv installed tomecast 0.0.2, but Tomecast 0.2 or newer is needed" in run.stderr
+
+
+@pytest.mark.parametrize("version", ["0.2.0", "0.2.1", "0.3.0rc1", "0.10.0", "1.0.0"])
+def test_any_release_from_0_2_on_is_fine(tmp_path: Path, version: str) -> None:
+    run = _run_installer(tmp_path, {"FAKE_TOMECAST_VERSION": version})
+
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert f"done! tomecast {version} is installed." in run.stdout
+
+
+@pytest.mark.parametrize("glibc", ["2.28", "2.31", "2.33"])
+def test_stops_before_installing_anything_on_glibc_older_than_2_34(
+    tmp_path: Path, glibc: str
+) -> None:
+    run = _run_installer(tmp_path, {"FAKE_GLIBC": glibc})
+
+    assert run.returncode == 1
+    assert (
+        f"Tomecast needs glibc 2.34 or newer (this system has {glibc}). "
+        "See https://github.com/Kingskid2026/tomecast#install"
+    ) in run.stderr
+    assert not (tmp_path / "uv.log").exists()
+    assert not (tmp_path / "home" / ".local" / "bin" / "uv").exists()
+
+
+@pytest.mark.parametrize(
+    "ldd",
+    [
+        "#!/bin/sh\necho 'ldd (Ubuntu GLIBC 2.35-0ubuntu3.8) 2.35'\n",
+        "#!/bin/sh\necho 'ldd (Debian GLIBC 2.36-9+deb12u10) 2.36'\n",
+        "#!/bin/sh\necho 'ldd (GNU libc) 2.34'\n",
+        "#!/bin/sh\necho 'ldd (GNU libc) 2.39.9000'\n",
+        # No ldd at all, or one that says something else: uv will find out.
+        None,
+        "#!/bin/sh\necho 'something else'\n",
+    ],
+)
+def test_goes_ahead_on_glibc_2_34_or_newer(tmp_path: Path, ldd: str | None) -> None:
+    run = _run_installer(tmp_path, {}, ldd=ldd)
+
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "done! tomecast 9.9.9 is installed." in run.stdout
+
+
+def test_stops_on_musl(tmp_path: Path) -> None:
+    run = _run_installer(tmp_path, {}, ldd=MUSL_LDD)
+
+    assert run.returncode == 1
+    assert "doesn't support musl systems such as Alpine yet" in run.stderr
+    assert not (tmp_path / "uv.log").exists()
+
+
+# INST-2: on the distro's Python, a distro upgrade that removed it (Fedora 44 to 45: 3.14 to
+# 3.15) left Tomecast with "bad interpreter". Updating kept an environment on 3.11 for good.
+
+
+def test_installs_on_uvs_own_python_and_rebuilds_on_every_run(tmp_path: Path) -> None:
+    first = _run_installer(tmp_path, {})
+    again = _run_installer(tmp_path, {})
+
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert again.returncode == 0, again.stdout + again.stderr
+    assert "Tomecast is already installed; upgrading it" in again.stdout
+    assert "replacing" not in again.stdout
+    calls = _install_calls(tmp_path)
+    assert len(calls) == 2
+    for call in calls:
+        # Only uv's own Python, never the distro's, and the environment built afresh (--force):
+        # one on a Python that's gone, or on 3.11, is replaced, not kept.
+        assert call.startswith(f"{MANAGED} ")
+        assert f" {INSTALL_FLAGS} " in call
+    assert not any(" tool upgrade" in line for line in _uv_calls(tmp_path))
+
+
+def test_older_uv_versions_get_the_command_without_refresh(tmp_path: Path) -> None:
+    """uv that doesn't know --refresh-package gets the same install without it."""
+    run = _run_installer(tmp_path, {"FAKE_OLD_UV": "1"})
+
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "unexpected argument" not in run.stderr  # the first try's errors stay hidden
+    last = _install_calls(tmp_path)[-1]
+    assert last.startswith(f"{MANAGED} ")
+    assert last.endswith(f" {INSTALL_FLAGS} {PACKAGE}")
+
+
+def test_says_so_when_uv_cant_install_tomecast(tmp_path: Path) -> None:
+    run = _run_installer(tmp_path, {"FAKE_NO_SOLUTION": "1"})
+
+    assert run.returncode == 1
+    assert "error: no solution" in run.stderr  # the second try's message is shown
+    assert "uv couldn't install Tomecast (its message is above)" in run.stderr
+    assert "done!" not in run.stdout
+
+
+# INST-5: the 0.0.2 to 0.1.x READMEs said "pipx install tomecast". uv then refused to replace
+# that command ("Executable already exists ... use --force") and the script said nothing.
+
+
+def _old_command(tmp_path: Path, kind: str) -> Path:
+    """A tomecast command in uv's bin folder that uv didn't install, as pipx or pip leave it."""
+    command = tmp_path / "tool-bin" / "tomecast"
+    command.parent.mkdir(parents=True)
+    if kind == "pipx":
+        venv = _script(
+            tmp_path / "home/.local/share/pipx/venvs/tomecast/bin/tomecast",
+            "#!/home/t/.local/share/pipx/venvs/tomecast/bin/python\nprint('old')\n",
+        )
+        command.symlink_to(venv)
+    elif kind == "pip":
+        _script(command, "#!/usr/bin/python3\nfrom tomecast.cli import main\nmain()\n")
+    else:
+        _script(command, "#!/bin/sh\necho old\n")
+    return command
+
+
+@pytest.mark.parametrize(
+    ("kind", "message"),
+    [
+        (
+            "pipx",
+            "replacing the tomecast command pipx installed; "
+            "run 'pipx uninstall tomecast' to remove its old copy",
+        ),
+        (
+            "pip",
+            "replacing the tomecast command pip installed; to remove its old copy, "
+            "run 'python3 -m pip uninstall tomecast' and then this installer again",
+        ),
+        ("other", "replacing {bin}/tomecast, which uv didn't install"),
+    ],
+)
+def test_replaces_a_tomecast_command_that_uv_didnt_install_and_says_so(
+    tmp_path: Path, kind: str, message: str
+) -> None:
+    command = _old_command(tmp_path, kind)
+
+    run = _run_installer(tmp_path, {})
+
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert message.format(bin=tmp_path / "tool-bin") in run.stdout
+    assert "done! tomecast 9.9.9 is installed." in run.stdout
+    assert command.readlink() == tmp_path / "tools-uv/tomecast/bin/tomecast"
+    assert "Executable already exists" not in run.stderr
+
+
+def test_points_out_an_older_copy_that_comes_first_on_path(tmp_path: Path) -> None:
+    elsewhere = tmp_path / "pipx-bin"
+    venv = _script(
+        tmp_path / "home/.local/pipx/venvs/tomecast/bin/tomecast", "#!/usr/bin/python3\n"
+    )
+    elsewhere.mkdir()
+    (elsewhere / "tomecast").symlink_to(venv)
+
+    run = _run_installer(tmp_path, {}, path_before=elsewhere)
+
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert (
+        f"note: 'tomecast' runs an older copy that pipx installed, at {elsewhere}/tomecast. "
+        "Run 'pipx uninstall tomecast' to remove it."
+    ) in run.stdout
+
+
+def test_says_nothing_about_its_own_command_on_path(tmp_path: Path) -> None:
+    run = _run_installer(tmp_path, {}, path_before=tmp_path / "tool-bin")
+
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "note:" not in run.stdout
+    assert "run 'tomecast --help' to get started." in run.stdout
+
+
+# INST-10: without curl, the README's only line printed "curl: command not found" and exited 0.
+
+URL = "https://raw.githubusercontent.com/Kingskid2026/tomecast/main/install.sh"
+
+
+def test_the_readme_and_the_script_give_a_wget_line_beside_the_curl_line() -> None:
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    install = readme.split("## Install", 1)[1].split("\n## ", 1)[0]
+    header = INSTALL_SH.read_text(encoding="utf-8").split("set -eu", 1)[0]
+
+    for text in (install, header):
+        assert f"curl -fsSL {URL} | sh" in text
+        assert f"wget -qO- {URL} | sh" in text
+    assert re.search(r"distro upgrade", install)
