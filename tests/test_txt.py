@@ -269,6 +269,27 @@ def test_a_stray_nul_near_the_start_doesnt_make_the_book_binary(tmp_path: Path) 
     assert book.chapters[0].paragraphs == (ALICE_1, ALICE_2)
 
 
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        pytest.param(b"The _\x08d_\x08o_\x08g ran.", "The dog ran.", id="underlined"),
+        pytest.param(b"The d\x08do\x08og\x08g ran.", "The dog ran.", id="bold"),
+        pytest.param(b"The _\x08d\x08do\x08_g ran.", "The dog ran.", id="underlined-and-bold"),
+        pytest.param(
+            b"The \x1b[1;31mred\x1b[0m dog\x1b(B\x1b[m ran.", "The red dog ran.", id="colours"
+        ),
+    ],
+)
+def test_terminal_formatting_is_removed_and_its_text_kept(
+    tmp_path: Path, data: bytes, expected: str
+) -> None:
+    # Text saved from a terminal or a man page. Removing only the backspace or the escape
+    # character would leave "_d_o_g" or "[31mred" to be read.
+    book = read_txt(_write(tmp_path, data + b"\n"))
+
+    assert book.chapters[0].paragraphs == (expected,)
+
+
 def test_windows_and_old_mac_line_endings(tmp_path: Path) -> None:
     for newline in ("\r\n", "\r"):
         text = newline.join(["Chapter 1", "", "First.", "", "Chapter 2", "", "Second."])

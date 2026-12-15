@@ -158,13 +158,38 @@ def test_a_utf8_page_with_a_wrong_single_byte_label_stays_utf8(tmp_path: Path) -
     assert paragraphs_of(book) == [[ALICE_3]]
 
 
-def test_bytes_a_declared_encoding_cant_decode_never_refuse_the_page(tmp_path: Path) -> None:
-    # 0x85 followed by a space isn't Shift JIS. The byte is dropped; the rest is read.
-    page = b'<html><head><meta charset="shift_jis"></head><body><p>Alice\x85 was here.</p>'
+@pytest.mark.parametrize("charset", ["shift_jis", "gb2312", "big5", "euc-kr", "euc-jp"])
+def test_a_multibyte_label_the_bytes_dont_fit_is_ignored(tmp_path: Path, charset: str) -> None:
+    # Windows-1252 text labelled as a multibyte encoding. Read by the label, the bytes it can't
+    # decode would be dropped, and some it can would swallow a letter: in Shift JIS the opening
+    # quote and the "A" after it are one kanji, as are the apostrophe and "s" in "It's".
+    page = (
+        f'<html><head><meta charset="{charset}"></head><body><p>'.encode()
+        + _CP1252_TEXT
+        + b" Na\xefve.</p></body></html>"
+    )
 
     book = read_html(_write(tmp_path, page))
 
-    assert paragraphs_of(book) == [["Alice was here."]]
+    assert paragraphs_of(book) == [[_CP1252_READ + " Naïve."]]
+
+
+def test_a_damaged_byte_in_a_shift_jis_page_is_read_not_dropped(tmp_path: Path) -> None:
+    # A genuine Shift JIS page with one byte that isn't Shift JIS keeps its label. The stray
+    # byte is read as Windows-1252 (an ellipsis here), not dropped. From Natsume Sōseki's "I Am
+    # a Cat" (1905), in the public domain.
+    text = "吾輩は猫である。名前はまだ無い。どこで生れたかとんと見当がつかぬ。"
+    page = (
+        b'<html><head><meta charset="shift_jis"></head><body><p>'
+        + (text * 4).encode("cp932")
+        + b"\x85 "
+        + text.encode("cp932")
+        + b"</p></body></html>"
+    )
+
+    book = read_html(_write(tmp_path, page))
+
+    assert paragraphs_of(book) == [[text * 4 + "… " + text]]
 
 
 def test_a_nul_and_control_characters_are_never_read(tmp_path: Path) -> None:
@@ -218,6 +243,14 @@ def test_entities_defined_in_the_doctype_are_expanded(
         pytest.param('<!ENTITY a "Jane"><!ENTITY x "&a; Austen">', "&x;", id="nested"),
         pytest.param('<!ENTITY x "<em>Jane</em>">', "&x;", id="markup"),
         pytest.param("<!ENTITY % p \"<!ENTITY x 'Jane'>\"> %p;", "&x;", id="parameter"),
+        # A parameter entity defined by text could redefine an HTML entity, too.
+        pytest.param(
+            "<!ENTITY % p \"<!ENTITY nbsp 'Jane'>\"> %p;", "&nbsp;", id="parameter-redefines"
+        ),
+        # One from a file could define anything; only HTML's own entities are known.
+        pytest.param(
+            '<!ENTITY % p SYSTEM "secret.ent"> %p;', "&author;", id="parameter-from-a-file"
+        ),
         pytest.param('<!ENTITY x "Jane" ', "&x;", id="damaged-doctype"),
     ],
 )
@@ -240,6 +273,54 @@ def test_an_unsafe_entity_that_is_never_used_is_harmless(tmp_path: Path) -> None
     book = read_html(_write(tmp_path, page, "book.xhtml"))
 
     assert paragraphs_of(book) == [["Written by Jane Austen."]]
+
+
+@pytest.mark.parametrize(
+    ("extra", "more"),
+    [
+        pytest.param("", [], id="well-formed-xml"),
+        pytest.param("<p>Broken<br>", ["Broken"], id="html-parser"),
+    ],
+)
+def test_the_w3c_html_entity_sets_pulled_in_by_parameter_entities_are_read(
+    tmp_path: Path, extra: str, more: list[str]
+) -> None:
+    # XHTML 1.1 books pull in the HTML entity sets this way. Tomecast doesn't read those files,
+    # but the HTML parser knows their entities, so the page is read, and "%HTMLlat1; ]>" isn't.
+    page = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN"'
+        ' "http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd" [\n'
+        '  <!ENTITY % HTMLlat1 PUBLIC "-//W3C//ENTITIES Latin 1 for XHTML//EN" "xhtml-lat1.ent">\n'
+        "  %HTMLlat1;\n"
+        '  <!ENTITY % HTMLspecial PUBLIC "-//W3C//ENTITIES Special for XHTML//EN"'
+        ' "xhtml-special.ent">\n'
+        "  %HTMLspecial;\n"
+        '  <!ENTITY author "Jane Austen">\n'
+        "]>\n"
+        '<html xmlns="http://www.w3.org/1999/xhtml"><head><title>T</title></head><body>'
+        "<p>Caf&eacute; by &author;&nbsp;&mdash; &amp; others.</p>"
+        f"{extra}</body></html>"
+    )
+
+    book = read_html(_write(tmp_path, page, "book.xhtml"))
+
+    assert paragraphs_of(book) == [["Café by Jane Austen — & others.", *more]]
+
+
+def test_entity_references_where_xml_never_expands_them_are_left_alone(tmp_path: Path) -> None:
+    # A comment is never read, so an unsafe entity named in one refuses nothing, and in a CDATA
+    # section "&author;" is text, as XML has it.
+    page = (
+        '<!DOCTYPE html [<!ENTITY ext SYSTEM "file:///etc/passwd"><!ENTITY author "Jane">]>'
+        '<html xmlns="http://www.w3.org/1999/xhtml"><body><h1>One</h1><!-- &ext; -->'
+        "<?note &ext;?><p>The dog ran.</p><p><![CDATA[Mind &author;]]> and &author;.</p>"
+        "</body></html>"
+    )
+
+    book = read_html(_write(tmp_path, page, "book.xhtml"))
+
+    assert paragraphs_of(book) == [["The dog ran.", "Mind &author; and Jane."]]
 
 
 @pytest.mark.parametrize(

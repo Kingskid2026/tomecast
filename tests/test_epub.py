@@ -565,6 +565,26 @@ def test_entities_defined_in_the_doctype_are_expanded_and_never_read_as_text(
     assert not any("]>" in text or text == "T" for text in spoken_text(book))
 
 
+def test_the_w3c_html_entity_sets_in_one_document_dont_refuse_the_book(tmp_path: Path) -> None:
+    # XHTML 1.1 pulls in the HTML entity sets through parameter entities. Tomecast doesn't read
+    # those files, but the HTML parser knows their entities, so the book is read in full.
+    doctype = (
+        '<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN"'
+        ' "http://www.w3.org/TR/xhtml11/DTD/xhtml11.dtd" [\n'
+        '  <!ENTITY % HTMLlat1 PUBLIC "-//W3C//ENTITIES Latin 1 for XHTML//EN" "xhtml-lat1.ent">\n'
+        "  %HTMLlat1;\n]>"
+    )
+    pages = [
+        Page("one.xhtml", body="<p>Alice was beginning to get very tired.</p>"),
+        Page("two.xhtml", source=xhtml("<p>Caf&eacute;&nbsp;time.</p>", doctype=doctype)),
+    ]
+
+    book = read_epub(build_epub(tmp_path / "book.epub", pages))
+
+    assert all_paragraphs(book) == ["Alice was beginning to get very tired.", "Café time."]
+    assert not any("%HTMLlat1;" in text or "]>" in text for text in spoken_text(book))
+
+
 def test_an_xhtml_file_labelled_latin_1_is_read_as_windows_1252(tmp_path: Path) -> None:
     # Parsed as XML, the label used to be trusted: the quotes became control characters and the
     # ellipsis (0x85) a line break, so the pause was lost.

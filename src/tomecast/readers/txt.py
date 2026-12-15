@@ -6,7 +6,8 @@ Plain text has no structure, so this reader finds it:
   any stray bytes in mostly-UTF-8 text read as Windows-1252), then Windows-1252, which accepts
   every byte, so decoding never fails (see :mod:`tomecast.readers._decoding`). A file full of
   control characters is binary, not text, and is refused. Characters that are never read, like
-  NUL, are removed.
+  NUL, are removed. Text saved from a terminal loses its formatting: colour codes go whole, and
+  a letter overstruck with a backspace (underlined or bold) is read once.
 - **Project Gutenberg:** the license text outside the ``*** START`` and ``*** END`` markers is
   dropped, and the ``Title:`` and ``Author:`` lines of the header name the book.
 - **Chapters:** a line that is only "Chapter 12", "CHAPTER TWELVE", "Chapter XII. Title",
@@ -38,6 +39,12 @@ _MAX_CONTROL_RATIO = 0.05  # more control characters than this and the file is b
 # Control characters that only binary files hold: all but the tab, line breaks and form feed,
 # escape (terminal colours) and backspace (overstruck letters), which turn up in text files.
 _BINARY_CONTROLS = re.compile(r"[\x00-\x07\x0e-\x1a\x1c-\x1f]")
+# A terminal's escape sequences: a control sequence ("\x1b[31m" turns text red) or a character
+# set switch ("\x1b(B"). They're removed whole, not just their escape character.
+_TERMINAL_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|[()*+][0-~])")
+# A character overstruck with others, as man pages print: "_\bd" underlines a d, "d\bd" makes
+# it bold, and "_\bd\bd" does both. The letter is kept, once.
+_OVERSTRUCK = re.compile(r"[^\x08\n](?:\x08[^\x08\n])+")
 _MAX_CHAPTER_LINE = 100
 
 _GUTENBERG_START = re.compile(
@@ -93,7 +100,17 @@ def _decode(data: bytes, name: str) -> str:
     sample = text[:_SNIFF_CHARACTERS]
     if len(_BINARY_CONTROLS.findall(sample)) > len(sample) * _MAX_CONTROL_RATIO:
         raise InvalidEbookError(f"{name} isn't a text file: it looks like binary data")
+    if "\x1b" in text:
+        text = _TERMINAL_ESCAPE.sub("", text)
+    if "\x08" in text:
+        text = _OVERSTRUCK.sub(_overstruck_letter, text)
     return readable_text(text)
+
+
+def _overstruck_letter(match: re.Match[str]) -> str:
+    """The character an overstrike shows: the last that isn't the underline, if there is one."""
+    characters = match.group()[::2]
+    return characters.replace("_", "")[-1:] or "_"
 
 
 def _gutenberg_details(text: str) -> tuple[str, tuple[str, ...]]:

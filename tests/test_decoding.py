@@ -77,6 +77,38 @@ def test_declared_encodings(label: str, data: bytes, expected: str) -> None:
     assert decode_markup(prefix.encode() + data) == prefix + expected
 
 
+# Windows-1252 text in which Shift JIS decodes some byte pairs ("\x93H" and "\x92s") but not
+# others: the label is wrong.
+_MISLABELLED = b"\x93Hello,\x94 she said\x85 caf\xe9 na\xefve. It\x92s Alice\x92s."
+
+
+@pytest.mark.parametrize("label", ["shift_jis", "gb2312", "big5", "euc-kr", "euc-jp"])
+def test_a_multibyte_label_the_bytes_dont_fit_is_ignored(label: str) -> None:
+    prefix = f'<meta charset="{label}">'
+
+    assert decode_markup(prefix.encode() + _MISLABELLED) == (
+        prefix + "“Hello,” she said… café naïve. It’s Alice’s."
+    )
+
+
+def test_a_label_the_bytes_almost_fit_is_kept_and_the_stray_bytes_read() -> None:
+    # Shift JIS throughout but for two damaged bytes, which are read as Windows-1252 (0x85 is
+    # "…", and 0x81 means nothing there, so it is never read), not dropped.
+    text = "吾輩は猫である。名前はまだ無い。" * 8
+    prefix = '<meta charset="shift_jis">'
+    data = prefix.encode() + text.encode("cp932") + b"\x85 \x81 " + text.encode("cp932")
+
+    assert readable_text(decode_markup(data)) == prefix + text + "…  " + text
+
+
+def test_a_label_with_too_many_stray_bytes_is_ignored_however_much_it_decodes() -> None:
+    # Many byte pairs decode by chance; one byte in ten that doesn't is far too many for a
+    # file really in Shift JIS.
+    data = b'<meta charset="shift_jis">' + b"It\x92s Alice\x92s. " * 10 + b"Caf\xe9."
+
+    assert decode_markup(data).endswith("It’s Alice’s. Café.")
+
+
 def test_readable_text_removes_what_is_never_read_and_keeps_whitespace() -> None:
     text = "a\x00b\x01c\x08d\x1be\x7ff\ufffdg\x81h\x92i\t\n\r\f\vj"
 

@@ -8,8 +8,10 @@ what browsers do (the WHATWG Encoding Standard) where it matters for books:
   bytes are read as Windows-1252, so one bad byte can't garble (or refuse) the whole book.
 - Otherwise the encoding a markup file declares is used, and with none (or a wrong "utf-8"),
   Windows-1252. "ascii", "latin1" and "iso-8859-1" mean Windows-1252, as they do in browsers,
-  because files labelled so nearly always hold its curly quotes and dashes. Bytes that a
-  declared encoding can't decode become U+FFFD.
+  because files labelled so nearly always hold its curly quotes and dashes.
+- A declared encoding the bytes don't fit is wrong, and the file is read as if it declared
+  none, unless only a few bytes (under 1 in 100 of the characters it decodes beyond ASCII)
+  don't fit: those few are then read as Windows-1252. So no byte is ever dropped.
 - Windows-1252 decodes every byte, so decoding never fails: 0x80 to 0x9F are its punctuation
   (0x85 is "…"), and the five bytes it leaves undefined become C1 control characters.
 
@@ -76,7 +78,21 @@ _C1_AS_WINDOWS_1252 = {
     for code in range(0x80, 0xA0)
 }
 
-_STRAY_BYTES = "tomecast-stray-bytes-as-windows-1252"
+# How many stray bytes (bytes an encoding can't decode) text may hold, for each character
+# beyond ASCII that decodes properly, and still count as being in that encoding. Text in a
+# single-byte encoding almost never holds a valid UTF-8 sequence by chance, so UTF-8 only has
+# to outnumber the stray bytes. Multibyte encodings like Shift JIS decode most pairs of bytes,
+# though: in Windows-1252 text labelled Shift JIS, a curly quote and the letter after it decode
+# as one kanji ("\x93H" is "滴"). So a declared encoding the bytes don't fit is believed only
+# when the stray bytes are rare, as they are where a file in it was damaged.
+_UTF8_STRAY_SHARE = 1.0
+_DECLARED_STRAY_SHARE = 0.01
+
+# Stray bytes are first kept as lone surrogates (U+DC00 plus the byte), which no decoder makes
+# from valid text, so they can be counted and then read as Windows-1252.
+_ESCAPE_STRAY_BYTES = "tomecast-escape-stray-bytes"
+_STRAY_BYTE = re.compile("[\udc00-\udcff]")
+_STRAY_BYTE_AS_WINDOWS_1252 = {0xDC00 + byte: _WINDOWS_1252[byte] for byte in range(256)}
 
 
 def windows_1252(data: bytes) -> str:
@@ -84,14 +100,22 @@ def windows_1252(data: bytes) -> str:
     return codecs.charmap_decode(data, "strict", _WINDOWS_1252)[0]
 
 
-def _stray_bytes_as_windows_1252(error: UnicodeError) -> tuple[str, int]:
-    """A codec error handler: read the bytes UTF-8 couldn't decode as Windows-1252."""
+def _escape_stray_bytes(error: UnicodeError) -> tuple[str, int]:
+    """A codec error handler: keep each byte that couldn't be decoded as a lone surrogate."""
     if not isinstance(error, UnicodeDecodeError):
         raise error
-    return windows_1252(error.object[error.start : error.end]), error.end
+    stray = error.object[error.start : error.end]
+    return "".join(chr(0xDC00 + byte) for byte in stray), error.end
 
 
-codecs.register_error(_STRAY_BYTES, _stray_bytes_as_windows_1252)
+codecs.register_error(_ESCAPE_STRAY_BYTES, _escape_stray_bytes)
+
+
+def _stray_bytes_as_windows_1252(text: str) -> str:
+    """Read the stray bytes :func:`_escape_stray_bytes` kept as Windows-1252."""
+    if _STRAY_BYTE.search(text) is None:
+        return text
+    return text.translate(_STRAY_BYTE_AS_WINDOWS_1252)
 
 
 def decode_text(data: bytes) -> str:
@@ -115,14 +139,20 @@ def decode_markup(data: bytes) -> str:
     encoding = _declared_encoding(data)
     if encoding is None or encoding == "utf-8":
         return decode_utf8(data)
-    if _mostly_utf8(data):
-        return data.decode("utf-8", errors=_STRAY_BYTES)
+    text = _decode_mostly(data, "utf-8", _UTF8_STRAY_SHARE)
+    if text is not None:
+        return text
     if encoding == "cp1252":
         return windows_1252(data)
     try:
         return data.decode(encoding)
     except UnicodeDecodeError:
-        return data.decode(encoding, errors="replace")
+        pass
+    # The bytes don't fit the label. Dropping the ones that don't would silently lose text, and
+    # a wrong multibyte label garbles even the bytes it decodes, so unless only a few don't fit
+    # (a damaged file), the label is wrong and the file is read as if it had none.
+    text = _decode_mostly(data, encoding, _DECLARED_STRAY_SHARE)
+    return text if text is not None else decode_utf8(data)
 
 
 def decode_utf8(data: bytes) -> str:
@@ -132,22 +162,23 @@ def decode_utf8(data: bytes) -> str:
         return data.decode("utf-8")
     except UnicodeDecodeError:
         pass
-    if _mostly_utf8(data):
-        return data.decode("utf-8", errors=_STRAY_BYTES)
-    return windows_1252(data)
+    text = _decode_mostly(data, "utf-8", _UTF8_STRAY_SHARE)
+    return text if text is not None else windows_1252(data)
 
 
-def _mostly_utf8(data: bytes) -> bool:
-    """Whether more characters beyond ASCII decode as UTF-8 than there are stray bytes.
+def _decode_mostly(data: bytes, encoding: str, stray_share: float) -> str | None:
+    """Decode text that is mostly in an encoding, reading the stray bytes it can't decode as
+    Windows-1252. None if there are ``stray_share`` stray bytes or more for each character beyond
+    ASCII that decodes properly (see ``_UTF8_STRAY_SHARE``), or no such character at all.
 
-    Text in a single-byte encoding almost never holds a valid UTF-8 sequence (an accented
-    letter followed by one or two punctuation marks from 0x80 to 0xBF), so a few by chance
-    can't outnumber the bytes that aren't UTF-8. Pure ASCII isn't counted as UTF-8 here.
+    Pure ASCII isn't counted as being in any encoding here, so its label still decides.
     """
-    decoded = data.decode("utf-8", errors="replace")
-    stray = decoded.count("\ufffd") - data.count(b"\xef\xbf\xbd")
-    beyond_ascii = len(decoded) - len(decoded.encode("ascii", errors="ignore"))
-    return beyond_ascii - stray > stray
+    text = data.decode(encoding, errors=_ESCAPE_STRAY_BYTES)
+    stray = len(_STRAY_BYTE.findall(text))
+    decoded = len(text) - len(text.encode("ascii", errors="ignore")) - stray
+    if stray >= decoded * stray_share:
+        return None
+    return _stray_bytes_as_windows_1252(text)
 
 
 def _decode_unicode(data: bytes) -> str | None:
@@ -155,7 +186,8 @@ def _decode_unicode(data: bytes) -> str | None:
     for mark, encoding in _BYTE_ORDER_MARKS:
         if data.startswith(mark):
             if encoding == "utf-8":
-                return data[len(mark) :].decode("utf-8", errors=_STRAY_BYTES)
+                text = data[len(mark) :].decode("utf-8", errors=_ESCAPE_STRAY_BYTES)
+                return _stray_bytes_as_windows_1252(text)
             return data[len(mark) :].decode(encoding, errors="replace")
     utf16 = utf16_without_bom(data)
     return data.decode(utf16, errors="replace") if utf16 is not None else None

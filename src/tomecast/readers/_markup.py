@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from html.entities import html5
 from pathlib import Path
 
 import lxml.html
@@ -303,11 +304,19 @@ _SUBSET_ITEM = re.compile(
 )
 _SUBSET_END = re.compile(r"\]\s*>")
 _ENTITY = re.compile(r"""<!ENTITY\s+(%\s+)?([^\s%&;<>"']+)""")
+_EXTERNAL_ENTITY = re.compile(r"""<!ENTITY\s+(?:%\s+)?[^\s%&;<>"']+\s+(?:SYSTEM|PUBLIC)\b""")
 _TEXT_ENTITY = re.compile(r"""<!ENTITY\s+[^\s%&;<>"']+\s+(?:"([^"]*)"|'([^']*)')\s*>""")
 # Text without markup or entity references, apart from character references and the five
 # predefined entities, so its expansion can't nest or hide anything.
 _PLAIN_ENTITY_TEXT = re.compile(r"(?:[^&<%]|&#[0-9]+;|&#x[0-9a-fA-F]+;|&(?:amp|lt|gt|quot|apos);)*")
-_ENTITY_REFERENCE = re.compile(r"""&([^\s#%&;<>"'=/]+);""")
+# An entity reference, or a comment, processing instruction or CDATA section, where XML never
+# expands one (and a comment is never read), so a reference there is left alone.
+_ENTITY_REFERENCE_OR_UNEXPANDED = re.compile(
+    r"""<!--.*?-->|<\?.*?\?>|<!\[CDATA\[.*?\]\]>|&([^\s#%&;<>"'=/]+);""", re.DOTALL
+)
+# The entities the HTML parser knows, by name: HTML's own list, which takes in the W3C's XHTML
+# entity sets ("xhtml-lat1.ent", "xhtml-symbol.ent" and "xhtml-special.ent").
+_HTML_ENTITIES = frozenset(entity.removesuffix(";") for entity in html5)
 _SNIFF_BYTES = 4096
 
 
@@ -407,8 +416,17 @@ def _expand_internal_subset(text: str, name: str) -> str:
     the "]>" after them as text and "&author;" literally. So here the text of a simple entity
     (plain text and character references: no file, no markup, no other entity, so nothing can
     nest) replaces each reference to it, up to ``_MAX_ENTITY_TEXT`` characters in all, and the
-    definitions are removed. A reference to any other entity the document defines, or a
-    parameter entity, is refused with an error, so no text is ever silently lost.
+    definitions are removed. A reference to any other entity the document defines is refused
+    with an error, so no text is ever silently lost. References in comments, processing
+    instructions and CDATA sections are left alone, because XML never expands them there.
+
+    A parameter entity reference (``%HTMLlat1;``) pulls in more definitions, which Tomecast
+    doesn't read. In books it's the W3C's pattern for the HTML entity sets
+    (``<!ENTITY % HTMLlat1 PUBLIC "-//W3C//ENTITIES Latin 1 for XHTML//EN" "xhtml-lat1.ent">``),
+    whose entities the HTML parser knows, so after one from a file, only a reference to an
+    entity that is neither HTML's nor defined simply here is refused. A parameter entity defined
+    by text in the document itself could redefine any entity, so after one of those, every
+    reference to an entity not defined simply here is refused.
     """
     found = _internal_subset(text, name)
     if found is None:
@@ -416,17 +434,23 @@ def _expand_internal_subset(text: str, name: str) -> str:
     open_bracket, items, end = found
     texts: dict[str, str] = {}
     refused: set[str] = set()
+    parameter_files: dict[str, bool] = {}  # whether each parameter entity comes from a file
+    definitions_in_files = definitions_hidden = False
     for item in items:
         if item.startswith("%"):
-            raise InvalidEbookError(
-                f"{name} uses XML parameter entities, which Tomecast refuses to read (they can "
-                "hide text or be used to exhaust memory)"
-            )
+            if parameter_files.get(item[1:-1], True):  # one never defined adds nothing
+                definitions_in_files = True
+            else:
+                definitions_hidden = True
+            continue
         entity = _ENTITY.match(item)
-        if entity is None or entity.group(1) or entity.group(2) in _PREDEFINED_ENTITIES:
-            continue  # not an entity, or a parameter entity, which matters only where it's used
+        if entity is None:
+            continue
         entity_name = entity.group(2)
-        if entity_name in texts or entity_name in refused:
+        if entity.group(1):  # a parameter entity, which matters only where it's used
+            parameter_files.setdefault(entity_name, _EXTERNAL_ENTITY.match(item) is not None)
+            continue
+        if entity_name in _PREDEFINED_ENTITIES or entity_name in texts or entity_name in refused:
             continue  # the first definition is the one that counts
         simple = _TEXT_ENTITY.fullmatch(item)
         value = None if simple is None else simple.group(1) or simple.group(2) or ""
@@ -439,6 +463,8 @@ def _expand_internal_subset(text: str, name: str) -> str:
     def expand(reference: re.Match[str]) -> str:
         nonlocal added
         entity_name = reference.group(1)
+        if entity_name is None:
+            return reference.group()  # a comment, processing instruction or CDATA section
         if entity_name in refused:
             raise InvalidEbookError(
                 f"{name} uses the XML entity &{entity_name};, whose text Tomecast can't read "
@@ -446,6 +472,13 @@ def _expand_internal_subset(text: str, name: str) -> str:
             )
         value = texts.get(entity_name)
         if value is None:
+            if entity_name not in _PREDEFINED_ENTITIES and (
+                definitions_hidden or (definitions_in_files and entity_name not in _HTML_ENTITIES)
+            ):
+                raise InvalidEbookError(
+                    f"{name} uses the XML entity &{entity_name};, which it may define through "
+                    "a parameter entity, whose definitions Tomecast doesn't read"
+                )
             return reference.group()  # an HTML entity like &nbsp;, for the parsers
         added += len(value)
         if added > _MAX_ENTITY_TEXT:
@@ -454,7 +487,7 @@ def _expand_internal_subset(text: str, name: str) -> str:
             )
         return value
 
-    body = _ENTITY_REFERENCE.sub(expand, text[end:])
+    body = _ENTITY_REFERENCE_OR_UNEXPANDED.sub(expand, text[end:])
     return text[:open_bracket].rstrip() + ">" + body
 
 
