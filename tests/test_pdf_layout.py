@@ -22,11 +22,13 @@ from pdf_factory import (
     PAGE_HEIGHT,
     PAGE_WIDTH,
     SAMPLE_CHAPTERS,
+    Line,
     PageBuilder,
     PdfPage,
     build_pdf,
     build_sample_book,
     plain,
+    tex_spans,
 )
 
 from tomecast.book import Band, Role
@@ -572,6 +574,29 @@ def test_raised_numbers_written_their_own_way_pass_the_check(tmp_path: Path) -> 
     assert [(r.rule, r.text) for r in result.removed if r.rule != "page-numbers"] == [
         ("footnote-markers", "1"),
         ("footnotes", "Annalen der Physik, vol. 17."),
+    ]
+
+
+def test_tex_degrees_and_seconds_pass_the_check(tmp_path: Path) -> None:
+    """The reader writes TeX's raised circle after a number as "°" and two primes side by
+    side as "″" in the page's characters, so the page's words read as its lines do, and the
+    page isn't left to the rules."""
+    page = PageBuilder()
+    for text in (
+        "Ptolemy gave the obliquity as 23\u25e651\u203220\u2032\u2032, and a",
+        "right angle is 90\u25e6, and f\u2032\u2032(x) is the second derivative.",
+    ):
+        page.page.lines.append(Line(MARGIN, page.y, tex_spans(text)))
+        page.y -= LEADING
+    path = build_pdf(tmp_path / "angle.pdf", [page.page])
+    layout = HeronLayout(FakeDetector([[box(Label.TEXT, 0, 0, PAGE_WIDTH, PAGE_HEIGHT)]]))
+
+    result = clean(read_pdf(path, layout=layout))
+
+    assert layout.fallbacks == []
+    assert [p for chapter in result.book.chapters for p in chapter.paragraphs] == [
+        "Ptolemy gave the obliquity as 23\u00b051\u203220\u2033, and a right angle is 90\u00b0, "
+        "and f\u2033(x) is the second derivative."
     ]
 
 

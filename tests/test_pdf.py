@@ -34,6 +34,7 @@ from pdf_factory import (
     build_sample_book,
     plain,
     spans,
+    tex_spans,
     typeset_width,
     wrap,
 )
@@ -1345,10 +1346,6 @@ def _exercises_page(page: PageBuilder, exercises: Sequence[str] = EXERCISES) -> 
     return page
 
 
-def _spoken_text(result: CleanupResult) -> str:
-    return " ".join(p for index in result.kept for p in result.book.chapters[index].paragraphs)
-
-
 def _assert_every_sentence(text: str, lines: Sequence[str]) -> None:
     """Every sentence of ``lines`` (one paragraph's lines) is in ``text``, in order."""
     position = 0
@@ -1721,41 +1718,68 @@ def test_raised_labels_in_round_brackets_are_text(tmp_path: Path) -> None:
     assert [(r.rule, r.text) for r in result.removed] == [("footnote-markers", "[1]")]
 
 
-def _tex_spans(text: str) -> tuple[Span, ...]:
-    """``text`` as spans (``^...^`` is raised), with each "\u2032" set as TeX sets a prime:
-    a raised "0" in its symbol font, with no Unicode map (see ``FONTS["tex-symbols"]``)."""
-    result: list[Span] = []
-    for number, part in enumerate(text.split("\u2032")):
-        if number:
-            small = round(BODY_SIZE * 0.62, 1)
-            result.append(Span("0", size=small, font="tex-symbols", rise=BODY_SIZE * 0.36))
-        result += spans(part)
-    return tuple(result)
-
-
-def test_tex_primes_read_as_primes(tmp_path: Path) -> None:
+@pytest.mark.parametrize("mapped", [False, True], ids=["no-map", "mapped"])
+def test_tex_primes_read_as_primes(tmp_path: Path, mapped: bool) -> None:
     """TeX's symbol font has its prime at the code of "0", and with no Unicode map the PDF's
     text reads "f0(x)", the 0 raised like an exponent. A "0" in that font is a prime, not
-    "f zero x" or a marker. A raised 0 in a text font is still an exponent ("x⁰ = 1")."""
+    "f zero x" or a marker. A raised 0 in a text font is still an exponent ("x⁰ = 1"). Two
+    primes side by side are one double prime, and three a triple prime, whether the font
+    has a map or not."""
     lines = [
         "We call f\u2032(x) the (first) derivative of f, and f\u2032\u2032(x) the",
         "second. The line passes from AB to A\u2032B\u2032, and (uv)\u2032 = u\u2032v + uv\u2032,",
-        "while x^0^ = 10^0^ = 1.",
+        "while x^0^ = 10^0^ = 1, and f\u2032\u2032\u2032(x) is the third.",
     ]
     page = PageBuilder()
     for number, text in enumerate(lines):
-        page.page.lines.append(Line(MARGIN + (18 if number == 0 else 0), page.y, _tex_spans(text)))
+        line = tex_spans(text, mapped=mapped)
+        page.page.lines.append(Line(MARGIN + (18 if number == 0 else 0), page.y, line))
         page.y -= LEADING
     result = clean(read_pdf(build_pdf(tmp_path / "primes.pdf", [page.page])))
 
     assert spoken(result) == [
         ("", (
-            "We call f\u2032(x) the (first) derivative of f, and f\u2032\u2032(x) the second. "
+            "We call f\u2032(x) the (first) derivative of f, and f\u2033(x) the second. "
             "The line passes from AB to A\u2032B\u2032, and (uv)\u2032 = u\u2032v + uv\u2032, "
-            "while x^0 = 10^0 = 1.",
+            "while x^0 = 10^0 = 1, and f\u2034(x) is the third.",
         )),
     ]  # fmt: skip
     assert result.removed == ()
+
+
+@pytest.mark.parametrize("mapped", [False, True], ids=["no-map", "mapped"])
+def test_tex_degrees_and_seconds_are_said_as_an_angle(tmp_path: Path, mapped: bool) -> None:
+    """TeX sets an angle as "23^\\circ 51' 20''": a circle raised from its symbol font, which
+    reads as a white bullet (or a ring operator, with a map), and seconds as two primes side
+    by side. Text prep says a prime after a number as feet unless a degree sign comes before,
+    so "23\u25e651\u203220\u2032\u2032" was said "twenty-three\u25e6fifty-one feet twenty
+    feet\u2032". The reader writes a raised circle right after a number as a degree sign and
+    two primes as a double prime. A circle anywhere else (a bullet, a raised one after a
+    space or a letter, one on the line after a number) stays as it is."""
+    lines = [
+        "Ptolemy gave the obliquity as 23\u25e651\u203220\u2032\u2032, and a right",
+        "angle is 90\u2218; the 3 \u25e6 row and f\u2218 g are as they were, and",
+    ]
+    page = PageBuilder()
+    for text in lines:
+        page.page.lines.append(Line(MARGIN, page.y, tex_spans(text, mapped=mapped)))
+        page.y -= LEADING
+    circle = Span("\u2218", font="tex-symbols")  # in the line, not raised
+    line = (*spans("the bullet"), circle, *spans(" and 3"), circle, *spans("4."))
+    page.page.lines.append(Line(MARGIN, page.y, line))
+    result = clean(read_pdf(build_pdf(tmp_path / "angle.pdf", [page.page])))
+
+    assert spoken(result) == [
+        ("", (
+            "Ptolemy gave the obliquity as 23\u00b051\u203220\u2033, and a right angle is "
+            "90\u00b0; the 3 \u25e6 row and f\u2218 g are as they were, and the "
+            "bullet\u2218 and 3\u22184.",
+        )),
+    ]  # fmt: skip
+    said = rules_for("en").body(spoken(result)[0][1][0])
+    assert "twenty-three\u00b0fifty-one minutes twenty seconds," in said
+    assert "ninety\u00b0;" in said
+    assert "feet" not in said
 
 
 def test_a_marker_before_a_spaced_number_is_a_marker(tmp_path: Path) -> None:

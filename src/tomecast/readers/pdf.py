@@ -8,7 +8,8 @@ the book from where the characters are:
    character holding all its letters, so it never cuts its word in two. A character beyond
    U+FFFF, which PDFium gives in two halves, is put back together, and an accent drawn as a
    glyph of its own goes on its letter. TeX's prime, which reads "0" from its symbol font
-   with no Unicode map, becomes a prime (U+2032).
+   with no Unicode map, becomes a prime (U+2032), two of them side by side a double prime
+   (U+2033), and that font's circle raised right after a digit a degree sign ("45°").
 2. **Bands:** a short line on its own at the very top or bottom of a page (a running header,
    a footer, a page number) is kept apart, so cleanup can decide whether it's page furniture.
 3. **Columns:** if the page's narrow segments leave a clear vertical gap down the middle, the
@@ -171,6 +172,14 @@ _MARKER_TEXT = re.compile(rf"^(?:{_MARKER_BODY}|\[(?:{_MARKER_BODY})\])$")
 # zero, whose raised "x⁰" is set in a text font (CMR).
 _TEX_SYMBOL_FONT = re.compile(r"(?:^|\+)CMB?SY\d")
 _PRIME = "\u2032"
+# The same font's other glyphs that are read by what comes before them (see _tex_symbol):
+# the prime, as "0" or as a prime, and the circle TeX raises for a degree ("45^\circ"),
+# which PDFium reads as a white bullet (U+25E6) with no ToUnicode map, or as a ring
+# operator (U+2218) with one.
+_TEX_SYMBOL_CODES = frozenset({0x30, 0x2032, 0x25E6, 0x2218})
+_TEX_CIRCLES = ("\u25e6", "\u2218")
+_DEGREE = "\u00b0"
+_MORE_PRIMES = {_PRIME: "\u2033", "\u2033": "\u2034"}  # a prime after them: \u2033, then \u2034
 _MARKER = re.compile(f"{MARKER_START}([^{MARKER_END}]*){MARKER_END}")
 # Around a raised number that could be a footnote marker or an exponent ("x² then", "1905¹
 # and"), until the page shows which: a marker if one of its notes has that label, else an
@@ -417,7 +426,10 @@ def _page_chars(textpage: Any, *, private: list[str] | None = None) -> tuple[lis
             space = True
             continue
         text = "-" if code in _HYPHEN_CODES else _character(code)
-        if code == 0x30 and _TEX_SYMBOL_FONT.search(_font_name(textpage, index)):
+        tex = code in _TEX_SYMBOL_CODES and bool(
+            _TEX_SYMBOL_FONT.search(_font_name(textpage, index))
+        )
+        if tex and code == 0x30:
             text = _PRIME
         if not text or text.isspace():
             space = True
@@ -449,20 +461,51 @@ def _page_chars(textpage: Any, *, private: list[str] | None = None) -> tuple[lis
         pen_x1 = None
         if pdfium_c.FPDFText_GetLooseCharBox(textpage, index, loose):
             pen_x1 = float(loose.right)
-        chars.append(
-            _Char(
-                text,
-                left.value,
-                right.value,
-                origin_y.value,
-                size,
-                space_before=space,
-                pen_x0=origin_x.value,
-                pen_x1=pen_x1,
-            )
+        char = _Char(
+            text,
+            left.value,
+            right.value,
+            origin_y.value,
+            size,
+            space_before=space,
+            pen_x0=origin_x.value,
+            pen_x1=pen_x1,
         )
+        if not (tex and chars and _tex_symbol(chars[-1], char)):
+            chars.append(char)
         space = False
     return _combine_accents(chars), sideways
+
+
+def _tex_symbol(previous: _Char, char: _Char) -> bool:
+    """Read a glyph from TeX's symbol font by the character just before it, with no space
+    between. Returns True if ``char`` joined ``previous``, so it isn't a character of its own.
+
+    TeX sets seconds as two primes side by side ("0^{\\prime\\prime}"), and text prep reads a
+    prime after a number as feet, but a double prime as inches, or as seconds after degrees
+    and minutes. So two primes that touch become one double prime (U+2033), and a third
+    makes a triple prime (U+2034): "23°17\u20320\u2032\u2032" reads "23°17\u20320\u2033".
+    TeX's degree is a small circle raised after the number ("45^\\circ"), which reads as a
+    white bullet or a ring operator (see :data:`_TEX_CIRCLES`). Raised right after a digit,
+    it becomes a degree sign, so "23\u25e617\u2032" reads as degrees and minutes, not as "23"
+    and a circle and 17 feet. Anywhere else (a bullet, "f \u2218 g") it stays as it is.
+    """
+    if char.space_before or _gap(previous, char):
+        return False
+    level = abs(char.baseline - previous.baseline) < 0.2 * char.size
+    if char.text == _PRIME and previous.text in _MORE_PRIMES and level:
+        previous.text = _MORE_PRIMES[previous.text]
+        previous.x1 = max(previous.x1, char.x1)
+        previous.pen_x1 = char.pen_x1
+        return True
+    rise = char.baseline - previous.baseline
+    if (
+        char.text in _TEX_CIRCLES
+        and previous.text[-1:].isdigit()
+        and 0.15 * previous.size <= rise <= previous.size
+    ):
+        char.text = _DEGREE
+    return False
 
 
 def _is_icon_font(textpage: Any, index: int) -> bool:
