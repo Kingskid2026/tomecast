@@ -1,4 +1,5 @@
-"""The eSpeak NG measurements behind tomecast.marks and the pronunciation lists, re-checked.
+"""The eSpeak NG measurements behind tomecast.marks, the pronunciation lists and text prep's
+spelled-out letters, re-checked.
 
 Opt-in: run with ``uv run pytest -m integration``. It uses the eSpeak NG build Tomecast
 downloads into its data folder, and is skipped when that isn't installed. Phonemes only,
@@ -17,6 +18,7 @@ import pytest
 from tomecast.downloads import data_dir, local_path
 from tomecast.manifest import ESPEAK_NG
 from tomecast.marks import APOSTROPHE_LIKE, speakable
+from tomecast.textprep import TextPrep
 
 pytestmark = pytest.mark.integration
 
@@ -98,3 +100,17 @@ def test_ipa_is_read_out_by_name_and_the_respelling_is_not(
 ) -> None:
     assert "stɹˈɛs" in phonemes("ʃɪˈvɔːn")  # "...stress..."
     assert phonemes("shi-vawn") == "ʃivˈɔːn"  # the example every message gives
+
+
+def test_text_prep_spells_out_letters_that_espeak_reads_as_letters(
+    phonemes: Callable[[str], str],
+) -> None:
+    # TP-03: "a.m." and "A.D." were respelled "ay em" and "ay dee", which eSpeak reads as
+    # "eye em" and "eye dee". "eh" is the letter A's name.
+    assert phonemes("ay") == "ˈaɪ"
+    assert phonemes("eh") == "ˈeɪ"
+    prep = TextPrep.for_language("en")
+    assert phonemes(prep.body("We left at 10 a.m.")) == "wiː lˈɛft æt tˈɛn ˈeɪ ˈɛm"
+    assert phonemes(prep.body("We left at 3 p.m.")) == "wiː lˈɛft æt θɹˈiː pˈiː ˈɛm"
+    assert phonemes(prep.body("in 476 A.D.")).endswith("ˈeɪ dˈiː")
+    assert phonemes(prep.body("in 44 B.C.")).endswith("bˈiː sˈiː")

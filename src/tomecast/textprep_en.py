@@ -150,7 +150,10 @@ _QUANTITY_WORDS = frozenset(
     (
         "years year men women people dollars pounds miles feet words times days hours minutes "
         "seconds units kilometers meters percent soldiers copies pages votes cases members "
-        "students children dead killed acres tons"
+        "students children dead killed acres tons "
+        # the units below, said in full
+        "inches yards ounces hundredweight dozen gallons quarts pints teaspoons tablespoons "
+        "kilometres centimetres millimetres kilograms milligrams millilitres horsepower"
     ).split()
 )
 
@@ -341,17 +344,120 @@ def _dates(text: str) -> str:
     return _MONTH_YEAR.sub(month_year, text)
 
 
+# A number after a currency sign is money, and after a minus sign it is below zero, so it is
+# never a time: "$8.00 in the morning" is what was earned, "-2.30 in the morning" how cold it
+# was. The sign is a minus where the number step reads it as one (_MINUS).
+_NOT_MONEY_OR_NEGATIVE = r"(?<![$£€¥])(?<![$£€¥]\s)(?<!(?<![\w)\].,])[-\u2212])"
+# "8.45 p.m." is a time too: British books write the minutes after a full stop.
 _CLOCK_WITH_MERIDIEM = re.compile(
-    r"(?<![\w:.])(?P<h>\d{1,2})(?::(?P<m>\d{2}))?\s?(?P<ap>[ap])\.?\s?m\b(?P<dot>\.?)", re.I
+    rf"(?<![\w:.]){_NOT_MONEY_OR_NEGATIVE}(?P<h>\d{{1,2}})(?:[:.](?P<m>\d{{2}}))?"
+    r"\s?(?P<ap>[ap])\.?\s?m\b(?P<dot>\.?)",
+    re.I,
 )
 _CLOCK = re.compile(r"(?<![\w:.])(?P<h>[01]?\d|2[0-3]):(?P<m>[0-5]\d)(?![\w:]|\.\d)")
+# Without "p.m.", "8.45" is only a time where the words around it say so: "at 8.45", "9.30 in
+# the morning". Anywhere else it is a decimal. A range or list of them ("at 8.45 or 9.00",
+# "at 5.25 to 5.50 per barrel", "8.45-9.30", "at 8.45, 9.30 and 10.15") is decided as one, by
+# the words around the whole of it, so its numbers are all times or all decimals. A whole
+# number joins one only as a range's end ("at 5.25 to 6 per barrel").
+_NUMBER_END = r"(?!\w|[.,]\d|\s*%)"
+_RANGE_JOIN = r"\s*[-\u2013\u2014]\s*|\s+(?:to|till|until)\s+"
+_DOTTED_RUN = re.compile(
+    rf"(?<![\w:.,]){_NOT_MONEY_OR_NEGATIVE}\d+\.\d+{_NUMBER_END}"
+    rf"(?:(?:{_RANGE_JOIN})\d+(?:\.\d+)?{_NUMBER_END}"
+    rf"|(?:,?\s+(?:and|or)\s+|,\s*)\d+\.\d+{_NUMBER_END})*"
+)
+_RUN_NUMBER = re.compile(r"\d+(?:\.(?P<m>\d+))?")
+_DASH_JOIN = re.compile(r"\s*[-\u2013\u2014]\s*")
+_HOUR_AND_MINUTES = re.compile(r"(?:1\d|2[0-3]|[1-9])\.[0-5]\d")
+_MERIDIEM_AFTER = re.compile(r"\s?[ap]\.?\s?m\b", re.I)
+# The end of a range that starts with a time and "a.m." or "p.m.": "from 8.45 p.m. to 9.30".
+_MERIDIEM_RANGE_BEFORE = re.compile(rf"\d\s?[ap]\.?\s?m\b\.?(?:{_RANGE_JOIN})$", re.I)
+_AT_BEFORE = re.compile(r"\b[Aa]t\s+(?:(?:about|around|exactly|precisely)\s+)?$")
+# Words before "at" that make it about a thing or a price, not a time: "look at 3.14 and you
+# see", "sold at 5.25.".
+_NOT_A_TIME_AT = frozenset(
+    (
+        "look looks looked looking glance glances glanced glancing stare stares stared staring "
+        "gaze gazes gazed gazing sell sells sold selling buy buys bought buying quoted priced "
+        "valued assessed taxed"
+    ).split()
+)
+_CLOCK_WORDS_AFTER = re.compile(
+    r"\s*(?:(?P<oclock>o['\u2019]clock)|in\s+the\s+(?:morning|afternoon|evening)|at\s+night)\b"
+)
+# After "at 8.45", the words that can follow a time: "at 8.45 he left", "at 8.45 the train
+# left", "at 8.45 sharp", "at 9.30 next morning". Any other word is more likely what an amount
+# counts ("at 4.20 metres", "at 1.25 apiece", "at 2.30 degrees", "at 3.50 per cent"), and then
+# it is a decimal. Function words are a closed class, so this list is short and stays short;
+# a list of units and nouns never would.
+_AFTER_A_TIME = frozenset(
+    (
+        "a an the i he she it they we you his her its our their my your this that these those "
+        "there here then but and or nor so yet if when while as where whereupon after before "
+        "once since until till though although because now soon later perhaps on in at by "
+        "from with for to of into upon over past precisely sharp exactly punctually promptly "
+        "tomorrow today tonight yesterday next every last"
+    ).split()
+)
+# "at 1.50 a yard" is a price: "a" or "an" before one of these.
+_RATE_NOUNS = frozenset(
+    (
+        "yard pound bushel head dozen piece share ton barrel gallon quart pint ounce foot mile "
+        "acre hundred thousand box pair copy week month year day hour"
+    ).split()
+)
+_TWO_WORDS_AFTER = re.compile(r"\s*([^\W\d_]+)(?:\s+([^\W\d_]+))?")
+_DIGIT_AFTER = re.compile(r"\s*\d")
+# Letters said as their names. eSpeak reads "ay" as "eye", so A is "eh", which it reads as the
+# letter's name (measured with Tomecast's eSpeak NG 1.52; tests/test_espeak_marks.py).
+_AM, _PM = "eh em", "pee em"
 
 
 def _minutes(minute: int) -> str:
     return f"oh {_ONES[minute]}" if minute < 10 else cardinal(minute)
 
 
+def _could_be_a_time(number: str) -> bool:
+    """True for "8.45" and "14.30" (an hour and its minutes), and for "9" (an hour)."""
+    if "." in number:
+        return _HOUR_AND_MINUTES.fullmatch(number) is not None
+    return 1 <= int(number) <= 24
+
+
+def _is_dotted_time(text: str, start: int, end: int) -> bool:
+    """True if the dotted number, or range or list of them, from ``start`` to ``end`` is a
+    clock time: "at 8.45", "8.45 o'clock", "9.30 in the morning", "at 8.45 or 9.00."."""
+    if _CLOCK_WORDS_AFTER.match(text, end) or _MERIDIEM_AFTER.match(text, end):
+        return True  # "9.30 in the morning", and "8.45 to 9.30 p.m."
+    if _MERIDIEM_RANGE_BEFORE.search(text, max(0, start - 30), start):
+        return True  # "8.45 p.m. to 9.30", which is read as one range
+    at = _AT_BEFORE.search(text, max(0, start - 30), start)
+    if at is None or _word_before(text, at.start()) in _NOT_A_TIME_AT:
+        return False
+    unit = _ABBREVIATED_UNIT_AFTER.match(text, end)
+    if unit and _is_unit(unit):
+        return False
+    words = _TWO_WORDS_AFTER.match(text, end)
+    if words is None:
+        # Punctuation or the end ("They met at 8.45.", "at about 9.15, he"), or a number,
+        # as in a list of amounts.
+        return not _DIGIT_AFTER.match(text, end)
+    if words[1][0].isupper():
+        return True  # "at 8.45 Fogg left"
+    first = words[1].lower()
+    if first in {"a", "an"}:
+        return (words[2] or "").lower() not in _RATE_NOUNS
+    return first in _AFTER_A_TIME
+
+
+_A_DIGIT = re.compile(r"\d")
+
+
 def _times(text: str) -> str:
+    if _A_DIGIT.search(text) is None:
+        return text  # most paragraphs have no number, and every time has one
+
     def with_meridiem(match: re.Match[str]) -> str:
         hour = int(match["h"])
         minute = int(match["m"]) if match["m"] else 0
@@ -360,15 +466,46 @@ def _times(text: str) -> str:
         spoken = cardinal(hour)
         if minute:
             spoken += " " + _minutes(minute)
-        spoken += " ay em" if match["ap"].lower() == "a" else " pee em"
+        spoken += " " + (_AM if match["ap"].lower() == "a" else _PM)
         return spoken + (_sentence_end_period(match.string, match.end()) if match["dot"] else "")
 
-    def plain(match: re.Match[str]) -> str:
-        hour, minute = int(match["h"]), int(match["m"])
+    def clock(hour: int, minute: int) -> str:
         if minute == 0:
             return f"{cardinal(hour)} o'clock" if hour <= 12 else f"{cardinal(hour)} hundred"
         return f"{cardinal(hour)} {_minutes(minute)}"
 
+    def plain(match: re.Match[str]) -> str:
+        return clock(int(match["h"]), int(match["m"]))
+
+    def dotted(match: re.Match[str]) -> str:
+        run, text, end = match.group(0), match.string, match.end()
+        numbers = list(_RUN_NUMBER.finditer(run))
+        if not all(_could_be_a_time(number.group(0)) for number in numbers):
+            return run
+        if not _is_dotted_time(text, match.start(), end):
+            return run
+        oclock = _CLOCK_WORDS_AFTER.match(text, end)
+        meridiem = _MERIDIEM_AFTER.match(text, end) is not None
+        spoken, last = [], 0
+        for number in numbers:
+            join = run[last : number.start()]
+            spoken.append(" to " if _DASH_JOIN.fullmatch(join) else join)  # "8.45-9.30"
+            last = number.end()
+            written = number.group(0)
+            if number["m"] is None or (last == len(run) and meridiem):
+                # An hour is said by the number step; "9.30 p.m." by the step above, below.
+                spoken.append(written)
+                continue
+            hour, minute = (int(part) for part in written.split("."))
+            if last == len(run) and oclock and oclock["oclock"] and minute == 0:
+                spoken.append(cardinal(hour))  # "8.00 o'clock": no second "o'clock"
+            else:
+                spoken.append(clock(hour, minute))
+        return "".join(spoken)
+
+    # Dotted times first, so that "8.45 to 9.30 p.m." is read as one range; the "9.30 p.m."
+    # at its end is then left for the step after.
+    text = _DOTTED_RUN.sub(dotted, text)
     return _CLOCK.sub(plain, _CLOCK_WITH_MERIDIEM.sub(with_meridiem, text))
 
 
@@ -453,6 +590,75 @@ _SUFFIX = re.compile(r"\b(?P<abbr>Jr|Sr|Inc|Ltd|Corp)\.")
 _SUFFIXES = {"Jr": "Junior", "Sr": "Senior", "Inc": "Incorporated", "Ltd": "Limited",
              "Corp": "Corporation"}  # fmt: skip
 _CAPITAL_WORD_BEFORE = re.compile(r"(?:[A-Z][a-z]+|\d+(?:st|nd|rd|th))\s*$")
+# Words that often start a sentence and are never a saint's or a doctor's name. After "Baker
+# St." or "Elm Dr." one of them means the street's full stop also ends the sentence.
+_SENTENCE_OPENERS = frozenset(
+    (
+        "a the i he she it they we you his her its our their my your this that these those "
+        "there here then but and or so yet if when while as after before once since until "
+        "though although because now soon later perhaps in on at by from with for to of"
+    ).split()
+)
+# Words that follow a street's name in a bigger name ("Wall St. Journal", "Bow St. Runners")
+# and are never a saint's. A short list on purpose: many saints' names are ordinary words too
+# (St. Louis, St. Mark, St. Cloud, St. Bride, St. Just), so "Hotel St. Louis" stays a saint.
+_AFTER_A_STREET_NAME = frozenset(
+    (
+        "journal gazette station railway line subway tube bridge market exchange bank church "
+        "chapel school college theatre theater hall club hotel hospital mission police "
+        "runners irregulars gang wharf pier ferry tunnel arcade post office"
+    ).split()
+)
+# "Dr." with one of these before it is the word "doctor", not a title before a name.
+_DOCTOR_DETERMINERS = frozenset("the a an my your his her our their".split())
+_WORD_AFTER_ABBREVIATION = re.compile(rf"\s*[{re.escape(_OPENERS)}]*([^\W\d_]+)")
+
+
+def _word_after(text: str, end: int) -> str:
+    """The word right after ``end``, past spaces and opening quotes, in lowercase."""
+    found = _WORD_AFTER_ABBREVIATION.match(text, end)
+    return found.group(1).lower() if found else ""
+
+
+_WORD_BEFORE_ABBREVIATION = re.compile(r"([^\W\d_]+)\W*$")
+
+
+def _word_before(text: str, start: int) -> str:
+    """The word right before ``start``, in lowercase, looking back at most 40 characters."""
+    found = _WORD_BEFORE_ABBREVIATION.search(text, max(0, start - 40), start)
+    return found.group(1).lower() if found else ""
+
+
+def _sentence_opener_after(text: str, end: int) -> bool:
+    """True if the word right after ``end`` is one that often starts a sentence ("He", "The").
+
+    Not an initial ("A." in "Dr. A. B. Smith") and not the start of a hyphenated word
+    ("So-and-so").
+    """
+    found = _WORD_AFTER_ABBREVIATION.match(text, end)
+    if found is None or found.group(1).lower() not in _SENTENCE_OPENERS:
+        return False
+    after = text[found.end() : found.end() + 1]
+    return after != "-" and not (len(found.group(1)) == 1 and after == ".")
+
+
+def _street_before_capital(match: re.Match[str], *, before_name_word: bool) -> str | None:
+    """How a street's "St." or "Dr." ends when a capitalised word follows it, or None if it
+    isn't a street's ("St. Paul", "Dr. Watson").
+
+    It is a street's after a capitalised name ("Baker St.", "Elm Dr.") when the word after it
+    starts sentences ("He", "The"): then it ends one, and keeps its full stop. With
+    ``before_name_word``, a word that follows streets' names in bigger names ("Wall St.
+    Journal", "Bow St. Runners") makes it a street's too, in the middle of the name.
+    """
+    text = match.string
+    if _CAPITAL_WORD_BEFORE.search(text[: match.start()]) is None:
+        return None
+    if _sentence_opener_after(text, match.end()):
+        return _sentence_end_period(text, match.end())
+    if before_name_word and _word_after(text, match.end()) in _AFTER_A_STREET_NAME:
+        return ""
+    return None
 
 
 def _titles(text: str) -> str:
@@ -460,11 +666,27 @@ def _titles(text: str) -> str:
         abbr = match["abbr"]
         key = abbr.capitalize()
         following_capital = _after_is_capital(match.string, match.end())
-        # "Elm Dr." is a street; a "Dr." with no capital after it and no street before it
-        # is a doctor.
-        is_street = key == "Dr" and not following_capital
-        if is_street and _CAPITAL_WORD_BEFORE.search(match.string[: match.start()]):
-            return _match_case(abbr, "Drive") + _sentence_end_period(match.string, match.end())
+        if key == "Dr":
+            # "Elm Dr." is a street: with no capital after it, or with one that starts a
+            # sentence ("Elm Dr. The house"). Before a name ("Dr. Watson", even "Elm Dr.
+            # Smith") it is a doctor. Doctors are often called Hall or Church, so the words
+            # that make "Wall St. Journal" a street's name don't count for "Dr.".
+            ending: str | None = None
+            if following_capital:
+                ending = _street_before_capital(match, before_name_word=False)
+            elif _CAPITAL_WORD_BEFORE.search(match.string[: match.start()]):
+                ending = _sentence_end_period(match.string, match.end())
+            if ending is not None:
+                return _match_case(abbr, "Drive") + ending
+            if (
+                following_capital
+                and _word_before(match.string, match.start()) in _DOCTOR_DETERMINERS
+                and _sentence_opener_after(match.string, match.end())
+            ):
+                # "I saw the Dr. He was kind.": the word "doctor", at the end of a sentence.
+                # Without "the" or "my" before it, it is a title before a name, even one that
+                # starts sentences ("Dr. So-and-so", "Dr. Now").
+                return _match_case(abbr, "Doctor") + _sentence_end_period(match.string, match.end())
         if key not in _ALWAYS_TITLES and not following_capital:
             return match.group(0)
         return _match_case(abbr, _TITLES[key])
@@ -477,6 +699,9 @@ def _streets_and_saints(text: str) -> str:
         abbr = match["abbr"]
         before = match.string[: match.start()]
         if _after_is_capital(match.string, match.end()):
+            ending = _street_before_capital(match, before_name_word=True)
+            if ending is not None:  # "Baker St. He was", "Wall St. Journal"
+                return _match_case(abbr, "Street") + ending
             return _match_case(abbr, "Saint")
         if _CAPITAL_WORD_BEFORE.search(before):
             return _match_case(abbr, "Street") + _sentence_end_period(match.string, match.end())
@@ -504,6 +729,7 @@ _LATIN: tuple[tuple[re.Pattern[str], str, bool], ...] = (
     (re.compile(r"(?<![\w.])e\.g\."), "for example", False),
     (re.compile(r"(?<![\w.])i\.e\."), "that is", False),
     (re.compile(r"(?<![\w.])etc\."), "et cetera", True),
+    (re.compile(r"(?<![\w&])&c\b\.?"), "et cetera", True),  # the old way of writing "etc."
     (re.compile(r"(?<![\w.])et al\."), "and others", True),
     (re.compile(r"(?<![\w.])cf\."), "compare", False),
     (re.compile(r"(?<![\w.])viz\."), "namely", False),
@@ -512,7 +738,7 @@ _LATIN: tuple[tuple[re.Pattern[str], str, bool], ...] = (
     (re.compile(r"(?<![\w.])approx\."), "approximately", False),
     (re.compile(r"(?<![\w.])vs\.?(?![\w])"), "versus", False),
     (re.compile(r"(?<![\w.])(?:B\.C\.E\.|B\.C\.)"), "bee see", True),
-    (re.compile(r"(?<![\w.])(?:A\.D\.)"), "ay dee", True),
+    (re.compile(r"(?<![\w.])(?:A\.D\.)"), "eh dee", True),
     (re.compile(r"(?<![\w.])C\.E\."), "see ee", True),
 )
 _REFERENCES = (
@@ -544,8 +770,34 @@ def _latin_and_references(text: str) -> str:
     return text
 
 
+# Asterisks around words for emphasis, as in plain-text books: "a *very* good thing",
+# "**Note**". Both go, so neither is read out.
+_EMPHASIS_STARS = re.compile(
+    r"(?<![\w*])(?P<stars>\*{1,3})(?=[^\W_])(?P<words>[^*\n]*?)(?<=[^\W_]|[.,;:!?'\u2019])"
+    r"(?P=stars)(?![\w*])"
+)
+# A footnote marker: asterisks right after a word or its punctuation ("king*", "dead.*"), or
+# starting a note, as a paragraph or after a sentence ("* The king died", "in 1066. * Note:
+# ..."). Not a "* * *" scene break, and not "5 * 3". Asterisks that stand for the hidden
+# letters of a name go the same way, so its letters are read: "the Rue M***** on" is "the Rue
+# M on", and "Marquis de Sass****" is "Marquis de Sass".
+_FOOTNOTE_STAR = re.compile(
+    r"(?<=[^\W_])\*+(?![\w*])"
+    rf"|(?<=[.,;:!?{re.escape(_CLOSERS)}])\*+(?=\s|$)"
+    rf"|(?:^\s*|(?<=[.!?]\s)|(?<=[.!?][{re.escape(_CLOSERS)}]\s))\*+\s*(?=[^\W_])"
+)
+
+
 def _symbols(text: str) -> str:
+    if "*" in text:  # the two patterns are slow to look for, and most paragraphs have none
+        text = _EMPHASIS_STARS.sub(r"\g<words>", text)
+        text = _FOOTNOTE_STAR.sub("", text)
     text = re.sub(r"(?<=\s)&(?=\s)", "and", text)
+    if "~" in text:
+        text = re.sub(r"(?<![\w~])~\s?(?=\d)", "about ", text)  # "~5 miles"
+    if "#" in text:
+        text = re.sub(r"(?<![\w#&])#\s?(?=\d)", "number ", text)  # "#1 hit"
+    text = re.sub(r"§§\s?(?=\d)", "sections ", text)
     return re.sub(r"§\s?(?=\d)", "section ", text)
 
 
@@ -1304,6 +1556,95 @@ def _enclosed_numbers(text: str) -> str:
     return _ENCLOSED_NUMBER.sub(replace, text)
 
 
+# --- Units ----------------------------------------------------------------------------------
+
+# Unit abbreviations said in full after a number: abbreviation -> (one, more than one). "in"
+# only with its full stop ("5 in."), since in "5 in the house" it is the word "in". "st." is
+# stone ("9 st. 4 lb."), only with a space and its full stop, since "1st." is an ordinal.
+_UNITS = {
+    "ft": ("foot", "feet"), "in": ("inch", "inches"), "yd": ("yard", "yards"),
+    "yds": ("yard", "yards"), "oz": ("ounce", "ounces"), "lb": ("pound", "pounds"),
+    "lbs": ("pound", "pounds"), "cwt": ("hundredweight", "hundredweight"),
+    "doz": ("dozen", "dozen"), "gal": ("gallon", "gallons"), "qt": ("quart", "quarts"),
+    "pt": ("pint", "pints"),
+    "tsp": ("teaspoon", "teaspoons"), "tbsp": ("tablespoon", "tablespoons"),
+    "km": ("kilometre", "kilometres"), "cm": ("centimetre", "centimetres"),
+    "mm": ("millimetre", "millimetres"), "kg": ("kilogram", "kilograms"),
+    "mg": ("milligram", "milligrams"), "ml": ("millilitre", "millilitres"),
+    "mph": ("mile per hour", "miles per hour"),
+    "kph": ("kilometre per hour", "kilometres per hour"),
+    "km/h": ("kilometre per hour", "kilometres per hour"), "hp": ("horsepower", "horsepower"),
+    "st": ("stone", "stone"),
+}  # fmt: skip
+_UNIT_NAMES = "|".join(re.escape(unit) for unit in sorted(_UNITS, key=len, reverse=True))
+_ABBREVIATED_UNIT_AFTER = re.compile(rf"\s?(?P<unit>{_UNIT_NAMES})(?P<dot>\.?)(?![\w/])")
+_FRACTION_CHARACTERS = "".join(_VULGAR)
+# "5", "1,250", "2.5", "1½", "1 1/2", "½" and "3/4", with the unit after it.
+_AMOUNT_AND_UNIT = re.compile(
+    rf"(?<![\w.,/])(?P<amount>(?P<whole>{_NUMBER})(?:\.\d+)?"
+    rf"(?:[\s-]?(?:[{_FRACTION_CHARACTERS}]|\d+/\d+))?|[{_FRACTION_CHARACTERS}]|\d+/\d+)"
+    + _ABBREVIATED_UNIT_AFTER.pattern
+)
+
+
+# "21 st." or "1 st." is an ordinal with a space in it (as scanned books have), not stone.
+_ORDINAL_ST_BEFORE = re.compile(r"(?<!1)1\s$")
+
+
+def _is_unit(match: re.Match[str]) -> bool:
+    """False for "in" written without its full stop: that is the word "in". "st" is stone only
+    after a space and with its full stop, and not after a number that takes "st" ("21 st.")."""
+    unit = match["unit"]
+    if unit == "in":
+        return bool(match["dot"])
+    if unit == "st":
+        start = match.start("unit")
+        before = match.string[max(0, start - 3) : start]
+        return (
+            bool(match["dot"]) and before[-1:].isspace() and not _ORDINAL_ST_BEFORE.search(before)
+        )
+    return True
+
+
+# "pt." before one of these is a printer's point, not a pint: "a 12 pt. font" is a "twelve point
+# font" (said in the singular, like "a twelve-inch ruler").
+_TYPE_WORDS = frozenset("type font fonts typeface print letters letter text size leading".split())
+# After "a" or "an", the amount describes the word after it, and the unit is said in the
+# singular: "a 12 in. ruler" is "a twelve inch ruler", "a 5 ft. 10 in. man" "a five foot ten
+# inch man".
+_A_BEFORE_AMOUNT = re.compile(
+    rf"(?<![\w'.])[Aa]n?\s+(?:[\d{_FRACTION_CHARACTERS}]\S*?\s?(?:{_UNIT_NAMES})\.?\s+)*$"
+)
+
+
+_AMOUNT_START = re.compile(rf"[\d{_FRACTION_CHARACTERS}]")
+
+
+def _units(text: str) -> str:
+    """ "5 ft. 10 in." -> "5 feet 10 inches": the number is said by the steps after this one."""
+    if _AMOUNT_START.search(text) is None:
+        return text  # no amount, so no unit: most paragraphs
+
+    def replace(match: re.Match[str]) -> str:
+        if not _is_unit(match):
+            return match.group(0)
+        if match["unit"] == "pt" and _next_word(match.string, match.end()) in _TYPE_WORDS:
+            return f"{match['amount']} point"
+        one, many = _UNITS[match["unit"]]
+        # One, or a fraction of one: "1 lb.", "½ lb." ("one half pound") and "3/4 lb.". Or
+        # after "a": "a 12 in. ruler".
+        start = match.start()
+        singular = (
+            match["amount"] == "1"
+            or match["whole"] is None
+            or _A_BEFORE_AMOUNT.search(match.string, max(0, start - 60), start) is not None
+        )
+        spoken = f"{match['amount']} {one if singular else many}"
+        return spoken + (_sentence_end_period(match.string, match.end()) if match["dot"] else "")
+
+    return _AMOUNT_AND_UNIT.sub(replace, text)
+
+
 _STEPS: tuple[Callable[[str], str], ...] = (
     _grouped_numbers,
     _iso_dates,
@@ -1311,6 +1652,7 @@ _STEPS: tuple[Callable[[str], str], ...] = (
     _times,
     _currency,
     _percentages,
+    _units,
     _titles,
     _streets_and_saints,
     _latin_and_references,
@@ -1342,12 +1684,14 @@ EXPANDED_ABBREVIATIONS = frozenset(
 
 # Lowercase letter-runs that the rules above legitimately turn into other words, so the
 # "no word is lost" check doesn't flag them: the abbreviations, the letters of ones like
-# "e.g.", "p.m." and "A.D.", and the endings of "1st", "1990s" and "2/3rds".
+# "e.g.", "p.m." and "A.D.", the endings of "1st", "1990s" and "2/3rds", and units ("ft",
+# "km/h").
 CONSUMED_WORDS = EXPANDED_ABBREVIATIONS | frozenset(
     {
         "nd", "rd", "th", "e", "g", "i", "et", "al", "n", "b", "a", "k", "d", "m", "am", "pm",
-        "ad", "bc", "ce", "bce", "s", "nds", "rds", "ths",
+        "ad", "bc", "ce", "bce", "s", "nds", "rds", "ths", "h",
     }
+    | {unit for unit in _UNITS if unit.isalpha()}
 )  # fmt: skip
 
 
