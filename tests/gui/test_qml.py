@@ -9,6 +9,10 @@ import os
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 os.environ["QT_QUICK_BACKEND"] = "software"
 
+import json
+import subprocess
+import sys
+import textwrap
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -25,11 +29,14 @@ from PySide6.QtCore import (
     QUrl,
     qInstallMessageHandler,
 )
-from PySide6.QtGui import QAccessible, QColor, QFontDatabase, QGuiApplication
+from PySide6.QtGui import QAccessible, QColor, QFontDatabase, QGuiApplication, QImage
 from PySide6.QtQml import QQmlApplicationEngine, QQmlError
 from PySide6.QtQuick import QQuickItem, QQuickWindow
 from PySide6.QtTest import QTest
 from pytestqt.qtbot import QtBot
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # for epub_factory
+from epub_factory import NavPoint, Page, build_epub
 
 GUI_DIR = Path(__file__).resolve().parents[2] / "src" / "tomecast" / "gui"
 MAIN_QML = GUI_DIR / "qml" / "Main.qml"
@@ -699,6 +706,132 @@ def test_convert_another_hides_the_cover(app_window: Window, messages: Messages)
     app_window.qtbot.waitUntil(lambda: app_window.find("chaptersScreen") is not None)
     assert not app_window.get("chaptersCover").isVisible()
     assert_clean(messages)
+
+
+# The real Backend in the real window, in its own process (one QML engine per process): each
+# book is opened, then its cover looked for on the chapters, converting and done screens.
+REAL_WINDOW_COVERS = textwrap.dedent(
+    """
+    import json, sys, time
+    from pathlib import Path
+    from PySide6.QtCore import QCoreApplication, QSettings, QUrl
+    from PySide6.QtGui import QGuiApplication
+    from PySide6.QtQml import QQmlApplicationEngine, qmlRegisterSingletonInstance
+
+    app = QGuiApplication([])
+    from tomecast.gui import backend as backend_module
+    from tomecast.gui.app import QML_MAIN, _image_provider, _register_dot_grid, finish
+    from tomecast.speed import Speeds
+
+    backend_module.system_reduce_motion = lambda: True
+    data = Path(sys.argv[1])
+    provider, sink = _image_provider()
+    backend = backend_module.Backend(
+        gpu_check=lambda: False,
+        device_scanner=lambda root, cancelled: [],
+        speed_probe=lambda root, gpu, cancelled, devices: Speeds(),
+        assets=(),
+        data_root=data / "data",
+        player=None,
+        settings=QSettings(str(data / "settings.ini"), QSettings.Format.IniFormat),
+        system_check=lambda: None,
+        cover_sink=sink,
+    )
+    qmlRegisterSingletonInstance(backend_module.Backend, "TomecastNative", 1, 0, "Backend", backend)
+    _register_dot_grid()
+    engine = QQmlApplicationEngine()
+    engine.addImageProvider("dots", provider)
+    engine.load(QUrl.fromLocalFile(str(QML_MAIN)))
+    window = engine.rootObjects()[0]
+    window.show()
+
+
+    def wait(condition):
+        end = time.monotonic() + 30
+        while not condition() and time.monotonic() < end:
+            QCoreApplication.processEvents()
+            time.sleep(0.005)
+        assert condition()
+
+
+    def find(name):
+        stack = [window.contentItem()]
+        while stack:
+            item = stack.pop()
+            if item.objectName() == name:
+                return item
+            stack.extend(item.childItems())
+        return None
+
+
+    def showing(screen):
+        page = find(screen + "Screen")
+        return page is not None and page.isVisible()
+
+
+    results = {}
+    for book in sys.argv[2:]:
+        backend.openBook(QUrl.fromLocalFile(book))
+        wait(lambda: backend.screen == "chapters" and not backend.loading)
+        seen = {"coverSource": backend.coverSource}
+        for screen in ("chapters", "converting", "done"):
+            backend._show(screen)
+            wait(lambda: showing(screen))
+            cover = find(screen + "Cover")
+            seen[screen] = cover is not None and cover.isVisible()
+        results[Path(book).stem] = seen
+        backend.convertAnother()
+        wait(lambda: showing("drop"))
+    print(json.dumps(results))
+    del engine
+    sys.exit(finish(backend, 0))
+    """
+)
+
+
+def test_a_cover_the_dots_cant_show_leaves_no_empty_box(tmp_path: Path) -> None:
+    """A damaged or sliver cover counts as none on every screen (bug sweep window-GUI-08), so
+    there's no empty 240 px box, announced as the cover."""
+    covers = {"damaged": b"\x89PNG\r\n\x1a\n" + b"garbage" * 50}
+    for width, height in ((10, 60), (60, 90)):
+        image = QImage(width, height, QImage.Format.Format_RGB32)
+        image.fill(0xFF808080)
+        image.save(str(tmp_path / "cover.png"))
+        covers[f"{width}x{height}"] = (tmp_path / "cover.png").read_bytes()
+    books = [
+        build_epub(
+            tmp_path / f"{name}.epub",
+            [Page("c1.xhtml", "<p>Some text here. And more text.</p>")],
+            toc=[NavPoint("One", "c1.xhtml")],
+            cover=data,
+        )
+        for name, data in covers.items()
+    ]
+    script = tmp_path / "covers.py"
+    script.write_text(REAL_WINDOW_COVERS)
+    env = {
+        **os.environ,
+        "QT_QPA_PLATFORM": "offscreen",
+        "QT_QUICK_BACKEND": "software",
+        "QT_QPA_PLATFORMTHEME": "",
+    }
+
+    done = subprocess.run(
+        [sys.executable, str(script), str(tmp_path), *map(str, books)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env=env,
+        check=False,
+    )
+
+    assert done.returncode == 0, done.stderr
+    seen = json.loads(done.stdout.strip().splitlines()[-1])
+    hidden = {"coverSource": "", "chapters": False, "converting": False, "done": False}
+    assert seen["damaged"] == hidden
+    assert seen["10x60"] == hidden
+    assert seen["60x90"].pop("coverSource").startswith("image://dots/cover/dark?")
+    assert seen["60x90"] == {"chapters": True, "converting": True, "done": True}
 
 
 def test_next_is_disabled_with_nothing_ticked(app_window: Window, messages: Messages) -> None:
