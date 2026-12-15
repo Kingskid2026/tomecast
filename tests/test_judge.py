@@ -624,6 +624,8 @@ def test_looks_like_heading(line: str, heading: bool) -> None:
         ("“Very truly yours,", True),
         ("I took the paper from him and read as follows:", True),
         ("“He came down to see the place”", True),  # dialogue, even with no full stop
+        ("“VIOLET HUNTER.”", True),  # a letter's signature, in capitals, in quotes
+        ("“‘JEPHRO RUCASTLE.’", True),
         ("“I’m the tallest” 9", False),  # a list of illustrations: ends in a page number
         ("[Illustration:", False),
         ("[_Exit Ghost._]", True),  # a play's stage direction
@@ -687,6 +689,8 @@ def test_contents_entries_can_go_even_when_they_start_with_a_chapter_number() ->
         ("Heading to Chapter IV. 18", "it looks like a contents entry"),
         ("“The apothecary came” 43", "it looks like a contents entry"),
         ("So Della did it.", "it reads as a sentence, not a heading"),
+        ("[Illustration:", "a note in brackets isn't a heading"),
+        ("OF", "it's too short to be a heading"),
     ],
 )
 def test_a_chapter_start_on_a_contents_entry_or_a_sentence_is_refused(
@@ -695,6 +699,22 @@ def test_a_chapter_start_on_a_contents_entry_or_a_sentence_is_refused(
     edit = apply_verdicts(["Text.", line, "More text."], {1: Verdict.CHAPTER_START})
     assert edit.starts == ()
     assert edit.refused[0].reason == reason
+
+
+@pytest.mark.parametrize(
+    ("line", "signature"),
+    [
+        ("F. W. P.", True),
+        ("---Thomas Wentworth Higginson", True),
+        ("\u2014Shakespeare.", True),
+        ("THE GIFT OF THE MAGI", False),
+        ("- 12 -", False),
+        ("* * *", False),
+    ],
+)
+def test_signatures_are_never_dropped(line: str, signature: bool) -> None:
+    edit = apply_verdicts(["Yours truly,", line], {1: Verdict.DROP})
+    assert (edit.dropped == ()) is signature
 
 
 def test_a_chapter_start_on_an_unnumbered_heading_is_allowed() -> None:
@@ -770,7 +790,7 @@ def test_the_gold_files_are_well_formed() -> None:
 def test_a_model_that_drops_every_gold_line_loses_no_sentence_of_the_books() -> None:
     """The worst case, on real books: the guards alone decide. Every line of real text that
     reads as a sentence stays; the only real lines that can go are short ones with no
-    sentence in them (a signature, a dedication)."""
+    sentence in them (a dedication)."""
     lost: list[str] = []
     for path in gold_files():
         rows = read_gold(path)
@@ -783,17 +803,10 @@ def test_a_model_that_drops_every_gold_line_loses_no_sentence_of_the_books() -> 
                 assert not looks_like_sentence(line), line
                 assert len(line.split()) <= JudgeOptions().max_drop_words
                 lost.append(line)
-    # Signatures under a preface, an introduction or a dedication, and a dedication's own
-    # lines: short, no sentence, so only the model can keep them. (A play's stage directions,
-    # "[_Exit Ghost._]", are sentences in brackets, and poem titles under their numbers are
-    # headings, so the guards keep those.)
-    assert sorted(lost) == [
-        "---Thomas Wentworth Higginson",
-        "F. W. P.",
-        "From Her Boy",
-        "R. L. S.",
-        "To Alison Cunningham",
-    ]
+    # A dedication's lines: short, no sentence, so only the model can keep them. (A play's
+    # stage directions, "[_Exit Ghost._]", are sentences in brackets, poem titles under their
+    # numbers are headings, and "F. W. P." is a signature, so the guards keep those.)
+    assert sorted(lost) == ["From Her Boy", "To Alison Cunningham"]
 
 
 def test_a_chapter_name_under_its_number_survives_in_a_book() -> None:

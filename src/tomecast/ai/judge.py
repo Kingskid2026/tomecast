@@ -32,10 +32,12 @@ which lines it may drop:
 - **Chapter headings are never dropped**: a line the cleanup rules read as a chapter heading
   ("CHAPTER II.", "I. A SCANDAL IN BOHEMIA"), a capital roman numeral alone, or a play's act
   or scene is kept, since its words are spoken (:func:`looks_like_heading`). So is the name
-  on the line after a bare "CHAPTER I.".
+  on the line after a bare "CHAPTER I.", and a signature ("F. W. P.", "—Thomas Wentworth
+  Higginson").
 - **Only short headings can start a chapter.** A chapter start is refused on a blank line, a
-  long line, a line that reads as a sentence, and a contents entry (a title followed by a page
-  number, such as "Heading to Chapter IV. 18").
+  long line, a line that reads as a sentence, a contents entry (a title followed by a page
+  number, such as "Heading to Chapter IV. 18"), a note in brackets ("[Illustration:") and a
+  line of fewer than 4 letters ("OF"), unless the rules read it as a heading ("II").
 - **Anything unexpected keeps the text.** A reply that isn't valid JSON or has the wrong
   keys is asked again, then those lines are kept as they were. A request that takes too long
   is given up and its lines kept (:func:`request_timeout`); if that keeps happening, or the
@@ -463,7 +465,8 @@ def looks_like_sentence(line: str) -> bool:
 
     It needs a lowercase letter, and either ends with sentence punctuation (".", "!", "?",
     "…", or "," ":" ";" "—" where it carries on), perhaps followed by closing quotes, or
-    opens with a quotation mark (dialogue) without ending in a page number, or starts with
+    opens with a quotation mark (dialogue, even in capitals, like a letter's signature
+    "“VIOLET HUNTER.”") without ending in a page number, or starts with
     a lowercase word and has more words after it (the rest of a sentence). A line wholly in
     brackets is a sentence if what's inside is, like a play's "[Exit Ghost.]", unless it's an
     editor's note ("[Illustration: …]", "[Transcriber's note: …]"). "“Yes.”",
@@ -473,6 +476,8 @@ def looks_like_sentence(line: str) -> bool:
     illustrations), "[Illustration:" and "[Illustration.]" aren't.
     """
     text = line.strip()
+    if text and text[0] in _OPENING_QUOTES and not _PAGE_NUMBER_END.search(text):
+        return any(char.isalpha() for char in text)  # dialogue, even in capitals: "“BALLARAT.”"
     if not any(char.islower() for char in text):
         return False  # no lowercase: a heading or a number
     if text.startswith("["):
@@ -480,8 +485,6 @@ def looks_like_sentence(line: str) -> bool:
         if not text.endswith("]") or "[" in inside or "]" in inside or _EDITORS_NOTE.match(inside):
             return False  # "[Illustration:", "[1] A footnote.", "[Illustration.]"
         return looks_like_sentence(inside)  # "[_Exit Ghost._]"
-    if text[0] in _OPENING_QUOTES and not _PAGE_NUMBER_END.search(text):
-        return True
     if text[0].islower() and words(text) > 1:
         return True  # carries on a sentence from the line before ("farther recommending to us")
     text = text.rstrip(_CLOSERS).rstrip()
@@ -494,6 +497,19 @@ _EDITORS_NOTE = re.compile(
     r"editor|greek|hebrew|arabic|music|image|picture|plate|figure|fig)\b",
     re.IGNORECASE,
 )
+
+
+# Initials ("F. W. P.") or a dash and a name ("—Thomas Wentworth Higginson"): the signature
+# under a letter or a preface, or the name under a quotation.
+_SIGNATURE = re.compile(
+    r"^\s*(?:(?:[A-Z]\.\s*){2,4}|[-\u2014\u2013]{1,3}\s*[A-Z][\w.'\u2019]*(?:\s+[A-Z][\w.'\u2019]*){0,4}\.?)\s*$"
+)
+
+
+def looks_like_signature(line: str) -> bool:
+    """Whether a line reads as a signature or an attribution: initials ("F. W. P.", "R. L.
+    S.") or a dash before a name ("---Thomas Wentworth Higginson", "—Shakespeare.")."""
+    return bool(_SIGNATURE.match(line))
 
 
 # A title, then dots or a space, then a page number: "Mr. and Mrs. Bennet 5", "Preface .... xi".
@@ -588,6 +604,8 @@ def guard(
             refused.append(Refusal(index, verdict, "it looks like a chapter heading"))
         elif verdict is Verdict.DROP and _names_a_chapter(lines, verdicts, index, title):
             refused.append(Refusal(index, verdict, "it's the title under a chapter heading"))
+        elif verdict is Verdict.DROP and looks_like_signature(line):
+            refused.append(Refusal(index, verdict, "it looks like a signature"))
         elif verdict is Verdict.CHAPTER_START and not line.strip():
             refused.append(Refusal(index, verdict, "a blank line can't be a heading"))
         elif verdict is Verdict.CHAPTER_START and count > options.max_heading_words:
@@ -597,6 +615,10 @@ def guard(
                 refused.append(Refusal(index, verdict, "it looks like a contents entry"))
             elif looks_like_sentence(line):
                 refused.append(Refusal(index, verdict, "it reads as a sentence, not a heading"))
+            elif line.strip()[0] in "[(":
+                refused.append(Refusal(index, verdict, "a note in brackets isn't a heading"))
+            elif sum(char.isalpha() for char in line) < 4:
+                refused.append(Refusal(index, verdict, "it's too short to be a heading"))
             else:
                 allowed[index] = verdict
         elif verdict is not Verdict.KEEP:
