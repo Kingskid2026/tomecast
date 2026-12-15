@@ -13,6 +13,7 @@ import platform
 import re
 import shutil
 import signal
+import stat
 import sys
 import tempfile
 import time
@@ -775,9 +776,14 @@ def _output_path(given: str | None, output_format: Literal["m4b", "mp3"], book: 
     output = Path(given)
     if output_format == "m4b":
         folder = given.endswith(_SLASHES)
+        # Not Path.is_dir: from Python 3.14 it says False for a name longer than the disk
+        # allows, or one in a folder that can't be looked in, so -o Audiobooks/ would be
+        # called a folder that doesn't exist.
         try:
-            is_folder = output.is_dir()
-        except OSError as error:  # a name longer than the disk allows, or a folder it can't look in
+            is_folder = stat.S_ISDIR(output.stat().st_mode)
+        except (FileNotFoundError, NotADirectoryError):
+            is_folder = False
+        except OSError as error:
             raise CliError(_unwritable(error, output.parent, output.name)) from None
         if folder and not is_folder:
             raise CliError(f"the folder {given} doesn't exist")
