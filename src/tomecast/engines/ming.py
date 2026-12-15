@@ -21,11 +21,12 @@ Facts this module relies on, checked against audio.cpp v0.9.4 (``local/ming-test
 * output is 44.1 kHz mono 16-bit;
 * **it skips words** in about 1-2% of text (whole repeated phrases, mostly), the same words
   whatever the seed, guidance or thread count, and audio that's merely shorter isn't caught
-  by :func:`~tomecast.convert.audio_problem`. So every chunk goes through the listen-back
-  check (:mod:`tomecast.spoken_check`, :class:`SpokenTextCheck` here), called from the
-  conversion loop and never from inside the engine: it voices a failing chunk again with a
-  new seed, then in smaller pieces, and if nothing fixes it, does what :data:`Unfixable` says
-  (stop, by default).
+  by :func:`~tomecast.convert.audio_problem`. So the engine asks for the listen-back check
+  (:attr:`MingServer.listen_back`; :mod:`tomecast.listen_back` runs it from the conversion
+  loop, never from inside the engine): a speech recogniser hears every chunk, a failing one
+  is voiced again with a new seed, then in smaller pieces, and if nothing fixes it, the
+  closest Kokoro voice (:attr:`MingServer.fallback_voice`) reads that chunk and the user is
+  told.
 
 **If the graphics card fails** (it runs out of memory, the device is lost, or the engine
 build won't run on it, as the book starts or partway), :class:`AutoMing` does what
@@ -41,33 +42,30 @@ default):
   resumes on a working card.
 
 None of these counts against the engine build: no rollback, no "keeps crashing". An error
-the engine *answers* with (an HTTP error about the text), and the spoken-text check failing,
-aren't the card failing: they fail the piece as before.
+the engine *answers* with (an HTTP error about the text), and the listen-back check failing,
+aren't the card failing: they fail the piece as before. A book that Kokoro took over
+finishes in Kokoro when it's started again (:func:`kokoro_took_over`), so its voice changes
+once at most.
 
-**A preview, for now.** Until a recogniser is plugged in (:data:`TRANSCRIBER`), the
-premium voices are offered only to someone who opts into the preview by setting
-``TOMECAST_PREMIUM_PREVIEW=1`` (:func:`preview_enabled`): the window, ``tomecast voices``, the
-scan's recommendation and language routing leave them out otherwise, and ``--voice
-UK_George`` says how to opt in. And it reads only the languages its piece size has been
-measured for (:data:`CHECKED_LANGUAGES`: English so far), because a piece cut short there
-would go unnoticed.
+It reads only English for now (:data:`CHECKED_LANGUAGES`): the languages its piece size has
+been measured for, and that the listen-back check's recogniser hears. A piece cut short in
+another language would go unnoticed.
 """
 
 from __future__ import annotations
 
-import os
-import tempfile
-from collections.abc import Callable, Iterable, Sequence
+import wave
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Literal
 
-from tomecast import spoken_check
+from tomecast.audio import wav_info
 from tomecast.chunking import Chunk
-from tomecast.convert import MissingAudioError
-from tomecast.downloads import Asset, IsCancelled, VoiceCheck, local_path
-from tomecast.engines import audiocpp
+from tomecast.downloads import Asset, CheckResult, IsCancelled, VoiceCheck, local_path
+from tomecast.engines import audiocpp, recogniser
 from tomecast.engines.audiocpp import (
     MIN_SPEED,
+    SELF_CHECK_TEXT,
     AutoKokoro,
     EngineCrashed,
     EngineError,
@@ -77,8 +75,6 @@ from tomecast.engines.audiocpp import (
     self_check,
 )
 from tomecast.manifest import AUDIOCPP_MING_FLOW_STEPS, MING_Q8
-from tomecast.pronunciations import respelling
-from tomecast.textprep import TextPrep
 
 # Ming's built-in voices. The default is UK_George, which upstream labels "audiobooks"
 # (US_Emma: "narration"); the maintainer chose it (issue #11).
@@ -101,61 +97,26 @@ CARD_POLICIES: tuple[CardPolicy, ...] = ("kokoro", "cpu", "stop")
 DEFAULT_CARD_POLICY: CardPolicy = "kokoro"
 # Primary language subtags Ming speaks. The request names one of them.
 LANGUAGES = frozenset({"en", "zh", "de", "es", "fr", "ko", "ja"})
-# The ones Tomecast lets it read: those whose piece size has been measured. MAX_CHARS (200)
-# was measured on English, where Ming is complete up to about 350 characters; nothing checks
-# that a piece in another language (Chinese, Japanese or Korean especially, with far more
-# sound per character) isn't cut short, and audio_problem wouldn't notice. German is the next
-# to measure: one 133-character sentence came out whole for UK_George and US_Emma (8 Nov).
-CHECKED_LANGUAGES = frozenset({"en"})
+# The ones Tomecast lets it read: those whose piece size has been measured, and that the
+# listen-back check's recogniser hears (recogniser.LANGUAGES: English only, so far). MAX_CHARS
+# (200) was measured on English, where Ming is complete up to about 350 characters; nothing
+# checks that a piece in another language (Chinese, Japanese or Korean especially, with far
+# more sound per character) isn't cut short, and audio_problem wouldn't notice. German is the
+# next to measure: one 133-character sentence came out whole for UK_George and US_Emma (8
+# Nov). It also needs a recogniser that hears German.
+CHECKED_LANGUAGES = frozenset({"en"}) & recogniser.LANGUAGES
 
 MODEL_ID = "ming"
 FAMILY = "ming3_tts"
 SAMPLE_RATE = 44_100
 MAX_CHARS = 200  # the same cap as Kokoro's: complete up to 350, so well clear of the limit
 MAX_SPEED = 2.0  # all of it is the packager's atempo, which goes up to 2.0
-# Fewer flow steps: our own patch, in Tomecast's -tc2 engine build (not upstream). 5 uniform
-# Euler steps measured 6.5x real time against 4.2x for upstream's 10 on CUDA, with the closest
-# spectrum of every reduced setting and words lost within a chunk or two of the default.
+# Fewer flow steps: our own patch, in Tomecast's engine builds from audiocpp-v0.9.8-tc1 (not
+# upstream). 5 uniform Euler steps measured 6.5x real time against 4.2x for upstream's 10 on
+# CUDA, with the closest spectrum of every reduced setting and words lost within a chunk or
+# two of the default. Used only once manifest.AUDIOCPP_MING_FLOW_STEPS says so.
 FLOW_SETTINGS = {"AUDIOCPP_MING_FLOW_STEPS": "5", "AUDIOCPP_MING_FLOW_SCHEDULE": "uniform"}
-# The recogniser the listen-back check uses: (the data folder) -> a spoken_check.Transcriber.
-# None until it's wired in: pinning Moonshine Streaming Tiny and running it on a CPU audio.cpp
-# server is the follow-up (docs/spoken-check.md, "Wiring it in"). Setting it is the one
-# switch: every premium-voice book is then checked (spoken_text_check), the preview opt-in and
-# the notes below are no longer needed, and the work folder's key changes, so pieces voiced
-# without the check are never reused as if they had been checked.
-TRANSCRIBER: Callable[[Path], spoken_check.Transcriber] | None = None
-
-# What happens to a chunk the premium voice still leaves words out of after every retry
-# (spoken_check's on_unfixable): "stop", the default, stops the book with the error (the audio
-# made so far is kept); "kokoro" has the closest Kokoro voice read that one chunk, and says so.
-# Not decided yet (Ambrose): this is the one argument that chooses.
-Unfixable = Literal["stop", "kokoro"]
-DEFAULT_UNFIXABLE: Unfixable = "stop"
-
-# Until then, the premium voices are a preview that has to be asked for.
-PREVIEW_ENV = "TOMECAST_PREMIUM_PREVIEW"
-UNCHECKED_NOTE = (
-    "The premium voice is a preview: it sometimes leaves out a few words, and Tomecast doesn't "
-    "check it for that yet."
-)
-PREVIEW_OFF_NOTE = (
-    "The premium voices (Ming) are a preview: they sometimes leave out a few words, and "
-    f"Tomecast can't check for that yet. To try them anyway, set {PREVIEW_ENV}=1, for "
-    f"example: {PREVIEW_ENV}=1 tomecast convert BOOK --voice {{voice}}"
-)
 CAPPED_NOTE = "The premium voice goes up to 2\u00d7, so this book is made at 2\u00d7."
-
-
-def preview_enabled() -> bool:
-    """Whether the premium voices are offered: always once the listen-back check has a
-    recogniser (:data:`TRANSCRIBER`), and until then only to someone who opted into the
-    preview by setting ``TOMECAST_PREMIUM_PREVIEW=1``."""
-    return TRANSCRIBER is not None or os.environ.get(PREVIEW_ENV) == "1"
-
-
-def preview_note() -> str | None:
-    """The sentence said before a premium-voice book while it isn't checked."""
-    return UNCHECKED_NOTE if TRANSCRIBER is None else None
 
 
 def capped_speed(speed: float) -> float:
@@ -168,26 +129,38 @@ CPU_NOTE = (
     "CPU, which is much slower: the time left is measured again from here."
 )
 STOPPED_NOTE = "The graphics card stopped working, so Tomecast stopped."
+# How the notes name the premium voice (the listen-back check's note, for one).
+VOICE_NAME = "the premium voice"
 
 
-class UncheckablePiece(MissingAudioError):
-    """A chunk the listen-back check can't read (mostly another script): it isn't voiced at
-    all rather than going unchecked. Like spoken_check's WordsSkippedError, it's the premium
-    voice's problem, never the engine build's (:func:`not_the_builds_fault`)."""
+def kokoro_name(premium: str) -> str:
+    """How the notes name the Kokoro voice that stands in for ``premium``:
+    ``"Kokoro's George (similar British voice)"``."""
+    _kokoro, name, accent = KOKORO_MATCH[premium]
+    return f"Kokoro's {name} (similar {accent} voice)"
 
 
-def not_the_builds_fault(error: BaseException) -> bool:
-    """True for failures that belong to the premium voice and its listen-back check, never to
-    the shared engine build: words it kept leaving out (``WordsSkippedError``), and text the
-    check can't read (``UncheckableTextError``, :class:`UncheckablePiece`), however they reach
-    the caller (a conversion's ``MissingAudioError`` keeps them as its cause). They never roll
-    a build back or count against it."""
-    premium = (spoken_check.WordsSkippedError, spoken_check.UncheckableTextError, UncheckablePiece)
-    seen: BaseException | None = error
-    while seen is not None:
-        if isinstance(seen, premium):
-            return True
-        seen = seen.__cause__
+def resumed_note(premium: str) -> str:
+    """The sentence for a book Kokoro took over before, started again: it finishes in
+    Kokoro, so the voice changes once at most."""
+    return (
+        f"The graphics card stopped working the last time, so {kokoro_name(premium)} reads "
+        "the rest of this book, as it started to."
+    )
+
+
+def kokoro_took_over(workdir: Path) -> bool:
+    """True if Kokoro took over a premium-voice book in ``workdir`` (its work folder) on an
+    earlier run: a piece there is at Kokoro's sample rate. The premium voice's pieces are at
+    44.1 kHz, and so are those Kokoro read for the listen-back check (they're resampled to
+    match); only a takeover leaves Kokoro's own 24 kHz. Unreadable files are left for the
+    conversion to judge."""
+    for wav in (workdir / "chunks").glob("*.wav"):
+        try:
+            if wav_info(wav).sample_rate == audiocpp.SAMPLE_RATE:
+                return True
+        except (wave.Error, EOFError, OSError, ValueError):
+            continue
     return False
 
 
@@ -203,8 +176,7 @@ def switch_note(premium: str, *, chapters_done: int | None = 0, partway: bool = 
     many of the audiobook's chapters were finished before the switch (``None``: not known, so
     nothing is said about them), ``partway`` whether it came in the middle of the next one.
     Before anything was voiced, it says so instead."""
-    _kokoro, name, accent = KOKORO_MATCH[premium]
-    voice = f"Kokoro's {name} (similar {accent} voice)"
+    voice = kokoro_name(premium)
     if chapters_done == 0 and not partway:
         return (
             f"The graphics card didn't work, so this book uses {voice} instead of the premium "
@@ -256,8 +228,10 @@ def is_ming_voice(voice: str) -> bool:
 
 
 def required_assets(use_gpu: bool) -> tuple[Asset, ...]:
-    """Everything a Ming run needs installed: the engine build and the Ming model."""
-    return (engine_asset(use_gpu), MING_Q8)
+    """What the premium voice itself needs installed: the engine build, the Ming model and
+    the listen-back check's recogniser. (A run also needs Kokoro's files, for the chunks
+    Kokoro reads: :func:`tomecast.voices.required_assets` adds them.)"""
+    return (engine_asset(use_gpu), MING_Q8, *recogniser.required_assets())
 
 
 def flow_settings() -> dict[str, str]:
@@ -269,17 +243,17 @@ def flow_settings() -> dict[str, str]:
 def work_key(voice: str) -> str:
     """What the work folder is keyed by in place of a Kokoro voice name: the voice, the flow
     steps, which change the audio (so a book is never half one setting, half the other), and
-    whether its pieces were checked for left-out words, so pieces made without the check are
-    never reused once there is one. (The speed isn't in it: the premium voice always speaks
-    at 1.0 and the whole book is stretched afterwards, so a book resumes at any speed.)"""
+    ``spoken-check=on``: every piece in it was checked for left-out words, so pieces made
+    before the check (keyed ``off``, or without it) are never reused as if they had been.
+    (The speed isn't in it: the premium voice always speaks at 1.0 and the whole book is
+    stretched afterwards, so a book resumes at any speed.)"""
     steps = flow_settings()
     flow = (
         f"{steps['AUDIOCPP_MING_FLOW_STEPS']}-{steps['AUDIOCPP_MING_FLOW_SCHEDULE']}"
         if steps
         else "default"
     )
-    checked = "on" if TRANSCRIBER is not None else "off"
-    return f"{MODEL_ID}/{voice}/flow={flow}/spoken-check={checked}"
+    return f"{MODEL_ID}/{voice}/flow={flow}/spoken-check=on"
 
 
 def _checked_speed(speed: float) -> float:
@@ -292,7 +266,8 @@ class MingServer(KokoroServer):
     """A running audio.cpp server with Ming loaded. Use it as a context manager.
 
     ``language`` is the book's language (a code from :data:`CHECKED_LANGUAGES`). The listen-back
-    check isn't in here: the conversion loop runs it (:class:`SpokenTextCheck`).
+    check isn't in here: the engine asks for it (:attr:`listen_back`), and the conversion loop
+    runs it (:func:`tomecast.listen_back.for_engine`), setting :attr:`seed` for each retry.
     """
 
     MODEL_ID = MODEL_ID
@@ -343,6 +318,21 @@ class MingServer(KokoroServer):
     def tempo(self) -> float:
         """All of the speed, applied by the packager."""
         return self._speed
+
+    @property
+    def listen_back(self) -> bool:
+        """Whether each chunk is to be listened back to for skipped words
+        (:mod:`tomecast.listen_back`): while the premium voice speaks. Once Kokoro has taken
+        over (the card failed), chunks are voiced once, unchecked: Kokoro doesn't skip."""
+        return self.switched_to is None
+
+    @property
+    def fallback_voice(self) -> str:
+        """The Kokoro voice that reads a chunk the premium voice kept leaving words out of:
+        the closest one (:data:`KOKORO_MATCH`), the same one that takes over if the card
+        fails. It speaks at 1.0, as the premium voice does (:attr:`voice_speed`): the whole
+        book is stretched afterwards."""
+        return KOKORO_MATCH[self.premium_voice][0]
 
     @property
     def label(self) -> str:
@@ -443,6 +433,16 @@ class AutoMing(MingServer, AutoKokoro):
             return
         super().start()
 
+    def resume_from(self, workdir: Path) -> None:
+        """Before :meth:`start`: if Kokoro took over this book on an earlier run (the pieces
+        in ``workdir``, its work folder, say so: :func:`kokoro_took_over`), Kokoro reads the
+        rest of it too, so the book changes voice once at most. :attr:`warning` says why.
+        Otherwise the premium voice carries on."""
+        if self.switched_to is not None or not kokoro_took_over(workdir):
+            return
+        self._become_kokoro()
+        self.warning = resumed_note(self.premium_voice)
+
     def synthesize(self, text: str, output: Path) -> None:
         if self.switched_to is not None or self.backend != "vulkan":
             if self._takeover_failed is not None:
@@ -494,9 +494,7 @@ class AutoMing(MingServer, AutoKokoro):
         else:
             done, partway = self.where()
             note = switch_note(self.premium_voice, chapters_done=done, partway=partway)
-        self.switched_to = KOKORO_MATCH[self.premium_voice][0]
-        self.voice = self.switched_to
-        self.MODEL_ID = KokoroServer.MODEL_ID
+        self._become_kokoro()
         self.close()  # Ming's server and its temporary files: one model at a time
         try:
             self._start_kokoro()
@@ -507,6 +505,12 @@ class AutoMing(MingServer, AutoKokoro):
             raise self._takeover_failed from error
         finally:
             self.warning, self.fell_back, self.out_of_memory = note, True, True
+
+    def _become_kokoro(self) -> None:
+        """From now on this engine is Kokoro, with the closest voice."""
+        self.switched_to = KOKORO_MATCH[self.premium_voice][0]
+        self.voice = self.switched_to
+        self.MODEL_ID = KokoroServer.MODEL_ID
 
     def _start_kokoro(self) -> None:
         """Kokoro, wherever Kokoro runs: the card if it works, else the CPU (AutoKokoro)."""
@@ -530,157 +534,18 @@ class _CardFailed(GpuUnavailable):
     isn't to carry on with it on the CPU (raised inside :class:`AutoMing` only)."""
 
 
-# --- The listen-back check, from the conversion loop -------------------------------------------
-
-
-class SpokenTextCheck:
-    """The listen-back check for one premium-voice book (docs/spoken-check.md). It's handed to
-    :func:`tomecast.convert.convert_book` as ``checked`` and called from the conversion loop
-    for every chunk, never from inside the engine (where convert's own retry would run its
-    whole plan again). Use it as a context manager, or call :meth:`close`.
-
-    For each chunk it runs :func:`tomecast.spoken_check.speak_checked`: voice and listen; if
-    words are missing, a new seed, then smaller pieces, each checked. The engine's seed is set
-    for each request and put back. Once Kokoro has taken over from the premium voice (the card
-    failed), chunks are voiced once and not checked: Kokoro doesn't skip words.
-
-    When nothing fixes a chunk, ``on_unfixable`` decides (:data:`Unfixable`): ``"stop"`` (the
-    default) raises spoken_check's ``WordsSkippedError``, a ``MissingAudioError``, so the book
-    stops and keeps what it made; ``"kokoro"`` has the closest Kokoro voice read that whole
-    chunk (on the CPU of the same engine build, started when first needed, so the card's
-    memory stays the premium voice's), checks it too, and :attr:`note` says so. Text the check
-    can't read raises :class:`UncheckablePiece` before anything is voiced; check the whole book
-    first with :meth:`uncheckable`.
-    """
-
-    def __init__(
-        self,
-        engine: MingServer,
-        listener: spoken_check.Listener,
-        *,
-        on_unfixable: Unfixable = DEFAULT_UNFIXABLE,
-        plan: spoken_check.RetryPlan = spoken_check.DEFAULT_PLAN,
-    ) -> None:
-        self._engine = engine
-        self._listener = listener
-        self._plan = plan
-        self.on_unfixable: Unfixable = on_unfixable
-        self.read_by_kokoro: list[str] = []  # chunk IDs Kokoro read instead ("kokoro")
-        self._kokoro: KokoroServer | None = None
-        self._scratch: tempfile.TemporaryDirectory[str] | None = None
-
-    def __enter__(self) -> SpokenTextCheck:
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        self.close()
-
-    def uncheckable(self, texts: Iterable[str]) -> str:
-        """Why the check can't read one of ``texts`` (the book's chunks), or "" if it can
-        read them all: so a book is refused before it starts, not at that chunk."""
-        for text in texts:
-            if reason := spoken_check.uncheckable(text):
-                return reason
-        return ""
-
-    def __call__(self, chunk_id: str, text: str, voice: Callable[[str], Path]) -> list[Path]:
-        """The WAVs that make up the chunk, in reading order (convert joins them).
-        ``voice(text)`` voices any text into a new WAV with the engine as it is now."""
-        if self._engine.switched_to is not None:  # Kokoro took over: it doesn't skip
-            return [voice(text)]
-
-        def seeded(piece: str, seed: int) -> Path:
-            previous = self._engine.seed
-            self._engine.seed = seed
-            try:
-                return voice(piece)
-            finally:
-                self._engine.seed = previous
-
-        strategy: spoken_check.OnUnfixable = spoken_check.stop
-        if self.on_unfixable == "kokoro":
-            strategy = spoken_check.UseOtherVoice(
-                self._read_with_kokoro, voice="Kokoro", listener=self._listener
-            )
-        try:
-            checked = spoken_check.speak_checked(
-                chunk_id, text, seeded, self._listener, seed=self._engine.seed,
-                plan=self._plan, on_unfixable=strategy,
-            )  # fmt: skip
-        except spoken_check.UncheckableTextError as error:
-            raise UncheckablePiece(
-                f"the premium voice can't be checked on {chunk_id} ({text[:80]!r}): {error}"
-            ) from error
-        if checked.fallback is not None:
-            self.read_by_kokoro.append(chunk_id)
-        return [piece.wav for piece in checked.pieces]
-
-    @property
-    def note(self) -> str | None:
-        """What to tell the user when Kokoro read some chunks instead ("kokoro")."""
-        if not self.read_by_kokoro:
-            return None
-        _voice, name, accent = KOKORO_MATCH[self._engine.premium_voice]
-        count = len(self.read_by_kokoro)
-        pieces = "piece" if count == 1 else "pieces"
-        return (
-            f"Kokoro's {name} (similar {accent} voice) read {count} {pieces} of text the premium "
-            "voice kept leaving words out of."
-        )
-
-    def _read_with_kokoro(self, text: str) -> Path:
-        if self._kokoro is None:
-            self._scratch = tempfile.TemporaryDirectory(prefix="tomecast-kokoro-")
-            self._kokoro = KokoroServer(
-                self._engine._root,
-                voice=KOKORO_MATCH[self._engine.premium_voice][0],
-                speed=1.0,  # as the premium voice: the whole book is stretched afterwards
-                executable=self._engine.executable,  # the same build, on its CPU backend
-                backend="cpu",
-                builds=self._engine._pinned,
-                threads=self._engine.threads,
-            )
-            self._kokoro.start()
-        assert self._scratch is not None
-        wav = Path(self._scratch.name) / f"{len(self.read_by_kokoro)}-{abs(hash(text))}.wav"
-        self._kokoro.synthesize(text, wav)
-        return wav
-
-    def close(self) -> None:
-        """Stop the Kokoro engine started for "kokoro", if any, and remove its files."""
-        if self._kokoro is not None:
-            self._kokoro.close()
-            self._kokoro = None
-        if self._scratch is not None:
-            self._scratch.cleanup()
-            self._scratch = None
-
-
-def spoken_text_check(
-    root: Path,
-    engine: object,
-    *,
-    prep: TextPrep,
-    on_unfixable: Unfixable = DEFAULT_UNFIXABLE,
-) -> SpokenTextCheck | None:
-    """The listen-back check for a book voiced by ``engine`` with the text prep ``prep``, or
-    ``None``: for Kokoro (it doesn't skip words), and while there's no recogniser yet
-    (:data:`TRANSCRIBER`). The transcript goes through the book's language rules before it's
-    compared (so "1865" matches "eighteen sixty-five"), and the spoken sides of its
-    pronunciation lists count as heard when anything was heard in their place."""
-    if TRANSCRIBER is None or not isinstance(engine, MingServer):
-        return None
-    listener = spoken_check.Listener(
-        TRANSCRIBER(root),
-        prepare_heard=TextPrep(prep.rules).body,  # the language's rules, without the fixes
-        respellings=tuple(respelling(entry.spoken) for entry in prep.pronunciations.entries),
-    )
-    return SpokenTextCheck(engine, listener, on_unfixable=on_unfixable)
-
-
 def ming_check(root: Path, use_gpu: bool, cancelled: IsCancelled | None = None) -> VoiceCheck:
     """Ming's :class:`~tomecast.downloads.VoiceCheck` of a new engine build: the same check
-    as Kokoro's (:func:`~tomecast.engines.audiocpp.self_check`), voiced by Ming. It runs on
-    the engine build alone."""
+    as Kokoro's (:func:`~tomecast.engines.audiocpp.self_check`), voiced by Ming, and then the
+    listen-back check's recogniser, run by the same build on its CPU, must hear the check
+    sentence (:func:`~tomecast.engines.recogniser.hears`). It fails the build only when the
+    recogniser doesn't run or hears next to nothing: a few words the premium voice left out
+    of the sentence are the voice's, not the build's. It runs on the engine build alone."""
+
+    def heard(engine: Path, wav: Path) -> CheckResult:
+        return recogniser.hears(root, engine, wav, SELF_CHECK_TEXT, cancelled=cancelled)
+
     uses = frozenset({engine_asset(use_gpu).slot})
-    return VoiceCheck("Ming", uses, self_check(root, use_gpu, cancelled, server=MingServer))
+    return VoiceCheck(
+        "Ming", uses, self_check(root, use_gpu, cancelled, server=MingServer, listen=heard)
+    )

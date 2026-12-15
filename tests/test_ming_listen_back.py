@@ -1,0 +1,328 @@
+"""The premium voice plugged into the listen-back check (#65's tomecast.listen_back): Ming asks
+for it, the conversion loop runs it for every chunk, and Kokoro reads a chunk nothing fixes.
+Against the fake audio.cpp server, for the voice, the speech recogniser beside it (the same
+build, on its CPU) and Kokoro: the recogniser hears what the voice said last, less the words
+a test says the voice left out (``FAKE_HEARD_LAST``, ``FAKE_LEAVES_OUT``)."""
+
+import json
+from pathlib import Path
+
+import pytest
+from epub_factory import NavPoint, Page, build_epub
+from fake_engine import write_fake_server
+
+from tomecast import listen_back, spoken_check, voices
+from tomecast.audio import wav_info, write_silence
+from tomecast.book import Book
+from tomecast.convert import MissingAudioError, convert_book, plan_chunks
+from tomecast.engines import ming, recogniser
+from tomecast.engines.audiocpp import AUDIOCPP_VULKAN, ESPEAK_NG, KokoroServer
+from tomecast.engines.ming import AutoMing, MingServer
+from tomecast.readers import read_book
+from tomecast.textprep import TextPrep
+
+QUEEN = "Alice saw the Queen of Hearts walking slowly across the croquet ground."
+_DEVICES = json.dumps(
+    {
+        "schema_version": 1,
+        "devices": [
+            {"backend": "vulkan", "index": 0, "name": "Vulkan0", "type": "gpu",
+             "description": "NVIDIA RTX PRO 1000 Blackwell Generation Laptop GPU",
+             "memory": {"free_bytes": 7_000_000_000, "total_bytes": 8_000_000_000}},
+        ],
+    }
+)  # fmt: skip
+
+
+@pytest.fixture
+def fake_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv("FAKE_LOG", str(tmp_path / "fake.log"))
+    monkeypatch.setenv("FAKE_HEARD_LAST", "1")
+    monkeypatch.setenv("FAKE_DEVICES", _DEVICES)
+    build = tmp_path / "engine"
+    build.mkdir()
+    return write_fake_server(build / "audiocpp_server")
+
+
+@pytest.fixture
+def builds(tmp_path: Path, fake_server: Path) -> dict[str, Path]:
+    """The run's builds as prepared: the engine, and eSpeak, which only Kokoro uses."""
+    espeak = tmp_path / "espeak"
+    (espeak / "espeakng_loader" / "espeak-ng-data").mkdir(parents=True)
+    return {AUDIOCPP_VULKAN.slot: fake_server.parent, ESPEAK_NG.slot: espeak}
+
+
+def leaves_out(monkeypatch: pytest.MonkeyPatch, words: str, longer_than: int) -> None:
+    """Ming leaves ``words`` out of any text longer than ``longer_than`` characters."""
+    monkeypatch.setenv("FAKE_LEAVES_OUT", json.dumps([["ming", words, longer_than]]))
+
+
+def _events(tmp_path: Path, kind: str) -> list[dict[str, object]]:
+    lines = (tmp_path / "fake.log").read_text().splitlines()
+    return [event for event in map(json.loads, lines) if event["event"] == kind]
+
+
+def _voiced(tmp_path: Path, model: str = "ming") -> list[dict[str, object]]:
+    return [event for event in _events(tmp_path, "voiced") if event["model"] == model]
+
+
+def _inputs(tmp_path: Path, model: str = "ming") -> list[str]:
+    return [str(event["body"]["input"]) for event in _voiced(tmp_path, model)]  # type: ignore[index]
+
+
+def _starts(tmp_path: Path, model: str) -> list[dict[str, object]]:
+    return [
+        start
+        for start in _events(tmp_path, "start")
+        if start["config"]["models"][0]["id"] == model  # type: ignore[index]
+    ]
+
+
+@pytest.fixture
+def book(tmp_path: Path) -> Book:
+    pages = [
+        Page("c1.xhtml", "<p>It was a bright day. The garden was full of roses.</p>"),
+        Page("c2.xhtml", f"<p>{QUEEN} Everyone bowed low.</p>"),
+    ]
+    toc = [NavPoint("Chapter 1", "c1.xhtml"), NavPoint("Chapter 2", "c2.xhtml")]
+    return read_book(build_epub(tmp_path / "alice.epub", pages, toc=toc, title="Alice"))
+
+
+def _ming(tmp_path: Path, script: Path, builds: dict[str, Path]) -> MingServer:
+    return MingServer(tmp_path / "data", executable=script, builds=builds, startup_timeout=20)
+
+
+def _check(tmp_path: Path, engine: object, builds: dict[str, Path]) -> listen_back.SpokenTextCheck:
+    """The check as the command line and the window make it, for UK_George."""
+    check = voices.listen_back_check(
+        tmp_path / "data", engine, ming.DEFAULT_VOICE, prep=TextPrep.for_language("en"),
+        language="en", builds=builds,
+    )  # fmt: skip
+    assert check is not None
+    return check
+
+
+def _every_chunk(book: Book) -> list[str]:
+    return [c.text for chunks in plan_chunks(book, ming.MAX_CHARS) for c in chunks if c.speakable]
+
+
+# --- Asking for the check ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("premium", "kokoro", "named"),
+    [
+        ("UK_George", "bm_george", "Kokoro's George (similar British voice)"),
+        ("UK_Charlotte", "bf_emma", "Kokoro's Emma (similar British voice)"),
+        ("US_Emma", "af_heart", "Kokoro's Heart (similar American voice)"),
+        ("US_James", "am_michael", "Kokoro's Michael (similar American voice)"),
+    ],
+)
+def test_the_premium_voice_asks_for_the_check_with_its_closest_kokoro_voice(
+    tmp_path: Path, fake_server: Path, premium: str, kokoro: str, named: str
+) -> None:
+    engine = MingServer(tmp_path / "data", voice=premium, executable=fake_server)
+    assert engine.listen_back
+    assert engine.fallback_voice == kokoro  # the same voice that takes over if the card fails
+    assert engine.voice_speed == 1.0  # so Kokoro speaks at 1.0 too: the book is stretched later
+    assert ming.kokoro_name(premium) == named
+    engine.switched_to = kokoro  # Kokoro took over: it doesn't skip, so nothing is checked
+    assert not engine.listen_back
+
+
+def test_kokoro_doesnt_ask_for_the_check(tmp_path: Path, fake_server: Path) -> None:
+    kokoro = KokoroServer(tmp_path / "data", executable=fake_server)
+    check = voices.listen_back_check(
+        tmp_path / "data", kokoro, "af_heart", prep=TextPrep.for_language("en"), language="en"
+    )
+    assert check is None
+
+
+def test_the_check_and_the_premium_voice_agree_on_languages() -> None:
+    """The premium voice reads only what the recogniser hears, so no book it reads is refused
+    by the check for its language (and routing sends the others to Kokoro first)."""
+    assert ming.CHECKED_LANGUAGES <= recogniser.LANGUAGES
+    assert {"en"} == ming.CHECKED_LANGUAGES
+
+
+def test_pieces_made_before_the_check_are_never_reused_as_checked() -> None:
+    assert ming.work_key("UK_George").endswith("/spoken-check=on")
+    # 0.2.x and the preview keyed them "off" (or not at all): another work folder.
+    assert "spoken-check=off" not in ming.work_key("UK_George")
+
+
+# --- A whole book --------------------------------------------------------------------------------
+
+
+def test_a_chunk_that_skips_is_voiced_again_in_pieces_until_every_word_is_heard(
+    tmp_path: Path,
+    fake_server: Path,
+    builds: dict[str, Path],
+    book: Book,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    leaves_out(monkeypatch, "of Hearts ", 40)
+    engine = _ming(tmp_path, fake_server, builds)
+    with engine:
+        with _check(tmp_path, engine, builds) as check:
+            result = convert_book(
+                book, engine, tmp_path / "alice.m4b", workdir=tmp_path / "work", checked=check
+            )
+        assert check.note is None  # nothing went to Kokoro
+    assert result.output.is_file()
+
+    # The recogniser: the voice's own build, on its CPU, started and stopped with the book.
+    (ears,) = _starts(tmp_path, recogniser.MODEL_ID)
+    assert ears["exe"] == str(fake_server)
+    assert ears["config"]["backend"] == "cpu"  # type: ignore[index]
+    assert ears["config"]["models"][0]["family"] == "moonshine_asr"  # type: ignore[index]
+    voiced = _inputs(tmp_path)
+    assert len(_events(tmp_path, "transcribed")) == len(voiced)  # every voicing was heard
+    # The whole chunk, again with a new seed, then (80 characters is still too long) pieces
+    # of at most 40, which come out whole: nothing lost, nothing voiced twice.
+    queen = [i for i, text in enumerate(voiced) if "Queen" in text or "croquet" in text]
+    attempts = [voiced[i] for i in queen]
+    assert attempts[:2] == [QUEEN, QUEEN]
+    assert all(len(piece) <= 40 for piece in attempts[2:])
+    assert " ".join(attempts[2:]) == QUEEN
+    seeds = [_voiced(tmp_path)[i]["body"]["options"]["seed"] for i in queen]  # type: ignore[index]
+    assert len(set(seeds)) == len(seeds)  # no seed twice for one chunk
+    assert engine.seed == 42  # put back after every retry
+    # Every other chunk once, and every chunk of the book reached the audio.
+    others = [text for i, text in enumerate(voiced) if i not in queen]
+    assert sorted(others) == sorted(t for t in _every_chunk(book) if t != QUEEN)
+    assert _voiced(tmp_path, "kokoro") == []
+
+
+def test_a_chunk_nothing_fixes_is_read_by_the_closest_kokoro_voice(
+    tmp_path: Path,
+    fake_server: Path,
+    builds: dict[str, Path],
+    book: Book,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The maintainer's choice (#65): Kokoro reads that one whole chunk, and the user is told."""
+    leaves_out(monkeypatch, "of Hearts ", 0)  # however short the piece
+    engine = _ming(tmp_path, fake_server, builds)
+    with engine:
+        with _check(tmp_path, engine, builds) as check:
+            assert check.on_unfixable == "kokoro"
+            result = convert_book(
+                book, engine, tmp_path / "alice.m4b", workdir=tmp_path / "work", checked=check
+            )
+        assert check.note == (
+            "Kokoro's George (similar British voice) read 1 piece of text that the premium "
+            "voice kept leaving words out of."
+        )
+    assert result.output.is_file()
+
+    # That one chunk, whole, once, at 1.0, on the CPU of the same build, with eSpeak from the
+    # run's builds (the premium voice's own leave it out).
+    (kokoro,) = _voiced(tmp_path, "kokoro")
+    body = kokoro["body"]
+    assert (body["input"], body["voice"], body["speed"]) == (QUEEN, "bm_george", 1.0)  # type: ignore[index]
+    assert kokoro["backend"] == "cpu"
+    (started,) = _starts(tmp_path, "kokoro")  # only when it was needed
+    assert started["exe"] == str(fake_server)
+    # (The library, not the data folder: a long data path is linked from a temp folder.)
+    library = started["env"]["AUDIOCPP_ESPEAK_LIBRARY"]  # type: ignore[index]
+    assert library.startswith(str(builds[ESPEAK_NG.slot]))
+    # Every other chunk is the premium voice's, once, and every chunk is at its 44.1 kHz
+    # (Kokoro's is resampled to match).
+    for text in _every_chunk(book):
+        if text != QUEEN:
+            assert _inputs(tmp_path).count(text) == 1
+    rates = {wav_info(w).sample_rate for w in (tmp_path / "work" / "chunks").glob("*.wav")}
+    assert rates == {44_100}
+    assert not ming.kokoro_took_over(tmp_path / "work")  # this isn't a takeover
+
+
+def test_with_stop_a_chunk_nothing_fixes_stops_the_book_and_isnt_retried_twice(
+    tmp_path: Path,
+    fake_server: Path,
+    builds: dict[str, Path],
+    book: Book,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    leaves_out(monkeypatch, "of Hearts ", 0)
+    engine = _ming(tmp_path, fake_server, builds)
+    with engine:
+        check = listen_back.for_engine(
+            tmp_path / "data", engine, prep=TextPrep.for_language("en"), language="en",
+            on_unfixable="stop", builds=builds,
+        )  # fmt: skip
+        assert check is not None
+        with check, pytest.raises(spoken_check.WordsSkippedError) as raised:
+            convert_book(
+                book, engine, tmp_path / "alice.m4b", workdir=tmp_path / "work", checked=check
+            )
+    assert isinstance(raised.value, MissingAudioError)
+    assert spoken_check.not_the_builds_fault(raised.value)  # never rolls a build back
+    # The check ran its whole plan once: convert's own retry didn't run it all again.
+    assert _inputs(tmp_path).count(QUEEN) == 2  # the whole chunk, and one new seed
+    assert not (tmp_path / "alice.m4b").exists()
+    made = [wav.name for wav in (tmp_path / "work" / "chunks").glob("*.wav")]
+    assert made  # the chunks before it are kept, for a resume
+    assert not any(name.endswith(".partial") for name in made)
+
+
+def test_text_the_check_cant_read_is_refused_before_anything_is_voiced(
+    tmp_path: Path, fake_server: Path, builds: dict[str, Path]
+) -> None:
+    engine = _ming(tmp_path, fake_server, builds)
+    greek = "Ἐν ἀρχῇ ἦν ὁ λόγος, καὶ ὁ λόγος ἦν πρὸς τὸν θεόν."
+    with engine, _check(tmp_path, engine, builds) as check:
+        assert check.uncheckable(["It began.", greek]) != ""
+        assert check.uncheckable(["It began.", "The word was λόγος."]) == ""
+        with pytest.raises(listen_back.UncheckablePiece) as raised:
+            check("c001-p0001-s01", greek, lambda text: tmp_path / "never.wav")
+    assert spoken_check.not_the_builds_fault(raised.value)
+    assert _events(tmp_path, "transcribed") == []
+    assert _events(tmp_path, "voiced") == []
+
+
+def test_once_kokoro_has_taken_over_chunks_are_voiced_once_and_not_checked(
+    tmp_path: Path,
+    fake_server: Path,
+    builds: dict[str, Path],
+    book: Book,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The card fails partway: Ming's pieces were listened to, Kokoro's aren't. Every piece is
+    still voiced exactly once, in order."""
+    monkeypatch.setenv("FAKE_ONLY_MODEL", "ming")
+    monkeypatch.setenv("FAKE_OOM_VULKAN_AFTER", "3")
+    engine = AutoMing(tmp_path / "data", executable=fake_server, builds=builds, startup_timeout=20)
+    with engine, _check(tmp_path, engine, builds) as check:
+        convert_book(book, engine, tmp_path / "alice.m4b", workdir=tmp_path / "work", checked=check)
+        assert check.note is None
+
+    assert engine.switched_to == "bm_george" and not engine.listen_back
+    pieces = _every_chunk(book)
+    voiced = [(e["model"], e["body"]["input"]) for e in _events(tmp_path, "voiced")]  # type: ignore[index]
+    assert [text for _, text in voiced] == pieces  # each once, in order
+    assert [model for model, _ in voiced] == ["ming"] * 3 + ["kokoro"] * (len(pieces) - 3)
+    # Ming's three were heard, and the piece the card failed on (heard as Kokoro made it, as
+    # the check was already listening to it); after that, nothing.
+    assert len(_events(tmp_path, "transcribed")) == 4
+    assert ming.kokoro_took_over(tmp_path / "work")
+
+
+# --- Which voice finishes a book that's started again -------------------------------------------
+
+
+def _chunks(tmp_path: Path, *rates: int) -> Path:
+    workdir = tmp_path / "work"
+    (workdir / "chunks").mkdir(parents=True)
+    for number, rate in enumerate(rates):
+        write_silence(workdir / "chunks" / f"c{number}.wav", 0.1, rate)
+    return workdir
+
+
+def test_only_kokoros_own_pieces_say_it_took_over(tmp_path: Path) -> None:
+    assert not ming.kokoro_took_over(tmp_path / "nothing yet")
+    # The premium voice's pieces, and those Kokoro read for the check (resampled to match).
+    premium = _chunks(tmp_path / "a", 44_100, 44_100)
+    (premium / "chunks" / "broken.wav").write_bytes(b"RIFF")  # left for convert to judge
+    assert not ming.kokoro_took_over(premium)
+    assert ming.kokoro_took_over(_chunks(tmp_path / "b", 44_100, 24_000))

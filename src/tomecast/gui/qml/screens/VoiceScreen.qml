@@ -58,7 +58,7 @@ ScreenPage {
         }
 
         // Under the premium groups, in the gpuNote style: what choosing one downloads, that
-        // they need the graphics card, and PREVIEW until the skipped-words check is in.
+        // they need the graphics card.
         MonoLabel {
             objectName: "premiumNote"
             Layout.fillWidth: true

@@ -682,15 +682,7 @@ class ConversionWorker(QObject):
             engine = self._engine_factory(self._root, job.voice, job.speed, job.use_gpu)
             if isinstance(engine, ming.MingServer):
                 engine.language = route.language
-            route_notes = tuple(
-                note
-                for note in (
-                    route.note,
-                    capped,
-                    ming.preview_note() if ming.is_ming_voice(job.voice) else None,
-                )
-                if note
-            )
+            route_notes = tuple(note for note in (route.note, capped) if note)
             fixes, notes = (
                 (job.fixes, [])
                 if job.fixes is not None
@@ -716,7 +708,9 @@ class ConversionWorker(QObject):
             )  # fmt: skip
             with exclusive(workdir):
                 self.stageChanged.emit(job.job, "starting")
-                outcome = self._voice_book(job, engine, chunks, workdir, prep, notes, install_notes)
+                outcome = self._voice_book(
+                    job, engine, chunks, workdir, prep, notes, install_notes, builds
+                )
             shutil.rmtree(workdir, ignore_errors=True)
         except (ConversionCancelled, Cancelled):
             self.cancelled.emit(job.job)
@@ -785,11 +779,13 @@ class ConversionWorker(QObject):
         prep: TextPrep,
         notes: Sequence[str] = (),
         install_notes: Sequence[str] = (),
+        builds: Mapping[str, Path] | None = None,
     ) -> ConvertResult:
         """Start the engine, convert, and stop the engine again (all on this thread).
 
         ``notes`` are warnings about pronunciation list lines that were skipped;
-        ``install_notes`` say an engine update was kept back.
+        ``install_notes`` say an engine update was kept back. ``builds`` are the run's builds
+        as prepared (the listen-back check's Kokoro needs eSpeak from them).
         """
         control = job.control
 
@@ -808,6 +804,7 @@ class ConversionWorker(QObject):
         position = ming.BookPosition(chunks)
         if isinstance(engine, ming.AutoMing):
             engine.where = position.where
+            engine.resume_from(workdir)  # a book Kokoro took over finishes in Kokoro
         check: listen_back.SpokenTextCheck | None = None
         try:
             engine.start()
@@ -819,9 +816,10 @@ class ConversionWorker(QObject):
             # recogniser on the CPU hears every piece. A book it can't read is refused before
             # anything is voiced; like words it keeps hearing missing, that's not the build's
             # (the UncheckableTextError cause is what not_the_builds_fault looks for).
-            check = listen_back.for_engine(
-                self._root, engine, prep=prep, language=job.book.language
-            )
+            check = voices.listen_back_check(
+                self._root, engine, job.voice, prep=prep, language=job.book.language,
+                builds=builds,
+            )  # fmt: skip
             if check is not None:
                 if reason := check.uncheckable(c.text for c in chunks if c.speakable):
                     raise listen_back.UncheckablePiece(

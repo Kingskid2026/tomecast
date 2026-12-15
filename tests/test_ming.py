@@ -11,10 +11,11 @@ from fake_engine import write_fake_server
 
 from tomecast.audio import wav_info
 from tomecast.convert import convert_book, plan_chunks
+from tomecast.downloads import Cancelled
 from tomecast.engines import ming
 from tomecast.engines.audiocpp import AUDIOCPP_CPU, AUDIOCPP_VULKAN, EngineError
 from tomecast.engines.ming import AutoMing, MingServer
-from tomecast.manifest import ASSETS, MING_Q8
+from tomecast.manifest import ASSETS, MING_Q8, RECOGNISER
 from tomecast.readers import read_book
 
 _DEVICES = json.dumps(
@@ -32,12 +33,6 @@ LONG = (
     "Alice was beginning to get very tired of sitting by her sister on the bank, and of "
     "having nothing to do: once or twice she had peeped into the book her sister was reading."
 )
-
-
-@pytest.fixture(autouse=True)
-def _premium_preview(monkeypatch: pytest.MonkeyPatch) -> None:
-    """These tests use the premium voice, a preview for now: opted into."""
-    monkeypatch.setenv("TOMECAST_PREMIUM_PREVIEW", "1")
 
 
 @pytest.fixture
@@ -73,9 +68,9 @@ def test_the_model_is_pinned_and_downloaded_only_when_chosen() -> None:
     assert MING_Q8.url.startswith("https://huggingface.co/audio-cpp/")
 
 
-def test_a_ming_run_needs_the_engine_and_the_model_but_no_espeak() -> None:
-    assert ming.required_assets(True) == (AUDIOCPP_VULKAN, MING_Q8)
-    assert ming.required_assets(False) == (AUDIOCPP_CPU, MING_Q8)
+def test_the_premium_voice_needs_the_engine_the_model_and_the_recogniser_but_no_espeak() -> None:
+    assert ming.required_assets(True) == (AUDIOCPP_VULKAN, MING_Q8, RECOGNISER)
+    assert ming.required_assets(False) == (AUDIOCPP_CPU, MING_Q8, RECOGNISER)
 
 
 # --- What it sends -------------------------------------------------------------------------
@@ -120,7 +115,7 @@ def test_fewer_flow_steps_only_with_an_engine_build_that_reads_them(
 ) -> None:
     with _server(tmp_path, fake_server):
         pass
-    monkeypatch.setattr(ming, "AUDIOCPP_MING_FLOW_STEPS", True)  # the -tc2 build
+    monkeypatch.setattr(ming, "AUDIOCPP_MING_FLOW_STEPS", True)  # once it's turned on
     with _server(tmp_path, fake_server):
         pass
     before, after = (start["env"] for start in _events(tmp_path, "start"))
@@ -164,7 +159,7 @@ def test_all_of_the_speed_is_the_packagers_stretch(tmp_path: Path, fake_server: 
 
 def test_every_sentence_of_a_book_is_voiced_by_ming(tmp_path: Path, fake_server: Path) -> None:
     """The same guarantees as Kokoro: size-capped chunks, and the trailing fragment kept.
-    (The listen-back check runs from the conversion loop: tests/test_spoken_text_check.py.)"""
+    (The listen-back check runs from the conversion loop: tests/test_ming_listen_back.py.)"""
     path = build_epub(
         tmp_path / "story.epub",
         [
@@ -225,3 +220,81 @@ def test_ming_checks_a_new_engine_build_with_its_own_voice(tmp_path: Path) -> No
     check = ming.ming_check(tmp_path / "data", use_gpu=False)
     assert check.name == "Ming"
     assert check.uses == frozenset({AUDIOCPP_CPU.slot})
+
+
+# --- The self-check of a new engine build: Ming's voice, then the recogniser -------------------
+
+
+@pytest.fixture
+def new_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A new engine build's folder, its server the fake one."""
+    monkeypatch.setenv("FAKE_LOG", str(tmp_path / "fake.log"))
+    monkeypatch.setenv("FAKE_RATE", "44100")
+    build = tmp_path / "new-build"
+    build.mkdir()
+    write_fake_server(build / "audiocpp_server")
+    return build
+
+
+def _ming_check(tmp_path: Path, build: Path) -> object:
+    check = ming.ming_check(tmp_path / "data", use_gpu=False)
+    return check.run({AUDIOCPP_CPU.slot: build}, {})
+
+
+def test_a_new_build_passes_when_its_recogniser_hears_mings_check_sentence(
+    tmp_path: Path, new_build: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_HEARD_LAST", "1")
+    assert _ming_check(tmp_path, new_build) is None
+    voice, ears = _events(tmp_path, "start")
+    assert voice["config"]["models"][0]["id"] == "ming"  # type: ignore[index]
+    # The recogniser from the same new build, on its CPU, once Ming has stopped.
+    assert ears["config"]["models"][0]["id"] == "asr"  # type: ignore[index]
+    assert ears["config"]["backend"] == "cpu"  # type: ignore[index]
+    assert ears["exe"] == voice["exe"] == str(new_build / "audiocpp_server")
+    (heard,) = _events(tmp_path, "transcribed")
+    assert heard["backend"] == "cpu"
+
+
+def test_a_few_words_ming_left_out_of_the_check_sentence_dont_fail_the_build(
+    tmp_path: Path, new_build: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Those are the premium voice's skips, not the build's (in a book, the check fixes them)."""
+    monkeypatch.setenv("FAKE_HEARD_LAST", "1")
+    monkeypatch.setenv("FAKE_LEAVES_OUT", json.dumps([["ming", "that its voice works ", 0]]))
+    assert _ming_check(tmp_path, new_build) is None
+
+
+@pytest.mark.parametrize(
+    ("setting", "value", "says"),
+    [
+        ("FAKE_HEARD", "", "didn't hear the check sentence"),  # it hears nothing
+        ("FAKE_TRANSCRIBE_FAIL", "no such model family", "speech recogniser didn't work"),
+    ],
+    ids=["hears nothing", "won't run"],
+)
+def test_a_new_build_whose_recogniser_doesnt_work_fails_mings_check(
+    tmp_path: Path,
+    new_build: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    setting: str,
+    value: str,
+    says: str,
+) -> None:
+    monkeypatch.setenv(setting, value)
+    result = _ming_check(tmp_path, new_build)
+    assert isinstance(result, str) and says in result
+
+
+def test_stopping_while_the_recogniser_listens_isnt_a_failed_check(
+    tmp_path: Path, new_build: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_HEARD", "")  # would fail the build, but the user stopped first
+    log = tmp_path / "fake.log"
+
+    def stopped() -> bool:  # once the recogniser has answered
+        return log.is_file() and bool(_events(tmp_path, "transcribed"))
+
+    check = ming.ming_check(tmp_path / "data", use_gpu=False, cancelled=stopped)
+    with pytest.raises(Cancelled):
+        check.run({AUDIOCPP_CPU.slot: new_build}, {})

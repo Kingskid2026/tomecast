@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from tomecast import listen_back
 from tomecast.downloads import (
     Asset,
     Consent,
@@ -31,7 +32,8 @@ from tomecast.engines import audiocpp, ming
 from tomecast.engines.audiocpp import EXECUTABLE, AutoKokoro
 from tomecast.hardware import list_devices, pick_device, vulkan_possible
 from tomecast.machine import Recommendation, recommend, scan_machine
-from tomecast.manifest import AUDIOCPP_VULKAN, ESPEAK_NG, KOKORO_Q8, MING_Q8
+from tomecast.manifest import AUDIOCPP_VULKAN, ESPEAK_NG, KOKORO_Q8, MING_Q8, RECOGNISER
+from tomecast.textprep import TextPrep
 
 Engine = Literal["kokoro", "ming"]
 
@@ -91,8 +93,9 @@ def route(
       read with English rules, and the note says so.
     * A Kokoro book goes to the premium voice only in a language Kokoro doesn't speak and the
       premium voice is checked for, and only if ``premium_ok()`` says so (asked only then):
-      the preview is opted into, the premium voice is already installed (routing never
-      downloads it), and the card in use has room for it (:func:`premium_can_take`).
+      the premium voice is already installed (routing never downloads it), and the card in
+      use has room for it (:func:`premium_can_take`). With English the only language checked
+      so far, that never happens yet.
     * Kokoro's other languages (Spanish, French, Italian, Portuguese, Hindi, Japanese,
       Chinese) need its larger multilingual voice file, which isn't pinned yet, so the book
       stays with the chosen voice and the note says it's read by an English voice. (Routing
@@ -134,27 +137,29 @@ def route(
 
 def premium_can_take(root: Path, use_gpu: bool) -> bool:
     """Whether a book may go to the premium voice without the user choosing it (language
-    routing): the preview is opted into, the card is in use, the premium voice is already
-    installed (so routing never downloads 1.74 GB on its own), and the card has room for it,
-    by the hardware scan's own rule (:func:`scan_recommendation`). It lists the cards, so
-    it's only asked when a book needs it."""
-    if not (use_gpu and ming.preview_enabled()):
+    routing): the card is in use, everything the premium voice needs is already installed
+    (so routing never downloads 1.8 GB on its own), and the card has room for it, by the
+    hardware scan's own rule (:func:`scan_recommendation`). It lists the cards, so it's only
+    asked when a book needs it."""
+    if not use_gpu:
         return False
-    if any(needs_download(asset, root, verify=False) for asset in ming.required_assets(True)):
+    if any(
+        needs_download(asset, root, verify=False)
+        for asset in required_assets(ming.DEFAULT_VOICE, True)
+    ):
         return False
     return scan_recommendation(root).voice == "ming"
 
 
-def required_assets(voice: str, use_gpu: bool, *, with_kokoro: bool = True) -> tuple[Asset, ...]:
-    """Everything a run with ``voice`` needs installed. For a premium voice that's also
-    Kokoro's files (eSpeak and its model) when Kokoro is to take over if the graphics card
-    fails (``with_kokoro``: the default, ``--if-card-fails kokoro``), so a takeover never
-    has to download anything partway through a book."""
+def required_assets(voice: str, use_gpu: bool) -> tuple[Asset, ...]:
+    """Everything a run with ``voice`` needs installed. For a premium voice that's its own
+    files (with the listen-back check's recogniser) and always Kokoro's too (eSpeak and its
+    model), whatever ``--if-card-fails`` says: Kokoro reads any chunk the premium voice keeps
+    leaving words out of, and takes over if the graphics card fails, so neither ever has to
+    download anything partway through a book."""
     kokoro = audiocpp.required_assets(use_gpu)
     if engine_of(voice) == "ming":
         premium = ming.required_assets(use_gpu)
-        if not with_kokoro:
-            return premium
         return (*premium, *(asset for asset in kokoro if asset not in premium))
     return kokoro
 
@@ -162,6 +167,29 @@ def required_assets(voice: str, use_gpu: bool, *, with_kokoro: bool = True) -> t
 def work_key(voice: str) -> str:
     """What the work folder is keyed by for ``voice`` (see :func:`ming.work_key`)."""
     return ming.work_key(voice) if engine_of(voice) == "ming" else voice
+
+
+def listen_back_check(
+    root: Path,
+    engine: object,
+    voice: str,
+    *,
+    prep: TextPrep,
+    language: str | None,
+    builds: Mapping[str, Path] | None = None,
+) -> listen_back.SpokenTextCheck | None:
+    """The listen-back check for a book voiced by ``engine`` (already started) in ``voice``
+    (:func:`tomecast.listen_back.for_engine`), or ``None`` when the engine doesn't ask for
+    one (Kokoro doesn't). For a premium voice, the note names it "the premium voice" and the
+    Kokoro voice that reads the chunks it kept skipping as "Kokoro's George (similar British
+    voice)". ``builds`` are the run's builds as prepared (``None``: the engine's): the
+    premium voice's own leave out eSpeak, which that Kokoro voice needs."""
+    if not ming.is_ming_voice(voice):
+        return listen_back.for_engine(root, engine, prep=prep, language=language, builds=builds)
+    return listen_back.for_engine(
+        root, engine, prep=prep, language=language, voice_name=ming.VOICE_NAME,
+        fallback_name=ming.kokoro_name(voice), builds=builds,
+    )  # fmt: skip
 
 
 def premium_note(missing: Sequence[Asset]) -> str | None:
@@ -189,7 +217,8 @@ def voice_checks(
 
     if engine == "kokoro" or installed(KOKORO_Q8, ESPEAK_NG):
         checks.append(audiocpp.kokoro_check(root, use_gpu, cancelled))
-    if use_gpu and (engine == "ming" or installed(MING_Q8)):
+    # Ming's check also runs the recogniser, so it needs that file too (it comes with Ming).
+    if use_gpu and (engine == "ming" or installed(MING_Q8, RECOGNISER)):
         checks.append(ming.ming_check(root, use_gpu, cancelled))
     return checks
 
@@ -204,14 +233,13 @@ def prepare_voice(
     on_check: Callable[[], None] | None = None,
     cancelled: IsCancelled | None = None,
     take_over: bool = False,
-    with_kokoro: bool = True,
     on_wait: Callable[[], None] | None = None,
 ) -> Prepared:
     """Install what a run with ``voice`` needs (:func:`required_assets`), switching to new
     engine builds only once they pass :func:`voice_checks` (see
     :func:`tomecast.downloads.prepare`)."""
     return prepare(
-        required_assets(voice, use_gpu, with_kokoro=with_kokoro),
+        required_assets(voice, use_gpu),
         root,
         check=voice_checks(root, voice, use_gpu, cancelled),
         consent=consent,
@@ -238,8 +266,8 @@ def make_engine(
 ) -> AutoKokoro:
     """The engine for ``voice``, not started: the one place an engine is made, so a premium
     voice always gets the speed cap and the language it may read. (Its listen-back check
-    isn't part of the engine: the conversion loop runs it, from
-    :func:`~tomecast.engines.ming.spoken_text_check`.) :class:`~tomecast.engines.ming.AutoMing`
+    isn't part of the engine: the conversion loop runs it, from :func:`listen_back_check`.)
+    :class:`~tomecast.engines.ming.AutoMing`
     for a premium voice (told to speak ``language``, doing ``if_card_fails`` if the card
     fails), else :class:`~tomecast.engines.audiocpp.AutoKokoro`. ``kokoro`` and ``premium``
     are the classes to make (the command line passes its own names, which its tests replace).
@@ -260,11 +288,10 @@ def make_engine(
 
 def scan_recommendation(root: Path) -> Recommendation:
     """The hardware scan's recommendation, with the graphics card the engine would use: the
-    premium voice only while it's offered (:func:`~tomecast.engines.ming.preview_enabled`)
-    and the installed graphics-card build sees a card with room for it
+    premium voice when the installed graphics-card build sees a card with room for it
     (:func:`tomecast.machine.recommend`). Never downloads; without that build it's Kokoro."""
     vulkan = build_in_use(AUDIOCPP_VULKAN, root)
     devices = None
-    if ming.preview_enabled() and vulkan is not None and vulkan_possible():
+    if vulkan is not None and vulkan_possible():
         devices = list_devices(vulkan / EXECUTABLE)
     return recommend(scan_machine(), pick_device(devices or []))

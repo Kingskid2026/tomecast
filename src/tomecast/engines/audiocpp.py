@@ -1191,6 +1191,7 @@ def check_build(
     device: int | None = None,
     cancelled: IsCancelled | None = None,
     server: type[KokoroServer] | None = None,
+    listen: Callable[[Path, Path], CheckResult] | None = None,
 ) -> CheckResult:
     """Try the engine build in the folder ``engine``: ``None`` if it works, else why not.
 
@@ -1204,6 +1205,9 @@ def check_build(
     are using it), that says nothing about the build: the result is
     :class:`~tomecast.downloads.Inconclusive`, so nothing is switched or recorded.
     ``server`` is the voice to check with (``None``: Kokoro; Ming's check passes its own).
+    ``listen(engine, wav)``, if given, runs once the voice has stopped and its audio passed:
+    the premium voice's check has the build's speech recogniser hear the WAV
+    (:func:`tomecast.engines.recogniser.hears`), and what it returns is the verdict.
     """
     with tempfile.TemporaryDirectory(prefix="tomecast-check-") as folder:
         wav = Path(folder) / "check.wav"
@@ -1230,7 +1234,14 @@ def check_build(
             if isinstance(error, GpuOutOfMemory):
                 return Inconclusive(f"the graphics card ran out of memory: {error}")
             return str(error) or type(error).__name__
-        return audio_problem(wav, SELF_CHECK_TEXT) or None
+        if problem := audio_problem(wav, SELF_CHECK_TEXT):
+            return problem
+        if listen is None:
+            return None
+        heard = listen(engine, wav)
+        if heard is not None and cancelled is not None and cancelled():
+            raise Cancelled  # stopped while listening, not a failure
+        return heard
 
 
 def self_check(
@@ -1239,9 +1250,11 @@ def self_check(
     cancelled: IsCancelled | None = None,
     *,
     server: type[KokoroServer] | None = None,
+    listen: Callable[[Path, Path], CheckResult] | None = None,
 ) -> SelfCheck:
     """Kokoro's check of new engine and eSpeak builds, for a run with or without the card.
-    (``server`` makes it another voice's check: Ming's, in :mod:`tomecast.engines.ming`.)
+    (``server`` makes it another voice's check: Ming's, in :mod:`tomecast.engines.ming`,
+    which also ``listen``s to the result: see :func:`check_build`.)
 
     Without the graphics card, the new builds must voice on the CPU. With it, they must voice
     on the card a run would use. If they fail there, the builds in use are tried on the card
@@ -1330,6 +1343,7 @@ def self_check(
                     device=device.index,
                     cancelled=cancelled,
                     server=server,
+                    listen=listen,
                 )
                 if problem is None or isinstance(problem, Inconclusive) or old_engine is None:
                     return problem  # out of memory on the card says nothing about any build
@@ -1341,13 +1355,15 @@ def self_check(
                     device=device.index,
                     cancelled=cancelled,
                     server=server,
+                    listen=listen,
                 )
                 if old_problem is None:
                     return problem  # the card worked with the builds in use, not these
                 return Inconclusive(f"the graphics card didn't work with any build: {problem}")
         return check_build(
-            root, new_engine, new_espeak, backend="cpu", cancelled=cancelled, server=server
-        )
+            root, new_engine, new_espeak, backend="cpu", cancelled=cancelled, server=server,
+            listen=listen,
+        )  # fmt: skip
 
     return check
 

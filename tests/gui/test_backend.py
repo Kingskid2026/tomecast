@@ -27,7 +27,7 @@ from pytestqt.qtbot import QtBot
 from tomecast import convert as convert_module
 from tomecast import listen_back, machine, packaging, pronunciations
 from tomecast import voices as voices_module
-from tomecast.audio import wav_info
+from tomecast.audio import wav_info, write_silence
 from tomecast.book import Book, Chapter
 from tomecast.cleanup import Matter, is_numbered_chapter
 from tomecast.convert import plan_chunks
@@ -65,11 +65,12 @@ from tomecast.gui.models import (
 )
 from tomecast.gui.worker import BookRead, SelfCheckFor, TimedControl, preview_file
 from tomecast.hardware import GpuDevice, short_name
-from tomecast.manifest import MING_Q8
+from tomecast.manifest import MING_Q8, RECOGNISER
 from tomecast.names import Name
 from tomecast.readers import read_book
 from tomecast.speed import Speeds
 from tomecast.textprep import TextPrep
+from tomecast.workdirs import work_folder
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # for epub_factory, pdf_factory
 from epub_factory import NavPoint, Page, build_epub, tiny_png
@@ -3326,17 +3327,10 @@ def test_an_engine_failure_under_the_check_still_rolls_back_in_the_window(
 # --- The premium voice (Ming, issue #11) --------------------------------------------------
 
 
-@pytest.fixture
-def premium_preview(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The premium voices are a preview for now: these tests opt in."""
-    monkeypatch.setenv("TOMECAST_PREMIUM_PREVIEW", "1")
-
-
 def _premium_labels(backend: Backend) -> list[str]:
     return [group["label"] for group in backend.voiceGroups if "PREMIUM" in group["label"]]
 
 
-@pytest.mark.usefixtures("premium_preview")
 def test_the_premium_voices_are_listed_only_while_the_card_is_in_use(
     make_backend: MakeBackend,
 ) -> None:
@@ -3349,7 +3343,6 @@ def test_the_premium_voices_are_listed_only_while_the_card_is_in_use(
     assert _premium_labels(backend) == []
 
 
-@pytest.mark.usefixtures("premium_preview")
 def test_choosing_a_premium_voice(make_backend: MakeBackend) -> None:
     backend = make_backend(gpu=True)
     backend.setSpeed(3.0)
@@ -3364,7 +3357,6 @@ def test_choosing_a_premium_voice(make_backend: MakeBackend) -> None:
     assert backend.speed == 2.5  # Kokoro still goes to 3x
 
 
-@pytest.mark.usefixtures("premium_preview")
 def test_turning_the_card_off_goes_back_to_a_kokoro_voice(make_backend: MakeBackend) -> None:
     backend = make_backend(gpu=True)
     backend.setVoice("US_Emma")
@@ -3374,7 +3366,6 @@ def test_turning_the_card_off_goes_back_to_a_kokoro_voice(make_backend: MakeBack
     assert backend.voice == DEFAULT_VOICE
 
 
-@pytest.mark.usefixtures("premium_preview")
 def test_the_download_note_says_when_start_downloads_the_premium_voice(
     qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
 ) -> None:
@@ -3382,17 +3373,17 @@ def test_the_download_note_says_when_start_downloads_the_premium_voice(
     _open(qtbot, backend, _short_book(tmp_path))
     backend.goTo("voice")
     assert backend.downloadNote == _note_for(GPU_DOWNLOADS)
-    # The engine build and Ming, and Kokoro's files for when the card fails (nothing is
-    # installed here, so they're missing too).
+    # The engine build, Ming and its check's recogniser, and Kokoro's files, for the chunks
+    # Kokoro reads and for when the card fails (nothing is installed here, so they're
+    # missing too).
     backend.setVoice("UK_George")
-    mb = math.ceil(sum(a.size for a in (*GPU_DOWNLOADS, MING_Q8)) / 1_000_000)
+    mb = math.ceil(sum(a.size for a in (*GPU_DOWNLOADS, MING_Q8, RECOGNISER)) / 1_000_000)
     assert backend.downloadNote == (
         f"STARTING DOWNLOADS THE PREMIUM VOICE ONCE · {mb:,} MB · NEEDS A GRAPHICS CARD"
     )
 
 
-@pytest.mark.usefixtures("premium_preview")
-def test_a_premium_voice_converts_with_ming_and_says_it_is_a_preview(
+def test_a_premium_voice_converts_with_ming(
     qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
 ) -> None:
     engines = Engines()
@@ -3402,27 +3393,25 @@ def test_a_premium_voice_converts_with_ming_and_says_it_is_a_preview(
     _convert(qtbot, backend)
     assert backend.screen == "done"
     assert [engine.voice for engine in engines.made] == ["UK_Charlotte"]
-    assert ming.UNCHECKED_NOTE in backend.warnings
+    assert not any("preview" in warning.lower() for warning in backend.warnings)
 
 
-@pytest.mark.usefixtures("premium_preview")
 def test_the_premium_note_says_what_they_need_while_they_are_listed(
     make_backend: MakeBackend,
 ) -> None:
     assert make_backend(gpu=False).premiumNote == ""
     backend = make_backend(gpu=True)  # nothing to download (the test's files are "installed")
-    assert backend.premiumNote == "PREMIUM VOICES · NEED A GRAPHICS CARD · PREVIEW"
+    assert backend.premiumNote == "PREMIUM VOICES · NEED A GRAPHICS CARD"
     backend.setUseGpu(False)
     assert backend.premiumNote == ""
 
 
-@pytest.mark.usefixtures("premium_preview")
 def test_the_premium_note_gives_the_download_size(make_backend: MakeBackend) -> None:
     backend = make_backend(gpu=True, assets=None)  # nothing installed yet
-    # The engine, Ming, and Kokoro's files for when the card fails: about 2 GB in all here.
-    size = sum(a.size for a in (AUDIOCPP_VULKAN, MING_Q8, ESPEAK_NG, KOKORO_Q8)) / 1e9
+    # The engine, Ming, its check's recogniser, and Kokoro's files: about 2 GB in all here.
+    size = sum(a.size for a in (AUDIOCPP_VULKAN, MING_Q8, RECOGNISER, ESPEAK_NG, KOKORO_Q8))
     assert backend.premiumNote == (
-        f"PREMIUM VOICES · {size:.1f} GB DOWNLOAD · NEED A GRAPHICS CARD · PREVIEW"
+        f"PREMIUM VOICES · {size / 1e9:.1f} GB DOWNLOAD · NEED A GRAPHICS CARD"
     )
 
 
@@ -3433,7 +3422,6 @@ _ONE_CARD = json.dumps(
 )  # fmt: skip
 
 
-@pytest.mark.usefixtures("premium_preview")
 def test_when_the_card_fails_kokoro_finishes_the_book_and_the_window_says_so(
     qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3442,6 +3430,7 @@ def test_when_the_card_fails_kokoro_finishes_the_book_and_the_window_says_so(
     monkeypatch.setenv("FAKE_LOG", str(tmp_path / "fake.log"))
     monkeypatch.setenv("FAKE_DEVICES", _ONE_CARD)
     monkeypatch.setenv("FAKE_ONLY_MODEL", "ming")
+    monkeypatch.setenv("FAKE_HEARD_LAST", "1")  # the recogniser hears every word
     server = write_fake_server(tmp_path / "audiocpp_server")
     made: list[ming.AutoMing] = []
 
@@ -3481,17 +3470,84 @@ def test_when_the_card_fails_kokoro_finishes_the_book_and_the_window_says_so(
     assert len(texts) == len(set(texts)) == sum(1 for c in pieces if c.speakable)
     (refused,) = [e for e in events if e["event"] == "out of memory"]
     assert refused["body"]["input"] == texts[first_of_two]
+    # The recogniser, from the same build on its CPU, heard Ming's pieces and the one the card
+    # failed on (Kokoro's, as it was already listening), and nothing after.
+    heard = [e for e in events if e["event"] == "transcribed"]
+    assert len(heard) == first_of_two + 1
+    assert {e["backend"] for e in heard} == {"cpu"}
 
 
-# --- The premium voice: the preview opt-in, speeds, checks and rollbacks (review of #62) -------
+def test_a_book_kokoro_took_over_before_finishes_in_kokoro_in_the_window(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Started again after Kokoro took over (a piece at Kokoro's 24 kHz in its work folder):
+    the real AutoMing starts as Kokoro, so the book changes voice once, and the window says
+    why."""
+    monkeypatch.setenv("FAKE_LOG", str(tmp_path / "fake.log"))
+    monkeypatch.setenv("FAKE_DEVICES", _ONE_CARD)
+    server = write_fake_server(tmp_path / "audiocpp_server")
 
+    def engines(root: Path, voice: str, speed: float, use_gpu: bool) -> ming.AutoMing:
+        return ming.AutoMing(
+            root, voice=voice, speed=speed, use_gpu=use_gpu, executable=server, startup_timeout=20
+        )
 
-def test_without_the_opt_in_no_premium_voice_is_listed(make_backend: MakeBackend) -> None:
-    backend = make_backend(gpu=True)  # a card, but TOMECAST_PREMIUM_PREVIEW isn't set
-    assert _premium_labels(backend) == []
-    assert backend.premiumNote == ""
+    book = _short_book(tmp_path)
+    backend = make_backend(engines, gpu=True)
+    _open(qtbot, backend, book)
     backend.setVoice("UK_George")
-    assert backend.voice == DEFAULT_VOICE
+    workdir = work_folder(tmp_path / "data", book, "UK_George", 1.0, use_gpu=True, builds={})
+    (workdir / "chunks").mkdir(parents=True)
+    write_silence(workdir / "chunks" / "c000-p0000-s00.wav", 0.5, 24_000)
+    _convert(qtbot, backend)
+
+    assert backend.screen == "done"
+    assert ming.resumed_note("UK_George") in backend.warnings
+    events = [json.loads(line) for line in (tmp_path / "fake.log").read_text().splitlines()]
+    assert {e["model"] for e in events if e["event"] == "voiced"} == {"kokoro"}
+    assert not any(e["event"] == "transcribed" for e in events)  # Kokoro isn't listened to
+
+
+@pytest.mark.usefixtures("listening")
+def test_the_window_names_the_premium_voice_and_its_kokoro_in_the_checks_note(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
+) -> None:
+    """For the premium voice, the note names it and its closest Kokoro voice, and Kokoro
+    gets the run's builds as prepared (the voice's own, ``engine.builds``, leave out eSpeak,
+    which Kokoro needs)."""
+    asset, _ = _engine_update(tmp_path)
+    backend = make_backend(
+        ListeningEngines(), gpu=True, assets=(asset,),
+        engine_check=lambda r, g, c: lambda n, o: None,
+    )  # fmt: skip
+    _open(qtbot, backend, _jabberwock_book(tmp_path))
+    backend.setVoice("UK_George")
+    _convert(qtbot, backend)
+
+    assert backend.screen == "done"
+    assert (
+        "Kokoro's George (similar British voice) read 1 piece of text that the premium voice "
+        "kept leaving words out of."
+    ) in backend.warnings
+    (kokoro,) = FakeKokoroServer.made
+    assert kokoro.voice == "bm_george" and kokoro.backend == "cpu"
+    # The run's builds as prepared, not the voice's own (ListeningEngine.builds is empty).
+    new_build = tmp_path / "data" / asset.path / asset.sha256[:12]
+    assert kokoro.kwargs["builds"] == {asset.slot: new_build}
+    (ears,) = FakeRecogniserServer.made
+    assert ears.kwargs["builds"] == {asset.slot: new_build}
+
+
+# --- The premium voice: speeds, checks and rollbacks (review of #62) ---------------------------
+
+
+def test_the_premium_voices_need_no_opt_in(make_backend: MakeBackend) -> None:
+    """The listen-back check is plugged in, so they're no longer a preview."""
+    backend = make_backend(gpu=True)
+    assert _premium_labels(backend) == ["PREMIUM · BRITISH", "PREMIUM · AMERICAN"]
+    assert "PREVIEW" not in backend.premiumNote
+    backend.setVoice("UK_George")
+    assert backend.voice == "UK_George"
 
 
 def _saved(tmp_path: Path, **values: object) -> None:
@@ -3501,7 +3557,6 @@ def _saved(tmp_path: Path, **values: object) -> None:
     settings.sync()
 
 
-@pytest.mark.usefixtures("premium_preview")
 def test_a_saved_premium_voice_without_a_card_is_the_default_voice(
     make_backend: MakeBackend, tmp_path: Path
 ) -> None:
@@ -3509,14 +3564,13 @@ def test_a_saved_premium_voice_without_a_card_is_the_default_voice(
     assert make_backend(gpu=False).voice == DEFAULT_VOICE
 
 
-def test_a_saved_premium_voice_without_the_opt_in_is_the_default_voice(
+def test_a_saved_premium_voice_with_a_card_is_kept(
     make_backend: MakeBackend, tmp_path: Path
 ) -> None:
     _saved(tmp_path, voice="UK_George")
-    assert make_backend(gpu=True).voice == DEFAULT_VOICE
+    assert make_backend(gpu=True).voice == "UK_George"
 
 
-@pytest.mark.usefixtures("premium_preview")
 def test_a_saved_speed_above_2x_is_capped_for_a_saved_premium_voice(
     make_backend: MakeBackend, tmp_path: Path
 ) -> None:
@@ -3525,7 +3579,6 @@ def test_a_saved_speed_above_2x_is_capped_for_a_saved_premium_voice(
     assert (backend.voice, backend.speed) == ("UK_George", ming.MAX_SPEED)
 
 
-@pytest.mark.usefixtures("premium_preview")
 def test_the_premium_voices_speed_is_kept_apart_from_kokoros(
     qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3558,7 +3611,6 @@ def test_the_premium_voices_speed_is_kept_apart_from_kokoros(
     assert "NVIDIA RTX PRO 1000/ming" in backend._speeds
 
 
-@pytest.mark.usefixtures("premium_preview")
 def test_the_window_checks_a_new_engine_build_with_the_jobs_own_voice(
     qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3582,7 +3634,6 @@ class _FakePremium(FakeEngine):
     """A fake engine the worker takes for the premium voice (see the test below)."""
 
 
-@pytest.mark.usefixtures("premium_preview")
 def test_a_premium_voice_failure_never_rolls_the_engine_build_back(
     qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3612,7 +3663,6 @@ def test_a_premium_voice_failure_never_rolls_the_engine_build_back(
     assert build_in_use(asset, tmp_path / "data") == new_build  # kept, not rolled back
 
 
-@pytest.mark.usefixtures("premium_preview")
 def test_a_routed_book_above_2x_is_made_at_2x_and_says_so(
     qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -430,8 +430,8 @@ class Backend(QObject):
         # Voice
         self._voiceGroups = voice_groups(premium=self._premium_listed)
         saved_voice = str(self._settings.value("voice", DEFAULT_VOICE))
-        # A saved premium voice counts only while it's listed (the preview opted into, and
-        # the card in use); otherwise it's the default voice.
+        # A saved premium voice counts only while it's listed (the card in use); otherwise
+        # it's the default voice.
         self._voice = saved_voice if saved_voice in self._voice_ids() else DEFAULT_VOICE
         self._speed = self._valid_speed(self._settings.value("speed", 1.0))
         if ming.is_ming_voice(self._voice):  # a speed saved with Kokoro can be above 2x
@@ -1177,8 +1177,7 @@ class Backend(QObject):
 
     def _refresh_premium_note(self) -> None:
         """The muted line under the premium voices (``""`` while they aren't listed): what
-        choosing one downloads, if anything, that they need the graphics card, and that
-        they're a preview while no spoken-text check is plugged in."""
+        choosing one downloads, if anything, and that they need the graphics card."""
         if not self._premium_listed:
             self._update("premiumNote", "")
             return
@@ -1192,8 +1191,6 @@ class Backend(QObject):
             size = sum(asset.size for asset in missing) / 1e9
             parts.append(f"{size:.1f} GB DOWNLOAD")
         parts.append("NEED A GRAPHICS CARD")
-        if ming.preview_note():
-            parts.append("PREVIEW")
         self._update("premiumNote", " · ".join(parts))
 
     def _refresh_download_note(self) -> None:
@@ -1298,9 +1295,8 @@ class Backend(QObject):
 
     @property
     def _premium_listed(self) -> bool:
-        """The premium voices are listed: the graphics card is in use, and they're offered
-        (until a spoken-text check is plugged in, only with TOMECAST_PREMIUM_PREVIEW=1)."""
-        return self._using_gpu and ming.preview_enabled()
+        """The premium voices are listed: the graphics card is in use."""
+        return self._using_gpu
 
     def _device_label(self) -> str:
         """What is voicing, short: ``"NVIDIA RTX PRO 1000"`` or ``"CPU"``."""

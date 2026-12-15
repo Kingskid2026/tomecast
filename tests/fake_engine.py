@@ -44,8 +44,8 @@ with it) change how it behaves:
 ``FAKE_RATE``             the sample rate it voices at (default: the model's, 44100 for Ming and
                           24000 for Kokoro)
 ``FAKE_ONLY_MODEL``       the failures above (crashes, out of memory) only happen to this model
-                          (``ming``, ``kokoro`` or ``asr``), so one voice fails on the card and the other
-                          doesn't
+                          (``ming``, ``kokoro`` or ``asr``), so one voice fails on the card and
+                          the other doesn't
 ``FAKE_CARD_LOST_AFTER``  the graphics card is lost after this many requests voiced on the
                           Vulkan backend, counted across restarts: the next one crashes the
                           engine, and from then on every Vulkan start exits and
@@ -53,6 +53,11 @@ with it) change how it behaves:
 ``FAKE_HEARD``            what a transcription request hears (``/v1/audio/transcriptions``,
                           the speech recogniser), unless a file next to the WAV, its name plus
                           ``.heard``, says otherwise; ``FAKE_TRANSCRIBE_FAIL``: fail with this
+``FAKE_HEARD_LAST``       instead, it hears the text of the last request voiced by any server
+                          logging to the same ``$FAKE_LOG`` (the voice beside it), less what
+                          ``FAKE_LEAVES_OUT`` says the voice left out: a JSON list of
+                          ``[model, words, longer_than]``, that model leaving ``words`` out of
+                          any text longer than ``longer_than`` characters
 
 Each voiced request is logged with the backend that voiced it.
 
@@ -310,14 +315,30 @@ FAKE_SERVER = textwrap.dedent(
             if "FAKE_TRANSCRIBE_FAIL" in os.environ:
                 return self.fail(os.environ["FAKE_TRANSCRIBE_FAIL"])
             sidecar = body["audio"] + ".heard"
-            heard = open(sidecar).read() if os.path.exists(sidecar) else os.environ.get(
-                "FAKE_HEARD", "")
+            if os.path.exists(sidecar):
+                heard = open(sidecar).read()
+            elif os.environ.get("FAKE_HEARD_LAST"):
+                heard = self.last_voiced()
+            else:
+                heard = os.environ.get("FAKE_HEARD", "")
             data = json.dumps({"text": heard}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
+
+        def last_voiced(self):
+            # What the voice beside it said last, less the words it leaves out.
+            with open(os.environ["FAKE_LOG"]) as events:
+                voiced = [json.loads(line) for line in events if '"event": "voiced"' in line]
+            if not voiced:
+                return ""
+            text, model = voiced[-1]["body"]["input"], voiced[-1]["model"]
+            for who, words, longer_than in json.loads(os.environ.get("FAKE_LEAVES_OUT", "[]")):
+                if who == model and len(text) > longer_than:
+                    text = text.replace(words, "")
+            return text
 
         def fail(self, message):
             data = json.dumps({"error": {"message": message, "type": "server_error"}}).encode()

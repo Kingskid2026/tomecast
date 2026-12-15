@@ -1,19 +1,24 @@
 """The command line with the premium voice (Ming, issue #11): choosing it, refusing it without
-a graphics card, asking before its download, and routing a book's language to it."""
+a graphics card, asking before its download, routing a book's language to it, and listening
+back to every piece it voices (#65's check, with a fake recogniser and a fake Kokoro)."""
 
 from pathlib import Path
+from typing import Any, ClassVar
 
 import pytest
 from epub_factory import NavPoint, Page, build_epub
+from fake_speech import FakeKokoroServer, FakeRecogniserServer, skipping, write_speech
 from test_cli import FakeKokoro
 
-from tomecast import cli, machine, spoken_check, voices
+from tomecast import cli, listen_back, machine, spoken_check, voices
 from tomecast.downloads import Asset, Prepared
-from tomecast.engines import audiocpp, ming
+from tomecast.engines import audiocpp, ming, recogniser
+from tomecast.hardware import GpuDevice
 from tomecast.speed import Speeds
 
-# The premium voice's real file list, before the fixture below replaces it for most tests.
+# The real file lists, before the fixture below replaces them for most tests.
 real_premium_assets = ming.required_assets
+real_kokoro_assets = audiocpp.required_assets
 
 
 def skipped_words(text: str) -> spoken_check.WordsSkippedError:
@@ -25,13 +30,17 @@ def skipped_words(text: str) -> spoken_check.WordsSkippedError:
 class FakeMing(FakeKokoro):
     """Stands in for AutoMing: records the language it was told to speak and what to do if
     the card fails, and can have the card fail: Kokoro takes over at the ``switch_at``th
-    voicing (as AutoMing does by default), or it stops there (``"stop"``)."""
+    voicing (as AutoMing does by default), or it stops there (``"stop"``). It asks for the
+    listen-back check, and says what :func:`fake_speech.skipping` says it does (it never gets
+    a Jabberwock sentence right), as fake speech the fake recogniser reads back."""
 
-    languages: list[str] = []  # noqa: RUF012
-    policies: list[str] = []  # noqa: RUF012
-    speeds: list[float] = []  # noqa: RUF012
+    languages: ClassVar[list[str]] = []
+    policies: ClassVar[list[str]] = []
+    speeds: ClassVar[list[float]] = []
+    models: ClassVar[list[str]] = []  # which voice voiced each piece: "ming" or "kokoro"
     fail_at: int | None = None  # the card fails on this voicing (1 is the first)
-    words_left_out = False  # every piece fails the spoken-text check
+    seed = 42
+    threads = 4
 
     def __init__(
         self,
@@ -47,6 +56,10 @@ class FakeMing(FakeKokoro):
         self.label = f"Ming ({voice})"
         self.premium = voice
         self.if_card_fails = if_card_fails
+        self.sample_rate = ming.SAMPLE_RATE
+        self.switched = False  # Kokoro took over
+        self.executable = root / "engine" / "audiocpp_server"
+        self.builds: dict[str, Path] = {}
         FakeMing.languages.append(language)
         FakeMing.policies.append(if_card_fails)
 
@@ -58,22 +71,33 @@ class FakeMing(FakeKokoro):
     def tempo(self) -> float:
         return FakeMing.speeds[-1] if FakeMing.speeds else 1.0
 
+    @property
+    def listen_back(self) -> bool:
+        return not self.switched
+
+    @property
+    def fallback_voice(self) -> str:
+        return ming.KOKORO_MATCH[self.premium][0]
+
+    def resume_from(self, workdir: Path) -> None:
+        if ming.kokoro_took_over(workdir):
+            self._switch(ming.resumed_note(self.premium))
+
+    def _switch(self, note: str) -> None:
+        self.warning = note
+        self.fell_back = self.out_of_memory = self.switched = True
+        self.sample_rate = audiocpp.SAMPLE_RATE
+        self.label = f"Ming ({self.premium}) and Kokoro ({self.fallback_voice})"
+
     def synthesize(self, text: str, output: Path) -> None:
-        if FakeMing.words_left_out:
-            raise skipped_words(text)
-        if FakeMing.fail_at == self.calls + 1 and not self.fell_back:
+        if FakeMing.fail_at == self.calls + 1 and not self.switched:
             if self.if_card_fails == "stop":
                 raise ming.CardStopped(ming.STOPPED_NOTE)
-            self.warning = ming.switch_note(self.premium, chapters_done=1, partway=True)
-            self.fell_back = self.out_of_memory = True
-            self.label = f"Ming ({self.premium}) and Kokoro (bm_george)"
+            self._switch(ming.switch_note(self.premium, chapters_done=1, partway=True))
         super().synthesize(text, output)
-
-
-@pytest.fixture(autouse=True)
-def _premium_preview(monkeypatch: pytest.MonkeyPatch) -> None:
-    """These tests use the premium voice, a preview for now: opted into."""
-    monkeypatch.setenv("TOMECAST_PREMIUM_PREVIEW", "1")
+        FakeMing.models.append("kokoro" if self.switched else "ming")
+        said = text if self.switched else skipping(text, self.seed)
+        write_speech(output, said, self.sample_rate)
 
 
 @pytest.fixture(autouse=True)
@@ -88,6 +112,10 @@ def no_real_engine(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(cli, "known_card_speed", lambda root, engine: None)
     monkeypatch.setattr(cli, "vulkan_possible", lambda: True)
     monkeypatch.setattr(cli, "data_dir", lambda: tmp_path / "data")
+    monkeypatch.setattr(listen_back, "RecogniserServer", FakeRecogniserServer)
+    monkeypatch.setattr(listen_back, "KokoroServer", FakeKokoroServer)
+    FakeRecogniserServer.made = []
+    FakeKokoroServer.made = []
     FakeKokoro.fail_with = None
     FakeKokoro.fail_after = None
     FakeKokoro.voiced = 0
@@ -100,8 +128,8 @@ def no_real_engine(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     FakeMing.languages = []
     FakeMing.policies = []
     FakeMing.speeds = []
+    FakeMing.models = []
     FakeMing.fail_at = None
-    FakeMing.words_left_out = False
 
 
 def _book(tmp_path: Path, language: str = "en") -> Path:
@@ -115,51 +143,14 @@ def _book(tmp_path: Path, language: str = "en") -> Path:
 
 
 def test_voices_lists_the_premium_voices(capsys: pytest.CaptureFixture[str]) -> None:
+    """Offered to everyone now the listen-back check is plugged in: no opt-in."""
     assert cli.main(["voices"]) == 0
     out = capsys.readouterr().out
-    assert "Premium (Ming, a preview, needs a graphics card): UK_George, US_Emma" in out
+    assert "Premium (Ming, needs a graphics card): UK_George, US_Emma" in out
+    assert "preview" not in out.lower()
 
 
-# --- The preview has to be asked for -----------------------------------------------------
-
-
-def test_without_the_opt_in_voices_leaves_the_premium_ones_out(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.delenv("TOMECAST_PREMIUM_PREVIEW")
-    assert cli.main(["voices"]) == 0
-    out = capsys.readouterr().out
-    assert "UK_George" not in out
-    assert "Premium" not in out
-
-
-def test_without_the_opt_in_a_premium_voice_says_how_to_opt_in(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.delenv("TOMECAST_PREMIUM_PREVIEW")
-    book = _book(tmp_path)
-    for command in (["convert", str(book)], ["preview", "Hello"]):
-        assert cli.main([*command, "--voice", "US_James"]) == 1
-        err = capsys.readouterr().err
-        assert "The premium voices (Ming) are a preview" in err
-        assert "TOMECAST_PREMIUM_PREVIEW=1 tomecast convert BOOK --voice US_James" in err
-    assert FakeKokoro.made == []
-
-
-def test_without_the_opt_in_the_scan_doesnt_recommend_the_premium_voice(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.delenv("TOMECAST_PREMIUM_PREVIEW")
-    monkeypatch.setattr(
-        cli,
-        "probe",
-        lambda root, gpu, cancelled=None: Speeds(cpu=4.6, gpu=19.0, gpu_description="A card"),
-    )
-    assert cli.main(["scan"]) == 0
-    assert cli.PREMIUM_RECOMMENDED not in capsys.readouterr().out
-
-
-def test_convert_with_a_premium_voice_uses_ming_on_the_card(
+def test_convert_with_a_premium_voice_uses_ming_on_the_card_and_listens_to_every_piece(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     book = _book(tmp_path)
@@ -170,8 +161,14 @@ def test_convert_with_a_premium_voice_uses_ming_on_the_card(
     assert FakeMing.languages == ["en"]
     out = capsys.readouterr().out
     assert "voice US_James" in out
-    assert ming.UNCHECKED_NOTE in out  # until the spoken-text check is plugged in
+    assert cli.LISTENING_LINE in out
+    assert "preview" not in out.lower()
     assert " ".join(FakeKokoro.texts).endswith("It ended without a period")
+    # The recogniser: the voice's own build, started and stopped with the book.
+    (ears,) = FakeRecogniserServer.made
+    assert ears.started and ears.closed
+    assert ears.kwargs["executable"] == engine.executable
+    assert FakeKokoroServer.made == []  # nothing needed Kokoro
 
 
 def test_the_premium_voice_needs_a_graphics_card(
@@ -204,7 +201,9 @@ def test_a_german_book_stays_with_kokoro_until_the_premium_voice_is_checked_for_
 
 @pytest.fixture
 def german_checked(monkeypatch: pytest.MonkeyPatch) -> None:
+    """German measured for the premium voice, and a recogniser that hears it."""
     monkeypatch.setattr(ming, "CHECKED_LANGUAGES", frozenset({"en", "de"}))
+    monkeypatch.setattr(recogniser, "LANGUAGES", frozenset({"en", "de"}))
 
 
 def test_a_german_book_goes_to_the_premium_voice_only_if_it_may(
@@ -221,7 +220,7 @@ def test_a_german_book_goes_to_the_premium_voice_only_if_it_may(
         return allowed
 
     monkeypatch.setattr(voices, "premium_can_take", may)
-    allowed = False  # not installed, or no room on the card, or not opted into
+    allowed = False  # not installed, or no room on the card
     assert cli.main(["convert", str(book), "--yes"]) == 0
     assert not isinstance(FakeKokoro.made[-1], FakeMing)
     allowed = True
@@ -237,7 +236,7 @@ def test_a_german_book_goes_to_the_premium_voice_only_if_it_may(
 def test_routing_never_downloads_the_premium_voice(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, german_checked: None
 ) -> None:
-    """Opted in, a card with room, -y given: still no 1.74 GB download for a German book."""
+    """A card with room, -y given: still no 1.74 GB download for a German book."""
     monkeypatch.setattr(ming, "required_assets", real_premium_assets)  # really not installed
     monkeypatch.setattr(
         voices, "scan_recommendation", lambda root: machine.Recommendation("ming", 8, 8)
@@ -362,21 +361,24 @@ def test_if_card_fails_is_passed_on(tmp_path: Path) -> None:
     assert FakeMing.policies == ["cpu", "stop", "kokoro"]
 
 
-def test_without_kokoro_taking_over_kokoro_isnt_downloaded(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("policy", ["kokoro", "cpu", "stop"])
+def test_kokoros_files_come_with_the_premium_voice_whatever_happens_if_the_card_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, policy: str
 ) -> None:
-    asked: list[bool] = []
-    real = voices.prepare_voice
+    """Kokoro reads any piece the premium voice keeps skipping words in, so its files are
+    installed with it even when it won't take over from a failing card."""
+    asked: list[tuple[Asset, ...]] = []
 
-    def recording(*args: object, with_kokoro: bool = True, **kwargs: object) -> object:
-        asked.append(with_kokoro)
-        return real(*args, with_kokoro=with_kokoro, **kwargs)  # type: ignore[arg-type]
+    def recording(assets: tuple[Asset, ...], *args: object, **kwargs: object) -> Prepared:
+        asked.append(assets)
+        return Prepared(builds={})
 
-    monkeypatch.setattr(voices, "prepare_voice", recording)
+    monkeypatch.setattr(voices, "prepare", recording)
+    monkeypatch.setattr(audiocpp, "required_assets", real_kokoro_assets)
     book = _book(tmp_path)
-    assert cli.main(["convert", str(book), "--voice", "UK_George", "--if-card-fails", "cpu"]) == 0
-    assert cli.main(["convert", str(book), "--voice", "UK_George", "--force"]) == 0
-    assert asked == [False, True]
+    assert cli.main(["convert", str(book), "--voice", "UK_George", "--if-card-fails", policy]) == 0
+    (assets,) = asked
+    assert audiocpp.KOKORO_Q8 in assets and audiocpp.ESPEAK_NG in assets
 
 
 def test_with_stop_the_book_stops_keeps_its_audio_and_blames_nothing(
@@ -402,18 +404,52 @@ def test_with_stop_the_book_stops_keeps_its_audio_and_blames_nothing(
     assert len(FakeKokoro.texts) == 12  # 2, then the other 10: nothing voiced twice
 
 
-def test_a_premium_voice_failure_never_rolls_the_engine_build_back(
+def _jabberwock(tmp_path: Path) -> Path:
+    return build_epub(
+        tmp_path / "poem.epub",
+        [Page("c1.xhtml", "<p>It began. Beware the Jabberwock, my son. It ended.</p>")],
+        toc=[NavPoint("Chapter 1", "c1.xhtml")],
+        title="A Poem",
+    )
+
+
+def test_kokoro_reads_a_piece_the_premium_voice_keeps_skipping_words_in(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert cli.main(["convert", str(_jabberwock(tmp_path)), "--voice", "UK_George"]) == 0
+    stubborn = "Beware the Jabberwock, my son."
+    # The premium voice tried twice (a new seed; too short to split), then Kokoro read it.
+    assert FakeKokoro.texts.count(stubborn) == 2
+    (kokoro,) = FakeKokoroServer.made
+    assert (kokoro.texts, kokoro.voice, kokoro.backend) == ([stubborn], "bm_george", "cpu")
+    assert kokoro.closed
+    out = capsys.readouterr().out
+    assert (
+        "Note: Kokoro's George (similar British voice) read 1 piece of text that the premium "
+        "voice kept leaving words out of."
+    ) in out
+
+
+def test_words_the_premium_voice_keeps_skipping_never_roll_the_engine_build_back(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Words left out are the voice's problem, not the shared build's: no rollback."""
+    """With the check set to stop: WordsSkippedError is the voice's problem, not the build's."""
 
     def no_rollback(*args: object) -> bool:
-        raise AssertionError("a premium-voice failure must not roll a build back")
+        raise AssertionError("words left out must not roll a build back")
 
     monkeypatch.setattr(cli, "roll_back", no_rollback)
-    FakeMing.words_left_out = True
-    assert cli.main(["convert", str(_book(tmp_path)), "--voice", "UK_George"]) == 1
-    assert "words were missing" in capsys.readouterr().err
+    real = listen_back.for_engine
+
+    def stopping(*args: Any, **kwargs: Any) -> listen_back.SpokenTextCheck | None:
+        return real(*args, **{**kwargs, "on_unfixable": "stop"})
+
+    monkeypatch.setattr(listen_back, "for_engine", stopping)
+    assert cli.main(["convert", str(_jabberwock(tmp_path)), "--voice", "UK_George"]) == 1
+    err = capsys.readouterr().err
+    assert "Jabberwock" in err and "words were missing" in err
+    assert "The audio made so far is saved" in err
+    assert FakeRecogniserServer.made[-1].closed
 
 
 def test_a_kokoro_failure_can_still_roll_the_engine_build_back(
@@ -459,7 +495,7 @@ def test_the_listen_back_checks_failures_never_roll_the_build_back(
             try:
                 raise spoken_check.UncheckableTextError("only Latin-script text so far")
             except spoken_check.UncheckableTextError as error:
-                raise ming.UncheckablePiece(f"can't be checked: {error}") from error
+                raise listen_back.UncheckablePiece(f"can't be checked: {error}") from error
 
     monkeypatch.setattr(cli, "AutoKokoro", Failing)
     assert cli.main(["convert", str(_book(tmp_path))]) == 1
@@ -470,16 +506,89 @@ def test_the_listen_back_checks_failures_never_roll_the_build_back(
 def test_a_book_the_check_cant_read_is_refused_before_anything_is_voiced(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    class Unreadable:
-        note = None
-
-        def uncheckable(self, texts: object) -> str:
-            return "the listen-back check only reads Latin-script text so far ('λόγος')"
-
-        def close(self) -> None:
-            pass
-
-    monkeypatch.setattr(ming, "spoken_text_check", lambda root, engine, prep: Unreadable())
-    assert cli.main(["convert", str(_book(tmp_path)), "--voice", "UK_George"]) == 1
-    assert "the premium voice can't be checked on this book" in capsys.readouterr().err
+    _never_rolled_back(monkeypatch)
+    book = build_epub(
+        tmp_path / "greek.epub",
+        [Page("c1.xhtml", "<p>Ἐν ἀρχῇ ἦν ὁ λόγος, καὶ ὁ λόγος ἦν πρὸς τὸν θεόν.</p>")],
+        toc=[NavPoint("Chapter 1", "c1.xhtml")],
+        title="Greek",
+    )
+    assert cli.main(["convert", str(book), "--voice", "UK_George"]) == 1
+    assert "this book can't be checked for skipped words" in capsys.readouterr().err
     assert FakeKokoro.texts == []  # nothing voiced
+    assert not any(ears.started for ears in FakeRecogniserServer.made)
+
+
+# --- Starting a book again after Kokoro took over ------------------------------------------
+
+
+def test_a_book_kokoro_took_over_finishes_in_kokoro_when_run_again(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The first run: the card fails on the 4th piece, Kokoro takes over, and the run is cut
+    short after 6. The second, on a card that works again, keeps all 6 and finishes in
+    Kokoro, so the book changes voice once."""
+    book = _book_of_three(tmp_path)
+    FakeMing.fail_at = 4
+    FakeKokoro.fail_after = 6
+    args = ["convert", str(book), "--voice", "UK_George"]
+    assert cli.main(args) == 1
+    assert FakeMing.models == ["ming"] * 3 + ["kokoro"] * 3
+    capsys.readouterr()
+
+    FakeMing.fail_at = FakeKokoro.fail_after = None
+    recognisers = len(FakeRecogniserServer.made)
+    assert cli.main(args) == 0
+    out = capsys.readouterr().out
+    assert f"Note: {ming.resumed_note('UK_George')}" in out
+    assert "Picked up where the last run stopped (6 pieces)." in out
+    assert FakeMing.models == ["ming"] * 3 + ["kokoro"] * 9  # each piece once, in order
+    assert len(FakeKokoro.texts) == 12
+    assert len(FakeRecogniserServer.made) == recognisers  # Kokoro isn't listened to
+
+
+# --- tomecast doctor --------------------------------------------------------------------------
+
+
+def _doctor_sees(monkeypatch: pytest.MonkeyPatch, cards: list[GpuDevice] | None) -> None:
+    """The graphics-card build is installed, and sees ``cards`` (None: it didn't answer)."""
+    monkeypatch.setattr(ming, "required_assets", real_premium_assets)
+    monkeypatch.setattr(audiocpp, "required_assets", real_kokoro_assets)
+    monkeypatch.setattr(
+        cli,
+        "build_in_use",
+        lambda asset, root: root / "vulkan" if asset == audiocpp.AUDIOCPP_VULKAN else None,
+    )
+    monkeypatch.setattr(cli, "list_devices", lambda executable: cards)
+
+
+def _premium_line(capsys: pytest.CaptureFixture[str]) -> str:
+    assert cli.main(["doctor"]) == 0
+    (line,) = [line for line in capsys.readouterr().out.splitlines() if "Premium voice" in line]
+    return line
+
+
+def test_doctor_says_whether_the_premium_voice_is_installed_and_fits_the_card(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    roomy = GpuDevice(0, "Vulkan0", "NVIDIA RTX PRO 1000", "gpu", 6 * 2**30, 8 * 2**30)
+    _doctor_sees(monkeypatch, [roomy])
+    # Nothing installed: what choosing it downloads (the engine and Kokoro's files too).
+    assert _premium_line(capsys) == (
+        "Premium voice: not installed (opt-in, about 2.1 GB); the NVIDIA RTX PRO 1000 has room "
+        "for it"
+    )
+    monkeypatch.setattr(cli, "needs_download", lambda asset, root, verify=True: False)
+    assert _premium_line(capsys) == (
+        "Premium voice: installed; the NVIDIA RTX PRO 1000 has room for it"
+    )
+    full = GpuDevice(0, "Vulkan0", "NVIDIA RTX PRO 1000", "gpu", 1 * 2**30, 8 * 2**30)
+    _doctor_sees(monkeypatch, [full])
+    assert _premium_line(capsys) == (
+        "Premium voice: installed; the NVIDIA RTX PRO 1000 hasn't room for it (it needs 4 GiB "
+        "in all and 2 GB free)"
+    )
+    _doctor_sees(monkeypatch, [])
+    assert _premium_line(capsys).endswith("; no graphics card to run it on")
+    _doctor_sees(monkeypatch, None)
+    assert _premium_line(capsys).endswith("; the graphics cards weren't checked")

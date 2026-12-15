@@ -43,12 +43,6 @@ _DEVICES = json.dumps(
 )  # fmt: skip
 
 
-@pytest.fixture(autouse=True)
-def _premium_preview(monkeypatch: pytest.MonkeyPatch) -> None:
-    """These tests use the premium voice, a preview for now: opted into."""
-    monkeypatch.setenv("TOMECAST_PREMIUM_PREVIEW", "1")
-
-
 @pytest.fixture
 def fake_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("FAKE_LOG", str(tmp_path / "fake.log"))
@@ -80,6 +74,11 @@ def _events(tmp_path: Path, kind: str = "voiced") -> list[dict[str, object]]:
     return [event for event in events if event["event"] == kind]
 
 
+def _starts(tmp_path: Path) -> list[str]:
+    """The model each engine start loaded, in order."""
+    return [str(e["config"]["models"][0]["id"]) for e in _events(tmp_path, "start")]  # type: ignore[index]
+
+
 def _voiced(tmp_path: Path) -> list[tuple[str, str, str]]:
     """(model, backend, text) of each piece voiced, in order."""
     return [
@@ -95,9 +94,11 @@ def _engine(tmp_path: Path, script: Path, **kwargs: object) -> AutoMing:
 def _convert(
     book: Book, engine: AutoMing, output: Path, workdir: Path, **kwargs: object
 ) -> tuple[list[ConversionProgress], object]:
-    """Convert as the command line and the window do: the engine knows where the book is."""
+    """Convert as the command line and the window do: the engine knows where the book is,
+    and a book Kokoro took over before finishes in Kokoro."""
     position = BookPosition(_pieces_all(book))
     engine.where = position.where
+    engine.resume_from(workdir)
     seen: list[ConversionProgress] = []
 
     def progress(report: ConversionProgress) -> None:
@@ -319,11 +320,12 @@ def test_with_stop_the_book_stops_and_resumes_on_a_working_card(
     assert _sample_rate(output) == 44_100
 
 
-def test_a_book_kokoro_took_over_resumes_in_the_same_work_folder(
+def test_a_book_kokoro_took_over_finishes_in_kokoro_when_started_again(
     tmp_path: Path, fake_server: Path, book: Book, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Stopped after Kokoro took over, then made on a working card: nothing is voiced twice,
-    the Ming and Kokoro pieces made so far are both kept, and the rest is Ming's."""
+    """Stopped after Kokoro took over, then started again on a working card: the pieces made so
+    far (Ming's and Kokoro's) are kept, nothing is voiced twice, and Kokoro reads the rest, so
+    the book changes voice once, not back and forth."""
     pieces = [c.text for c in _pieces(book)]
     monkeypatch.setenv("FAKE_ONLY_MODEL", "ming")
     monkeypatch.setenv("FAKE_OOM_VULKAN_AFTER", "4")
@@ -347,14 +349,56 @@ def test_a_book_kokoro_took_over_resumes_in_the_same_work_folder(
     first = _voiced(tmp_path)
     assert [m for m, _, _ in first] == ["ming"] * 4 + ["kokoro"] * 2
 
-    monkeypatch.delenv("FAKE_OOM_VULKAN_AFTER")
-    _seen, result = _convert(book, _engine(tmp_path, fake_server), output, workdir)
+    monkeypatch.delenv("FAKE_OOM_VULKAN_AFTER")  # the card works again
+    again = _engine(tmp_path, fake_server)
+    _seen, result = _convert(book, again, output, workdir)
 
     assert result.reused_chunks == 6  # type: ignore[attr-defined]
     voiced = _voiced(tmp_path)
     assert [text for _, _, text in voiced] == pieces  # each once, in order, across both runs
-    assert [m for m, _, _ in voiced] == ["ming"] * 4 + ["kokoro"] * 2 + ["ming"] * (len(pieces) - 6)
+    assert [m for m, _, _ in voiced] == ["ming"] * 4 + ["kokoro"] * (len(pieces) - 4)
+    assert {b for m, b, _ in voiced if m == "kokoro"} == {"vulkan"}  # on the card that works
+    assert _starts(tmp_path)[-1] == "kokoro"  # Ming wasn't even started the second time
+    assert again.switched_to == "bm_george" and not again.listen_back
+    assert again.warning == (
+        "The graphics card stopped working the last time, so Kokoro's George (similar British "
+        "voice) reads the rest of this book, as it started to."
+    )
+    assert again.label == "Ming (UK_George) and Kokoro (bm_george)"  # the narrators credited
     assert _sample_rate(output) == 44_100
+
+
+def test_a_book_kokoro_took_over_from_the_start_finishes_in_kokoro_too(
+    tmp_path: Path, fake_server: Path, book: Book, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_ONLY_MODEL", "ming")
+    monkeypatch.setenv("FAKE_CRASH_VULKAN", "1")
+    workdir = tmp_path / "work"
+    control = ConversionControl()
+    engine = _engine(tmp_path, fake_server)
+
+    def stop_after_two(report: ConversionProgress) -> None:
+        if len(_events(tmp_path)) >= 2:
+            control.cancel()
+
+    with engine, pytest.raises(ConversionCancelled):
+        convert_book(
+            book, engine, tmp_path / "alice.m4b", workdir=workdir, control=control,
+            progress=stop_after_two,
+        )  # fmt: skip
+    monkeypatch.delenv("FAKE_CRASH_VULKAN")  # Ming would work now
+    _convert(book, _engine(tmp_path, fake_server), tmp_path / "alice.m4b", workdir)
+    assert {m for m, _, _ in _voiced(tmp_path)} == {"kokoro"}
+    assert [text for _, _, text in _voiced(tmp_path)] == [c.text for c in _pieces(book)]
+
+
+def test_a_book_kokoro_never_took_over_carries_on_in_the_premium_voice(
+    tmp_path: Path, fake_server: Path, book: Book
+) -> None:
+    """Started again with only the premium voice's pieces (and none at all): still Ming."""
+    engine = _engine(tmp_path, fake_server)
+    engine.resume_from(tmp_path / "no work folder yet")
+    assert engine.switched_to is None and engine.listen_back and engine.warning is None
 
 
 # --- The note ------------------------------------------------------------------------------

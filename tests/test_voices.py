@@ -10,16 +10,10 @@ from tomecast.downloads import Asset
 from tomecast.engines import audiocpp, ming
 from tomecast.hardware import GpuDevice
 from tomecast.machine import Machine, Memory, Power, recommend
-from tomecast.manifest import AUDIOCPP_VULKAN, ESPEAK_NG, KOKORO_Q8, MING_Q8
+from tomecast.manifest import AUDIOCPP_VULKAN, ESPEAK_NG, KOKORO_Q8, MING_Q8, RECOGNISER
 from tomecast.workdirs import work_folder
 
 GiB = 2**30
-
-
-@pytest.fixture(autouse=True)
-def _premium_preview(monkeypatch: pytest.MonkeyPatch) -> None:
-    """These tests use the premium voice, a preview for now: opted into."""
-    monkeypatch.setenv("TOMECAST_PREMIUM_PREVIEW", "1")
 
 
 def test_every_voice_belongs_to_one_engine() -> None:
@@ -126,35 +120,38 @@ def _installed(monkeypatch: pytest.MonkeyPatch, *assets: Asset) -> None:
     )
 
 
-def test_the_premium_voice_may_take_a_book_only_when_opted_in_installed_and_fitting(
+EVERYTHING_PREMIUM = (AUDIOCPP_VULKAN, MING_Q8, RECOGNISER, ESPEAK_NG, KOKORO_Q8)
+
+
+def test_the_premium_voice_may_take_a_book_only_when_installed_and_fitting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, room_on_the_card: None
 ) -> None:
     root = tmp_path / "data"
-    _installed(monkeypatch, AUDIOCPP_VULKAN, MING_Q8)
+    _installed(monkeypatch, *EVERYTHING_PREMIUM)
     assert voices.premium_can_take(root, use_gpu=True)
     assert not voices.premium_can_take(root, use_gpu=False)  # the card isn't in use
-    monkeypatch.delenv("TOMECAST_PREMIUM_PREVIEW")  # not opted into
-    assert not voices.premium_can_take(root, use_gpu=True)
 
 
+@pytest.mark.parametrize("missing", [MING_Q8, RECOGNISER, KOKORO_Q8], ids=lambda a: a.id)
 def test_routing_never_downloads_the_premium_voice(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, room_on_the_card: None
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, room_on_the_card: None, missing: Asset
 ) -> None:
-    _installed(monkeypatch, AUDIOCPP_VULKAN)  # the engine, but not the 1.74 GB model
+    """Not the 1.74 GB model, nor what its check needs (the recogniser, and Kokoro)."""
+    _installed(monkeypatch, *(asset for asset in EVERYTHING_PREMIUM if asset != missing))
     assert not voices.premium_can_take(tmp_path / "data", use_gpu=True)
 
 
 def test_the_premium_voice_takes_a_book_only_on_a_card_with_room(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _installed(monkeypatch, AUDIOCPP_VULKAN, MING_Q8)
+    _installed(monkeypatch, *EVERYTHING_PREMIUM)
     monkeypatch.setattr(
         voices, "scan_recommendation", lambda root: machine.Recommendation("kokoro", 8, 8)
     )
     assert not voices.premium_can_take(tmp_path / "data", use_gpu=True)
 
 
-def test_the_scan_recommends_the_premium_voice_only_when_opted_in(
+def test_the_scan_recommends_the_premium_voice_on_a_card_with_room(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = tmp_path / "data"
@@ -164,23 +161,26 @@ def test_the_scan_recommends_the_premium_voice_only_when_opted_in(
     big = GpuDevice(0, "Vulkan0", "A big card", "gpu", 6 * GiB, 8 * GiB)
     monkeypatch.setattr(voices, "list_devices", lambda executable: [big])
     assert voices.scan_recommendation(root).voice == "ming"
-    monkeypatch.delenv("TOMECAST_PREMIUM_PREVIEW")
+    small = GpuDevice(0, "Vulkan0", "A small card", "gpu", 2 * GiB, 3 * GiB)
+    monkeypatch.setattr(voices, "list_devices", lambda executable: [small])
     assert voices.scan_recommendation(root).voice == "kokoro"
 
 
 def test_each_voice_needs_its_own_files() -> None:
     assert voices.required_assets("af_heart", True) == audiocpp.required_assets(True)
-    # Kokoro's files too, so Kokoro can take over if the card fails without downloading.
-    assert voices.required_assets("UK_George", True) == (
-        AUDIOCPP_VULKAN, MING_Q8, ESPEAK_NG, KOKORO_Q8,
-    )  # fmt: skip
-    without = voices.required_assets("UK_George", True, with_kokoro=False)
-    assert without == (AUDIOCPP_VULKAN, MING_Q8)
+    # The recogniser for its check, and always Kokoro's files: Kokoro reads the chunks the
+    # premium voice keeps skipping words in, and takes over if the card fails, whatever
+    # --if-card-fails says, so neither downloads anything partway through a book.
+    assert voices.required_assets("UK_George", True) == EVERYTHING_PREMIUM
 
 
 def test_the_premium_download_says_its_size_and_that_it_needs_a_card() -> None:
     assert voices.premium_note([ESPEAK_NG, KOKORO_Q8]) is None
-    note = voices.premium_note([AUDIOCPP_VULKAN, MING_Q8])
+    note = voices.premium_note([AUDIOCPP_VULKAN, MING_Q8, RECOGNISER])
+    assert note == "The premium voice is about 1.9 GB to download and needs a graphics card."
+    # The voice alone, on a computer that already has the engine and Kokoro: 60 MB more for
+    # the recogniser.
+    note = voices.premium_note([MING_Q8, RECOGNISER])
     assert note == "The premium voice is about 1.8 GB to download and needs a graphics card."
 
 
@@ -199,6 +199,9 @@ def test_new_engine_builds_are_checked_by_every_installed_voice_on_them(
     assert names("af_heart") == ["Kokoro"]  # Ming isn't installed
     assert names("UK_George") == ["Ming"]  # nor is Kokoro: its check isn't run without it
     installed.update({KOKORO_Q8, ESPEAK_NG, MING_Q8})
+    # Ming's check runs its recogniser too, so a Kokoro run needs that file to check Ming.
+    assert names("af_heart") == ["Kokoro"]
+    installed.add(RECOGNISER)
     assert names("af_heart") == ["Kokoro", "Ming"]
     assert names("UK_George") == ["Kokoro", "Ming"]
     # Ming runs only on the graphics-card build, so the CPU build is Kokoro's alone.
@@ -219,16 +222,17 @@ def test_the_work_folder_tells_the_two_voices_apart(tmp_path: Path) -> None:
     assert premium == work_folder(root, book, "UK_George", 1.75, use_gpu=True)
 
 
-def test_pieces_made_without_the_spoken_check_are_never_reused_with_it(
+def test_pieces_made_before_the_spoken_check_are_never_reused_with_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """The preview keyed its unchecked pieces "spoken-check=off": another work folder."""
     book = tmp_path / "book.epub"
     book.write_bytes(b"a book")
     root = tmp_path / "data"
-    unchecked = work_folder(root, book, "UK_George", 1.0, use_gpu=True)
-    monkeypatch.setattr(ming, "TRANSCRIBER", lambda root: object())
-    assert work_folder(root, book, "UK_George", 1.0, use_gpu=True) != unchecked
-    assert ming.preview_enabled() and ming.preview_note() is None  # no preview any more
+    checked = work_folder(root, book, "UK_George", 1.0, use_gpu=True)
+    old_key = ming.work_key("UK_George").replace("spoken-check=on", "spoken-check=off")
+    monkeypatch.setattr(ming, "work_key", lambda voice: old_key)
+    assert work_folder(root, book, "UK_George", 1.0, use_gpu=True) != checked
 
 
 # --- The recommendation ----------------------------------------------------------------------

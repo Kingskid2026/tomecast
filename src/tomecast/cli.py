@@ -43,6 +43,7 @@ from tomecast.downloads import (
     installed_sha256,
     is_installed,
     mark_proven,
+    needs_download,
     roll_back,
     waiting_check,
 )
@@ -61,13 +62,16 @@ from tomecast.engines.audiocpp import (
     glibc_version,
 )
 from tomecast.engines.ming import AutoMing
-from tomecast.hardware import list_devices, vulkan_possible
+from tomecast.hardware import GpuDevice, list_devices, pick_device, vulkan_possible
 from tomecast.machine import (
     LOW_MEMORY,
     ON_BATTERY,
+    PREMIUM_MIN_FREE_GPU_BYTES,
+    PREMIUM_MIN_GPU_BYTES,
     Machine,
     Recommendation,
     memory_note,
+    premium_fits,
     recommend,
     scan_machine,
 )
@@ -135,8 +139,7 @@ def build_parser() -> argparse.ArgumentParser:
     convert.add_argument(
         "--voice", default=DEFAULT_VOICE, choices=voices.ALL_VOICES, metavar="VOICE",
         help=f"voice (default: {DEFAULT_VOICE}; see `tomecast voices`). The premium voices, "
-        f"such as {ming.DEFAULT_VOICE}, need a graphics card and are a preview for now: set "
-        f"{ming.PREVIEW_ENV}=1 to try them",
+        f"such as {ming.DEFAULT_VOICE}, need a graphics card",
     )  # fmt: skip
     convert.add_argument(
         "--speed",
@@ -237,8 +240,7 @@ def build_parser() -> argparse.ArgumentParser:
     preview.add_argument(
         "--voice", default=DEFAULT_VOICE, choices=voices.ALL_VOICES, metavar="VOICE",
         help=f"voice (default: {DEFAULT_VOICE}; see `tomecast voices`). The premium voices, "
-        f"such as {ming.DEFAULT_VOICE}, need a graphics card and are a preview for now: set "
-        f"{ming.PREVIEW_ENV}=1 to try them",
+        f"such as {ming.DEFAULT_VOICE}, need a graphics card",
     )  # fmt: skip
     preview.add_argument(
         "--speed", type=_speed, default=1.0,
@@ -325,12 +327,9 @@ def _voices() -> int:
     for code, language in languages.items():
         names = [v for v in VOICES if v.startswith(code)]
         print(f"{language}: {', '.join(names)}")
-    premium = ming.preview_enabled()  # listed only once the preview is opted into
-    if premium:
-        print(f"\nPremium (Ming, a preview, needs a graphics card): {', '.join(ming.VOICES)}")
+    print(f"\nPremium (Ming, needs a graphics card): {', '.join(ming.VOICES)}")
     print(f"\nDefault: {DEFAULT_VOICE}. Use one with `tomecast convert BOOK --voice NAME`.")
-    if premium:
-        print("The premium voice is downloaded the first time it's used, after asking.")
+    print("The premium voice is downloaded the first time it's used, after asking.")
     return 0
 
 
@@ -391,10 +390,7 @@ def _convert(args: argparse.Namespace) -> int:
     for warning in warnings:
         print(f"Note: {warning}", file=sys.stderr)
     try:
-        builds = _prepare(
-            use_gpu, root, assume_yes=args.yes, voice=voice,
-            with_kokoro=args.if_card_fails == "kokoro",
-        ).builds  # fmt: skip
+        builds = _prepare(use_gpu, root, assume_yes=args.yes, voice=voice).builds
         workdir = work_folder(root, book_path, voice, speed, use_gpu=use_gpu, builds=builds)
     except OSError as error:
         raise CliError(str(error)) from error
@@ -435,6 +431,7 @@ def _convert(args: argparse.Namespace) -> int:
             position = ming.BookPosition(plan)  # which chapters a premium-voice note names
             if isinstance(engine, AutoMing):
                 engine.where = position.where
+                engine.resume_from(workdir)  # a book Kokoro took over finishes in Kokoro
             with engine as running:
                 print(_hardware_line(running, args.gpu))
 
@@ -456,7 +453,9 @@ def _convert(args: argparse.Namespace) -> int:
                     print(_estimate_line(words, speed, speedup, voice_speed=voice_speed))
                 # The listen-back check, for a voice that asks for it (not Kokoro): a speech
                 # recogniser on the CPU hears every piece, until the book is made.
-                check = listen_back.for_engine(root, running, prep=prep, language=book.language)
+                check = voices.listen_back_check(
+                    root, running, voice, prep=prep, language=book.language, builds=builds
+                )
                 if check is not None:
                     if reason := check.uncheckable(c.text for c in plan if c.speakable):
                         raise CliError(f"this book can't be checked for skipped words: {reason}")
@@ -614,10 +613,7 @@ def _route(
 ) -> tuple[voices.Route, float]:
     """The voice for a book in ``language`` (see :func:`tomecast.voices.route`) and the speed
     it's made at, printing why if either isn't what was asked for. A premium voice is refused
-    while the preview isn't opted into (with how to opt in) and without a graphics card;
-    above 2x it's made at 2x. A Kokoro voice is never refused."""
-    if ming.is_ming_voice(voice) and not ming.preview_enabled():
-        raise CliError(ming.PREVIEW_OFF_NOTE.format(voice=voice))
+    without a graphics card; above 2x it's made at 2x. A Kokoro voice is never refused."""
     route = voices.route(voice, language, premium_ok=lambda: voices.premium_can_take(root, use_gpu))
     if route.note:
         print(f"Note: {route.note}")
@@ -627,8 +623,6 @@ def _route(
         raise CliError(voices.NEEDS_GPU)
     if speed > ming.MAX_SPEED:
         print(f"Note: {ming.CAPPED_NOTE}")
-    if note := ming.preview_note():
-        print(f"Note: {note}")
     return route, ming.capped_speed(speed)
 
 
@@ -724,6 +718,7 @@ def _doctor() -> int:
     print(f"Python: {platform.python_version()}")
     print(f"Vulkan possible: {'yes' if vulkan_possible() else 'no'}")
     vulkan = build_in_use(AUDIOCPP_VULKAN, root)
+    devices: list[GpuDevice] | None = None
     if vulkan is not None:
         devices = list_devices(vulkan / EXECUTABLE)
         if devices is None:
@@ -739,11 +734,43 @@ def _doctor() -> int:
             print("Vulkan devices: none found")
     else:
         print("Vulkan devices: not checked (the graphics-card engine isn't installed yet)")
+    print(f"Premium voice: {_premium_state(root, devices)}")
     print(f"Data folder: {root}")
     print("Installed:")
     for asset in ASSETS:
         print(f"  {asset.name}{' (opt-in)' if asset.opt_in else ''}: {_install_state(asset, root)}")
     return 0
+
+
+def _premium_state(root: Path, devices: list[GpuDevice] | None) -> str:
+    """For ``tomecast doctor``: whether the premium voice is installed, and whether the card
+    the engine would use has room for it (the scan's rule, :func:`tomecast.machine.recommend`):
+    ``"installed; the NVIDIA RTX PRO 1000 has room for it"``. ``devices`` are the cards the
+    installed graphics-card build sees (``None``: not known)."""
+    missing = [
+        asset
+        for asset in voices.required_assets(ming.DEFAULT_VOICE, True)
+        if needs_download(asset, root, verify=False)
+    ]
+    if not missing:
+        installed = "installed"
+    elif any(asset.opt_in for asset in missing):
+        size = sum(asset.size for asset in missing) / 1e9
+        installed = f"not installed (opt-in, about {size:.1f} GB)"
+    else:
+        installed = "installed, but the voice engine's own files aren't yet"
+    if devices is None:
+        return f"{installed}; the graphics cards weren't checked"
+    card = pick_device(devices)
+    if card is None:
+        return f"{installed}; no graphics card to run it on"
+    if premium_fits(card):
+        return f"{installed}; the {card.description} has room for it"
+    return (
+        f"{installed}; the {card.description} hasn't room for it "
+        f"(it needs {PREMIUM_MIN_GPU_BYTES / 2**30:.0f} GiB in all and "
+        f"{PREMIUM_MIN_FREE_GPU_BYTES / 1e9:.0f} GB free)"
+    )
 
 
 def _install_state(asset: Asset, root: Path) -> str:
@@ -1059,7 +1086,6 @@ def _prepare(
     assume_yes: bool,
     take_over: bool = False,
     voice: str = DEFAULT_VOICE,
-    with_kokoro: bool = True,
 ) -> Prepared:
     """Download what a run needs (after asking), and switch to new engine builds only once
     they pass their self-check. Prints a note when an update was kept back. ``take_over``
@@ -1109,7 +1135,6 @@ def _prepare(
             root,
             voice,
             use_gpu,
-            with_kokoro=with_kokoro,
             consent=consent,
             on_download=_download_printer,
             on_check=checking,
