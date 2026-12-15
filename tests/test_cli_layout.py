@@ -16,7 +16,8 @@ from typing import Any
 
 import pytest
 from epub_factory import NavPoint, Page, build_epub
-from pdf_factory import build_sample_book
+from fake_ocr import LOOP, FakeReader, no_real_ocr
+from pdf_factory import PAGE_HEIGHT, PAGE_WIDTH, PageBuilder, build_pdf, build_sample_book
 from test_cli import FakeKokoro, no_real_engine  # noqa: F401  (the fixture makes the engine fake)
 
 from tomecast import cli, layout_pass
@@ -486,3 +487,95 @@ def test_ai_cleanup_judges_the_pdf_as_it_was_read(
         assert judged[0] != by_the_rules
     else:
         assert judged[0] == by_the_rules
+
+
+# --- With --ocr: the pages OCR read, then the pass, once ---------------------------------------
+
+SCANNED = [
+    "One dollar and eighty-seven cents. That was all.",
+    "Three times Della counted it. And the next day would be Christmas.",
+    "There was clearly nothing to do but flop down on the shabby little couch and howl.",
+]
+
+
+def _plate_pdf(tmp_path: Path) -> tuple[Path, list[str]]:
+    """A text PDF with one page that's a picture (page 3), and its pages' words."""
+    words = ["It began.", "It went on.", "It ended.", "That was all."]
+    pages = [PageBuilder().paragraph([text]).page for text in words]
+    pages.insert(2, PageBuilder().picture(0, 0, PAGE_WIDTH, PAGE_HEIGHT).page)
+    return build_pdf(tmp_path / "plate.pdf", pages, title="A Plate"), words
+
+
+def test_ocr_reads_the_picture_pages_then_the_pass_reads_the_book_once_with_them(
+    tmp_path: Path,
+    fake_pass: Pass,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """With --ocr and --ai-layout, the usual reader finds the picture page, OCR reads it, and
+    the pass reads the book once, with that page as OCR read it: no word is lost, and the
+    order is the book's."""
+    path, words = _plate_pdf(tmp_path)
+    no_real_ocr(monkeypatch, FakeReader(["Della counted it."]))
+
+    assert cli.main(["convert", str(path), "--ocr", "--ai-layout", "--yes"]) == 0
+
+    captured = capsys.readouterr()
+    assert "Read 1 scanned page in" in captured.out
+    assert re.search(r"^Read the layout with AI: 5 pages in \d+s", captured.err, re.MULTILINE)
+    assert len(fake_pass.made) == 1  # the pass ran once, after OCR
+    assert fake_pass.detector.pages == 4  # the pages with text: OCR read the picture
+    expected = [*words[:2], "Della counted it.", *words[2:]]
+    assert " ".join(FakeKokoro.texts).split() == " ".join(expected).split()
+
+
+def test_a_page_ocr_read_only_in_part_is_still_named_after_the_pass(
+    tmp_path: Path,
+    fake_pass: Pass,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    path, _ = _plate_pdf(tmp_path)
+    no_real_ocr(monkeypatch, FakeReader([*[LOOP] * 4]))
+
+    assert cli.main(["convert", str(path), "--ocr", "--ai-layout", "--yes"]) == 0
+
+    out = capsys.readouterr().out
+    # Once when it's read, and once more in the notes at the end (the book's warnings).
+    assert out.count("Scanned page 3 couldn't be read in full.") == 2
+
+
+def test_with_ocr_a_pdf_without_picture_pages_is_read_by_the_pass_as_asked(
+    tmp_path: Path,
+    fake_pass: Pass,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    no_real_ocr(monkeypatch, FakeReader([]))
+
+    assert cli.main(["convert", str(_pdf(tmp_path)), "--ocr", "--ai-layout", "--yes"]) == 0
+
+    captured = capsys.readouterr()
+    assert re.search(r"^Read the layout with AI: 7 pages in ", captured.err, re.MULTILINE)
+    assert len(fake_pass.made) == 1
+    assert "scanned page" not in captured.out
+
+
+def test_on_a_whole_scan_the_pass_changes_nothing_and_says_so(
+    tmp_path: Path,
+    fake_pass: Pass,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    picture = PageBuilder().picture(0, 0, PAGE_WIDTH, PAGE_HEIGHT).page
+    path = build_pdf(tmp_path / "scan.pdf", [picture] * 3, title="A Scan")
+    no_real_ocr(monkeypatch, FakeReader(SCANNED))
+
+    assert cli.main(["convert", str(path), "--ocr", "--ai-layout", "--yes"]) == 0
+
+    captured = capsys.readouterr()
+    assert (
+        "Note: --ai-layout changes nothing on a scan: OCR reads each page by its layout already.\n"
+    ) in captured.err
+    assert fake_pass.made == []  # not run, and its model not downloaded for it
+    assert " ".join(FakeKokoro.texts).split() == " ".join(SCANNED).split()
