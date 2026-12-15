@@ -242,7 +242,8 @@ def test_without_the_layout_extra_it_says_how_to_add_it(
 
     err = capsys.readouterr().err
     assert "--ai-layout needs Tomecast's layout extra (ONNX Runtime)" in err
-    assert "uv tool install 'tomecast[layout]'" in err
+    assert f"Add it with: {no_extra.install_extra}" in err
+    assert " 'tomecast[layout]>=" in err
     assert not is_installed(layout_pass.MODEL, tmp_path / "data")  # nothing downloaded first
 
 
@@ -456,5 +457,5 @@ def test_doctor_says_when_the_add_on_is_installed_or_lacks_its_extra(
     assert cli.main(["doctor"]) == 0
     assert (
         "--ai-layout, AI page layout for PDFs (Docling Heron): downloaded, but needs the "
-        "layout extra: uv tool install 'tomecast[layout]'" in capsys.readouterr().out
+        f"layout extra: {no_extra.install_extra}\n" in capsys.readouterr().out
     )
