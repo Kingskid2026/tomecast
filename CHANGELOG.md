@@ -1,5 +1,61 @@
 # Changelog
 
+## [0.2.1](https://github.com/Kingskid2026/tomecast/compare/v0.2.0...v0.2.1) (2026-12-15)
+
+
+### Features
+
+* add Ming-3.0-tts as a premium voice ([#62](https://github.com/Kingskid2026/tomecast/issues/62)) ([beaf7e3](https://github.com/Kingskid2026/tomecast/commit/beaf7e3a9a3e5944d4251b4236ab4ff33911a349)), closes [#11](https://github.com/Kingskid2026/tomecast/issues/11)
+* listen back for skipped words with a speech recogniser ([#65](https://github.com/Kingskid2026/tomecast/issues/65)) ([cee0a59](https://github.com/Kingskid2026/tomecast/commit/cee0a59ec5547dc70a34e59e8ae1f04ec273c9dc))
+* move the voice engine to audio.cpp 0.9.8 ([#84](https://github.com/Kingskid2026/tomecast/issues/84)) ([058189e](https://github.com/Kingskid2026/tomecast/commit/058189eacd424e148b2e12ee09a5baf225cd2ef5))
+* optional Docling Heron layout pass for PDF pages ([#12](https://github.com/Kingskid2026/tomecast/issues/12)) ([#59](https://github.com/Kingskid2026/tomecast/issues/59)) ([249477f](https://github.com/Kingskid2026/tomecast/commit/249477f53ae6c3177e801a7ee34b3847acb0bb84))
+* read PDFs with the AI layout pass from the command line and the window ([#131](https://github.com/Kingskid2026/tomecast/issues/131)) ([489c685](https://github.com/Kingskid2026/tomecast/commit/489c685fc750feb8f4c2107024808182741e8478))
+
+
+### Bug Fixes
+
+* check that contents, copyright and preview sections look the part, and clean long paragraphs fast ([#98](https://github.com/Kingskid2026/tomecast/issues/98)) ([ed1fd5f](https://github.com/Kingskid2026/tomecast/commit/ed1fd5f57052c2461e70369c7c737838c9509e44))
+* check the book's text against the voice, add --language, and plain CLI messages ([#119](https://github.com/Kingskid2026/tomecast/issues/119)) ([995c8a1](https://github.com/Kingskid2026/tomecast/commit/995c8a1302926411e702eabcb575c57ab5274e7c))
+* check the convert output can be written, and isn't the book ([#113](https://github.com/Kingskid2026/tomecast/issues/113)) ([b3f5bf6](https://github.com/Kingskid2026/tomecast/commit/b3f5bf67a367e4faa1d49549e7199851206a8cb6))
+* filter book text out of terminal escapes, keep logs in order, stop tidily on hang-up ([#117](https://github.com/Kingskid2026/tomecast/issues/117)) ([3fca06c](https://github.com/Kingskid2026/tomecast/commit/3fca06cbe28f52514c633f730930f98634c1ebcb))
+* HTML and DOCX readers: heading levels, metadata, DOCX body walk, runs, notes and errors ([#94](https://github.com/Kingskid2026/tomecast/issues/94)) ([137a5ef](https://github.com/Kingskid2026/tomecast/commit/137a5ef165a28db70944571c02847b3972da19e7))
+* install Tomecast 0.2 or newer on uv's own Python, and stop on old glibc ([#122](https://github.com/Kingskid2026/tomecast/issues/122)) ([0c9c9b8](https://github.com/Kingskid2026/tomecast/commit/0c9c9b8cdfd7d8ce4ad60e4c18a39bafa3c0be4f))
+* keep EPUB and HTML structure around drop caps, pictures and sparse TOCs ([#102](https://github.com/Kingskid2026/tomecast/issues/102)) ([100b28c](https://github.com/Kingskid2026/tomecast/commit/100b28c3a12f2fe342a18c15c7d778622a273a00))
+* keep small numbered text, exponents and fractions out of PDF footnotes ([#99](https://github.com/Kingskid2026/tomecast/issues/99)) ([ec26e9c](https://github.com/Kingskid2026/tomecast/commit/ec26e9cca93680a5f3250283b85396844b8c016e))
+* keep spaced ellipses, nested quotes and abbreviations inside their sentences ([#93](https://github.com/Kingskid2026/tomecast/issues/93)) ([803155a](https://github.com/Kingskid2026/tomecast/commit/803155a81ca82ec480ba86658a4686bff65720b1))
+* keep text between marker characters, read page-break wrappers, tag captions and skip ruby text ([#126](https://github.com/Kingskid2026/tomecast/issues/126)) ([22b329f](https://github.com/Kingskid2026/tomecast/commit/22b329fb5ada48a7814ace29ab746cf7fad9482d))
+* keep the pronoun I and letters as written, and say section numbers as numbers ([#104](https://github.com/Kingskid2026/tomecast/issues/104)) ([ebf1e17](https://github.com/Kingskid2026/tomecast/commit/ebf1e178565e3b9f787c1973a9a22e14a20294bc))
+* keep the user's ticks on a re-clean, initials in titles, and close the book on Back ([#114](https://github.com/Kingskid2026/tomecast/issues/114)) ([7f0ea6d](https://github.com/Kingskid2026/tomecast/commit/7f0ea6d2b64cd88dfb11e97be172e9a1e518eff0))
+* keep words after links, afterwords and ordinal parts, skip more contents lists, and list only spoken names ([#112](https://github.com/Kingskid2026/tomecast/issues/112)) ([4e1c65d](https://github.com/Kingskid2026/tomecast/commit/4e1c65dcdabc4db7bf1c9df99cbd16698c0930de))
+* look for front matter only at the start of the book ([#107](https://github.com/Kingskid2026/tomecast/issues/107)) ([de27546](https://github.com/Kingskid2026/tomecast/commit/de275465ca1b8388eea262807f63e40cf59262f2))
+* make a new engine build see every graphics card the build in use sees ([#88](https://github.com/Kingskid2026/tomecast/issues/88)) ([f7fa9a3](https://github.com/Kingskid2026/tomecast/commit/f7fa9a36c4331c4a49812549fa298e1de2518ef3))
+* never remember a speed test pass the graphics card spent compiling shaders ([#130](https://github.com/Kingskid2026/tomecast/issues/130)) ([a7ad0d8](https://github.com/Kingskid2026/tomecast/commit/a7ad0d8bbe0a20d9f440a7c00503bc0d84a29265))
+* pass tags through a metadata file, write ISO 639-2 languages and refuse huge covers ([#121](https://github.com/Kingskid2026/tomecast/issues/121)) ([718cdf4](https://github.com/Kingskid2026/tomecast/commit/718cdf4d47ef4d8ad38244f884f112d075ea3abb))
+* read accented and fullwidth letters, long Chinese numbers, and drop the Japanese voices ([#120](https://github.com/Kingskid2026/tomecast/issues/120)) ([c63e203](https://github.com/Kingskid2026/tomecast/commit/c63e203ab34b401ecf78519d6feab27e04732c52))
+* read bad bytes, odd encodings, NULs and DOCTYPE entities without losing text ([#100](https://github.com/Kingskid2026/tomecast/issues/100)) ([30870eb](https://github.com/Kingskid2026/tomecast/commit/30870eb5359733834cac7cd735dca3c45f786555))
+* read EPUB and HTML notes, back matter and hidden text the way the book tags them ([#106](https://github.com/Kingskid2026/tomecast/issues/106)) ([a463946](https://github.com/Kingskid2026/tomecast/commit/a463946b66a6627574ca0e78b4cb28b1da41c388))
+* read FB2 notes as footnotes, books with huge pictures, and sniff the FB2 root ([#92](https://github.com/Kingskid2026/tomecast/issues/92)) ([9591da9](https://github.com/Kingskid2026/tomecast/commit/9591da9d9dd3e566f566de9a1d5faca397a2beaa))
+* read PDF characters beyond U+FFFF, expert-font figures, spacing accents and monospaced text ([#97](https://github.com/Kingskid2026/tomecast/issues/97)) ([6bbfbfd](https://github.com/Kingskid2026/tomecast/commit/6bbfbfd461898f6da6931c5d11d14d6dfe2149f4))
+* read PDF running heads in pieces, section numerals, turned and damaged pages ([#101](https://github.com/Kingskid2026/tomecast/issues/101)) ([34ad6fb](https://github.com/Kingskid2026/tomecast/commit/34ad6fbf5fc5fdc1dde32d5cb5230c82c7d13ebf))
+* read TXT contents lists, headings, language and line-end hyphens ([#96](https://github.com/Kingskid2026/tomecast/issues/96)) ([3734e91](https://github.com/Kingskid2026/tomecast/commit/3734e91c10a88e6710cc318339dd428d721bd62b))
+* refuse stamped PDF scans, name picture pages, and limit covers and page counts ([#115](https://github.com/Kingskid2026/tomecast/issues/115)) ([1e212d2](https://github.com/Kingskid2026/tomecast/commit/1e212d24938fae5332f5f54905beaed7a8a908a7))
+* repaint only the sentence grid's changed rows, and hide a cover that won't show ([#127](https://github.com/Kingskid2026/tomecast/issues/127)) ([b65e019](https://github.com/Kingskid2026/tomecast/commit/b65e019eb0a15bc547f89442d78f605c974cf6ee))
+* say "the 21st of May" without a second "the" ([5341425](https://github.com/Kingskid2026/tomecast/commit/53414259c8014355fbadf2c9e88f432dd745df2c))
+* say a full disk, failed downloads and unreadable lists plainly in the window ([#124](https://github.com/Kingskid2026/tomecast/issues/124)) ([276f1c6](https://github.com/Kingskid2026/tomecast/commit/276f1c677c9557609f583797fd37221c73e4b3f5))
+* say a.m., dotted times, St./Dr., &c., units and symbols as meant ([#109](https://github.com/Kingskid2026/tomecast/issues/109)) ([7db4fcd](https://github.com/Kingskid2026/tomecast/commit/7db4fcdbf82757213db164467a841a32836caf37))
+* say bigger fractions, hyphenated mixed fractions, ranges and number signs ([#105](https://github.com/Kingskid2026/tomecast/issues/105)) ([b3ba460](https://github.com/Kingskid2026/tomecast/commit/b3ba460db158062f8396fb1e3ec23cbcf6b0fc76))
+* say money scales, ranges, shillings and pence, old ordinals and leading decimals ([#108](https://github.com/Kingskid2026/tomecast/issues/108)) ([6053e0f](https://github.com/Kingskid2026/tomecast/commit/6053e0f1f10017b7a8d78a8bbfaeb2a32aa651c0))
+* say Stop preview, play edited TRY ANY WORD text, follow KDE's animation setting ([#123](https://github.com/Kingskid2026/tomecast/issues/123)) ([a4deaa7](https://github.com/Kingskid2026/tomecast/commit/a4deaa71e6ee97e0df9bd964ff48b72172b5a12d))
+* say years in more year places, keep a short month's full stop, and read number chains ([#128](https://github.com/Kingskid2026/tomecast/issues/128)) ([5246437](https://github.com/Kingskid2026/tomecast/commit/5246437139445a8128a517e81130e4380645241e))
+* speed test warm-up, capitals in respellings and abbreviations in the names list ([#91](https://github.com/Kingskid2026/tomecast/issues/91)) ([fa322ec](https://github.com/Kingskid2026/tomecast/commit/fa322ec3aefaf2bf61aec158cba1bb132aa8aa3f))
+* start PDF chapters at their bookmarked headings, split contents from a preface, and drop Project Gutenberg boilerplate ([#95](https://github.com/Kingskid2026/tomecast/issues/95)) ([6ffe747](https://github.com/Kingskid2026/tomecast/commit/6ffe747400c346e0012ea6d8ba6a6cfdd99c1d45))
+* stop downloads at the pinned size, check free space first, and end the progress line ([#118](https://github.com/Kingskid2026/tomecast/issues/118)) ([b85be5c](https://github.com/Kingskid2026/tomecast/commit/b85be5cedbbcc73fc0cec04b1bcd465e41619f11))
+
+
+### Documentation
+
+* mark 0.2.0 as released in the README roadmap ([#78](https://github.com/Kingskid2026/tomecast/issues/78)) ([daed18e](https://github.com/Kingskid2026/tomecast/commit/daed18eadcd774a33d1b3541c27f298e15c9834c))
+
 ## [0.2.0](https://github.com/Kingskid2026/tomecast/compare/v0.1.2...v0.2.0) (2026-11-11)
 
 
