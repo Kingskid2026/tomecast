@@ -22,6 +22,9 @@ The right side is a *respelling*, not a phonetic alphabet: write the word the wa
 it so an English reader says it right, with hyphens between syllables. Capital letters
 for the stressed syllable are fine for readability; Tomecast lowercases them before speaking,
 because the pronouncer (eSpeak NG) would spell out a word in capitals letter by letter.
+Where the book's word starts with a capital letter, so does the respelling (``Della`` is
+said as ``Dell-uh``), so a sentence that starts with a fixed word still reads as a new
+sentence: the chunker takes a lowercase word after a full stop for the same sentence going on.
 
 Phonetic spellings are not supported: audio.cpp's server can't take phonemes (checked in
 v0.9.4; see docs/architecture.md, section 10), and eSpeak reads IPA symbols out by name
@@ -199,6 +202,9 @@ class Pronunciations:
         ``Alice``), the last one in the list wins, so the book's own list beats the global
         one. A capitalised entry's ALL-CAPS form gives way to an entry written in capitals.
 
+        A word that starts with a capital letter gets a respelling that starts with one too
+        (:func:`_with_capital`), whatever the case of the list's left side.
+
         The text is matched, and comes back, with its apostrophe-like marks as apostrophes
         (:func:`tomecast.marks.speakable`), the way the left sides are matched.
         """
@@ -214,9 +220,9 @@ class Pronunciations:
             )
             for any_case, key, spoken in reversed(candidates):
                 if any_case or key == found:
-                    return spoken
+                    return _with_capital(found, spoken)
                 if found == key.upper() and len(key) > 1 and not written_in_capitals:
-                    return spoken
+                    return _with_capital(found, spoken)
             return match.group()
 
         return self._pattern.sub(replace, text)
@@ -228,6 +234,28 @@ class Pronunciations:
     def written_words(self) -> frozenset[str]:
         """The lowercase left sides, for skipping words that already have a fix."""
         return frozenset(_normalise_key(e.written).lower() for e in self.entries)
+
+
+def _with_capital(written: str, spoken: str) -> str:
+    """``spoken`` with its first letter capitalised if ``written`` (the book's word) starts
+    with a capital letter: ``Della`` is said as ``Dell-uh``, not ``dell-uh``.
+
+    Only the first letter changes. Without it, a respelling at the start of a sentence would
+    join that sentence onto the one before ("late. dell-uh heard"), because the chunker
+    takes a lowercase word after a full stop for the same sentence going on (#68). With the
+    book's capital, every sentence break stays where the book has it. eSpeak says a
+    respelling the same either way (checked: ``Dell-uh``, ``Shi-vawn``, ``A-lee-sha``),
+    apart from the few words it says differently with a capital (``Polish``, ``polish``).
+    """
+    first = next((c for c in written if c.isalnum()), "")
+    if not first.isupper():
+        return spoken
+    for index, character in enumerate(spoken):
+        if character.isalnum():
+            if not character.islower():
+                return spoken
+            return spoken[:index] + character.upper() + spoken[index + 1 :]
+    return spoken
 
 
 def _normalise_key(text: str) -> str:

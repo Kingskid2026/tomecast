@@ -796,13 +796,24 @@ def test_words_lost_names_the_missing_words() -> None:
 def test_text_prep_applies_pronunciations_first_then_the_rules() -> None:
     fixes = Pronunciations((Pronunciation("Hermione", "her-MY-oh-nee"),))
     prep = TextPrep.for_language("en", fixes)
-    assert prep.body("Hermione paid $5.") == "her-my-oh-nee paid five dollars."
+    assert prep.body("Hermione paid $5.") == "Her-my-oh-nee paid five dollars."
+
+
+def test_the_rules_still_see_the_capital_of_a_fixed_name() -> None:
+    # #68: a respelling keeps the book's capital, so the rules that look for a capital after
+    # an abbreviation (a title before a name, a full stop that also ends a sentence) still
+    # find one.
+    prep = TextPrep.for_language("en", Pronunciations((Pronunciation("Della", "DELL-uh"),)))
+    assert prep.body("Gen. Della spoke.") == "General Dell-uh spoke."
+    assert prep.body("He left at 3 p.m. Della stayed.") == (
+        "He left at three pee em. Dell-uh stayed."
+    )
 
 
 def test_a_pronunciation_fix_can_cover_an_abbreviation() -> None:
     fixes = Pronunciations((Pronunciation("Dr. Who", "the Doctor"),))
     assert TextPrep.for_language("en", fixes).body("Dr. Who and Dr. Smith") == (
-        "the Doctor and Doctor Smith"
+        "The Doctor and Doctor Smith"
     )
 
 
@@ -831,5 +842,5 @@ def test_rules_come_from_the_books_language(language: str | None, is_english: bo
 def test_languages_without_rules_are_voiced_as_written() -> None:
     assert isinstance(rules_for("fr"), PassthroughRules)
     prep = TextPrep.for_language("fr", Pronunciations((Pronunciation("Paris", "pah-ree"),)))
-    assert prep.body("Le Dr. Paris a 5 chats.") == "Le Dr. pah-ree a 5 chats."
+    assert prep.body("Le Dr. Paris a 5 chats.") == "Le Dr. Pah-ree a 5 chats."
     assert prep.heading("Chapitre XII") == "Chapitre XII"

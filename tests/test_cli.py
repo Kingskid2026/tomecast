@@ -636,7 +636,7 @@ def test_convert_uses_the_global_and_the_books_pronunciation_lists(
     assert cli.main(["convert", str(book)]) == 0
 
     spoken = " ".join(FakeKokoro.texts)
-    assert "Then zawp met kwill-on." in spoken  # the book's list wins; ON was lowercased
+    assert "Then Zawp met Kwill-on." in spoken  # the book's list wins; ON was lowercased
     assert "Zorp" not in spoken
     assert "Using 3 pronunciation fixes." in capsys.readouterr().out
 
@@ -654,7 +654,7 @@ def test_convert_warns_about_bad_lines_in_a_list_and_carries_on(
     err = capsys.readouterr().err
     assert "names.pronunciations.txt, line 1" in err
     assert "names.pronunciations.txt, line 2" in err
-    assert "kwill-on" in " ".join(FakeKokoro.texts)
+    assert "Kwill-on" in " ".join(FakeKokoro.texts)
 
 
 def test_names_lists_the_unusual_words_with_counts(
@@ -735,15 +735,15 @@ def test_preview_applies_the_lists_and_the_number_rules(
     (tmp_path / "data").mkdir()
     (tmp_path / "data" / "pronunciations.txt").write_text("Galadriel → ga-LAD-ree-el\n")
     assert cli.main(["preview", "Galadriel paid $5."]) == 0
-    assert FakeKokoro.texts == ["ga-lad-ree-el paid five dollars."]
-    assert "Saying: ga-lad-ree-el paid five dollars." in capsys.readouterr().out
+    assert FakeKokoro.texts == ["Ga-lad-ree-el paid five dollars."]
+    assert "Saying: Ga-lad-ree-el paid five dollars." in capsys.readouterr().out
 
 
 def test_preview_can_use_a_books_list(tmp_path: Path, played: list[Path]) -> None:
     book = tmp_path / "story.epub"
     (tmp_path / "story.pronunciations.txt").write_text("Zorp → zawp\n")
     assert cli.main(["preview", "Zorp", "--book", str(book)]) == 0
-    assert FakeKokoro.texts == ["zawp"]
+    assert FakeKokoro.texts == ["Zawp"]
     assert cli.main(["preview", "Zorp"]) == 0
     assert FakeKokoro.texts[-1] == "Zorp"
 

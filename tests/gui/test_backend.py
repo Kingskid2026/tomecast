@@ -2182,7 +2182,7 @@ def test_a_fix_made_in_the_window_reaches_the_spoken_text(
 
     spoken = " ".join(engines.texts)
     assert "Zorp" not in spoken and "Mira" not in spoken
-    assert "zawrp walked to Glimmerdale with meer-uh." in spoken
+    assert "Zawrp walked to Glimmerdale with Meer-uh." in spoken
     # Every sentence was still spoken: the same pieces as the command line makes with the lists.
     prep = TextPrep.for_language(
         "en", pronunciations.load_for_book(tmp_path / "data", tmp_path / "names.epub")[0]
@@ -2267,7 +2267,7 @@ def test_a_read_only_book_folder_keeps_the_fix_for_the_session(
         assert not _book_list(books).exists()  # …but not saved
         backend.playName("Zorp")  # and the players use it
         qtbot.waitUntil(lambda: bool(engines.texts))
-        assert engines.texts == ["zawrp"]
+        assert engines.texts == ["Zawrp"]
     finally:
         books.chmod(0o755)
         backend.playName("Zorp")
@@ -2296,7 +2296,7 @@ def test_a_fix_that_couldnt_be_saved_still_reaches_the_conversion(
     finally:
         locked.chmod(0o755)
     assert backend.screen == "done", backend.errorMessage
-    assert any(text.startswith("zawrp") for text in engines.texts)
+    assert any(text.startswith("Zawrp") for text in engines.texts)
     assert (locked / "pronunciations.txt").read_text(encoding="utf-8") == "Zorp → zorp-o\n"
 
 
@@ -2341,7 +2341,7 @@ def test_one_thing_plays_at_a_time_with_the_fixes(
     backend.playText("anything")  # a second press stops it
     assert backend.tryPlaying is False and backend._playback is None
     # Each was voiced as the book will be: with the fixes and the number rules.
-    assert engines.texts == ["zawrp", "Mira", "zawrp met Mira on the fourth of July."]
+    assert engines.texts == ["Zawrp", "Mira", "Zawrp met Mira on the fourth of July."]
 
     backend.playName("Zorp")  # voiced already: played from the cache
     assert backend.playingName == "Zorp"
@@ -2365,7 +2365,7 @@ def test_the_voice_preview_uses_the_fixes_too(
     assert backend.previewText == "Zorp walked to Glimmerdale with Mira."  # shown as written
     backend.togglePreview()
     qtbot.waitUntil(lambda: not backend.previewPlaying)
-    assert engines.texts == ["zawrp walked to Glimmerdale with Mira."]  # spoken with the fix
+    assert engines.texts == ["Zawrp walked to Glimmerdale with Mira."]  # spoken with the fix
 
 
 # --- Engine updates, and the speed test -------------------------------------------------------

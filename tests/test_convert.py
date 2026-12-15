@@ -13,7 +13,7 @@ import pytest
 
 from tomecast.audio import write_silence
 from tomecast.book import Book, Chapter, Cover
-from tomecast.chunking import normalize_whitespace, verify_coverage
+from tomecast.chunking import Boundary, normalize_whitespace, verify_coverage
 from tomecast.convert import (
     ConversionCancelled,
     ConversionControl,
@@ -779,7 +779,37 @@ def test_pronunciation_fixes_reach_the_voice() -> None:
         "en", Pronunciations((Pronunciation("Hermione", "her-MY-oh-nee"),))
     )
     texts = [c.text for c in plan_chunks(_prep_book(), 200, prep=prep)[0]]
-    assert "her-my-oh-nee left at three forty-five pee em." in texts
+    assert "Her-my-oh-nee left at three forty-five pee em." in texts
+
+
+def test_a_respelling_that_starts_a_sentence_keeps_it_a_sentence() -> None:
+    # #68: a fix for "Della" ran "Jim was never late." and the next sentence together in one
+    # piece ("late. dell-uh doubled"), since a lowercase word after a full stop carries the
+    # sentence on. With the book's capital kept, each sentence is its own piece, as written.
+    from tomecast.pronunciations import Pronunciation, Pronunciations
+    from tomecast.textprep import TextPrep
+
+    # From "The Gift of the Magi" (O. Henry, 1905, public domain).
+    paragraph = (
+        "Jim was never late. Della doubled the fob chain in her hand. "
+        "Then she heard his step on the stair."
+    )
+    book = Book("Magi", (), "en", (Chapter("", (paragraph,)),))
+    for written in ("Della", "della"):  # a capitalised left side, and an any-case one
+        prep = TextPrep.for_language("en", Pronunciations((Pronunciation(written, "DELL-uh"),)))
+        chunks = plan_chunks(book, 200, prep=prep)[0]  # checks every character is in a chunk
+        assert [c.text for c in chunks] == [
+            "Jim was never late.",
+            "Dell-uh doubled the fob chain in her hand.",
+            "Then she heard his step on the stair.",
+        ]
+        assert [(c.sentence, c.boundary) for c in chunks] == [
+            (0, Boundary.SENTENCE),
+            (1, Boundary.SENTENCE),
+            (2, Boundary.PARAGRAPH),
+        ]
+        # No text is lost: the chunks are the paragraph, with only the fixed word respelled.
+        assert " ".join(c.text for c in chunks) == paragraph.replace("Della", "Dell-uh")
 
 
 def test_a_book_in_another_language_is_voiced_as_written() -> None:
