@@ -155,16 +155,17 @@ def _corpus() -> dict[str, list[str]]:
 
 
 def test_every_allocation_failure_in_the_binary_is_sorted_as_before() -> None:
-    # The "failed to allocate" strings in audio.cpp 0.9.4's Vulkan build (#53), filed as
-    # before the eight-word rule: a snapshot, so a change to the matcher can't move one
-    # unnoticed (the file's header says what it is and isn't).
+    # The "failed to allocate" strings in audio.cpp 0.9.4's and 0.9.8's Vulkan builds (#53),
+    # filed as before the eight-word rule: a snapshot, so a change to the matcher can't move
+    # one unnoticed (the file's header says what it is and isn't).
     corpus = _corpus()
-    assert len(corpus["card"]) == 421 and len(corpus["not the card"]) == 43
-    assert len(corpus["cut short"]) == 2  # 466 strings in all
+    assert len(corpus["card"]) == 428 and len(corpus["not the card"]) == 47
+    assert len(corpus["cut short"]) == 4  # 466 strings from 0.9.4, 13 more from 0.9.8
     assert [line for line in corpus["card"] if not out_of_graphics_memory(line)] == []
     assert [line for line in corpus["not the card"] if out_of_graphics_memory(line)] == []
-    # The whole message one of the cut-short strings starts (#66 re-review).
+    # The whole messages the cut-short strings start (#66 re-review, and 0.9.8's).
     assert out_of_graphics_memory("failed to allocate backend tensors for s3gen decoder")
+    assert out_of_graphics_memory("GigaEdge TTS failed to allocate the acoustic graph")
 
 
 @pytest.mark.parametrize(
@@ -287,6 +288,10 @@ def test_a_request_that_runs_out_of_graphics_memory_says_so_and_leaves_the_serve
     [
         (OOM_KOKORO_REPLY, False),  # the reply alone says so
         ("Ming patch graph allocation failed", True),  # only the log written meanwhile does
+        # 0.9.8's Kokoro replies of that kind, for its PL-BERT and its generator: they no
+        # longer say "failed to allocate", so the log has to.
+        ("Kokoro PL-BERT scheduled allocation failed", True),
+        ("Kokoro generator scheduled allocation failed", True),
     ],
 )
 def test_either_the_reply_or_the_log_written_meanwhile_is_enough(
