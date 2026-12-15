@@ -33,9 +33,10 @@ Plain text has no structure, so this reader finds it:
   chapter of its own titled by its "Contents" line (if it has one), so cleanup can flag it.
 - **Titles a contents list names:** in a file with no chapter lines, a "Contents" line over a
   list of titles without numbers ("THE GOLDEN BIRD", "HANS IN LUCK") makes each title that
-  comes again later, in order, on a line of its own, a chapter, and the list contents. A short
-  line standing alone over the text between the list and the first title ("Dramatis Personæ"
-  over Hamlet's cast) titles that text's section.
+  comes again later, in order, on a line of its own, a chapter, and the list contents. A title
+  cleanup could skip a story by ("The Law of Copyright") starts none. A short line standing
+  alone over the text between the list and the first title ("Dramatis Personæ" over Hamlet's
+  cast) titles that text's section, unless cleanup could skip the section by it.
 - **Paragraphs:** blank lines separate paragraphs, and lines wrapped inside a paragraph are
   joined. A word hyphenated at a line end ("pen-" + "nies") is rejoined only if the book spells
   it whole somewhere else, since most hyphens left at line ends are real ("sea-" + "nymphs").
@@ -58,7 +59,12 @@ from pathlib import Path
 
 from tomecast.book import Book
 from tomecast.chunking import normalize_whitespace
-from tomecast.cleanup import CAPTION_MAX_WORDS
+from tomecast.cleanup import (
+    CAPTION_MAX_WORDS,
+    is_matter_name,
+    is_numbered_chapter,
+    skippable_by_title,
+)
 from tomecast.readers._decoding import decode_text, readable_text
 from tomecast.readers._markup import (
     GUTENBERG_END,
@@ -315,7 +321,10 @@ def _events(text: str, book_title: str) -> list[Event]:
     chapter_lines = set(headings) - listed or _bare_roman_lines(lines) - listed
     of_titles: list[_Contents] = []
     if not chapter_lines:  # maybe titles without numbers, named by a contents list
-        of_titles, chapter_lines = _contents_of_titles(lines, listed)
+        of_titles, named = _contents_of_titles(lines, listed)
+        chapter_lines = {i for i in named if _starts_named_section(lines[i], book_title)}
+        if not chapter_lines:
+            of_titles = []
         contents = [*contents, *of_titles]
         listed |= {i for found in of_titles for i in range(found.first, found.last + 1)}
     # Only a book with chapters has a story to tell its contents apart from.
@@ -326,7 +335,11 @@ def _events(text: str, book_title: str) -> list[Event]:
     # The text between a list of titles and the first one may have a title of its own.
     section_titles: dict[int, int] = {}  # a list's last line, and the line titling what follows
     for found in of_titles:
-        title_line = _section_title(lines, found.last, taken) if found.heading in titled else None
+        title_line = (
+            _section_title(lines, found.last, taken, book_title)
+            if found.heading in titled
+            else None
+        )
         if title_line is not None:
             section_titles[found.last] = title_line
     starts = chapter_lines | titled | set(section_titles.values())
@@ -826,9 +839,9 @@ def _contents_of_titles(lines: Sequence[str], listed: set[int]) -> tuple[list[_C
         if len(named) >= 2 and len(named) * 2 >= sum(1 for entry in main if entry <= last):
             end = last
             for entry in entries[entries.index(last) + 1 :]:
-                if entry in main:
+                if entry in main or entry != end + 1:
                     break
-                end = entry  # a part listed under the last entry found ("Darzee's Chant")
+                end = entry  # a part listed right under the last entry found ("Darzee's Chant")
             found.append(_Contents(heading, entries[0], end))
             headings.update(named.values())
     return found, headings
@@ -907,22 +920,45 @@ def _named_headings(
     return named
 
 
-def _section_title(lines: Sequence[str], last: int, taken: set[int]) -> int | None:
+def _section_title(lines: Sequence[str], last: int, taken: set[int], book_title: str) -> int | None:
     """The line that titles the text between a list of titles (ending on line ``last``) and
     the first title it names, if one does: a short line standing alone that opens it, with
     more text after it before the next heading or list (``taken``). Hamlet's "Dramatis
     Personæ" titles its cast, as the play's EPUB titles the section. A line that opens with a
-    quotation mark or a bracket (an epigraph, an "[Illustration]") doesn't."""
+    quotation mark or a bracket (an epigraph, an "[Illustration]") doesn't.
+
+    Untitled, cleanup judges the section by its text, and skips it if it's short. The title
+    is only a guess, so it's never one that could get the section skipped by itself: one
+    cleanup takes for front or back matter ("Copyright, 1905, by Charles Scribner's Sons"
+    over a long preface), or one that looks numbered ("I."), which would change how cleanup
+    looks for front and back matter in the whole book.
+    """
     first = next((i for i in range(last + 1, len(lines)) if lines[i].strip()), None)
     if first is None or first in taken or not _blank(lines, first + 1):
         return None
     if not _blank(lines, first - 1):
         return None  # more of the list, or of what's under it
-    title = _without_markup(lines[first].strip())
-    if len(title) > _MAX_CHAPTER_LINE or not title[:1].isupper():
+    title = normalize_whitespace(_without_markup(lines[first]))
+    if (
+        len(title) > _MAX_CHAPTER_LINE
+        or not title[:1].isupper()
+        or skippable_by_title(title, book_title)
+        or is_numbered_chapter(title)
+    ):
         return None
     after = next((i for i in range(first + 1, len(lines)) if lines[i].strip()), None)
     return first if after is not None and after not in taken else None
+
+
+def _starts_named_section(line: str, book_title: str) -> bool:
+    """Whether a heading a contents list names starts a section of its own. Not when its
+    title has a word that cleanup can take for front or back matter by, without being only
+    the name of such matter ("The Law of Copyright", "Books by the Fire", "An Excerpt from
+    My Diary"): near the start or the end of the book, cleanup could skip that story whole
+    by its title. It stays in the section before, as on a line of its own. A title that is
+    only such a name ("INDEX", "DEDICATION") is the section it names."""
+    title = normalize_whitespace(_without_markup(line))
+    return not skippable_by_title(title, book_title) or is_matter_name(title, book_title)
 
 
 def _title_key(text: str) -> str:

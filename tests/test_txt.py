@@ -1932,6 +1932,15 @@ def _opening_then_titles(opening: str) -> str:
         # A line alone, with nothing under it before the first title (Grimm's book title).
         pytest.param("THE BROTHERS GRIMM FAIRY TALES", "", id="nothing-under-it"),
         pytest.param("these are the tales\n\nThe Golden Bird is first.", "", id="lowercase"),
+        # A title cleanup takes for front or back matter could get the section skipped by
+        # itself, and a numbered one would change how cleanup reads the whole book.
+        pytest.param(
+            "Copyright, 1905, by Charles Scribner\u2019s Sons\n\nAll rights reserved.",
+            "",
+            id="copyright",
+        ),
+        pytest.param("DEDICATION\n\nTo my mother.", "", id="dedication"),
+        pytest.param("IV.\n\nThe golden bird in its cage.", "", id="numbered"),
     ],
 )
 def test_text_before_the_first_title_is_titled_by_a_line_standing_alone_over_it(
@@ -1942,6 +1951,184 @@ def test_text_before_the_first_title_is_titled_by_a_line_standing_alone_over_it(
     book = read_txt(_write(tmp_path, text))
 
     assert titles_of(book) == ["Contents", title, "THE GOLDEN BIRD", "HANS IN LUCK"]
+    _assert_no_words_lost(text, book)
+
+
+def _spoken(text: str, tmp_path: Path) -> str:
+    """What cleanup keeps of a TXT book: its kept sections' titles and paragraphs."""
+    result = clean(read_txt(_write(tmp_path, text)))
+    return " ".join(
+        part
+        for index in result.kept
+        for part in (
+            result.book.chapters[index].title,
+            *result.book.chapters[index].paragraphs,
+        )
+    )
+
+
+PREFACE = f"{GOLDEN_BIRD} {ALICE_1} {ALICE_2}"  # 223 words
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Copyright, 1905, by Charles Scribner\u2019s Sons",
+        "Copyright 1905 by Charles Scribner\u2019s Sons",  # a notice to cleanup
+        "IMPRINT",
+    ],
+)
+def test_a_copyright_line_over_a_long_preface_doesnt_title_it(tmp_path: Path, line: str) -> None:
+    """The review's case: a line cleanup takes for a copyright page's title, standing alone
+    between a list of titles and a long preface. As the section's title, it would get the
+    preface skipped. Untitled, the section is judged by its text, and the preface is read."""
+    text = (
+        "GRIMM\u2019S FAIRY TALES\n\n\nCONTENTS:\n\nTHE GOLDEN BIRD\nHANS IN LUCK\nTHE WOLF"
+        f"\n\n\n\n{line}\n\n{_wrap(PREFACE, 70)}\n\n\n\n"
+        f"THE GOLDEN BIRD\n\n{_wrap(GOLDEN_BIRD, 70)}\n\n\n\n"
+        f"HANS IN LUCK\n\n{_wrap(HANS_IN_LUCK, 70)}\n\n\n\nTHE WOLF\n\n{_wrap(JORINDA, 70)}\n"
+    )
+
+    book = read_txt(_write(tmp_path, text))
+    result = clean(book)
+
+    assert titles_of(book) == ["", "CONTENTS:", "", "THE GOLDEN BIRD", "HANS IN LUCK", "THE WOLF"]
+    assert book.chapters[2].paragraphs == (line, PREFACE)
+    assert result.matter[:3] == (Matter.FRONT, Matter.CONTENTS, None)
+    assert PREFACE in _spoken(text, tmp_path)
+    _assert_no_words_lost(text, book)
+
+
+# Essays whose titles have words cleanup takes for front or back matter by: a copyright
+# page's, an "Also by" list's and a preview's. Each is an essay of the book. The diary
+# excerpt is much shorter than the essays before it, as a preview of another book is.
+ESSAYS = f"""ESSAYS
+
+by A. Writer
+
+
+Contents
+
+ The Law of Copyright
+ The Golden Bird
+ Hans in Luck
+ An Excerpt from My Diary
+ Jorinda
+ Books by the Fire
+ Index
+
+
+
+
+THE LAW OF COPYRIGHT
+
+{_wrap(PREFACE, 70)}
+
+
+THE GOLDEN BIRD
+
+{_wrap(PREFACE, 70)}
+
+
+HANS IN LUCK
+
+{_wrap(PREFACE, 70)}
+
+
+AN EXCERPT FROM MY DIARY
+
+{_wrap(ALICE_3, 70)}
+
+
+JORINDA
+
+{_wrap(JORINDA, 70)}
+
+
+BOOKS BY THE FIRE
+
+{_wrap(ISHMAEL, 70)}
+
+
+INDEX
+
+Birds, golden, 1, 9. Diary, 12. Fire, books by the, 17.
+"""
+
+
+def test_a_title_cleanup_could_skip_a_story_by_starts_no_section(tmp_path: Path) -> None:
+    """As sections of their own, near the start or the end of the book, cleanup would skip
+    "The Law of Copyright" as a copyright page, "Books by the Fire" as an "Also by" list,
+    and "An Excerpt from My Diary" as a preview of another book, with every section after it.
+    Each stays a line of the section before, so all of them are read. "INDEX" is only the
+    name of an index, so it's a section, and cleanup skips it."""
+    book = read_txt(_write(tmp_path, ESSAYS))
+    result = clean(book)
+
+    assert titles_of(book) == [
+        "",
+        "Contents",
+        "",
+        "THE GOLDEN BIRD",
+        "HANS IN LUCK",
+        "JORINDA",
+        "INDEX",
+    ]
+    assert paragraphs_of(book)[2:6] == [
+        ["THE LAW OF COPYRIGHT", PREFACE],
+        [PREFACE],
+        [PREFACE, "AN EXCERPT FROM MY DIARY", ALICE_3],
+        [JORINDA, "BOOKS BY THE FIRE", ISHMAEL],
+    ]
+    assert result.matter == (Matter.FRONT, Matter.CONTENTS, None, None, None, None, Matter.INDEX)
+    spoken = _spoken(ESSAYS, tmp_path)
+    assert spoken.count(PREFACE) == 3
+    for essay in (ALICE_3, JORINDA, ISHMAEL):
+        assert essay in spoken
+    _assert_no_words_lost(ESSAYS, book)
+
+
+def test_a_list_whose_titles_are_all_matter_names_leaves_the_book_one_chapter(
+    tmp_path: Path,
+) -> None:
+    text = (
+        "Contents\n\n The Law of Copyright\n Books by the Fire\n\n\n"
+        f"THE LAW OF COPYRIGHT\n\n{GOLDEN_BIRD}\n\nBOOKS BY THE FIRE\n\n{ALICE_1}\n"
+    )
+
+    book = read_txt(_write(tmp_path, text, "essays.txt"))
+
+    assert titles_of(book) == ["essays"]
+    _assert_no_words_lost(f"essays {text}", book)
+
+
+STORIES = {
+    "THE GOLDEN BIRD": GOLDEN_BIRD,
+    "HANS IN LUCK": HANS_IN_LUCK,
+    "JORINDA AND JORINDEL": JORINDA,
+    "THE TRAVELLING MUSICIANS": NUTS,
+    "OLD SULTAN": KORBES,
+    "BRIAR ROSE": JUNIPER,
+    "THE FROG-PRINCE": FIRST_STORY,
+    "THE GOOSE-GIRL": ALICE_1,
+}
+
+
+def test_text_under_the_list_after_a_blank_line_is_not_part_of_it(tmp_path: Path) -> None:
+    """Only a part right under the list's last title found ("Darzee's Chant" under
+    "Rikki-Tikki-Tavi") is part of the list. A note indented under the list after a blank line
+    is text of its own, and read."""
+    note = "\n".join(f"        {line}" for line in _wrap(GOLDEN_BIRD, 90).split("\n"))
+    listed = "\n".join(STORIES)
+    stories = "\n\n\n".join(f"{title}\n\n{_wrap(story, 70)}" for title, story in STORIES.items())
+    text = f"Contents\n\n{listed}\n  The Goose-Girl\u2019s Song\n\n{note}\n\n\n\n{stories}\n"
+
+    book = read_txt(_write(tmp_path, text))
+
+    assert titles_of(book) == ["Contents", "", *STORIES]
+    assert book.chapters[0].paragraphs == (f"{' '.join(STORIES)} The Goose-Girl\u2019s Song",)
+    assert book.chapters[1].paragraphs == (GOLDEN_BIRD,)
+    assert GOLDEN_BIRD in _spoken(text, tmp_path)
     _assert_no_words_lost(text, book)
 
 
