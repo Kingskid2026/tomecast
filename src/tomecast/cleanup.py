@@ -176,6 +176,7 @@ def clean(book: Book, options: CleanupOptions | None = None) -> CleanupResult:
         chapters=tuple(chapters),
         cover=book.cover,
         raw=book.raw,
+        warnings=book.warnings,
     )
     matter = _find_matter(chapters, book.title, chapter_lines, index_lines)
     skipped = frozenset(i for i, kind in enumerate(matter) if kind in options.skip)
@@ -419,9 +420,11 @@ _NOTE_LABEL = re.compile(
     rf"^\s*(?:{MARKER_START}[^{MARKER_END}]*{MARKER_END}|\d{{1,3}}[.)]?|[*\u2020\u2021\u00a7\u00b6#]+)\s*"
 )
 _TLD = r"(?:com|org|net|edu|gov|int|mil|info|biz|io|co|uk|us|ca|au|de|fr|eu)"
+# A query that a line break split from its address after "?" or "&" ("title=...").
+_QUERY_WRAP = r"(?:(?<=[?&])\s+[\w.~%+-]+=[^\s<>\"\u201c\u201d]*)*"
 _URL = re.compile(
-    r"(?:\b(?:https?|ftp)://|\bwww\.)[^\s<>\"\u201c\u201d]+"
-    rf"|\b(?:[a-z0-9-]+\.)+{_TLD}/[^\s<>\"\u201c\u201d]*"
+    rf"(?:\b(?:https?|ftp)://|\bwww\.)[^\s<>\"\u201c\u201d]+{_QUERY_WRAP}"
+    rf"|\b(?:[a-z0-9-]+\.)+{_TLD}/[^\s<>\"\u201c\u201d]*{_QUERY_WRAP}"
     r"|\bmailto:[^\s<>\"]+"
     r"|\b[\w.+-]+@(?:[a-z0-9-]+\.)+[a-z]{2,}\b",
     re.IGNORECASE,

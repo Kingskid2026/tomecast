@@ -267,7 +267,7 @@ def convert_book(
     ``checked`` voices each chunk through the listen-back check (:data:`CheckedVoicing`), for
     a voice that needs one (:class:`tomecast.listen_back.SpokenTextCheck`).
     """
-    warnings: list[str] = []
+    warnings = list(book.warnings)  # what the reader couldn't read: a damaged page, say
     cover = book.cover
     if cover is not None and not cover_is_usable(cover):
         warnings.append("The book's cover image is damaged, so the audiobook has no cover.")

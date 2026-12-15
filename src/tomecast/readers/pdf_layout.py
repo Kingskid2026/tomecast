@@ -45,6 +45,7 @@ from tomecast.readers.pdf import (
     BAND_SHARE,
     _Char,
     _first_letter_is_lowercase,
+    _gap,
     _group_lines,
     _PageBlock,
     _segments,
@@ -156,13 +157,13 @@ class _Word:
 
 def page_words(chars: Sequence[_Char]) -> list[_Word]:
     """The page's words, cut exactly where :func:`tomecast.readers.pdf._line_text` puts a
-    space: at a segment break, a space character, or a gap wider than a quarter em."""
+    space: at a segment break, a space character, or a gap between words (see
+    :func:`tomecast.readers.pdf._gap`; a gap inside a monospaced glyph's cell isn't one)."""
     words: list[_Word] = []
     for segment in _segments(chars):
         previous: _Char | None = None
         for char in segment.chars:
-            gap = char.x0 - previous.x1 if previous is not None else 0.0
-            if previous is None or char.space_before or gap > 0.25 * min(char.size, previous.size):
+            if previous is None or char.space_before or _gap(previous, char):
                 words.append(_Word([char]))
             else:
                 words[-1].chars.append(char)

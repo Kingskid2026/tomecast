@@ -31,6 +31,7 @@ FONTS = {
     "bold": "Times-Bold",
     "italic": "Times-Italic",
     "sans": "Helvetica",
+    "mono": "Courier",  # monospaced: every glyph is 0.6 em wide, however narrow its ink
 }
 
 # Type 3 fonts of plain rectangles, set like a TeX book: "ﬀ", "ﬁ", "ﬂ", "ﬃ" and "ﬄ" in a
@@ -39,8 +40,18 @@ FONTS = {
 # stands for: its letters ("typeset"), the ligature character ("typeset-forms"), or, for ﬁ
 # and ﬂ, the private-use code points old Windows fonts gave them, U+F001 and U+F002
 # ("typeset-private"). The rest of _TYPESET_GLYPHS are glyphs that share a spot with their
-# neighbours. All other text in these fonts must be printable ASCII.
-TYPESET_FONTS = {"typeset": "letters", "typeset-forms": "forms", "typeset-private": "private"}
+# neighbours, accents drawn as glyphs of their own, characters beyond U+FFFF, and glyphs the
+# ToUnicode map gives private-use code points. All other text in these fonts must be
+# printable ASCII. "typeset-icons" is "typeset-private" under an icon font's name (Font
+# Awesome's, as a web page printed to PDF has it: see _TYPESET_NAMES), so its ﬁ and ﬂ are
+# U+F001 and U+F002, which are icons in Font Awesome.
+TYPESET_FONTS = {
+    "typeset": "letters",
+    "typeset-forms": "forms",
+    "typeset-private": "private",
+    "typeset-icons": "private",
+}
+_TYPESET_NAMES = {"typeset-icons": "FontAwesome5Free-Solid"}  # their /BaseFont, if any
 _TYPESET_LETTER = 500  # a printable ASCII glyph's width, in thousandths of an em
 _TYPESET_SPACE = 333  # the gap between words
 
@@ -48,13 +59,16 @@ _TYPESET_SPACE = 333  # the gap between words
 @dataclass(frozen=True, slots=True)
 class _Glyph:
     """A typeset-font glyph besides printable ASCII: its code, its width (how far it moves
-    the pen), the left and right edges of its box from the pen, and its ToUnicode text."""
+    the pen), the left and right edges of its box from the pen, and its ToUnicode text.
+    ``kerns`` move the pen before and after the glyph, as TJ numbers do (in thousandths of
+    an em; a positive number moves it back), the way accents are placed over a letter."""
 
     code: int
     width: int
     left: int
     right: int
     text: str
+    kerns: tuple[int, int] = (0, 0)
 
 
 _TYPESET_GLYPHS = {
@@ -68,6 +82,29 @@ _TYPESET_GLYPHS = {
     "\u200b": _Glyph(7, 0, 0, 0, "\u200b"),  # a zero-width space: no width, no ink
     "\u2026": _Glyph(8, 1000, 20, 980, "..."),  # an ellipsis, mapped to three full stops
     "\u00f6": _Glyph(9, 500, 20, 480, "o\u0308"),  # an ö, mapped to o and a combining diaeresis
+    # Characters beyond U+FFFF, which PDFium gives as two UTF-16 halves: math italic x and
+    # y, math bold A (as Word's and LuaLaTeX's math fonts map them), and an emoji.
+    "\U0001d465": _Glyph(0xA4, 500, 20, 480, "\U0001d465"),
+    "\U0001d466": _Glyph(0xA5, 500, 20, 480, "\U0001d466"),
+    "\U0001d400": _Glyph(0xA6, 500, 20, 480, "\U0001d400"),
+    "\U0001f600": _Glyph(0xA7, 1000, 20, 980, "\U0001f600"),
+    # Accents drawn as glyphs of their own. TeX draws one before its letter, moving the pen
+    # on a little, drawing the accent (half an em wide) and moving back to where the letter
+    # starts: its ink is over the letter's. Others draw it after the letter, moving the pen
+    # back over the letter and then on again past it. The circumflex is narrower than the
+    # acute, so the two stacked on one letter (TeX draws one after the other) aren't one glyph.
+    "\u00b4": _Glyph(0xA8, 500, 20, 480, "\u00b4", kerns=(-100, 600)),  # acute
+    "\u00b8": _Glyph(0xA9, 500, 20, 480, "\u00b8", kerns=(-100, 600)),  # cedilla
+    "\u02c6": _Glyph(0xAA, 500, 60, 440, "\u02c6", kerns=(-100, 600)),  # circumflex
+    "\u00a8": _Glyph(0xAB, 333, 20, 313, "\u00a8", kerns=(450, -117)),  # diaeresis, after
+    "\u0131": _Glyph(0xAC, 500, 20, 480, "\u0131"),  # a dotless i, for an accent to go on
+    # A glyph whose ToUnicode text is a private-use code point that means nothing outside
+    # its font (an ornament, a symbol font's letter).
+    "\ue000": _Glyph(0xAD, 500, 20, 480, "\ue000"),
+    # Old-style figures and small capitals from an Adobe expert font, mapped to Adobe's
+    # corporate-use code points: U+F730 to U+F739 for 0 to 9, U+F761 to U+F77A for a to z.
+    **{chr(0xF730 + n): _Glyph(0x80 + n, 500, 20, 480, chr(0xF730 + n)) for n in range(10)},
+    **{chr(0xF761 + n): _Glyph(0x8A + n, 500, 20, 480, chr(0xF761 + n)) for n in range(26)},
 }
 _PRIVATE_LIGATURES = {"\ufb01": "\uf001", "\ufb02": "\uf002"}
 
@@ -280,25 +317,38 @@ def _pdf_string(text: str) -> bytes:
 
 def _typeset_text(text: str) -> bytes:
     """Text in a typeset font, as a TJ array: a ligature character is its glyph's code, and a
-    space is a gap the width of a space, as TeX leaves it."""
+    space is a gap the width of a space, as TeX leaves it. A glyph with kerns has them
+    around it."""
     words = []
     for word in text.split(" "):
+        parts: list[bytes] = []
         codes = bytearray()
         for character in word:
-            if character in _TYPESET_GLYPHS:
-                codes.append(_TYPESET_GLYPHS[character].code)
+            glyph = _TYPESET_GLYPHS.get(character)
+            if glyph is not None and glyph.kerns != (0, 0):
+                before, after = glyph.kerns
+                parts += [
+                    b"<" + codes.hex().encode() + b">",
+                    str(before).encode(),
+                    b"<" + bytes([glyph.code]).hex().encode() + b">",
+                    str(after).encode(),
+                ]
+                codes = bytearray()
+            elif glyph is not None:
+                codes.append(glyph.code)
             elif "!" <= character <= "~":
                 codes.append(ord(character))
             else:
                 raise ValueError(f"the typeset fonts have no {character!r}")
-        words.append(b"<" + codes.hex().encode() + b">")
+        parts.append(b"<" + codes.hex().encode() + b">")
+        words.append(b" ".join(parts))
     return b"[" + f" -{_TYPESET_SPACE} ".encode().join(words) + b"] TJ"
 
 
-def _typeset_font(objects: _Objects, ligatures: str) -> int:
+def _typeset_font(objects: _Objects, ligatures: str, name: str | None = None) -> int:
     """A Type 3 font: printable ASCII, five ligatures and the glyphs of _TYPESET_GLYPHS, each
     a filled rectangle inside its box (or nothing, for an empty box), and a ToUnicode map
-    from codes to text."""
+    from codes to text. ``name`` is its /BaseFont, which a Type 3 font needn't have."""
     letter = _Glyph(0, _TYPESET_LETTER, 20, _TYPESET_LETTER - 20, "")
     shapes = {code: letter for code in range(ord("!"), ord("~") + 1)}
     shapes.update((glyph.code, glyph) for glyph in _TYPESET_GLYPHS.values())
@@ -337,8 +387,9 @@ def _typeset_font(objects: _Objects, ligatures: str) -> int:
     width_list = " ".join(
         str(shapes[code].width if code in shapes else 0) for code in range(first, last + 1)
     )
+    base_font = f"/BaseFont /{name} " if name is not None else ""
     return objects.add(
-        f"<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 700] "
+        f"<< /Type /Font /Subtype /Type3 {base_font}/FontBBox [0 0 1000 700] "
         f"/FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << {char_procs} >> "
         f"/Encoding << /Type /Encoding /Differences [{differences}] >> "
         f"/FirstChar {first} /LastChar {last} /Widths [{width_list}] /Resources << >> "
@@ -441,7 +492,7 @@ def build_pdf(
         for name, base in FONTS.items()
     }  # fmt: skip
     for name, ligatures in TYPESET_FONTS.items():
-        fonts[name] = _typeset_font(objects, ligatures)
+        fonts[name] = _typeset_font(objects, ligatures, _TYPESET_NAMES.get(name))
     font_resources = " ".join(f"/{_FONT_KEYS[name]} {number} 0 R" for name, number in fonts.items())
     grey = objects.stream(
         bytes([150, 150, 150] * 4),

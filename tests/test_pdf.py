@@ -6,6 +6,7 @@ of the Magi", 1905), so each test knows exactly where every line, header and foo
 
 from __future__ import annotations
 
+import logging
 import struct
 import unicodedata
 import zlib
@@ -23,8 +24,10 @@ from pdf_factory import (
     SAMPLE_TITLE,
     TYPESET_FONTS,
     Bookmark,
+    Line,
     PageBuilder,
     PdfPage,
+    Span,
     build_pdf,
     build_sample_book,
     plain,
@@ -34,7 +37,7 @@ from tomecast.book import MARKER_END, MARKER_START, Band, Book, Role
 from tomecast.chunking import split_sentences
 from tomecast.cleanup import CleanupOptions, CleanupResult, Matter, clean
 from tomecast.readers import FORMATS, SUFFIXES, InvalidEbookError, read_book
-from tomecast.readers.pdf import _character, _page_chars, read_pdf
+from tomecast.readers.pdf import _Char, _character, _combine_accents, _gap, _page_chars, read_pdf
 
 # --- The known pages ---------------------------------------------------------------------------
 
@@ -332,6 +335,26 @@ def test_chapters_come_from_bookmarks(tmp_path: Path) -> None:
     ]  # fmt: skip
 
 
+def test_bookmarks_deeper_than_chapters_are_left_out_quietly(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """pypdfium2 logs a warning for every bookmark level it leaves out when asked for only
+    the top ones, which ended up on the console. The levels are picked without it."""
+    pages = [
+        _story_page("Chapter One", [["One dollar and eighty-seven cents."]]),
+        _story_page("Chapter Two", [["There was clearly nothing to do."]]),
+    ]
+    deep = (Bookmark("Section", 0, children=(Bookmark("Subsection", 0),)),)
+    outline = [Bookmark("Chapter One", 0, children=deep), Bookmark("Chapter Two", 1)]
+    path = build_pdf(tmp_path / "deep.pdf", pages, outline=outline)
+    caplog.set_level(logging.DEBUG)
+
+    chapters = read_pdf(path).chapters
+
+    assert [c.title for c in chapters] == ["Chapter One", "Section", "Chapter Two"]
+    assert not caplog.records
+
+
 def test_without_bookmarks_large_headings_start_chapters(tmp_path: Path) -> None:
     pages = [
         _story_page("Chapter One", [["One dollar and eighty-seven cents."]]),
@@ -529,7 +552,8 @@ def _char_texts(path: Path) -> list[str]:
     return [char.text for char in chars]
 
 
-@pytest.mark.parametrize("font", TYPESET_FONTS)
+# Not in the icon font, where U+F001 and U+F002 are icons.
+@pytest.mark.parametrize("font", [font for font in TYPESET_FONTS if font != "typeset-icons"])
 def test_words_with_ligatures_read_whole(tmp_path: Path, font: str) -> None:
     """PDFium hands a ligature glyph over as one character per letter, each with the whole
     glyph's box; that overlap must not cut the word ("f inite"). The spaces around the
@@ -598,6 +622,249 @@ def test_ligature_characters_become_their_letters_and_nothing_else_is_normalised
     assert [_character(code) for code in (0xF001, 0xF002, 0xF003, 0xE000)] == ["fi", "fl", "", ""]
     for text in ("²", "½", "ſ", "Ⅳ", "™", "Ａ", "é"):
         assert _character(ord(text)) == text
+
+
+# --- Characters beyond U+FFFF, private use, accents, monospace -------------------------------
+
+# Math italic x and y, math bold A and an emoji: PDFium hands each over as the two halves of a
+# UTF-16 surrogate pair.
+ASTRAL_LINES = (
+    "The point \U0001d465 lies on the curve \U0001d466 and Della",
+    "smiled \U0001f600 at it, and \U0001d400 too.",
+)
+
+
+def test_characters_beyond_u_ffff_are_read_whole(tmp_path: Path) -> None:
+    """Both halves of a surrogate pair used to be dropped as unreadable, so "x", "y" and the
+    emoji went missing. They're put back together; math letters are read as plain ones."""
+    path = _typeset_pdf(tmp_path / "astral.pdf", ASTRAL_LINES)
+
+    expected = "The point x lies on the curve y and Della smiled \U0001f600 at it, and A too."
+    assert read_pdf(path).chapters[0].paragraphs == (expected,)
+    assert "".join(_char_texts(path)) == "".join(expected.split())  # every character, once
+
+
+def test_math_letters_are_read_as_plain_letters_and_lone_surrogates_go() -> None:
+    assert [_character(code) for code in (0x1D465, 0x1D400, 0x1D7CF, 0x1D6FC, 0x210E)] == [
+        "x", "A", "1", "\u03b1", "h",
+    ]  # fmt: skip
+    assert _character(0x1F600) == "\U0001f600"
+    assert _character(0x20000) == "\U00020000"  # CJK extension B stays as it is
+    assert [_character(code) for code in (0xD835, 0xDC65)] == ["", ""]  # half a pair
+
+
+def _old_style(text: str) -> str:
+    """Digits as Adobe's old-style figures (U+F730 to U+F739)."""
+    return "".join(chr(0xF730 + int(c)) if c.isdigit() else c for c in text)
+
+
+def _small_caps(text: str) -> str:
+    """Lowercase letters as Adobe's small capitals (U+F761 to U+F77A)."""
+    return "".join(chr(0xF761 + ord(c) - ord("a")) if "a" <= c <= "z" else c for c in text)
+
+
+def test_adobe_old_style_figures_and_small_capitals_are_read(tmp_path: Path) -> None:
+    """An expert font's ToUnicode map gives its old-style figures and small capitals Adobe's
+    private-use code points. They were skipped with the rest of private use, so "1905" (U+F731
+    F739 F730 F735) and "ella" went missing."""
+    lines = [
+        f"New York, {_old_style('1905')}. Printed for D{_small_caps('ella')} and",
+        f"J{_small_caps('im')} in December.",
+    ]
+    path = _typeset_pdf(tmp_path / "expert.pdf", lines)
+    book = read_pdf(path)
+
+    expected = "New York, 1905. Printed for Della and Jim in December."
+    assert book.chapters[0].paragraphs == (expected,)
+    assert "".join(_char_texts(path)) == "".join(expected.split())
+    assert not book.warnings
+
+
+def test_adobe_private_use_code_points_map_to_their_letters_and_figures() -> None:
+    assert "".join(_character(code) for code in (0xF731, 0xF739, 0xF730, 0xF735)) == "1905"
+    assert "".join(_character(code) for code in range(0xF730, 0xF73A)) == "0123456789"
+    assert "".join(_character(code) for code in range(0xF761, 0xF77B)) == (
+        "abcdefghijklmnopqrstuvwxyz"
+    )
+    assert [_character(code) for code in (0xF7E9, 0xF7FC, 0xF7F7, 0xF8F1)] == [
+        "\u00e9", "\u00fc", "", "",
+    ]  # fmt: skip
+
+
+def test_private_use_icons_in_an_icon_font_are_left_out(tmp_path: Path) -> None:
+    """Font Awesome puts icons on private-use code points that are letters in an expert font
+    (temperature-low on U+F76B, a small capital k; temperature-high on U+F769, an i) or the
+    fl of old Windows fonts (its search icon on U+F002). In a font whose name says it's an
+    icon font, they're icons and left out, not letters said out of nowhere. The same code
+    points in other fonts are still read."""
+    page = PageBuilder()
+    icons = (
+        Span("Lows of ", font="typeset"),
+        Span("\uf76b", font="typeset-icons"),
+        Span(" 12 and highs of ", font="typeset"),
+        Span("\uf769", font="typeset-icons"),
+        Span(" 30. ", font="typeset"),
+        Span("\ufb02", font="typeset-icons"),  # U+F002 in this font
+        Span(" Search for", font="typeset"),
+    )
+    page.page.lines.append(Line(MARGIN, page.y, icons))
+    page.y -= LEADING
+    page.line(
+        f"D{_small_caps('ella')} in {_old_style('1905')}, a \ufb02ower.", font="typeset-private"
+    )
+    path = build_pdf(tmp_path / "icons.pdf", [page.page])
+
+    expected = "Lows of 12 and highs of 30. Search for Della in 1905, a flower."
+    assert read_pdf(path).chapters[0].paragraphs == (expected,)
+    assert "".join(_char_texts(path)) == "".join(expected.split())
+
+
+def test_pages_mostly_in_private_use_characters_are_named_in_the_warnings(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Private-use code points mean nothing outside their font, so they can't be read. When
+    they're most of a page's text, the book's warnings say so, once for all such pages (the
+    command line and the window show them), rather than losing the text in silence or
+    printing a line on the console for every page."""
+    unreadable = " ".join(["\ue000" * 6] * 6)  # 36 private-use characters
+    pages = []
+    for number in range(5):
+        page = PageBuilder()
+        lines = [unreadable, "One two."] if number != 3 else ["Della counted it."]
+        page.paragraph(lines, font="typeset")
+        pages.append(page.page)
+    caplog.set_level(logging.DEBUG)
+    book = read_pdf(build_pdf(tmp_path / "private.pdf", pages))
+
+    assert book.warnings == (
+        "Most of the text on pages 1\u20133 and 5 is in private-use characters, which mean "
+        "something only to the font that draws them, so it's left out.",
+    )
+    assert clean(book).book.warnings == book.warnings
+    assert not caplog.records
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize(
+    ("ornaments", "lines", "named"),
+    [
+        (24, ["One two."], True),
+        (12, ["One two."], False),  # a few ornaments: not enough to say anything
+        (24, ["Della counted it three times. One dollar", "and eighty-seven cents."], False),
+    ],
+    ids=["most-of-the-page", "only-a-few", "outnumbered"],
+)
+def test_a_page_is_named_only_if_private_use_characters_are_most_of_it(
+    tmp_path: Path, ornaments: int, lines: list[str], named: bool
+) -> None:
+    """A page is named when it has at least 20 private-use characters and they outnumber the
+    readable ones: a few dozen ornaments in a page of text lose nothing worth a warning."""
+    unreadable = " ".join(["\ue000" * 6] * (ornaments // 6))
+    book = read_pdf(_typeset_pdf(tmp_path / "ornaments.pdf", [unreadable, *lines]))
+
+    assert book.chapters[0].paragraphs == (" ".join(lines),)
+    assert bool(book.warnings) is named
+
+
+# Accents drawn as glyphs of their own: before their letter, as TeX draws them in its OT1
+# encoding (acute, cedilla, circumflex), or after it (diaeresis), and one on a dotless i.
+ACCENT_LINES = (
+    "The M\u00b4ecanique of Fran\u00b8cois, the Gesellschaft fu\u00a8r",
+    "Nuklear, a na\u0131\u00a8ve B\u02c6ale and \u00b4etait in 1905\u00a8 too.",
+)
+
+
+def test_accents_drawn_as_glyphs_of_their_own_go_on_their_letters(tmp_path: Path) -> None:
+    """A spacing accent over a letter used to stay a character of its own, splitting the word
+    or misspelling it ("M\u00b4ecanique", "fu\u00a8r"); PDFium even puts a space next to some
+    of them. It goes on its letter, as one precomposed letter. An accent over no letter (here
+    a digit) stays as it is."""
+    path = _typeset_pdf(tmp_path / "accents.pdf", ACCENT_LINES)
+
+    expected = (
+        "The M\u00e9canique of Fran\u00e7ois, the Gesellschaft f\u00fcr Nuklear, a na\u00efve "
+        "B\u00e2le and \u00e9tait in 1905\u00a8 too."
+    )
+    assert read_pdf(path).chapters[0].paragraphs == (expected,)
+    texts = _char_texts(path)
+    assert "".join(texts) == "".join(expected.split())  # every letter and accent, once
+    assert all(len(text) == 1 for text in texts)  # precomposed
+
+
+def test_accents_stacked_on_one_letter_all_go_on_it(tmp_path: Path) -> None:
+    """TeX draws a letter with two accents (Vietnamese "tiếng") as the outer accent, the
+    inner one and then the letter, all over the letter. The outer accent used to go on the
+    inner one, which then stayed a character of its own, next to the "e". Both go on the
+    letter, the inner one first."""
+    path = _typeset_pdf(tmp_path / "stacked.pdf", ["Ti´ˆeng Anh, and a n´ˆe."])
+
+    expected = "Tiếng Anh, and a nế."
+    assert read_pdf(path).chapters[0].paragraphs == (expected,)
+    texts = _char_texts(path)
+    assert "".join(texts) == "".join(expected.split())
+    assert all(len(text) == 1 for text in texts)
+
+    # Made by hand: both accents over the "e", none over the "n".
+    chars = [
+        _Char("n", 0.0, 5.0, 100.0, 10.0, False),
+        _Char("´", 6.5, 10.5, 100.0, 10.0, False),
+        _Char("ˆ", 6.5, 10.5, 100.0, 10.0, False),
+        _Char("e", 6.0, 11.0, 100.0, 10.0, False),
+    ]
+    assert [char.text for char in _combine_accents(chars)] == ["n", "ế"]
+
+
+def test_without_pen_positions_a_gap_is_judged_by_the_ink() -> None:
+    """A character made up from another (a drop cap moved onto its line, say) needn't say
+    where the pen went: a gap between two glyphs' ink wider than a quarter of an em is then a
+    space, as it was before the pen was looked at. With the pen known, a glyph that starts
+    where the one before it takes the pen isn't spaced from it, whatever its ink."""
+    a = _Char("a", 0.0, 5.0, 100.0, 10.0, False)
+    assert _gap(a, _Char("b", 8.0, 13.0, 100.0, 10.0, False))
+    assert not _gap(a, _Char("b", 6.0, 11.0, 100.0, 10.0, False))
+
+    a.pen_x1 = 8.0
+    assert _gap(a, _Char("b", 8.0, 13.0, 100.0, 10.0, False))  # its own pen isn't known
+    assert not _gap(a, _Char("b", 8.0, 13.0, 100.0, 10.0, False, pen_x0=8.0))
+    assert _gap(a, _Char("b", 8.0, 13.0, 100.0, 10.0, False, pen_x0=9.0))
+
+
+# Monospaced text (Courier): a narrow glyph sits in the middle of a wide cell, so the gaps
+# between glyphs' ink are wide, but none of them is a space.
+MONOSPACED_LINES = (
+    "posted at http://pglaf.org/fundraising. You may copy it, give it",
+    "away or re-use it, email business@pglaf.org (801) 596-1887.",
+)
+
+
+def test_monospaced_text_gets_no_spaces_inside_words(tmp_path: Path) -> None:
+    """Spaces came from gaps between glyphs' ink, which are wide in monospaced text ("http:
+    //pglaf . org", "it , give"), so the web addresses weren't recognised and were spoken."""
+    page = PageBuilder()
+    page.paragraph(MONOSPACED_LINES, font="mono")
+    path = build_pdf(tmp_path / "mono.pdf", [page.page])
+    book = read_pdf(path)
+
+    assert book.chapters[0].paragraphs == (" ".join(MONOSPACED_LINES),)
+    assert clean(book).book.chapters[0].paragraphs == (
+        "posted at. You may copy it, give it away or re-use it, email (801) 596-1887.",
+    )
+
+
+def test_a_web_address_broken_after_its_question_mark_is_removed_whole(tmp_path: Path) -> None:
+    page = PageBuilder()
+    page.paragraph(
+        [
+            "Retrieved from https://en.wikisource.org/w/index.php?",
+            "title=The_Gift_of_the_Magi&oldid=13321101 on Christmas Eve.",
+        ]
+    )
+    result = clean(read_pdf(build_pdf(tmp_path / "link.pdf", [page.page])))
+
+    assert result.book.chapters[0].paragraphs == ("Retrieved from on Christmas Eve.",)
+    assert [r.text for r in result.removed if r.rule == "links"] == [
+        "https://en.wikisource.org/w/index.php? title=The_Gift_of_the_Magi&oldid=13321101"
+    ]
 
 
 # --- Metadata, cover and errors ----------------------------------------------------------------
