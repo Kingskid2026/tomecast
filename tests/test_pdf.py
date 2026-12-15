@@ -3182,6 +3182,68 @@ def test_scanned_pages_with_a_text_stamp_are_a_scan(
         read_pdf(path)
 
 
+@pytest.mark.parametrize(
+    "lines",
+    [STAMP, [STAMP[0]], (STAMP[0].replace("Public", "Page 7, Public"), STAMP[1])],
+    ids=["footer", "one-line", "page-number"],
+)
+@pytest.mark.parametrize("top", [False, True], ids=["foot", "head"])
+def test_a_scanned_page_whose_only_text_is_a_stamp_is_read_and_named(
+    tmp_path: Path, lines: Sequence[str], top: bool
+) -> None:
+    """A scan of one page (HathiTrust hands out single pages) has its stamp on no other page,
+    so it can't be told from a picture captioned in small print, and the PDF isn't refused.
+    But the stamp is all the text there is, so the page is named, though it's the cover: an
+    audiobook of the stamp alone is never made in silence. Every line is still read."""
+    book = read_pdf(build_pdf(tmp_path / "page.pdf", [_picture_page(lines, top=top)]))
+
+    assert book.cover is not None
+    assert [p for chapter in book.chapters for p in chapter.paragraphs] == [" ".join(lines)]
+    assert book.warnings == (
+        "Page 1 is a picture with only a few lines of text at the edge. It may need OCR.",
+    )
+
+
+def test_scanned_pages_whose_stamps_differ_are_read_and_named(tmp_path: Path) -> None:
+    """A stamp that names its own page ("Page 7") differs from page to page, so the pages
+    aren't a scan by their stamps. When those stamps are all the text the PDF has, every page
+    is named, and every line is read."""
+    stamps = [[STAMP[0].replace("Public", f"Page {n}, Public"), STAMP[1]] for n in (7, 8, 9)]
+    book = read_pdf(build_pdf(tmp_path / "pages.pdf", [_picture_page(s) for s in stamps]))
+
+    read = " ".join(p for chapter in book.chapters for p in chapter.paragraphs)
+    assert read == " ".join(line for lines in stamps for line in lines)
+    assert book.warnings == (
+        "Pages 1\u20133 are pictures with only a few lines of text at the edge. They may need OCR.",
+    )
+
+
+@pytest.mark.parametrize("count", [2, 4])
+def test_two_or_more_pages_with_the_same_stamp_are_still_a_scan(tmp_path: Path, count: int) -> None:
+    """A stamp on one page is named, not refused, but the same stamp on two pages or more is
+    still a scan, as before."""
+    path = build_pdf(tmp_path / "stamped.pdf", [_picture_page(STAMP) for _ in range(count)])
+
+    with pytest.raises(InvalidEbookError, match=rf"stamped\.pdf {SCAN_ERROR}"):
+        read_pdf(path)
+
+
+@pytest.mark.parametrize(
+    ("size", "lines"),
+    [(11, [CAPTIONS[0]]), (8, ["Plate 3."]), (8, ["1"])],
+    ids=["caption", "too-few-words", "page-number"],
+)
+def test_a_picture_with_a_caption_alone_is_read_without_a_word(
+    tmp_path: Path, size: float, lines: Sequence[str]
+) -> None:
+    """A one-page picture whose caption is in body size, or is too short to be a stamp (a
+    plate or page number), is a picture with its own text: it's read, and not named."""
+    book = read_pdf(build_pdf(tmp_path / "picture.pdf", [_picture_page(lines, size=size)]))
+
+    assert [p for chapter in book.chapters for p in chapter.paragraphs] == [" ".join(lines)]
+    assert not book.warnings
+
+
 def test_stamped_pages_in_a_book_of_text_are_named_and_their_text_read(tmp_path: Path) -> None:
     """Picture pages in a book of text whose only text is a stamp are named in the warnings
     like any picture page. The stamp is still read, as nothing that might be text is dropped.
@@ -3304,11 +3366,6 @@ def test_an_illustrated_book_whose_plates_are_most_of_it_is_read(tmp_path: Path,
     [
         # A picture book: each page a picture, with its caption in the bottom strip.
         (lambda number: _picture_page([CAPTIONS[number]], size=11), CAPTIONS),
-        # Two lines of a caption, in small type.
-        (
-            lambda number: _picture_page([CAPTIONS[number], CAPTIONS[3 - number]], size=8),
-            [f"{CAPTIONS[number]} {CAPTIONS[3 - number]}" for number in range(4)],
-        ),
         # A full-page plate with a paragraph printed over it.
         (
             lambda number: (
@@ -3317,7 +3374,7 @@ def test_an_illustrated_book_whose_plates_are_most_of_it_is_read(tmp_path: Path,
             CAPTIONS,
         ),
     ],
-    ids=["captions", "two-line-captions", "plate-and-paragraph"],
+    ids=["captions", "plate-and-paragraph"],
 )
 def test_picture_pages_with_their_own_text_are_read(
     tmp_path: Path, page: Callable[[int], PdfPage], expected: Sequence[str]
@@ -3328,6 +3385,34 @@ def test_picture_pages_with_their_own_text_are_read(
 
     assert [p for chapter in book.chapters for p in chapter.paragraphs] == list(expected)
     assert not book.warnings
+
+
+SMALL_CAPTIONS = [[CAPTIONS[number], CAPTIONS[3 - number]] for number in range(4)]
+
+
+@pytest.mark.parametrize("title", [True, False], ids=["with-a-title-page", "captions-only"])
+def test_a_picture_book_captioned_in_small_print_is_read(tmp_path: Path, title: bool) -> None:
+    """Two-line captions in small type at the foot of each picture differ from page to page,
+    so they aren't a scan's stamp, and every line of them is read. They look like one,
+    though: when they're all the text the PDF has, it can't be told from a scan whose
+    stamps differ, so its pages are named, the cover too. With a title page (or any other
+    text) the book is its own, and nothing is named."""
+    pages = [PageBuilder(top=500).heading("THE GIFT OF THE MAGI", size=24).page] if title else []
+    pages += [_picture_page(lines, size=8) for lines in SMALL_CAPTIONS]
+
+    book = read_pdf(build_pdf(tmp_path / "pictures.pdf", pages))
+
+    expected = ["THE GIFT OF THE MAGI"] if title else []
+    expected += [" ".join(lines) for lines in SMALL_CAPTIONS]
+    assert [p for c in book.chapters for p in (c.title, *c.paragraphs) if p] == expected
+    assert book.warnings == (
+        ()
+        if title
+        else (
+            "Pages 1\u20134 are pictures with only a few lines of text at the edge. They may need "
+            "OCR.",
+        )
+    )
 
 
 RHYME = [
