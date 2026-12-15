@@ -1,6 +1,11 @@
-# Every message containing "failed to allocate" in audio.cpp 0.9.4's Vulkan build
-# (`strings -n 6 audiocpp_server | grep -i 'failed to allocate' | sort -u`, 2026-11-11),
-# sorted by what tomecast.engines.audiocpp.out_of_graphics_memory() must say about it.
+# Every string with "failed to allocate" in audio.cpp 0.9.4's Vulkan build, as
+# `strings -n 6 audiocpp_server | grep -i 'failed to allocate' | sort -u` finds them
+# (2026-11-11, trailing spaces dropped). `strings` can't see a message the program builds
+# from parts as it runs, so these aren't quite every message.
+# Each is filed the way tomecast.engines.audiocpp.out_of_graphics_memory() filed it before
+# the eight-word rule (#53): a snapshot that catches a change, not a ruling. Two [card]
+# lines name "CPU weights", and count only because the CPU rule needs " buffer" after
+# "CPU". A change that files a line better moves it, and says why.
 # Format strings keep their %s placeholders.
 [card]
 CAV-MAE-ST visual failed to allocate graph
@@ -191,7 +196,7 @@ failed to allocate Kitten predictor tail graph tensors
 failed to allocate Kitten predictor text graph tensors
 failed to allocate Kitten source graph tensors
 failed to allocate Kitten tail shared LSTM block graph tensors
-failed to allocate Kokoro generator graph 
+failed to allocate Kokoro generator graph
 failed to allocate Kokoro PL-BERT tensors
 failed to allocate Kokoro predictor pre-tail tensors
 failed to allocate Kokoro predictor tail tensors
@@ -428,11 +433,9 @@ Synchformer failed to allocate graph
 [not the card]
 ControlFoley FFmpeg decoder failed to allocate codec context
 ControlFoley FFmpeg decoder failed to allocate packet/frame
-failed to allocate 
 failed to allocate ACE-Step planner CFG bucket scratch
 failed to allocate ACE-Step planner CFG decode state
 failed to allocate a unique model installer temporary directory
-failed to allocate backend tenso
 failed to allocate BreezeTTS depth projection graphs
 failed to allocate BreezeTTS fused depth inputs
 failed to allocate Drama 3 attention bucket
@@ -471,3 +474,11 @@ SAM Audio FFmpeg decoder failed to allocate codec context
 SAM Audio FFmpeg decoder failed to allocate packet/frame
 %s: failed to allocate %6.2f MB
 WARNING: failed to allocate %.2f MB of pinned memory
+
+[cut short]
+# `strings` cut these off where the program adds the rest at run time, so they aren't
+# checked: a name follows the first, and the second is the start of "failed to allocate
+# backend tensors for <name>", which is the card's memory (test_out_of_memory.py checks
+# the whole message).
+failed to allocate
+failed to allocate backend tenso

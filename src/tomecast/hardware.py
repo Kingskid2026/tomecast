@@ -158,6 +158,29 @@ def pick_device(devices: Sequence[GpuDevice]) -> GpuDevice | None:
     return None
 
 
+CARD_KINDS = ("gpu", "igpu")  # a real graphics card: not a CPU, nor a software driver
+
+
+def same_card(one: GpuDevice, other: GpuDevice) -> bool:
+    """Whether two builds' listings name the same card: by what it is (its description and
+    kind), not by its index or how much memory is free just then."""
+    return (one.description, one.kind) == (other.description, other.kind)
+
+
+def cards_missing(seen: Sequence[GpuDevice], listed: Sequence[GpuDevice]) -> list[GpuDevice]:
+    """The graphics cards (``gpu`` or ``igpu``, whatever their free memory) in ``seen`` that
+    ``listed`` doesn't have. Two of the same card count as two."""
+    left = [device for device in listed if device.kind in CARD_KINDS]
+    missing = []
+    for card in (device for device in seen if device.kind in CARD_KINDS):
+        match = next((device for device in left if same_card(device, card)), None)
+        if match is None:
+            missing.append(card)
+        else:
+            left.remove(match)
+    return missing
+
+
 # Words that say nothing about which card it is.
 _NOISE = {
     "graphics", "gpu", "laptop", "generation", "mobile", "series", "edition", "blackwell",

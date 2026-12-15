@@ -16,13 +16,14 @@ from fake_engine import LOST_CRASH, LOST_GGML, LOST_REPLY, write_fake_server
 
 from tomecast.book import Book, Chapter
 from tomecast.convert import convert_book, plan_chunks
-from tomecast.downloads import Inconclusive
+from tomecast.downloads import Cancelled, Inconclusive
 from tomecast.engines import audiocpp
 from tomecast.engines.audiocpp import (
     CPU_FALLBACK_NOTE,
     DEVICE_LOST_NOTE,
     RAN_OUT_OF_MEMORY_NOTE,
     AutoKokoro,
+    EngineError,
     GpuDeviceLost,
     GpuOutOfMemory,
     KokoroServer,
@@ -245,11 +246,58 @@ def test_the_card_giving_out_on_the_retry_after_a_crash_restart_is_seen(
     monkeypatch.setenv("FAKE_DIE_SAYING_LATER", saying)
     with _auto(tmp_path, fake_server) as engine:
         engine.synthesize("Hello there.", tmp_path / "out.wav")
-        assert getattr(engine, flag) is True
         assert engine.warning == note
-        assert engine._consecutive_restarts == 0
+        assert engine.fell_back is True
+        # Only what this engine's own log says: the other flag stays down.
+        assert (engine.out_of_memory, engine.device_lost) == (
+            flag == "out_of_memory",
+            flag == "device_lost",
+        )
     assert _backends_started(tmp_path) == ["vulkan", "vulkan", "cpu"]
     assert _voiced(tmp_path) == [("Hello there.", "cpu")]  # the piece that failed, once
+
+
+def test_a_stop_during_the_retry_after_a_crash_restart_is_a_stop_not_a_crash(
+    tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The engine crashes and is restarted, and the window closes (abort) just as the piece is
+    # sent again: the job was stopped, so it's Cancelled, never "crashed and didn't recover",
+    # which the window would show as an error (#66 re-review).
+    monkeypatch.setenv("FAKE_DIE_AFTER", "0")
+    monkeypatch.setenv("FAKE_DIE_STARTS", "1")  # the restarted engine would have voiced it
+    server = KokoroServer(tmp_path / "data", executable=fake_server, backend="vulkan", device=0)
+    sent: list[str] = []
+    request = server._request
+
+    def closing_on_the_retry(text: str) -> bytes:
+        sent.append(text)
+        if len(sent) == 2:  # the retry, on the restarted engine
+            server.abort()
+            assert server._process is not None
+            server._process.wait(timeout=10)
+        return request(text)
+
+    monkeypatch.setattr(server, "_request", closing_on_the_retry)
+    with server, pytest.raises(Cancelled):
+        server.synthesize("Hello there.", tmp_path / "out.wav")
+    assert sent == ["Hello there.", "Hello there."]
+    assert _backends_started(tmp_path) == ["vulkan", "vulkan"]  # not restarted again
+
+
+def test_a_restarted_engine_that_crashes_too_quotes_its_own_log(
+    tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Two plain crashes: the error quotes the log as it is after the second, not the first
+    # engine's alone (#66 re-review).
+    monkeypatch.setenv("FAKE_DIE_AFTER", "0")
+    monkeypatch.setenv("FAKE_DIE_STARTS", "2")
+    monkeypatch.setenv("FAKE_DIE_SAYING", "the first engine's last words")
+    monkeypatch.setenv("FAKE_DIE_SAYING_LATER", "the restarted engine's last words")
+    server = KokoroServer(tmp_path / "data", executable=fake_server, backend="vulkan", device=0)
+    with server, pytest.raises(EngineError, match="crashed and didn't recover") as raised:
+        server.synthesize("Hello there.", tmp_path / "out.wav")
+    assert type(raised.value) is EngineError  # a crash, not the card
+    assert "the restarted engine's last words" in str(raised.value)
 
 
 def test_a_plain_engine_reports_the_card_lost_on_the_retry_with_the_right_log(

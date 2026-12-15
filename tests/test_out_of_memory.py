@@ -155,22 +155,49 @@ def _corpus() -> dict[str, list[str]]:
 
 
 def test_every_allocation_failure_in_the_binary_is_sorted_as_before() -> None:
-    # Every "failed to allocate" message in audio.cpp 0.9.4's Vulkan build (#53): the ones
-    # about the card's memory (buffers, memory, tensors, weights, graphs) still count, however
-    # many words come before the word, and the rest (a temporary directory, metadata, a
-    # codec context, pinned memory) still don't.
+    # The "failed to allocate" strings in audio.cpp 0.9.4's Vulkan build (#53), filed as
+    # before the eight-word rule: a snapshot, so a change to the matcher can't move one
+    # unnoticed (the file's header says what it is and isn't).
     corpus = _corpus()
-    assert len(corpus["card"]) == 421 and len(corpus["not the card"]) == 45
+    assert len(corpus["card"]) == 421 and len(corpus["not the card"]) == 43
+    assert len(corpus["cut short"]) == 2  # 466 strings in all
     assert [line for line in corpus["card"] if not out_of_graphics_memory(line)] == []
     assert [line for line in corpus["not the card"] if out_of_graphics_memory(line)] == []
+    # The whole message one of the cut-short strings starts (#66 re-review).
+    assert out_of_graphics_memory("failed to allocate backend tensors for s3gen decoder")
 
 
-def test_a_word_inside_a_path_never_counts() -> None:
-    for path in ("/home/reader/memory/cache", "/tmp/tensors/x", "C:\\models\\weights\\k"):
-        message = f"audiocpp_server failed: failed to allocate a directory in {path}"
-        assert not out_of_graphics_memory(message), path
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/home/reader/memory/cache",
+        "/tmp/tensors/x",
+        "C:\\models\\weights\\k",
+        # A path that ends in the word, bare or quoted (#66 re-review).
+        "/home/reader/memory",
+        '"/home/reader/memory"',
+        "'/home/reader/tensors'",
+        "[/home/reader/graph]",
+    ],
+)
+def test_a_word_inside_a_path_never_counts(path: str) -> None:
+    message = f"audiocpp_server failed: failed to allocate a directory in {path}"
+    assert not out_of_graphics_memory(message)
+
+
+def test_the_word_must_stand_alone() -> None:
     assert not out_of_graphics_memory("failed to allocate memory/")  # a path, not the word
+    assert not out_of_graphics_memory("failed to allocate model.tensors")  # part of a name
     assert out_of_graphics_memory("failed to allocate (memory) for the decoder")
+
+
+def test_the_word_must_come_within_eight_words() -> None:
+    # The binary's furthest is five words on; one further along the line doesn't count
+    # (#66 re-review).
+    eight = "one two three four five six seven eight"
+    assert out_of_graphics_memory(f"failed to allocate {eight} memory")
+    assert not out_of_graphics_memory(f"failed to allocate {eight} nine memory")
+    assert not out_of_graphics_memory(f"failed to allocate {eight} nine ten (tensors)")
 
 
 def test_only_whole_lines_of_the_log_count() -> None:
@@ -216,11 +243,14 @@ def test_a_half_written_line_when_the_start_up_times_out_doesnt_count(
         "FAKE_SLOW_LINE", json.dumps(["failed to allocate GGUF tensor", " metadata context", 30])
     )
     server = KokoroServer(
-        tmp_path / "data", executable=fake_server, backend="vulkan", device=0, startup_timeout=1.5
+        tmp_path / "data", executable=fake_server, backend="vulkan", device=0, startup_timeout=3
     )
     with pytest.raises(GpuUnavailable, match="didn't start within") as error:
         server.start()
     assert not isinstance(error.value, GpuOutOfMemory)  # a slow start, not out of memory
+    # The half line was in the log when it timed out (it's quoted), so the test really saw
+    # it left out, even on a slow machine (#66 re-review).
+    assert "failed to allocate GGUF tensor" in str(error.value)
 
 
 def test_a_reply_when_only_the_computers_memory_ran_out_isnt_the_card(
