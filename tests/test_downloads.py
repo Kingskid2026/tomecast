@@ -1,6 +1,5 @@
 import contextlib
 import dataclasses
-import fcntl
 import hashlib
 import http.client
 import io
@@ -11,8 +10,10 @@ import socket
 import tarfile
 import threading
 import time
+import urllib.parse
+import urllib.request
 import zipfile
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Literal
 
@@ -50,10 +51,32 @@ from tomecast.downloads import (
     waiting_check,
 )
 from tomecast.manifest import AUDIOCPP_VULKAN, ESPEAK_NG
+from tomecast.oslayer import FileLock
 
 
 def _relative(path: Path, root: Path) -> str:
     return path.relative_to(root).as_posix()
+
+
+def _source(asset: Asset) -> Path:
+    """The local file a test asset's ``file://`` URL points at (``file:///C:/...`` on Windows)."""
+    return Path(urllib.request.url2pathname(urllib.parse.urlparse(asset.url).path))
+
+
+def _install_lock_held(root: Path) -> FileLock:
+    """The install lock, held as another Tomecast would hold it (release it when done)."""
+    lock = FileLock(root / ".install.lock")
+    assert lock.acquire()
+    return lock
+
+
+@contextlib.contextmanager
+def _another_tomecast_installing(root: Path) -> Iterator[None]:
+    lock = _install_lock_held(root)
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 def _file_asset(
@@ -148,6 +171,7 @@ def test_archives_that_escape_their_folder_are_refused(tmp_path: Path) -> None:
     assert not (root / "engines" / "evil").exists()
 
 
+@pytest.mark.posix_only  # XDG is Linux's; tests/test_oslayer.py covers Windows
 def test_data_dir_follows_xdg(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
     assert data_dir() == tmp_path / "tomecast"
@@ -299,7 +323,7 @@ def test_a_failed_build_is_not_downloaded_or_checked_again_by_this_version(
     old, new = _build(tmp_path, "v1"), _build(tmp_path, "v2")
     prepare([old], root, check=Check())
     prepare([new], root, check=Check("broken"))
-    Path(new.url.removeprefix("file://")).unlink()  # a second download would fail now
+    _source(new).unlink()  # a second download would fail now
     check = Check()
 
     prepared = prepare([new], root, check=check)
@@ -825,7 +849,7 @@ def test_an_older_tomecast_without_its_own_build_uses_the_newer_one(
     prepare([theirs], root, check=Check())
     monkeypatch.setattr(downloads, "__version__", "0.2.0")
     ours = _build(tmp_path, "ours")
-    Path(ours.url.removeprefix("file://")).unlink()  # a download would fail
+    _source(ours).unlink()  # a download would fail
 
     prepared = prepare([ours], root, check=Check())
 
@@ -894,8 +918,7 @@ def test_waiting_for_another_tomecast_can_be_cancelled(tmp_path: Path) -> None:
     root = tmp_path / "data"
     root.mkdir()
     asset = _build(tmp_path, "v1")
-    with (root / ".install.lock").open("w") as other:  # another Tomecast is installing
-        fcntl.flock(other, fcntl.LOCK_EX)
+    with _another_tomecast_installing(root):
         started = time.monotonic()
         with pytest.raises(Cancelled):
             prepare(
@@ -909,9 +932,8 @@ def test_waiting_for_another_tomecast_goes_on_once_it_is_done(tmp_path: Path) ->
     root = tmp_path / "data"
     root.mkdir()
     asset = _build(tmp_path, "v1")
-    other = (root / ".install.lock").open("w")
-    fcntl.flock(other, fcntl.LOCK_EX)
-    threading.Timer(0.4, other.close).start()  # it finishes and lets go
+    other = _install_lock_held(root)
+    threading.Timer(0.4, other.release).start()  # it finishes and lets go
 
     prepare([asset], root, check=Check())
 
@@ -985,14 +1007,13 @@ def test_the_gui_check_never_hashes(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 def test_proving_a_build_never_waits_long_for_another_install(tmp_path: Path) -> None:
     root = tmp_path / "data"
     _, _, prepared = _switched(tmp_path, root)
-    other = (root / ".install.lock").open("w")
-    fcntl.flock(other, fcntl.LOCK_EX)  # another Tomecast is in the middle of a long download
+    other = _install_lock_held(root)  # another Tomecast is in the middle of a long download
     done: list[bool] = []
     thread = threading.Thread(target=lambda: done.append(mark_proven(root, prepared.builds)))
     started = time.monotonic()
     thread.start()
     thread.join(timeout=8)
-    other.close()
+    other.release()
     thread.join()
 
     assert time.monotonic() - started < 6  # it gave up after a couple of seconds
@@ -1003,8 +1024,7 @@ def test_proving_a_build_never_waits_long_for_another_install(tmp_path: Path) ->
 def test_rolling_back_never_waits_for_good_either(tmp_path: Path) -> None:
     root = tmp_path / "data"
     _, new, prepared = _switched(tmp_path, root)
-    with (root / ".install.lock").open("w") as other:
-        fcntl.flock(other, fcntl.LOCK_EX)
+    with _another_tomecast_installing(root):
         started = time.monotonic()
         assert not roll_back(root, prepared.builds, "crashed", wait=0.5)
         assert time.monotonic() - started < 3
@@ -1221,7 +1241,7 @@ def test_an_older_tomecast_never_rolls_back_a_newer_ones_build(
     _, new, _ = _switched(tmp_path, root)  # v2 hasn't finished a book yet
     monkeypatch.setattr(downloads, "__version__", "0.2.0")
     ours = _build(tmp_path, "ours")
-    Path(ours.url.removeprefix("file://")).unlink()  # not on disk, and it can't be downloaded
+    _source(ours).unlink()  # not on disk, and it can't be downloaded
     prepared = prepare([ours], root, check=Check())
     assert prepared.builds == {"engine": build_folder(new, root)}  # so it runs the newer one's
 
@@ -1277,12 +1297,9 @@ def test_the_install_lock_is_let_go_while_the_user_is_asked(tmp_path: Path) -> N
 
     def consent(missing: Sequence[Asset], updates: bool) -> bool:
         # Another Tomecast starting while the question is unanswered gets the lock at once.
-        with (root / ".install.lock").open("w") as other:
-            try:
-                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                free.append(True)
-            except BlockingIOError:
-                free.append(False)
+        other = FileLock(root / ".install.lock")
+        free.append(other.acquire())
+        other.release()
         return True
 
     prepared = prepare([new], root, check=Check(), consent=consent)
@@ -1342,9 +1359,8 @@ def test_waiting_for_another_tomecast_is_announced_once(tmp_path: Path) -> None:
     root = tmp_path / "data"
     root.mkdir()
     asset = _build(tmp_path, "v1")
-    other = (root / ".install.lock").open("w")
-    fcntl.flock(other, fcntl.LOCK_EX)
-    threading.Timer(0.6, other.close).start()
+    other = _install_lock_held(root)
+    threading.Timer(0.6, other.release).start()
     waits: list[str] = []
 
     prepare([asset], root, check=Check(), on_wait=lambda: waits.append("waiting"))

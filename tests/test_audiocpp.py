@@ -36,6 +36,8 @@ from tomecast.engines.audiocpp import (
     ESPEAK_NG,
     AutoKokoro,
     EngineError,
+    GpuDeviceLost,
+    GpuOutOfMemory,
     GpuUnavailable,
     KokoroServer,
     check_system,
@@ -483,6 +485,54 @@ def test_a_crash_restart_that_comes_back_off_the_card_carries_on_on_the_cpu_and_
     texts = [(body["input"], backend) for body, backend in voiced]  # type: ignore[index]
     assert texts == [("First.", "vulkan"), ("Second.", "cpu")]  # nothing skipped
     assert wav_info(tmp_path / "2.wav").frames > 0
+
+
+@pytest.mark.parametrize(
+    ("restart", "error", "note", "flags"),
+    [
+        # It fails to load, and its log doesn't say why (the card still being reset, say).
+        ("FAKE_CRASH_VULKAN", GpuUnavailable, audiocpp.CPU_FALLBACK_NOTE, (False, False)),
+        ("FAKE_OOM_VULKAN_START", GpuOutOfMemory, audiocpp.RAN_OUT_OF_MEMORY_NOTE, (True, False)),
+        ("FAKE_LOST_VULKAN_START", GpuDeviceLost, audiocpp.DEVICE_LOST_NOTE, (False, True)),
+    ],
+    ids=["won't load", "out of memory", "card lost"],
+)
+def test_a_crash_restart_that_wont_start_on_the_card_again_carries_on_on_the_cpu(
+    tmp_path: Path,
+    fake_server: Path,
+    with_devices: None,
+    monkeypatch: pytest.MonkeyPatch,
+    restart: str,
+    error: type[GpuUnavailable],
+    note: str,
+    flags: tuple[bool, bool],
+) -> None:
+    # The engine dies mid-book without a word, and its restart on the card fails. As at
+    # start-up, that's the card not working, not a crash or a failed book: the rest goes on
+    # on the CPU, from the piece that failed (#66 re-review).
+    monkeypatch.setenv("FAKE_DIE_AFTER", "1")
+    monkeypatch.setenv("FAKE_DIE_STARTS", "1")  # only the first engine dies
+    monkeypatch.setenv(restart, "1")
+    monkeypatch.setenv("FAKE_FAILS_FROM_START", "2")  # the restart can't start on the card
+    with AutoKokoro(tmp_path / "data", executable=fake_server, startup_timeout=20) as engine:
+        engine.synthesize("First.", tmp_path / "1.wav")
+        engine.synthesize("Second.", tmp_path / "2.wav")  # dies; the restart fails on the card
+        assert (engine.backend, engine.warning, engine.fell_back) == ("cpu", note, True)
+        assert (engine.out_of_memory, engine.device_lost) == flags
+    backends = [start["config"]["backend"] for start in _starts(tmp_path)]  # type: ignore[index]
+    assert backends == ["vulkan", "vulkan", "cpu"]
+    voiced = [(e["body"], e["backend"]) for e in _events(tmp_path) if e["event"] == "voiced"]
+    texts = [(body["input"], backend) for body, backend in voiced]  # type: ignore[index]
+    assert texts == [("First.", "vulkan"), ("Second.", "cpu")]  # nothing skipped or repeated
+    assert wav_info(tmp_path / "2.wav").frames > 0
+
+    monkeypatch.setenv("FAKE_LOG", str(tmp_path / "plain.log"))  # its starts, counted afresh
+    with _server(tmp_path, fake_server, backend="vulkan", device=0) as plain:
+        plain.synthesize("First.", tmp_path / "1.wav")
+        with pytest.raises(error) as raised:
+            plain.synthesize("Second.", tmp_path / "2.wav")
+        assert type(raised.value) is error  # not a plain crash: the card gave out
+        assert plain._process is None  # not left running
 
 
 def test_a_crash_restart_on_another_backend_is_never_left_running(
@@ -1180,9 +1230,132 @@ def test_a_new_build_that_sees_no_card_where_the_old_one_sees_one_fails(
 
     assert prepared.switched == ()
     reason = failure(new, engine_root)
-    assert reason is not None and "found no usable graphics card" in reason
-    assert "NVIDIA RTX PRO 1000" in reason
+    assert reason is not None and "can't see the NVIDIA RTX PRO 1000" in reason
     assert _checks(tmp_path) == []  # not tried on the card on the old build's word
+
+
+_NVIDIA = "NVIDIA RTX PRO 1000 Blackwell Generation Laptop GPU"
+_860M = "AMD Radeon 860M Graphics (RADV KRACKAN1)"
+
+
+def _listing(*cards: tuple[int, str, str, int]) -> str:
+    """What --list-devices --json prints for these cards: (index, kind, description, free)."""
+    return json.dumps({"devices": [
+        {"backend": "vulkan", "index": index, "name": f"Vulkan{index}", "type": kind,
+         "description": description, "memory": {"free_bytes": free, "total_bytes": 20 * 2**30}}
+        for index, kind, description, free in cards
+    ]})  # fmt: skip
+
+
+def test_a_new_build_that_cant_see_a_built_in_gpu_with_little_free_memory_fails(
+    tmp_path: Path, engine_root: Path
+) -> None:
+    # The build in use lists the 860M with 1 GiB free (too little to use just then); the new
+    # one lists nothing. Judged by what was usable just then, it used to pass on the CPU, and
+    # every later book proved it. The card is there, so it has failed (#66 re-review).
+    old = _engine_build(tmp_path, "old", gpu=True, env={"FAKE_DEVICES": _listing(
+        (0, "igpu", _860M, 1 * 2**30))})  # fmt: skip
+    new = _engine_build(tmp_path, "new", gpu=True, env={"FAKE_DEVICES": _listing()})
+
+    prepared = _update(engine_root, old, new, gpu=True)
+
+    assert prepared.switched == ()
+    reason = failure(new, engine_root)
+    assert reason is not None and f"can't see the {_860M}" in reason
+    assert _checks(tmp_path) == []  # neither on the card nor on the CPU
+
+
+def test_a_new_build_that_loses_the_discrete_card_isnt_checked_on_the_built_in_one(
+    tmp_path: Path, engine_root: Path
+) -> None:
+    # The build in use sees the NVIDIA card and the 860M; the new one only the 860M. Checked
+    # on the 860M and switched to, it would move every book off the NVIDIA card, and the
+    # verdict would turn on the 860M's free memory (#66 re-review).
+    old = _engine_build(tmp_path, "old", gpu=True, env={"FAKE_DEVICES": _listing(
+        (0, "gpu", _NVIDIA, 6 * 2**30), (1, "igpu", _860M, 3 * 2**30))})  # fmt: skip
+    new = _engine_build(tmp_path, "new", gpu=True, env={"FAKE_DEVICES": _listing(
+        (0, "igpu", _860M, 3 * 2**30))})  # fmt: skip
+
+    prepared = _update(engine_root, old, new, gpu=True)
+
+    assert prepared.switched == ()
+    reason = failure(new, engine_root)
+    assert reason is not None and f"can't see the {_NVIDIA}" in reason
+    assert _checks(tmp_path) == []
+
+
+def test_the_same_cards_are_matched_by_what_they_are_not_their_order_or_free_memory(
+    tmp_path: Path, engine_root: Path
+) -> None:
+    # The new build lists the same two cards in another order, with other indices and other
+    # free memory: nothing is missing, and it's checked on its own index for the NVIDIA card.
+    old = _engine_build(tmp_path, "old", gpu=True, env={"FAKE_DEVICES": _listing(
+        (0, "gpu", _NVIDIA, 6 * 2**30), (1, "igpu", _860M, 3 * 2**30))})  # fmt: skip
+    new = _engine_build(tmp_path, "new", gpu=True, env={"FAKE_DEVICES": _listing(
+        (0, "igpu", _860M, 1 * 2**30), (1, "gpu", _NVIDIA, 2 * 2**30))})  # fmt: skip
+
+    prepared = _update(engine_root, old, new, gpu=True)
+
+    assert prepared.switched == (new,)
+    starts = _starts(tmp_path)
+    assert [s["config"]["device"] for s in starts] == [1]  # type: ignore[index]  # its index
+    assert _checks(tmp_path) == [(build_folder(new, engine_root).name, "vulkan")]
+
+
+def test_two_of_the_same_card_count_as_two(tmp_path: Path, engine_root: Path) -> None:
+    old = _engine_build(tmp_path, "old", gpu=True, env={"FAKE_DEVICES": _listing(
+        (0, "gpu", _NVIDIA, 6 * 2**30), (1, "gpu", _NVIDIA, 6 * 2**30))})  # fmt: skip
+    new = _engine_build(tmp_path, "new", gpu=True, env={"FAKE_DEVICES": _listing(
+        (0, "gpu", _NVIDIA, 6 * 2**30))})  # fmt: skip
+
+    prepared = _update(engine_root, old, new, gpu=True)
+
+    assert prepared.switched == ()
+    reason = failure(new, engine_root)
+    assert reason is not None and f"can't see the {_NVIDIA}" in reason
+
+
+def test_a_new_build_that_sees_nothing_while_the_old_one_cant_list_is_no_verdict(
+    tmp_path: Path, engine_root: Path
+) -> None:
+    # Whether there's a card is unknown, so a CPU check can't stand in for one: switching on
+    # it would let every "no usable card" book prove a build the card was never tried with.
+    old = _engine_build(tmp_path, "old", gpu=True, env={"FAKE_LIST_FAIL": "1"})
+    new = _engine_build(tmp_path, "new", gpu=True, env={"FAKE_DEVICES": _listing()})
+
+    prepared = _update(engine_root, old, new, gpu=True)
+
+    assert prepared.switched == ()
+    assert failure(new, engine_root) is None  # no verdict, so nothing is blamed
+    assert waiting_check(new, engine_root)  # and the next run checks again
+    assert _checks(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    "new_env",
+    [{"FAKE_LIST_FAIL": "1"}, {"FAKE_DEVICES": '{"devices": []}'}],
+    ids=["no answer", "a card missing"],
+)
+def test_a_failing_new_build_is_listed_at_most_twice_per_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, new_env: dict[str, str]
+) -> None:
+    # Asked once more on the retry before it counts, and never again, however often the check
+    # runs (a second voice's check sharing it, say): each listing can take 20 s.
+    monkeypatch.setenv("FAKE_LOG", str(tmp_path / "fake.log"))
+    monkeypatch.setattr(audiocpp, "list_devices", _quick_list_devices)
+    new, old = tmp_path / "new", tmp_path / "old"
+    for folder in (new, old):
+        folder.mkdir()
+    write_fake_server(new / "audiocpp_server", new_env)
+    write_fake_server(old / "audiocpp_server", {
+        "FAKE_DEVICES": _listing((0, "igpu", _860M, 1 * 2**30))})  # fmt: skip
+    check = audiocpp.self_check(tmp_path / "data", True)
+
+    results = [check({AUDIOCPP_VULKAN.slot: new}, {AUDIOCPP_VULKAN.slot: old}) for _ in range(4)]
+
+    assert all(isinstance(result, str) for result in results)  # a failure every time
+    asked = [Path(str(event["exe"])).parent.name for event in _listings(tmp_path)]
+    assert asked.count("new") == 2 and asked.count("old") == 1
 
 
 def test_the_same_card_with_less_free_memory_just_then_is_still_tried(
@@ -1265,8 +1438,12 @@ def test_each_build_lists_its_cards_once_per_check(
 
     prepare([new, ESPEAK_NG], engine_root, check=audiocpp.self_check(engine_root, True))
 
-    listed = [e for e in _events(tmp_path) if e["event"] == "list"]
-    assert len(listed) == 1  # the new build, once, though the failed check ran twice
+    listed = [Path(str(e["exe"])).parent.name for e in _events(tmp_path) if e["event"] == "list"]
+    # Each build once (the build in use's too, to compare the cards they see), though the
+    # failed check ran twice.
+    assert sorted(listed) == sorted(
+        [build_folder(new, engine_root).name, build_folder(old, engine_root).name]
+    )
     assert len(_checks(tmp_path)) == 4  # (new, old) on the card, twice
 
 

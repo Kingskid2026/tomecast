@@ -20,6 +20,7 @@ from PySide6.QtQml import (
 )
 
 from tomecast.gui.backend import Backend
+from tomecast.gui.settings import use_settings_file
 
 _HERE = Path(__file__).resolve().parent
 QML_MAIN = _HERE / "qml" / "Main.qml"
@@ -107,6 +108,7 @@ def run(argv: Sequence[str] | None = None) -> int:
     app = QGuiApplication([sys.argv[0], *qt_args])
     app.setApplicationName("Tomecast")
     app.setOrganizationName("Tomecast")
+    use_settings_file()  # an INI file on Windows, not the registry
     app.setDesktopFileName("tomecast")  # the Wayland app-id, which finds the launcher icon
     app.setWindowIcon(QIcon(str(WINDOW_ICON)))
     load_fonts()

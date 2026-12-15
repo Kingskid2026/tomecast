@@ -342,6 +342,8 @@ class Backend(QObject):
         engine_check: SelfCheckFor | None = None,
     ) -> None:
         super().__init__(parent)
+        # A file in tomecast.oslayer.config_dir(), never the Windows registry: run() calls
+        # tomecast.gui.settings.use_settings_file() before this.
         self._settings = settings if settings is not None else QSettings()
         self._data_root = data_root if data_root is not None else data_dir()
         self._player = find_player() if player == "auto" else player
@@ -365,7 +367,7 @@ class Backend(QObject):
         self._playing = ""  # what plays: "preview", "try", "name:<word>" or "" for nothing
         self._fix_lists: FixLists | None = None
         self._fix_error = ""  # the last banner message a fix caused
-        self._notice = ""  # the banner's sentence while a book goes on (the card ran out of memory)
+        self._notice = ""  # the banner's sentence while a book goes on (it moved to the CPU)
         self._preview_cache: Path | None = None
         self._shut_down = False
         fixed_assets = None if assets is None else tuple(assets)
@@ -1047,11 +1049,11 @@ class Backend(QObject):
 
     @Slot(int, str, int)
     def _on_notice(self, job: int, message: str, threads: int) -> None:
-        """The graphics card ran out of memory or stopped working (it was lost), and the book
-        goes on on the CPU with ``threads``: say so in the banner while it's being made (the
-        done screen lists it with the other notes), and show the CPU. The thread count is the
-        engine's own, not read again, so the speed this run measures is kept under the count
-        that made it."""
+        """The book moved from the graphics card to the CPU (the card ran out of memory or
+        stopped working, or a crash restart came back off it) and goes on there with
+        ``threads``: say so in the banner while it's being made (the done screen lists it with
+        the other notes), and show the CPU. The thread count is the engine's own, not read
+        again, so the speed this run measures is kept under the count that made it."""
         if job != self._convert_job:
             return
         self._cpu_threads = threads

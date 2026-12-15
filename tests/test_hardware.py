@@ -8,7 +8,15 @@ from pathlib import Path
 
 import pytest
 
-from tomecast.hardware import GpuDevice, list_devices, pick_device, short_name, vulkan_possible
+from tomecast.hardware import (
+    GpuDevice,
+    cards_missing,
+    list_devices,
+    pick_device,
+    same_card,
+    short_name,
+    vulkan_possible,
+)
 
 GB = 1_000_000_000
 
@@ -81,6 +89,7 @@ def _executable(tmp_path: Path, body: str) -> Path:
     return script
 
 
+@pytest.mark.posix_only
 def test_lists_only_the_vulkan_devices(tmp_path: Path) -> None:
     script = _executable(
         tmp_path,
@@ -114,6 +123,7 @@ def test_lists_only_the_vulkan_devices(tmp_path: Path) -> None:
     ]
 
 
+@pytest.mark.posix_only
 @pytest.mark.parametrize(
     "body",
     [
@@ -129,6 +139,7 @@ def test_a_crash_or_odd_output_is_not_knowing_not_no_card(tmp_path: Path, body: 
     assert list_devices(_executable(tmp_path, body)) is None  # "couldn't tell", not "none"
 
 
+@pytest.mark.posix_only
 def test_a_list_printed_before_a_failed_exit_is_still_used(tmp_path: Path) -> None:
     # A driver that prints the list, then crashes as it shuts down (#53): the list is the
     # answer, and a card that really doesn't work is caught when the engine starts on it.
@@ -148,6 +159,7 @@ def test_a_list_printed_before_a_failed_exit_is_still_used(tmp_path: Path) -> No
     assert list_devices(nothing) is None  # no list at all is still "couldn't tell"
 
 
+@pytest.mark.posix_only
 def test_an_empty_list_before_a_failed_exit_isnt_no_card(tmp_path: Path) -> None:
     # A driver that fails to start up lists no cards and then fails: that isn't "no card",
     # which would let a CPU run prove a graphics-card build (#53 review).
@@ -157,6 +169,7 @@ def test_an_empty_list_before_a_failed_exit_isnt_no_card(tmp_path: Path) -> None
     assert list_devices(answered) == []  # the same list with a clean exit is an answer
 
 
+@pytest.mark.posix_only
 def test_an_answer_with_nothing_usable_is_no_card(tmp_path: Path) -> None:
     junk = '{"devices": [5, {"backend": "vulkan"}, {"backend": "vulkan", "index": 1}]}'
     assert list_devices(_executable(tmp_path, f"print({junk!r})")) == []
@@ -167,6 +180,7 @@ def test_a_missing_executable_cant_tell(tmp_path: Path) -> None:
     assert list_devices(tmp_path / "nothing-here") is None
 
 
+@pytest.mark.posix_only
 def test_a_hung_executable_times_out_and_cant_tell(tmp_path: Path) -> None:
     script = _executable(tmp_path, "import time; time.sleep(30)")
     started = time.monotonic()
@@ -174,6 +188,7 @@ def test_a_hung_executable_times_out_and_cant_tell(tmp_path: Path) -> None:
     assert time.monotonic() - started < 5
 
 
+@pytest.mark.posix_only
 def test_listing_stops_early_when_the_user_stops(tmp_path: Path) -> None:
     script = _executable(tmp_path, "import time; time.sleep(30)")
     started = time.monotonic()
@@ -183,6 +198,7 @@ def test_listing_stops_early_when_the_user_stops(tmp_path: Path) -> None:
     assert time.monotonic() - started < 3  # not the 20 s time limit
 
 
+@pytest.mark.posix_only
 def test_missing_memory_counts_as_zero(tmp_path: Path) -> None:
     script = _executable(
         tmp_path,
@@ -222,6 +238,43 @@ def test_a_discrete_card_is_used_even_with_little_memory() -> None:
 def test_picks_nothing_without_a_usable_card() -> None:
     assert pick_device([]) is None
     assert pick_device([_device(0, "cpu", 50 * GB)]) is None
+
+
+# --- Which cards two builds both see (the self-check, #66 re-review) -------------------------
+
+_NVIDIA = "NVIDIA RTX PRO 1000 Blackwell Generation Laptop GPU"
+_860M = "AMD Radeon 860M Graphics (RADV KRACKAN1)"
+
+
+def _card(index: int, kind: str, description: str, free: int = 3 * GB) -> GpuDevice:
+    return GpuDevice(index, f"Vulkan{index}", description, kind, free, 20 * GB)
+
+
+def test_the_same_card_is_known_by_what_it_is_not_its_index_or_free_memory() -> None:
+    assert same_card(_card(0, "igpu", _860M, 1 * GB), _card(1, "igpu", _860M, 9 * GB))
+    assert not same_card(_card(0, "gpu", _NVIDIA), _card(0, "igpu", _860M))  # same index
+    assert not same_card(_card(0, "gpu", _860M), _card(0, "igpu", _860M))  # another kind
+
+
+def test_a_card_seen_by_one_build_and_not_the_other_is_missing() -> None:
+    seen = [_card(0, "gpu", _NVIDIA), _card(1, "igpu", _860M, 1 * GB)]
+    assert cards_missing(seen, [_card(0, "igpu", _860M)]) == [seen[0]]  # the discrete card
+    assert cards_missing(seen, []) == seen  # whatever their free memory
+    # The same cards in another order, with other free memory: nothing is missing.
+    assert cards_missing(seen, [_card(0, "igpu", _860M, 9 * GB), _card(1, "gpu", _NVIDIA)]) == []
+    # A card only the new build sees isn't missing from anything.
+    assert cards_missing([], [_card(0, "gpu", _NVIDIA)]) == []
+
+
+def test_two_of_the_same_card_are_two_cards() -> None:
+    two = [_card(0, "gpu", _NVIDIA), _card(1, "gpu", _NVIDIA)]
+    assert cards_missing(two, two[:1]) == [two[1]]
+    assert cards_missing(two[:1], two) == []
+
+
+def test_only_graphics_cards_can_be_missing() -> None:
+    # The CPU, and a software driver (Vulkan's "cpu" kind), aren't cards a run would use.
+    assert cards_missing([_card(0, "cpu", "llvmpipe (LLVM 19.1.7, 256 bits)")], []) == []
 
 
 # --- short_name -------------------------------------------------------------------------------

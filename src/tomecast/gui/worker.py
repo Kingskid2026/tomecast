@@ -94,7 +94,8 @@ class Engine(VoiceEngine, Protocol):
     device_label: str  # after start(): what is in use, "CPU" or the card's short name
     gpu_description: str  # after start(): the card's full description, or "" on the CPU
     # after start(): why the CPU is used when the card was wanted. Also set partway through
-    # a book, when the card runs out of memory and the engine carries on on the CPU.
+    # a book, when the engine carries on on the CPU: the card ran out of memory or was lost,
+    # or a crash restart came back off the card.
     warning: str | None
     # after start(): the card was wanted, but the CPU is used because it didn't work (since
     # the start, or since the card ran out of memory or was lost partway), so the run doesn't
@@ -242,7 +243,7 @@ class ConvertJob:
     # the command line does. The window passes its own only when a change couldn't be saved.
     fixes: Pronunciations | None = None
     # The CPU's speed as the window knows it (the speed test, or a conversion), for the time
-    # left if the graphics card runs out of memory and the book carries on on the CPU.
+    # left if the book moves from the graphics card to the CPU partway.
     cpu_speedup: float | None = None
 
 
@@ -295,8 +296,9 @@ def _size_of(output: Path) -> int:
 class _Meter:
     """Wraps the engine to measure how fast it voices in this run (reused chunks don't count).
 
-    If the engine moves to the CPU partway (the graphics card ran out of memory), it calls
-    ``on_fallback`` once and measures again from the next piece: the card's speed says nothing
+    If the engine moves to the CPU partway (the graphics card ran out of memory or was lost,
+    or a crash restart came back off the card), it calls ``on_fallback`` once and measures
+    again from the next piece: the card's speed says nothing
     about the CPU's. Until the CPU has voiced enough to measure, the speed is
     ``cpu_speedup`` (from the speed test), if it's known.
     """
@@ -441,8 +443,9 @@ class ConversionWorker(QObject):
     converted = Signal(int, object)  # job, ConvertResult
     cancelled = Signal(int)  # job
     failed = Signal(int, str)  # job, message for the error banner
-    # A sentence for the banner while the book goes on: the graphics card ran out of memory,
-    # so the engine uses the CPU (with the threads it was given when it was made).
+    # A sentence for the banner while the book goes on: the engine moved from the graphics
+    # card to the CPU (it ran out of memory or was lost, or a crash restart came back off it),
+    # and uses the threads it was given when it was made.
     noticed = Signal(int, str, int)  # job, the sentence, the CPU threads the engine uses
     # The graphics card's description ("" for the CPU), and whether the card was looked for
     # (or the engine asked for it): an engine started on the CPU because the card is switched
@@ -566,8 +569,9 @@ class ConversionWorker(QObject):
                 self._voice_text(engine, job.text, job.output)
             finally:
                 if on_the_card and engine.fell_back:
-                    # The card ran out of memory (or was lost) and the preview carried on on
-                    # the CPU: the hardware label says so now, not at the next conversion.
+                    # The preview moved to the CPU (the card ran out of memory or was lost, or
+                    # a crash restart came back off it): the hardware label says so now, not
+                    # at the next conversion.
                     self.deviceChosen.emit(engine.gpu_description, use_gpu)
         except (
             EngineError,
@@ -720,8 +724,9 @@ class ConversionWorker(QObject):
         """
         control = job.control
 
-        def tell_out_of_memory() -> None:
-            """The card ran out of memory (or was lost), so the CPU is in use: say so in the
+        def tell_moved_to_cpu() -> None:
+            """The engine moved to the CPU (the card ran out of memory as it started, or
+            partway it ran out, was lost, or a crash restart came back off it): say so in the
             banner now, not only on the done screen, with the thread count the engine really
             uses (the window would otherwise read today's, which on battery may differ)."""
             self.noticed.emit(job.job, engine.warning or "", engine.threads)
@@ -729,13 +734,13 @@ class ConversionWorker(QObject):
         try:
             engine.start()
             if engine.out_of_memory:
-                tell_out_of_memory()
+                tell_moved_to_cpu()
             else:
                 self.deviceChosen.emit(engine.gpu_description, job.use_gpu)
             started = time.monotonic()
             paused_before = control.paused_seconds
             meter = _Meter(
-                engine, control, chunks, cpu_speedup=job.cpu_speedup, on_fallback=tell_out_of_memory
+                engine, control, chunks, cpu_speedup=job.cpu_speedup, on_fallback=tell_moved_to_cpu
             )
 
             def report(progress: ConversionProgress) -> None:
