@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from tomecast.book import Book
+from tomecast.downloads import IsCancelled
 from tomecast.readers.docx import read_docx
 from tomecast.readers.epub import read_epub
 from tomecast.readers.errors import InvalidEbookError
@@ -62,21 +63,27 @@ _FB2_ROOT = re.compile(
 )
 
 
-def read_book(path: Path) -> Book:
+def read_book(path: Path, *, cancelled: IsCancelled | None = None) -> Book:
     """Read a book in any supported format.
 
     The format is found from the file's contents where that's cheap (a zip holding an EPUB or
     a DOCX, an FB2 file's root element), so a book with the wrong file extension still opens.
     Otherwise the extension decides.
 
+    ``cancelled`` stops a PDF's read before its next page (see :func:`read_pdf`). A PDF can
+    have thousands of pages; the other formats are read quickly and ignore it.
+
     Raises:
         InvalidEbookError: if the format isn't supported, or the file can't be read as that
             format (see the individual readers).
         OSError: if the file itself can't be opened.
+        Cancelled: (:class:`~tomecast.downloads.Cancelled`) if ``cancelled`` said so.
     """
     format_ = _format(path)
     if format_ is None:
         raise InvalidEbookError(_unsupported_message(path))
+    if cancelled is not None and format_.name == "PDF":
+        return read_pdf(path, cancelled=cancelled)
     return format_.read(path)
 
 
