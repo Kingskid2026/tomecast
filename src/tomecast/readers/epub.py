@@ -8,9 +8,12 @@ document, or the older EPUB 2 NCX file.
 Like every reader, this one must never silently drop real book text (see "Core guarantee:
 every sentence gets spoken" in docs/architecture.md). Every block of text in the reading
 order becomes a paragraph, and only markup known not to be book text is skipped: the
-document head, scripts, styles, page-break markers and Project Gutenberg boilerplate. A book
-that can't be read completely raises :class:`InvalidEbookError` instead of coming back
-partial.
+document head, scripts, styles, page-break markers, Project Gutenberg boilerplate, text that
+is never shown, and sections the book tags as a copyright page, colophon, contents, index or
+the like (see :mod:`tomecast.readers._markup`). Note references and note text are tagged, so
+cleanup decides whether they're read: the result keeps the blocks in ``Book.raw``, and
+``Book.chapters`` holds every block as found. A book that can't be read completely raises
+:class:`InvalidEbookError` instead of coming back partial.
 
 EPUBs are untrusted input. The zip is read in memory with size limits (a zip-bomb guard), and
 XML is parsed without expanding entities, loading DTDs or touching the network.
@@ -28,14 +31,16 @@ from urllib.parse import unquote, urlsplit
 
 from lxml import etree
 
-from tomecast.book import Book, Chapter, Cover
+from tomecast.book import Book, Cover, RawChapter
 from tomecast.readers._markup import (
     Block,
     ChapterStart,
     DocumentWalker,
     Event,
+    SkippedSection,
     anchor_names,
-    assemble_chapters,
+    assemble_raw_chapters,
+    chapters_as_found,
     descendants,
     element_text,
     epub_types,
@@ -115,7 +120,8 @@ def read_epub(path: Path) -> Book:
         manifest = _read_manifest(package, package_path, archive)
         spine = _read_spine(package, manifest)
         _reject_drm(archive, spine)
-        chapters = _read_chapters(archive, spine, _read_toc(package, manifest, archive))
+        raw = _read_chapters(archive, spine, _read_toc(package, manifest, archive))
+        chapters = chapters_as_found(raw)
         if not chapters:
             raise InvalidEbookError(f"{path.name} has no readable text")
         title, authors, language = _read_metadata(package)
@@ -123,8 +129,9 @@ def read_epub(path: Path) -> Book:
             title=title or path.stem,
             authors=authors,
             language=language,
-            chapters=tuple(chapters),
+            chapters=chapters,
             cover=_read_cover(package, manifest, archive),
+            raw=raw,
         )
 
 
@@ -445,7 +452,7 @@ def _toc_parents(toc: Sequence[_TocEntry]) -> list[int | None]:
 
 def _read_chapters(
     archive: _Archive, spine: Sequence[_Item], toc: Sequence[_TocEntry]
-) -> list[Chapter]:
+) -> tuple[RawChapter, ...]:
     """Read every document in the spine and split the text into chapters.
 
     Chapters start where the table of contents points. Without a usable one, or with one that
@@ -465,13 +472,15 @@ def _read_chapters(
     by_file = not toc_by_path or _toc_misses_most_of_the_book(documents)
     events: list[Event] = []
     for document_events in documents:
-        opening = document_events[0] if document_events else None
+        # A section skipped at the top of the file (a contents page before the text) doesn't
+        # count as its opening, so the file still starts a chapter of its own.
+        opening = next((e for e in document_events if not isinstance(e, SkippedSection)), None)
         if by_file and isinstance(opening, Block):
             # A file that opens with a heading is titled by it; a heading further in stays
             # where it is, so nothing is spoken out of order.
             document_events.insert(0, ChapterStart(opening.text if opening.is_heading else ""))
         events.extend(document_events)
-    return assemble_chapters(events)
+    return assemble_raw_chapters(events)
 
 
 def _toc_misses_most_of_the_book(documents: Sequence[Sequence[Event]]) -> bool:
@@ -493,6 +502,8 @@ def _toc_misses_most_of_the_book(documents: Sequence[Sequence[Event]]) -> bool:
                 stretches.append((files, words))
                 files, words, counted = 0, 0, False
                 continue
+            if not isinstance(event, Block):
+                continue  # a skipped section has no words that are read
             count = len(event.text.split())
             total += count
             words += count

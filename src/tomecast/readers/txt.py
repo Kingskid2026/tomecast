@@ -9,23 +9,48 @@ Plain text has no structure, so this reader finds it:
   NUL, are removed. Text saved from a terminal loses its formatting: colour codes go whole, and
   a letter overstruck with a backspace (underlined or bold) is read once.
 - **Project Gutenberg:** the license text outside the ``*** START`` and ``*** END`` markers is
-  dropped, and the ``Title:`` and ``Author:`` lines of the header name the book.
+  dropped, the ``Title:`` and ``Author:`` lines of the header name the book, and its
+  ``Language:`` line ("French") gives the book's language ("fr"). Older texts are covered too:
+  a header that ends ``*END*THE SMALL PRINT!``, and a book that ends at "End of the Project
+  Gutenberg Etext of …".
 - **Chapters:** a line that is only "Chapter 12", "CHAPTER TWELVE", "Chapter XII. Title",
-  "Part One" and so on starts a chapter. Bare capital roman numerals ("XII") on a line of
-  their own count too, when at least two of them appear and no "Chapter" lines do.
+  "CHAPTER I THE TITLE", "Chapter One Hundred and Five", "Part One", "Stave One", "Letter IV"
+  and so on starts a chapter if it stands apart from the text around it: it has a blank line
+  before it, or it's short and has a blank line after it. A line inside a paragraph is never a
+  heading, however it starts, and nor is a long one that starts a paragraph of sentences.
+  "IV. A TITLE" (a capital roman numeral, a full stop and a capitalised title) counts when at
+  least two such lines stand between blank lines. Bare capital roman numerals ("XII") on a
+  line of their own count too, when at least two of them appear and no other chapter lines do.
+- **Contents:** a table of contents is a run of headings close together (only blank lines
+  between them, or what an entry holds: the rest of a long title, a synopsis, the titles of a
+  part's chapters, but no paragraph of sentences) in which some kind of heading comes more than
+  once, so "BOOK FIRST" over "CHAPTER I" isn't one. Its entries must be found again: the run
+  ends by going through its first entries again (the real "CHAPTER I.", or "BOOK FIRST" and
+  "CHAPTER I", straight after the list), or each entry names a heading after the run. A heading
+  with only blank lines before the next one of its kind (its chapter would be empty), on the
+  line right after one of its kind, or last of three or more of one kind with only blank lines
+  between them, is listed too. A list starts no chapters: it's kept as one paragraph, in a
+  chapter of its own titled by its "Contents" line (if it has one), so cleanup can flag it.
 - **Paragraphs:** blank lines separate paragraphs, and lines wrapped inside a paragraph are
-  joined. A file with no chapter lines is one chapter, titled by the book's title.
+  joined. A word hyphenated at a line end ("pen-" + "nies") is rejoined only if the book spells
+  it whole somewhere else, since most hyphens left at line ends are real ("sea-" + "nymphs").
+  A file with no chapter lines is one chapter, titled by the book's title.
 """
 
 from __future__ import annotations
 
+import itertools
 import re
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from tomecast.book import Book
 from tomecast.chunking import normalize_whitespace
 from tomecast.readers._decoding import decode_text, readable_text
 from tomecast.readers._markup import (
+    GUTENBERG_END,
+    GUTENBERG_START,
     Block,
     ChapterStart,
     Event,
@@ -46,16 +71,52 @@ _TERMINAL_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|[()*+][0-~])")
 # it bold, and "_\bd\bd" does both. The letter is kept, once.
 _OVERSTRUCK = re.compile(r"[^\x08\n](?:\x08[^\x08\n])+")
 _MAX_CHAPTER_LINE = 100
+# A heading with text right next to it (no blank line between) must be this short, because a
+# long line there is more likely part of a paragraph. "IV. A TITLE" lines must be this short too.
+_SHORT_LINE = 60
+# The most lines the rest of a long title may take up under its heading (Pickwick's take five).
+_MAX_TITLE_LINES = 6
+# How many short lines ("ETYMOLOGY.") may stand between a "Contents" line and its list.
+_MAX_CONTENTS_LEAD = 5
+# The most text a contents entry holds under its heading: the rest of a title too long for one
+# line, a synopsis ("Civilizing Huck.--Miss Watson.--Tom Sawyer Waits."), or the titles of a
+# part's chapters. The longest seen in Gutenberg's books, Origin of Species' synopses, are up
+# to 841 characters and 13 lines (The War of the Worlds lists 17 chapters under a part).
+_MAX_ENTRY_LINES = 20
+_MAX_ENTRY_CHARACTERS = 1000
+# How many headings _story_start compares before it gives up (a real list needs a few hundred).
+_MAX_STORY_TRIES = 100_000
 
-_GUTENBERG_START = re.compile(
-    r"^[ \t]*\*{3}[ \t]*START OF (?:THE|THIS) PROJECT GUTENBERG EBOOK.*$", re.IGNORECASE | re.M
-)
-_GUTENBERG_END = re.compile(
-    r"^[ \t]*\*{3}[ \t]*END OF (?:THE|THIS) PROJECT GUTENBERG EBOOK.*$", re.IGNORECASE | re.M
-)
+# Line ends joined to the next line without a space, as cleanup.join_lines joins them.
+_HYPHENS = ("-", "\u2010")
+_SOFT_HYPHEN = "\u00ad"
+_DASHES = ("\u2014", "\u2013", "/")
+_WORD = re.compile(r"[^\W\d_]+")
+_LAST_WORD = re.compile(r"[^\W\d_]+$")
+_FIRST_WORD = re.compile(r"[^\W\d_]+")
+
+# The last line of the "Small Print" license that opens texts from the 1990s.
+_SMALL_PRINT_END = re.compile(r"^[ \t]*\*END\*?[ \t]*THE SMALL PRINT!.*$", re.IGNORECASE | re.M)
 _GUTENBERG_TITLE = re.compile(r"^Title:[ \t]*(\S.*)$", re.M)
 _GUTENBERG_AUTHOR = re.compile(r"^Authors?:[ \t]*(\S.*)$", re.M)
+_GUTENBERG_LANGUAGE = re.compile(r"^Language:[ \t]*(\S.*)$", re.M)
+# The language names Project Gutenberg's headers use, and their ISO 639-1 codes.
+_LANGUAGE_CODES = {
+    "afrikaans": "af", "arabic": "ar", "bulgarian": "bg", "catalan": "ca", "chinese": "zh",
+    "croatian": "hr", "czech": "cs", "danish": "da", "dutch": "nl", "english": "en",
+    "esperanto": "eo", "estonian": "et", "finnish": "fi", "french": "fr", "galician": "gl",
+    "german": "de", "greek": "el", "hebrew": "he", "hindi": "hi", "hungarian": "hu",
+    "icelandic": "is", "irish": "ga", "italian": "it", "japanese": "ja", "korean": "ko",
+    "latin": "la", "latvian": "lv", "lithuanian": "lt", "norwegian": "no", "occitan": "oc",
+    "polish": "pl", "portuguese": "pt", "romanian": "ro", "russian": "ru", "serbian": "sr",
+    "slovak": "sk", "slovenian": "sl", "spanish": "es", "swedish": "sv", "tagalog": "tl",
+    "turkish": "tr", "ukrainian": "uk", "welsh": "cy",
+}  # fmt: skip
+_LANGUAGE_SEPARATOR = re.compile(r"[,;/]|\s+and\s+", re.IGNORECASE)
 
+# The words that start a numbered heading. cleanup.is_numbered_chapter knows all of them but
+# "section", so it can tell where the story starts in the chapters made from them.
+_KEYWORDS = ("chapter", "part", "book", "section", "stave", "letter")
 _NUMBER_WORD = (
     r"(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|"
     r"fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|"
@@ -64,14 +125,39 @@ _NUMBER_WORD = (
     r"nineteenth|twentieth|last|final)"
 )
 _ROMAN = r"(?-i:(?=[IVXLCDM])M{0,4}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3}))"
-_NUMBER = rf"(?:\d+|(?:the[ \t]+)?{_NUMBER_WORD}(?:[ \t-]+{_NUMBER_WORD})*|{_ROMAN})"
-# "Chapter 12", "CHAPTER TWELVE", "Chapter XII. A title", "Part One", "Book the First - Title".
+# "Twelve", "twenty-one", "the First", "One Hundred and Five".
+_NUMBER_WORDS = (
+    rf"(?:the[ \t]+)?{_NUMBER_WORD}"
+    rf"(?:[ \t-]+{_NUMBER_WORD}|(?<=hundred)[ \t]+and[ \t]+{_NUMBER_WORD})*"
+)
+_NUMBER = rf"(?:\d+|{_NUMBER_WORDS}|{_ROMAN})"
+# A title with nothing between it and the number but spaces starts with a capital letter
+# (maybe after an opening quote), so "Chapter one of the book said so." isn't a heading.
+_CAPITALISED = r"(?-i:[\"'(\[\u201c\u2018]*[A-Z\u00c0-\u00d6\u00d8-\u00de])"
+# "Chapter 12", "CHAPTER TWELVE", "Chapter XII. A title", "Part One", "Book the First - Title",
+# "CHAPTER I THERE IS NO ONE LEFT", "Stave One", "Letter IV".
 _CHAPTER_LINE = re.compile(
-    rf"(?:chapter|part|book|section)[ \t]+{_NUMBER}[ \t]*"
-    r"(?:[.:–—-][ \t]*(?:\S.*)?)?",  # noqa: RUF001
+    rf"(?P<kind>{'|'.join(_KEYWORDS)})[ \t]+(?P<number>{_NUMBER})"
+    rf"(?:[ \t]*[.:\u2013\u2014-][ \t]*(?:\S.*)?|[ \t]+{_CAPITALISED}.*)?",
     re.IGNORECASE,
 )
+# "I. A SCANDAL IN BOHEMIA". A lone L, C, D or M, or a title that starts with another
+# initial, is more likely a name ("D. Appleton and Company", "C. S. Lewis").
+_ROMAN_TITLED = re.compile(rf"(?![LCDM]\.)(?P<number>{_ROMAN})\.[ \t]+(?![A-Z]\.){_CAPITALISED}.*")
 _BARE_ROMAN = re.compile(rf"{_ROMAN}\.?")
+_CONTENTS_HEADING = re.compile(r"\W*(?:table[ \t]+of[ \t]+)?contents\W*", re.IGNORECASE)
+_NUMBER_VALUES = {
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8,
+    "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14,
+    "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19,
+    "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60, "seventy": 70,
+    "eighty": 80, "ninety": 90,
+    "first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5, "sixth": 6, "seventh": 7,
+    "eighth": 8, "ninth": 9, "tenth": 10, "eleventh": 11, "twelfth": 12, "thirteenth": 13,
+    "fourteenth": 14, "fifteenth": 15, "sixteenth": 16, "seventeenth": 17, "eighteenth": 18,
+    "nineteenth": 19, "twentieth": 20,
+}  # fmt: skip
+_ROMAN_VALUES = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100, "D": 500, "M": 1000}
 
 
 def read_txt(path: Path) -> Book:
@@ -83,14 +169,14 @@ def read_txt(path: Path) -> Book:
     """
     data = read_limited(path)
     text = _decode(data, path.name)
-    title, authors = _gutenberg_details(text)
+    title, authors, language = _gutenberg_details(text)
     text = _without_gutenberg_boilerplate(text)
     book_title = title or path.stem
     events = _events(text, book_title)
     chapters = assemble_chapters(events)
     if not chapters:
         raise InvalidEbookError(f"{path.name} has no readable text")
-    return Book(title=book_title, authors=authors, language=None, chapters=tuple(chapters))
+    return Book(title=book_title, authors=authors, language=language, chapters=tuple(chapters))
 
 
 def _decode(data: bytes, name: str) -> str:
@@ -113,47 +199,115 @@ def _overstruck_letter(match: re.Match[str]) -> str:
     return characters.replace("_", "")[-1:] or "_"
 
 
-def _gutenberg_details(text: str) -> tuple[str, tuple[str, ...]]:
-    """The title and authors from a Project Gutenberg header, or empty values."""
-    start = _GUTENBERG_START.search(text)
+def _gutenberg_details(text: str) -> tuple[str, tuple[str, ...], str | None]:
+    """The title, authors and language code from a Project Gutenberg header, or empty values."""
+    start = _header_end(text)
     if start is None:
-        return "", ()
+        return "", (), None
     header = text[: start.start()]
     title = _GUTENBERG_TITLE.search(header)
     author = _GUTENBERG_AUTHOR.search(header)
+    language = _GUTENBERG_LANGUAGE.search(header)
     return (
         normalize_whitespace(title.group(1)) if title else "",
         (normalize_whitespace(author.group(1)),) if author else (),
+        _language_code(language.group(1)) if language else None,
     )
+
+
+def _language_code(name: str) -> str | None:
+    """The code for a language Project Gutenberg names ("French" is "fr"), or None. A book in
+    several languages ("English, French") gets the first."""
+    first = _LANGUAGE_SEPARATOR.split(name, maxsplit=1)[0]
+    return _LANGUAGE_CODES.get(normalize_whitespace(first).casefold())
 
 
 def _without_gutenberg_boilerplate(text: str) -> str:
     """Keep only what's between the START and END markers, if the file has them."""
-    start = _GUTENBERG_START.search(text)
+    start = _header_end(text)
     if start is not None:
         text = text[start.end() :]
-    end = _GUTENBERG_END.search(text)
+    end = GUTENBERG_END.search(text)
     return text[: end.start()] if end is not None else text
+
+
+def _header_end(text: str) -> re.Match[str] | None:
+    """Find the line that ends a Project Gutenberg header: the START line, or else the end of
+    an old "Small Print" license.
+
+    Some texts put the Small Print at their end instead, after the book, so it only counts as
+    the header when no END line comes before it and it's in the first half of the file:
+    taking a footer for a header would drop the whole book.
+    """
+    start = GUTENBERG_START.search(text)
+    if start is not None:
+        return start
+    small_print = _SMALL_PRINT_END.search(text)
+    if small_print is None or small_print.start() > len(text) // 2:
+        return None
+    if GUTENBERG_END.search(text, 0, small_print.start()) is not None:
+        return None
+    return small_print
+
+
+@dataclass(frozen=True, slots=True)
+class _Heading:
+    """What a heading line names: its kind ("chapter", "part"…, or "" for "IV. A TITLE",
+    which could be any kind) and its number ("4" for "IV", "Four" or "the Fourth")."""
+
+    kind: str
+    number: str
+
+    def names_same(self, other: _Heading) -> bool:
+        return self.number == other.number and (
+            self.kind == other.kind or not self.kind or not other.kind
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _Contents:
+    """A table of contents: lines ``first`` to ``last`` are its list, read as one paragraph.
+    ``heading`` is its "Contents" line, which titles a chapter of its own, if it has one."""
+
+    heading: int | None
+    first: int
+    last: int
 
 
 def _events(text: str, book_title: str) -> list[Event]:
     lines = text.replace("\r\n", "\n").replace("\r", "\n").replace("\f", "\n\n").split("\n")
-    keyword_lines = {i for i, line in enumerate(lines) if _is_keyword_chapter_line(line)}
-    chapter_lines = keyword_lines or _bare_roman_lines(lines)
+    headings = _headings(lines)
+    contents = _contents_lists(lines, headings)
+    listed = {i for found in contents for i in range(found.first, found.last + 1)}
+    chapter_lines = set(headings) - listed or _bare_roman_lines(lines) - listed
+    # Only a book with chapters has a story to tell its contents apart from.
+    titled = {found.heading for found in contents if chapter_lines and found.heading is not None}
+    lists = {found.first: found for found in contents}
+    ends = {found.last: found for found in contents}
+    words = _Words(text)
 
     events: list[Event] = []
     paragraph: list[str] = []
 
     def end_paragraph() -> None:
-        joined = normalize_whitespace(" ".join(paragraph))
+        joined = normalize_whitespace(_join_wrapped(paragraph, words))
         paragraph.clear()
         if joined:
             events.append(Block(joined))
 
     for i, line in enumerate(lines):
-        if i in chapter_lines:
+        if i in chapter_lines or i in titled:
             end_paragraph()
             events.append(ChapterStart(normalize_whitespace(line)))
+        elif i in listed:  # blank lines inside a contents list don't end it
+            if i in lists:
+                end_paragraph()
+            if line.strip():
+                paragraph.append(line)
+            if i in ends:
+                end_paragraph()
+                if ends[i].heading in titled:  # what follows the list isn't part of it
+                    events.append(ChapterStart(""))
         elif line.strip():
             paragraph.append(line)
         else:
@@ -164,21 +318,390 @@ def _events(text: str, book_title: str) -> list[Event]:
     return events
 
 
-def _is_keyword_chapter_line(line: str) -> bool:
-    stripped = line.strip()
-    return len(stripped) <= _MAX_CHAPTER_LINE and _CHAPTER_LINE.fullmatch(stripped) is not None
+class _Words:
+    """The words of a book, casefolded. They're only gathered when first asked about."""
+
+    def __init__(self, text: str) -> None:
+        self._text = text
+        self._words: frozenset[str] | None = None
+
+    def __contains__(self, word: str) -> bool:
+        if self._words is None:
+            self._words = frozenset(_WORD.findall(self._text.casefold()))
+        return word.casefold() in self._words
+
+
+def _join_wrapped(lines: Sequence[str], words: _Words) -> str:
+    """The lines of a paragraph joined into one, as :func:`tomecast.cleanup.join_lines` joins
+    them (a space between lines, none after a dash or a soft hyphen, which goes), except that
+    a word hyphenated at a line end ("pen-" + "nies") is only rejoined when the book spells it
+    whole somewhere else ("pennies"). Project Gutenberg's transcribers rejoin split words
+    themselves, so the hyphens left at its line ends are mostly real ("sea-" + "nymphs").
+
+    The text is built in one pass, so even a file with no blank lines (one paragraph of
+    thousands of lines) is quick.
+    """
+    pieces: list[str] = []
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line:
+            continue
+        if pieces:
+            pieces[-1] = _end_of_line(pieces[-1], line, words)
+        pieces.append(line)
+    return "".join(pieces).replace(_SOFT_HYPHEN, "")
+
+
+def _end_of_line(line: str, after: str, words: _Words) -> str:
+    """How ``line`` ends when ``after`` is joined to it: with a space, or without one, with a
+    hyphen at its end dropped when the word split there is one the book knows."""
+    if line.endswith(_SOFT_HYPHEN):
+        return line[:-1]
+    if line.endswith(_HYPHENS) and len(line) > 1 and not line[-2].isspace():
+        before, rest = _LAST_WORD.search(line[:-1]), _FIRST_WORD.match(after)
+        if (
+            before is not None
+            and rest is not None
+            and after[0].islower()
+            and before.group() + rest.group() in words
+        ):
+            return line[:-1]  # "pen-" + "nies"
+        return line  # "sea-" + "nymphs", "Anglo-" + "Saxon", "1-" + "12"
+    if line.endswith(_DASHES):
+        return line
+    return f"{line} "
+
+
+def _blank(lines: Sequence[str], index: int) -> bool:
+    """Whether a line is blank, or is past either end of the file."""
+    return not 0 <= index < len(lines) or not lines[index].strip()
+
+
+def _headings(lines: Sequence[str]) -> dict[int, _Heading]:
+    """The lines that are headings ("Chapter 12", "IV. A TITLE"), by line index.
+
+    A heading needs a blank line (or the file's edge) before it, or must be short with a blank
+    line after it: a line inside a paragraph is never a heading, however it starts. A long one
+    with text right after it is the first line of a paragraph, unless that text is the rest of
+    a title too long for one line (see :func:`_rest_of_title`). Headings on lines next to each
+    other (a contents list) are taken together, as one. "IV. A TITLE" needs blank lines on both
+    sides, and at least two such lines.
+    """
+    shapes: dict[int, tuple[_Heading, bool]] = {}  # line index -> (heading, "IV. A TITLE"?)
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if len(stripped) > _MAX_CHAPTER_LINE:
+            continue
+        if match := _CHAPTER_LINE.fullmatch(stripped):
+            heading = _Heading(match["kind"].casefold(), _number_key(match["number"]))
+            shapes[i] = (heading, False)
+        elif len(stripped) <= _SHORT_LINE and (match := _ROMAN_TITLED.fullmatch(stripped)):
+            shapes[i] = (_Heading("", _number_key(match["number"])), True)
+
+    headings: dict[int, _Heading] = {}
+    roman_titled: dict[int, _Heading] = {}
+    for group in _adjacent(sorted(shapes)):
+        before, after = _blank(lines, group[0] - 1), _blank(lines, group[-1] + 1)
+        short = all(len(lines[i].strip()) <= _SHORT_LINE for i in group)
+        if before:
+            stands_alone = after or short or _rest_of_title(lines, group[-1] + 1)
+        else:
+            stands_alone = after and short
+        for i in group:
+            heading, is_roman_titled = shapes[i]
+            if is_roman_titled:
+                if before and after:
+                    roman_titled[i] = heading
+            elif stands_alone:
+                headings[i] = heading
+    if len(roman_titled) >= 2:
+        headings.update(roman_titled)
+    return headings
+
+
+def _rest_of_title(lines: Sequence[str], start: int) -> bool:
+    """Whether the text from line ``start`` to the next blank line is the rest of a title too
+    long for one line: a line or two, or up to :data:`_MAX_TITLE_LINES` lines that don't read
+    as sentences ("KILLING THE CROW, SHOT AT THE CROW AND WOUNDED THE PIGEON; HOW THE")."""
+    block: list[str] = []
+    for index in range(start, start + _MAX_TITLE_LINES + 1):
+        if _blank(lines, index):
+            return len(block) <= 2 or not _reads_as_sentences(" ".join(block))
+        block.append(lines[index].strip())
+    return False
+
+
+def _adjacent(indices: Sequence[int]) -> Iterator[list[int]]:
+    """Split sorted line indices into runs of lines that come one right after another."""
+    run: list[int] = []
+    for index in indices:
+        if run and index != run[-1] + 1:
+            yield run
+            run = []
+        run.append(index)
+    if run:
+        yield run
+
+
+def _contents_lists(lines: Sequence[str], headings: dict[int, _Heading]) -> list[_Contents]:
+    """Find the tables of contents among the headings.
+
+    A contents list is a run of two or more headings close together (see
+    :func:`_runs_of_headings`) in which some kind of heading comes more than once, so it isn't
+    a part heading over its first chapter's ("BOOK FIRST", "CHAPTER I"). Its entries must be
+    found again: either the run goes on through its first entries again (see
+    :func:`_story_start`), or every entry names a heading after the run.
+
+    Failing that, a heading with only blank lines between it and the next one of its kind (its
+    chapter would be empty), on the line right after one of its kind, or last of three or more
+    of one kind with only blank lines between them, is listed too, even if the book doesn't
+    name it again.
+    """
+    order = sorted(headings)
+    found: list[_Contents] = []
+    after = _Names()  # the headings after the run being looked at
+    for run in reversed(list(_runs_of_headings(lines, order))):
+        start = _story_start(lines, run, headings)
+        entries = run[:start]
+        if (
+            len(entries) >= 2
+            and len({headings[index].kind for index in entries}) < len(entries)
+            and (start < len(run) or all(headings[index] in after for index in entries))
+        ):
+            stop = run[start] if start < len(run) else None
+            last = _end_of_entry(lines, entries[-1], stop)
+            found.append(_contents_around(lines, headings, entries[0], last))
+        else:
+            listed = _empty_chapters(lines, run, headings)
+            for is_listed, group in itertools.groupby(
+                enumerate(run), key=lambda item: item[1] in listed
+            ):
+                if is_listed:
+                    places = [place for place, _ in group]
+                    stop = run[places[-1] + 1] if places[-1] + 1 < len(run) else None
+                    last = _end_of_entry(lines, run[places[-1]], stop)
+                    found.append(_contents_around(lines, headings, run[places[0]], last))
+        for index in run:
+            after.add(headings[index])
+    found.reverse()
+    return found
+
+
+class _Names:
+    """What a set of headings name, to look up whether one of them names the same as another."""
+
+    def __init__(self) -> None:
+        self._named: set[tuple[str, str]] = set()  # (kind, number)
+        self._numbers: set[str] = set()
+
+    def add(self, heading: _Heading) -> None:
+        self._named.add((heading.kind, heading.number))
+        self._numbers.add(heading.number)
+
+    def __contains__(self, heading: _Heading) -> bool:
+        """Whether one of the headings names the same as ``heading``."""
+        return (
+            (heading.kind, heading.number) in self._named
+            or ("", heading.number) in self._named
+            or (not heading.kind and heading.number in self._numbers)
+        )
+
+
+def _runs_of_headings(lines: Sequence[str], order: Sequence[int]) -> Iterator[list[int]]:
+    """Split headings (sorted line indices) into runs with no more than a contents entry's
+    worth of text between one and the next (see :func:`_entry_sized`)."""
+    run: list[int] = []
+    for index in order:
+        if run and not _entry_sized(lines, run[-1] + 1, index):
+            yield run
+            run = []
+        run.append(index)
+    if run:
+        yield run
+
+
+def _entry_sized(lines: Sequence[str], start: int, stop: int) -> bool:
+    """Whether ``lines[start:stop]``, the lines under a heading, hold no more than a contents
+    entry: the rest of its title or its synopsis straight under it, then maybe the titles of
+    its parts or chapters ("VOLUME II--COSETTE", "I. THE EVE OF THE WAR."), at most
+    :data:`_MAX_ENTRY_LINES` lines and :data:`_MAX_ENTRY_CHARACTERS` characters in all. A
+    paragraph of sentences after a blank line is a chapter's text, however short."""
+    seen = characters = 0
+    block: list[str] = []  # the lines since the last blank line, if there was one
+    under_heading = True
+    for index in range(start, stop):
+        stripped = lines[index].strip()
+        if not stripped:
+            if block and _reads_as_sentences(" ".join(block)):
+                return False
+            block.clear()
+            under_heading = False
+            continue
+        seen += 1
+        characters += len(stripped)
+        if seen > _MAX_ENTRY_LINES or characters > _MAX_ENTRY_CHARACTERS:
+            return False
+        if not under_heading:
+            block.append(stripped)
+    return not (block and _reads_as_sentences(" ".join(block)))
+
+
+def _reads_as_sentences(text: str) -> bool:
+    """Whether text reads as sentences rather than titles: at least two of its words, and at
+    least half of them, start in lowercase ("It was a dark night.", but not "THE PRISON-DOOR",
+    "VOLUME II--COSETTE" or "A Caucus-Race and a Long Tale")."""
+    initials = [word[0] for word in _WORD.findall(text)]
+    lowercase = sum(1 for initial in initials if initial.islower())
+    return lowercase >= 2 and lowercase * 2 >= len(initials)
+
+
+def _story_start(lines: Sequence[str], run: Sequence[int], headings: dict[int, _Heading]) -> int:
+    """Where the story starts in a run of headings that ends by going through the list's own
+    first entries again, in order: the real "CHAPTER I." after a list that starts with
+    "CHAPTER I.", or "BOOK FIRST" and "CHAPTER I" after one that starts with them (and any short
+    chapters after those). In the story, two headings of one kind in a row have text between
+    them, as chapters do, so a list whose second half repeats its first ("CHAPTER I" to
+    "CHAPTER V" for each of two parts) isn't taken for one. ``len(run)`` if there is none.
+
+    A run of thousands of headings that all name the same ("CHAPTER 1" over and over) would
+    take long to look through, so the search gives up after :data:`_MAX_STORY_TRIES` tries.
+    """
+    text_below = [_has_text_below(lines, one, two) for one, two in itertools.pairwise(run)]
+    tries = 0
+    for start in range((len(run) + 1) // 2, len(run)):
+        for offset, real in enumerate(range(start, len(run))):
+            tries += 1
+            if not headings[run[real]].names_same(headings[run[offset]]) or (
+                offset
+                and headings[run[real - 1]].kind == headings[run[real]].kind
+                and not text_below[real - 1]
+            ):
+                break
+        else:
+            return start
+        if tries > _MAX_STORY_TRIES:
+            break
+    return len(run)
+
+
+def _has_text_below(lines: Sequence[str], heading: int, stop: int) -> bool:
+    """Whether text stands between line ``heading`` and line ``stop`` with a blank line above
+    it, as a chapter's does (not just the rest of a title, straight under it)."""
+    after_blank = False
+    for index in range(heading + 1, stop):
+        if not lines[index].strip():
+            after_blank = True
+        elif after_blank:
+            return True
+    return False
+
+
+def _end_of_entry(lines: Sequence[str], entry: int, stop: int | None) -> int:
+    """The last line of a contents list whose last entry is on line ``entry``: the lines after
+    the entry belong to it as long as they hold what an entry holds (see :func:`_entry_sized`),
+    up to two blank lines in a row or line ``stop``."""
+    last = entry
+    stop = len(lines) if stop is None else stop
+    index = entry + 1
+    while index < stop:
+        if _blank(lines, index):
+            if index + 1 >= stop or _blank(lines, index + 1):
+                break
+            index += 1
+            continue
+        end = index  # the last line of this block of lines
+        while end + 1 < stop and not _blank(lines, end + 1):
+            end += 1
+        if not _entry_sized(lines, entry + 1, end + 1):
+            break
+        last = index = end
+        index += 1
+    return last
+
+
+def _empty_chapters(
+    lines: Sequence[str], run: Sequence[int], headings: dict[int, _Heading]
+) -> set[int]:
+    """The headings in a run that would start empty chapters: with only blank lines between
+    one and the next of its kind, or on the line right after one of its kind. The last of
+    three or more of one kind with only blank lines between them is listed with them."""
+    listed: set[int] = set()
+    for group in _split_at_text(lines, run):
+        for index, after in itertools.pairwise(group):
+            if headings[index].kind == headings[after].kind:
+                listed.add(index)
+                if after == index + 1:
+                    listed.add(after)
+        last = headings[group[-1]].kind
+        if len(group) >= 3 and all(headings[index].kind == last for index in group[-3:]):
+            listed.add(group[-1])
+    return listed
+
+
+def _split_at_text(lines: Sequence[str], run: Sequence[int]) -> Iterator[list[int]]:
+    """Split a run of headings (line indices) where any text stands between two of them."""
+    group: list[int] = []
+    for index in run:
+        if group and not all(_blank(lines, i) for i in range(group[-1] + 1, index)):
+            yield group
+            group = []
+        group.append(index)
+    if group:
+        yield group
+
+
+def _contents_around(
+    lines: Sequence[str], headings: dict[int, _Heading], first: int, last: int
+) -> _Contents:
+    """The contents list from line ``first`` to ``last``, with its "Contents" line if one is
+    just above it. A few short lines may come between ("ETYMOLOGY."): they're listed too."""
+    lead = 0
+    index = first - 1
+    while index >= 0:
+        stripped = lines[index].strip()
+        if stripped and _CONTENTS_HEADING.fullmatch(stripped):
+            start = next(i for i in range(index + 1, first + 1) if lines[i].strip())
+            return _Contents(index, start, last)
+        if stripped:
+            if index in headings or len(stripped) > _SHORT_LINE or lead == _MAX_CONTENTS_LEAD:
+                break
+            lead += 1
+        index -= 1
+    return _Contents(None, first, last)
+
+
+def _number_key(number: str) -> str:
+    """A heading's number as digits: "12", "XII", "Twelve" and "the Twelfth" are all "12".
+    Words that aren't numbers ("Last") are kept, lowercased."""
+    if number.isdigit():
+        return str(int(number))
+    if number.isupper() and set(number) <= _ROMAN_VALUES.keys():
+        values = [_ROMAN_VALUES[letter] for letter in number]
+        # A letter worth less than the one after it is subtracted, as in "IV" (4).
+        return str(
+            sum(
+                -value if value < next_value else value
+                for value, next_value in zip(values, [*values[1:], 0], strict=True)
+            )
+        )
+    words = [word for word in re.split(r"[\s-]+", number.casefold()) if word not in ("the", "and")]
+    total = 0
+    for word in words:
+        if word == "hundred":
+            total = (total or 1) * 100
+        elif word in _NUMBER_VALUES:
+            total += _NUMBER_VALUES[word]
+        else:
+            return " ".join(words)
+    return str(total)
 
 
 def _bare_roman_lines(lines: list[str]) -> set[int]:
     """Lines that are just a capital roman numeral with blank lines (or the file's edge) around
     them. One alone is more likely a stray letter than a chapter, so at least two are needed."""
-
-    def blank(index: int) -> bool:
-        return not 0 <= index < len(lines) or not lines[index].strip()
-
     found = {
         i
         for i, line in enumerate(lines)
-        if _BARE_ROMAN.fullmatch(line.strip()) and blank(i - 1) and blank(i + 1)
+        if _BARE_ROMAN.fullmatch(line.strip()) and _blank(lines, i - 1) and _blank(lines, i + 1)
     }
     return found if len(found) >= 2 else set()

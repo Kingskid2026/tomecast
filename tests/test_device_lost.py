@@ -23,6 +23,7 @@ from tomecast.engines.audiocpp import (
     DEVICE_LOST_NOTE,
     RAN_OUT_OF_MEMORY_NOTE,
     AutoKokoro,
+    EngineCrashed,
     EngineError,
     GpuDeviceLost,
     GpuOutOfMemory,
@@ -296,7 +297,7 @@ def test_a_restarted_engine_that_crashes_too_quotes_its_own_log(
     server = KokoroServer(tmp_path / "data", executable=fake_server, backend="vulkan", device=0)
     with server, pytest.raises(EngineError, match="crashed and didn't recover") as raised:
         server.synthesize("Hello there.", tmp_path / "out.wav")
-    assert type(raised.value) is EngineError  # a crash, not the card
+    assert type(raised.value) is EngineCrashed  # a crash, not the card
     assert "the restarted engine's last words" in str(raised.value)
 
 

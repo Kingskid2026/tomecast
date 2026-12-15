@@ -108,11 +108,15 @@ def audio_minutes(words: int, speed: float = 1.0) -> float:
     return words / WORDS_PER_MINUTE / speed
 
 
-def make_minutes(words: int, speed: float, speedup: float) -> float:
+def make_minutes(
+    words: int, speed: float, speedup: float, *, voice_speed: float | None = None
+) -> float:
     """How long voicing ``words`` takes at ``speedup`` times real time. ``speedup`` is measured on
-    the voice's own audio, so what counts is the voice's speed, which stops at 1.5x (the
-    time-stretch on top is quick)."""
-    voiced = words / WORDS_PER_MINUTE / split_speed(speed)[0]
+    the voice's own audio, so what counts is the voice's own speed: ``voice_speed`` if given
+    (the premium voice's is always 1.0), else Kokoro's, which stops at 1.5x (the time-stretch
+    on top is quick)."""
+    own = split_speed(speed)[0] if voice_speed is None else voice_speed
+    voiced = words / WORDS_PER_MINUTE / own
     return voiced / speedup if speedup > 0 else 0.0
 
 
@@ -124,13 +128,18 @@ def measure(engine: Tunable) -> float:
     it voices. The warm-up sentence and a first pass through the sample aren't timed (see
     :data:`WARM_UP`); a second pass is. Takes about 7 s on a CPU and 2 to 3 s on a graphics
     card (longer the first time on a card). Uses the default voice at speed 1.0, and puts the
-    engine's own voice and speed back afterwards.
+    engine's own voice and speed back afterwards: the voice only if the engine is still using
+    the one the test gave it. If the engine changed voice itself partway (Kokoro took over from
+    the premium voice when the card failed), the new voice is its own, and the premium voice's
+    name would be no use to Kokoro.
 
     Raises:
         EngineError: if the engine fails, or made no audio.
     """
     voice, speed = engine.voice, engine.speed
-    engine.voice, engine.speed = DEFAULT_VOICE, 1.0
+    # Another voice's engine (Ming) measures with its own default voice.
+    testing = getattr(engine, "default_voice", DEFAULT_VOICE)
+    engine.voice, engine.speed = testing, 1.0
     try:
         with tempfile.TemporaryDirectory(prefix="tomecast-speed-") as folder:
             for index, text in enumerate((WARM_UP, *SAMPLE)):
@@ -145,7 +154,9 @@ def measure(engine: Tunable) -> float:
     except (OSError, wave.Error, EOFError) as error:
         raise EngineError(f"the speed test failed: {error}") from error
     finally:
-        engine.voice, engine.speed = voice, speed
+        if engine.voice == testing:  # else the engine changed voice itself (see above)
+            engine.voice = voice
+        engine.speed = speed
     if audio <= 0 or taken <= 0:
         raise EngineError("the speed test made no audio")
     return audio / taken
@@ -210,13 +221,15 @@ def engine_speed(
     it uses: the speed measured before, or measured now on it (``measuring`` is called first).
     ``None`` if the speed test failed (now, or recently); that never stops a conversion.
 
-    If the graphics card runs out of memory during the test and the engine carries on on the
-    CPU (:class:`~tomecast.engines.audiocpp.AutoKokoro`), the result is the CPU's speed: the
-    mixed measurement is thrown away, nothing is remembered for the card (another program
-    was using its memory; the card isn't broken), and the CPU's speed is the one known, or
-    measured now."""
+    If the engine changes what it runs on during the test, so its speed belongs under another
+    key, the mixed measurement is thrown away and nothing is remembered for what it ran on
+    first; the result is the speed of what it runs on now, known or measured now. That
+    happens when the graphics card runs out of memory and the engine carries on on the CPU
+    (:class:`~tomecast.engines.audiocpp.AutoKokoro`; another program was using the card's
+    memory, and the card isn't broken), and when the card fails under the premium voice and
+    Kokoro takes over (:class:`~tomecast.engines.ming.AutoMing`), on the card or the CPU."""
     announced = False
-    for _attempt in range(2):  # a second time only after moving to the CPU
+    for _attempt in range(2):  # a second time only after the engine has moved
         key = _key_of(engine)
         if (known := known_speed(root, key)) is not None:
             return known
@@ -225,17 +238,23 @@ def engine_speed(
         if measuring and not announced:
             measuring()
             announced = True
-        backend = engine.backend
         try:
             value = round(measure(engine), 2)  # as it's remembered, so every run shows the same
         except EngineError as error:
-            if engine.backend == backend and not isinstance(error, GpuOutOfMemory):
+            if _key_of(engine) == key and not isinstance(error, GpuOutOfMemory):
                 remember_failure(root, key, str(error))
             return None
-        if engine.backend == backend:
+        if _key_of(engine) == key:
             remember_speed(root, key, value)
             return value
     return None
+
+
+def known_card_speed(root: Path, engine: KokoroServer) -> float | None:
+    """The speed measured before for ``engine`` as it runs now on the graphics card (its
+    build, card and voice model), if it has been. For the new estimate once Kokoro has taken
+    over from the premium voice on the card."""
+    return known_speed(root, _key_of(engine))
 
 
 def known_cpu_speed(root: Path, engine: KokoroServer) -> float | None:
@@ -246,18 +265,31 @@ def known_cpu_speed(root: Path, engine: KokoroServer) -> float | None:
     for build in (engine.executable.parent, build_in_use(AUDIOCPP_CPU, root)):
         if build is not None:
             key = speed_key(build, backend="cpu", gpu_description="", threads=engine.threads)
+            key += _model_suffix(engine)
             if (known := known_speed(root, key)) is not None:
                 return known
     return None
 
 
 def _key_of(engine: KokoroServer) -> str:
-    return speed_key(
+    key = speed_key(
         engine.executable.parent,
         backend="vulkan" if engine.backend == "vulkan" else "cpu",
         gpu_description=getattr(engine, "gpu_description", ""),
         threads=engine.threads,
     )
+    return key + _model_suffix(engine)
+
+
+def _model_suffix(engine: KokoroServer) -> str:
+    """``""`` for Kokoro (so its keys are as before); for another voice, which has speeds of
+    its own on the same build and device, its ``speed_tag`` if it has one, else its model:
+    ``"/ming/flow=5-uniform"``. The premium voice's tag holds its flow steps, which change its
+    speed on the same build (about 1.7x), so a speed measured with other steps isn't used."""
+    model = getattr(engine, "MODEL_ID", KokoroServer.MODEL_ID)
+    if model == KokoroServer.MODEL_ID:
+        return ""
+    return f"/{getattr(engine, 'speed_tag', model)}"
 
 
 def probe(

@@ -31,13 +31,25 @@ from pdf_factory import (
     build_pdf,
     build_sample_book,
     plain,
+    spans,
+    wrap,
 )
 
 from tomecast.book import MARKER_END, MARKER_START, Band, Book, Role
 from tomecast.chunking import split_sentences
-from tomecast.cleanup import CleanupOptions, CleanupResult, Matter, clean
+from tomecast.cleanup import CleanupOptions, CleanupResult, Matter, clean, join_lines
 from tomecast.readers import FORMATS, SUFFIXES, InvalidEbookError, read_book
-from tomecast.readers.pdf import _Char, _character, _combine_accents, _gap, _page_chars, read_pdf
+from tomecast.readers.pdf import (
+    _Char,
+    _character,
+    _combine_accents,
+    _gap,
+    _Line,
+    _page_chars,
+    _PageBlock,
+    _without_gutenberg_boilerplate,
+    read_pdf,
+)
 
 # --- The known pages ---------------------------------------------------------------------------
 
@@ -428,6 +440,771 @@ def test_short_pages_before_the_first_chapter_are_sections(tmp_path: Path) -> No
     ]
     assert result.matter == (Matter.FRONT, Matter.COPYRIGHT, Matter.FRONT, None)
     assert result.kept == [3]
+
+
+@pytest.mark.parametrize("cap_height", [0.69, 0.84])
+def test_a_bookmark_at_its_headings_capitals_starts_the_chapter_there(
+    tmp_path: Path, cap_height: float
+) -> None:
+    """LaTeX's hyperref points a bookmark at the top of its heading's capitals, a fraction of
+    an em below the heading's baseline plus its size. The heading still starts the chapter
+    (and goes, since it repeats the title), instead of ending the chapter before."""
+    pages, outline = [], []
+    for number, (heading, title, text) in enumerate(
+        [
+            ("LECTURE I.", "Lecture I.", "One dollar and eighty-seven cents. That was all."),
+            ("LECTURE II.", "Lecture II.", "And the next day would be Christmas."),
+        ]
+    ):
+        page = PageBuilder()
+        size, baseline = 14.3, PAGE_HEIGHT - MARGIN - 20
+        page.line(heading, size=size, y=baseline, x=MARGIN + 100)
+        page.y = baseline - 40
+        page.paragraph([text])
+        pages.append(page.page)
+        outline.append(Bookmark(title, number, top=baseline + cap_height * size))
+    path = build_pdf(tmp_path / "lectures.pdf", pages, outline=outline)
+
+    chapters = read_pdf(path).chapters
+
+    assert [(c.title, c.paragraphs) for c in chapters] == [
+        ("Lecture I.", ("One dollar and eighty-seven cents. That was all.",)),
+        ("Lecture II.", ("And the next day would be Christmas.",)),
+    ]
+
+
+# Contents entries: stories from O. Henry's "The Four Million" (1906).
+FOUR_MILLION = (
+    "Tobin's Palm", "The Gift of the Magi", "A Cosmopolite in a Cafe", "Between Rounds",
+    "The Skylight Room", "A Service of Love", "The Coming-Out of Maggie", "Man About Town",
+    "The Cop and the Anthem", "An Adjustment of Nature", "Memoirs of a Yellow Dog",
+    "The Love-Philtre of Ikey Schoenstein", "Mammon and the Archer", "Springtime a la Carte",
+    "The Green Door", "From the Cabby's Seat", "An Unfinished Story",
+    "Sisters of the Golden Circle",
+)  # fmt: skip
+
+
+def _contents_page(entries: Sequence[str], *, first: int, heading: str | None) -> PdfPage:
+    page = PageBuilder()
+    if heading is not None:
+        page.heading(heading, size=16)
+    for number, entry in enumerate(entries):
+        page.line(f"{entry} . . . . . . . . {first + 7 * number}")
+    return page.page
+
+
+def _spoken_text(result: CleanupResult) -> str:
+    return " ".join(p for index in result.kept for p in result.book.chapters[index].paragraphs)
+
+
+def _assert_all_spoken(result: CleanupResult, paragraphs: Sequence[str]) -> None:
+    """Every sentence of ``paragraphs`` is spoken, in order."""
+    text, position = _spoken_text(result), 0
+    for paragraph in paragraphs:
+        for sentence in split_sentences(plain(paragraph)):
+            found = text.find(sentence, position)
+            assert found >= 0, f"missing or out of order: {sentence!r}"
+            position = found + len(sentence)
+
+
+def test_a_contents_heading_inside_a_bookmarked_section_starts_a_section_of_its_own(
+    tmp_path: Path,
+) -> None:
+    """One bookmark covers the preface and the contents after it (as in "Calculus Made Easy"):
+    the preface is kept, and only the contents are skipped."""
+    preface_text = SAMPLE_CHAPTERS[0][1]
+    chapter_text = SAMPLE_CHAPTERS[2][1]
+    preface = _story_page("PREFACE.", [wrap(plain(p)) for p in preface_text])
+    contents = _contents_page(FOUR_MILLION, first=1, heading="CONTENTS.")
+    chapter = _story_page("CHAPTER I.", [wrap(p) for p in chapter_text])
+    outline = [Bookmark("Preface", 0), Bookmark("Chapter I", 2)]
+    path = build_pdf(tmp_path / "front-matter.pdf", [preface, contents, chapter], outline=outline)
+
+    result = clean(read_pdf(path))
+
+    assert [c.title for c in result.book.chapters] == ["Preface", "CONTENTS.", "Chapter I"]
+    assert result.matter == (None, Matter.CONTENTS, None)
+    assert spoken(result) == [
+        ("Preface", tuple(plain(p) for p in preface_text)),
+        ("Chapter I", chapter_text),
+    ]
+    _assert_all_spoken(result, [*preface_text, *chapter_text])
+
+
+def test_text_after_the_contents_in_the_same_bookmark_is_not_skipped_with_them(
+    tmp_path: Path,
+) -> None:
+    """The contents end where a page opens with a heading as large as theirs (the
+    introduction), not at one of their own entries ("CHAPTER II") at the top of a page."""
+    preface_text = SAMPLE_CHAPTERS[0][1]
+    introduction_text = SAMPLE_CHAPTERS[1][1]
+    chapter_text = SAMPLE_CHAPTERS[2][1]
+    preface = _story_page("PREFACE.", [wrap(plain(p)) for p in preface_text])
+    contents = _contents_page(FOUR_MILLION[:9], first=1, heading="CONTENTS.")
+    more_contents = PageBuilder().header("vi CONTENTS")
+    more_contents.line("CHAPTER II", x=180).gap(12)
+    for number, entry in enumerate(FOUR_MILLION[9:]):
+        more_contents.line(f"{entry} . . . . . . . . {64 + 7 * number}")
+    introduction = _story_page("INTRODUCTION", [wrap(p) for p in introduction_text])
+    chapter = _story_page("CHAPTER I.", [wrap(p) for p in chapter_text])
+    pages = [preface, contents, more_contents.page, introduction, chapter]
+    outline = [Bookmark("Preface", 0), Bookmark("Chapter I", 4)]
+    path = build_pdf(tmp_path / "front-matter.pdf", pages, outline=outline)
+
+    result = clean(read_pdf(path))
+
+    assert [c.title for c in result.book.chapters] == [
+        "Preface", "CONTENTS.", "INTRODUCTION", "Chapter I",
+    ]  # fmt: skip
+    assert result.matter == (None, Matter.CONTENTS, None, None)
+    contents_text = " ".join(result.book.chapters[1].paragraphs)
+    assert "CHAPTER II" in contents_text and "Sisters of the Golden Circle" in contents_text
+    _assert_all_spoken(result, [*preface_text, *introduction_text, *chapter_text])
+
+
+def _chapter_page(heading: str, size: float | None, paragraphs: Sequence[str]) -> PdfPage:
+    """A chapter's first page, its heading in ``size`` points, or a line in body type."""
+    if size is not None:
+        return _story_page(heading, [wrap(plain(p)) for p in paragraphs], size=size)
+    page = PageBuilder()
+    page.line(heading, x=180).gap(12)
+    for paragraph in paragraphs:
+        page.paragraph(wrap(plain(paragraph)))
+    return page.page
+
+
+@pytest.mark.parametrize(
+    ("chapter_size", "top_line", "title"),
+    [
+        (14.0, None, "CHAPTER I."),
+        (None, None, ""),  # alone at the top, the line in body type reads as a page header
+        # Under the page number in the top margin, as in Ball's "History of Mathematics".
+        (None, ("1", PAGE_HEIGHT - 32), "CHAPTER I."),
+        (14.0, ("THE FOUR MILLION 1", PAGE_HEIGHT - MARGIN), ""),
+    ],
+    ids=[
+        "smaller-heading", "body-size-line", "body-size-line-under-page-number",
+        "running-head-with-page-number",
+    ],
+)  # fmt: skip
+def test_a_chapter_after_the_contents_in_the_same_bookmark_is_not_skipped_with_them(
+    tmp_path: Path, chapter_size: float | None, top_line: tuple[str, float] | None, title: str
+) -> None:
+    """The contents end where the first chapter's page starts, though its heading is smaller
+    than theirs or set in body type, because that page holds prose. Even a running head that
+    ends in a page number, like one of their entries, doesn't carry them on to it. The part
+    after the contents is titled by the heading it opens with, or by a "CHAPTER I." line in
+    body type, so the window doesn't list the first chapter as an untitled section."""
+    preface_text = SAMPLE_CHAPTERS[0][1]
+    chapter_text = SAMPLE_CHAPTERS[1][1]
+    last_text = SAMPLE_CHAPTERS[2][1]
+    preface = _story_page("PREFACE.", [wrap(plain(p)) for p in preface_text])
+    contents = _contents_page(FOUR_MILLION, first=1, heading="CONTENTS.")
+    chapter = _chapter_page("CHAPTER I.", chapter_size, chapter_text)
+    if top_line is not None:
+        text, baseline = top_line
+        chapter.lines.insert(0, Line(150, baseline, spans(text)))
+    last = _story_page("CHAPTER II.", [wrap(plain(p)) for p in last_text])
+    outline = [Bookmark("Preface", 0), Bookmark("Chapter II", 3)]
+    path = build_pdf(tmp_path / "contents.pdf", [preface, contents, chapter, last], outline=outline)
+
+    result = clean(read_pdf(path))
+
+    assert [c.title for c in result.book.chapters] == ["Preface", "CONTENTS.", title, "Chapter II"]
+    assert result.matter == (None, Matter.CONTENTS, None, None)
+    contents_text = " ".join(result.book.chapters[1].paragraphs)
+    assert FOUR_MILLION[0] in contents_text and FOUR_MILLION[-1] in contents_text
+    assert "CHAPTER I." not in contents_text and "vestibule" not in contents_text
+    _assert_all_spoken(result, [*preface_text, *chapter_text, *last_text])
+
+
+def test_a_chapter_that_starts_on_the_contents_page_is_not_skipped_with_them(
+    tmp_path: Path,
+) -> None:
+    """On the contents heading's own page, the contents end after their last entry above the
+    first paragraph of prose, so the chapter heading between them goes with the chapter."""
+    preface_text = SAMPLE_CHAPTERS[0][1]
+    chapter_text = SAMPLE_CHAPTERS[2][1]
+    last_text = SAMPLE_CHAPTERS[1][1]
+    preface = _story_page("PREFACE.", [wrap(plain(p)) for p in preface_text])
+    page = PageBuilder().heading("CONTENTS.", size=16)
+    for number, entry in enumerate(FOUR_MILLION[:6]):
+        page.line(f"{entry} . . . . . . . . {1 + 7 * number}")
+    page.gap(12).heading("CHAPTER I.", size=14)
+    for paragraph in chapter_text:
+        page.paragraph(wrap(plain(paragraph)))
+    last = _story_page("CHAPTER II.", [wrap(plain(p)) for p in last_text])
+    outline = [Bookmark("Preface", 0), Bookmark("Chapter II", 2)]
+    path = build_pdf(tmp_path / "contents.pdf", [preface, page.page, last], outline=outline)
+
+    result = clean(read_pdf(path))
+
+    assert [c.title for c in result.book.chapters] == [
+        "Preface", "CONTENTS.", "CHAPTER I.", "Chapter II",
+    ]  # fmt: skip
+    assert result.matter == (None, Matter.CONTENTS, None, None)
+    assert FOUR_MILLION[5] in " ".join(result.book.chapters[1].paragraphs)
+    _assert_all_spoken(result, [*preface_text, *chapter_text, *last_text])
+
+
+# Short lines a chapter may open with: dialogue, too short to be a paragraph of prose.
+DIALOGUE = (
+    "“Is it true?” she asked.",
+    "“It is,” said he, “as true as the year 1850.”",
+    "“Then we must go.”",
+    "“Very well.”",
+)
+OPENING = (
+    "It was the best of times, it was the worst of times, it was",
+    "the age of wisdom, it was the age of foolishness.",
+)
+
+
+@pytest.mark.parametrize(
+    ("subtitle", "opening"),
+    [
+        (None, [[line] for line in DIALOGUE]),
+        ((12.0, "THE BEGINNING"), [list(OPENING)]),  # a subtitle in body type
+        ((13.0, "THE BEGINNING"), []),  # only headings below the entries
+    ],
+    ids=["dialogue", "two-line-paragraph", "headings-only"],
+)
+@pytest.mark.parametrize("later_page", [False, True], ids=["heading-page", "later-page"])
+def test_a_chapter_that_opens_at_the_foot_of_the_contents_page_is_not_skipped_with_them(
+    tmp_path: Path, subtitle: tuple[float, str] | None, opening: list[list[str]], later_page: bool
+) -> None:
+    """A chapter can start on the contents' last page with no paragraph of prose there: a
+    few lines of dialogue, a short paragraph, or only its headings, with the rest on the
+    next page. The contents still end at their last entry, and everything after it is read
+    with the chapter, though nothing on the page is long enough to be prose. That holds on
+    the contents heading's own page and on a later page of the contents alike."""
+    preface_text = SAMPLE_CHAPTERS[0][1]
+    chapter_text = SAMPLE_CHAPTERS[1][1]
+    last_text = SAMPLE_CHAPTERS[2][1]
+    preface = _story_page("PREFACE.", [wrap(plain(p)) for p in preface_text])
+    pages = [preface]
+    entries: Sequence[str] = FOUR_MILLION[:8]
+    first = 0
+    if later_page:  # the contents heading's page is all entries, and so is most of this one
+        pages.append(_contents_page(FOUR_MILLION[:9], first=1, heading="CONTENTS."))
+        page, first, entries = PageBuilder(), 9, FOUR_MILLION[9:]
+    else:
+        page = PageBuilder().heading("CONTENTS.", size=16)
+    for number, entry in enumerate(entries, start=first):
+        page.line(f"{entry} . . . . . . . . {1 + 7 * number}")
+    page.gap(12).heading("CHAPTER I.", size=14)
+    if subtitle is not None:
+        size, text = subtitle
+        page.heading(text, size=size, font="regular")
+    for lines in opening:
+        page.paragraph(lines)
+    rest = _story_page(None, [wrap(plain(p)) for p in chapter_text])
+    last = _story_page("CHAPTER II.", [wrap(plain(p)) for p in last_text])
+    pages += [page.page, rest, last]
+    outline = [Bookmark("Preface", 0), Bookmark("Chapter II", len(pages) - 1)]
+    path = build_pdf(tmp_path / "contents.pdf", pages, outline=outline)
+
+    result = clean(read_pdf(path))
+
+    assert [c.title for c in result.book.chapters] == [
+        "Preface", "CONTENTS.", "CHAPTER I.", "Chapter II",
+    ]  # fmt: skip
+    assert result.matter == (None, Matter.CONTENTS, None, None)
+    contents_text = " ".join(result.book.chapters[1].paragraphs)
+    assert FOUR_MILLION[0] in contents_text and entries[-1] in contents_text
+    assert "CHAPTER I." not in contents_text and "“" not in contents_text
+    assert "BEGINNING" not in contents_text and "best of times" not in contents_text
+    spoken_text = _spoken_text(result)
+    if subtitle is not None:
+        assert subtitle[1] in spoken_text
+    _assert_all_spoken(
+        result, [*preface_text, *(join_lines(p) for p in opening), *chapter_text, *last_text]
+    )
+
+
+@pytest.mark.parametrize("foot", ["part-heading", "part-in-body-type", "wrapped-entry"])
+def test_text_at_the_foot_of_the_contents_page_stays_with_them_if_they_go_on(
+    tmp_path: Path, foot: str
+) -> None:
+    """Text after the last entry on the contents heading's page stays with the contents
+    when the next page goes on with them: a part's heading among their entries (in a larger
+    size or in body type), or the start of an entry whose title carries on over the page."""
+    preface_text = SAMPLE_CHAPTERS[0][1]
+    chapter_text = SAMPLE_CHAPTERS[2][1]
+    preface = _story_page("PREFACE.", [wrap(plain(p)) for p in preface_text])
+    contents = PageBuilder().heading("CONTENTS.", size=16)
+    for number, entry in enumerate(FOUR_MILLION[:9]):
+        contents.line(f"{entry} . . . . . . . . {1 + 7 * number}")
+    more_contents = PageBuilder().header("vi CONTENTS")
+    later = list(FOUR_MILLION[9:])
+    if foot == "part-heading":
+        contents.gap(12).heading("PART II.", size=14)
+    elif foot == "part-in-body-type":
+        contents.gap(12).line("PART II.", x=180)
+    else:
+        first, rest = later[0].rsplit(" ", 1)
+        contents.line(first)
+        later[0] = rest
+    for number, entry in enumerate(later):
+        more_contents.line(f"{entry} . . . . . . . . {64 + 7 * number}")
+    chapter = _story_page("CHAPTER I.", [wrap(p) for p in chapter_text])
+    pages = [preface, contents.page, more_contents.page, chapter]
+    outline = [Bookmark("Preface", 0), Bookmark("Chapter I", 3)]
+    path = build_pdf(tmp_path / "contents.pdf", pages, outline=outline)
+
+    result = clean(read_pdf(path))
+
+    assert [c.title for c in result.book.chapters] == ["Preface", "CONTENTS.", "Chapter I"]
+    assert result.matter == (None, Matter.CONTENTS, None)
+    contents_text = " ".join(result.book.chapters[1].paragraphs)
+    assert FOUR_MILLION[9].split()[0] in contents_text and FOUR_MILLION[-1] in contents_text
+    if foot != "wrapped-entry":
+        assert "PART II." in contents_text
+    _assert_all_spoken(result, [*preface_text, *chapter_text])
+
+
+@pytest.mark.parametrize(
+    "paragraphs",
+    [
+        [
+            ["It was in the spring of the year 1850", "that the old house was sold."],
+            [DIALOGUE[0]],
+            ["They had lived there since the war of 1812", "and had never once been away."],
+            [DIALOGUE[3]],
+        ],
+        [[line] for line in DIALOGUE] + [["London, 1850"]],
+    ],
+    ids=["wrapped-lines-ending-in-years", "a-dated-line"],
+)
+def test_a_page_of_short_paragraphs_after_the_contents_is_not_skipped_with_them(
+    tmp_path: Path, paragraphs: list[list[str]]
+) -> None:
+    """A page after the contents with no paragraph long enough to be prose isn't part of
+    them because a line or two end in a number, as entries do: a wrapped line that stops at
+    a year, or a letter's date. Entries must make up most of a page to carry them on."""
+    preface_text = SAMPLE_CHAPTERS[0][1]
+    chapter_text = SAMPLE_CHAPTERS[1][1]
+    last_text = SAMPLE_CHAPTERS[2][1]
+    preface = _story_page("PREFACE.", [wrap(plain(p)) for p in preface_text])
+    contents = _contents_page(FOUR_MILLION, first=1, heading="CONTENTS.")
+    opening = PageBuilder().heading("CHAPTER I.", size=14)
+    for lines in paragraphs:
+        opening.paragraph(lines)
+    rest = _story_page(None, [wrap(plain(p)) for p in chapter_text])
+    last = _story_page("CHAPTER II.", [wrap(plain(p)) for p in last_text])
+    pages = [preface, contents, opening.page, rest, last]
+    outline = [Bookmark("Preface", 0), Bookmark("Chapter II", 4)]
+    path = build_pdf(tmp_path / "contents.pdf", pages, outline=outline)
+
+    result = clean(read_pdf(path))
+
+    assert [c.title for c in result.book.chapters] == [
+        "Preface", "CONTENTS.", "CHAPTER I.", "Chapter II",
+    ]  # fmt: skip
+    assert result.matter == (None, Matter.CONTENTS, None, None)
+    _assert_all_spoken(
+        result, [*preface_text, *(join_lines(p) for p in paragraphs), *chapter_text, *last_text]
+    )
+
+
+# A journal's opening: its dates end in a year, as entries of a contents end in a page number.
+JOURNAL = (
+    ["Monday, May 4, 1850"], ["Fair and warm."], ["Tuesday, May 5, 1850"],
+    ["Rain all day."], ["Wednesday, May 6, 1850"],
+    wrap(
+        "We set out at dawn, and by noon we had come to the ford, where the river ran high "
+        "and brown with the night's rain. The wagons crossed one at a time, and the last of "
+        "them was over before the light failed."
+    ),
+    ["Thursday, May 7, 1850"], ["Friday, May 8, 1850"], ["Saturday, May 9, 1850"],
+)  # fmt: skip
+
+
+def test_a_page_with_a_paragraph_after_the_contents_is_not_skipped_with_them(
+    tmp_path: Path,
+) -> None:
+    """A page after the contents that holds a paragraph of prose isn't theirs, though most of
+    its lines end in a number as entries do (a journal's dates). The contents end where it
+    starts, so nothing above the paragraph is skipped with them."""
+    preface_text = SAMPLE_CHAPTERS[0][1]
+    last_text = SAMPLE_CHAPTERS[2][1]
+    preface = _story_page("PREFACE.", [wrap(plain(p)) for p in preface_text])
+    contents = _contents_page(FOUR_MILLION, first=1, heading="CONTENTS.")
+    journal = PageBuilder().heading("CHAPTER I.", size=14)
+    for lines in JOURNAL:
+        journal.paragraph(lines)
+    last = _story_page("CHAPTER II.", [wrap(plain(p)) for p in last_text])
+    pages = [preface, contents, journal.page, last]
+    outline = [Bookmark("Preface", 0), Bookmark("Chapter II", 3)]
+    path = build_pdf(tmp_path / "contents.pdf", pages, outline=outline)
+
+    result = clean(read_pdf(path))
+
+    assert [c.title for c in result.book.chapters] == [
+        "Preface", "CONTENTS.", "CHAPTER I.", "Chapter II",
+    ]  # fmt: skip
+    assert result.matter == (None, Matter.CONTENTS, None, None)
+    _assert_all_spoken(result, [*preface_text, *(join_lines(p) for p in JOURNAL), *last_text])
+
+
+# William Blake, "The Tyger" (1794), in couplets: lines too short to be prose, and no line
+# ending in a page number.
+TYGER = (
+    ("Tyger Tyger, burning bright,", "In the forests of the night;"),
+    ("What immortal hand or eye,", "Could frame thy fearful symmetry?"),
+    ("In what distant deeps or skies.", "Burnt the fire of thine eyes?"),
+    ("On what wings dare he aspire?", "What the hand, dare seize the fire?"),
+    ("And what shoulder, & what art,", "Could twist the sinews of thy heart?"),
+    ("And when thy heart began to beat,", "What dread hand? & what dread feet?"),
+    ("What the hammer? what the chain,", "In what furnace was thy brain?"),
+    ("What the anvil? what dread grasp,", "Dare its deadly terrors clasp!"),
+    ("When the stars threw down their spears", "And water'd heaven with their tears:"),
+    ("Did he smile his work to see?", "Did he who made the Lamb make thee?"),
+    ("Tyger Tyger burning bright,", "In the forests of the night:"),
+    ("What immortal hand or eye,", "Dare frame thy fearful symmetry?"),
+)
+
+
+def test_a_page_without_entries_ends_the_contents(tmp_path: Path) -> None:
+    """A page with no line ending in a page number isn't part of the contents, even when it
+    holds no prose either (a poem) and opens with no heading."""
+    preface_text = SAMPLE_CHAPTERS[0][1]
+    chapter_text = SAMPLE_CHAPTERS[2][1]
+    preface = _story_page("PREFACE.", [wrap(plain(p)) for p in preface_text])
+    contents = _contents_page(FOUR_MILLION, first=1, heading="CONTENTS.")
+    poem = PageBuilder()
+    for couplet in TYGER:
+        poem.paragraph(couplet, indent=0).gap(7)
+    chapter = _story_page("CHAPTER I.", [wrap(p) for p in chapter_text])
+    pages = [preface, contents, poem.page, chapter]
+    outline = [Bookmark("Preface", 0), Bookmark("Chapter I", 3)]
+    path = build_pdf(tmp_path / "contents.pdf", pages, outline=outline)
+
+    result = clean(read_pdf(path))
+
+    assert [c.title for c in result.book.chapters] == ["Preface", "CONTENTS.", "", "Chapter I"]
+    assert result.matter == (None, Matter.CONTENTS, None, None)
+    spoken_text = _spoken_text(result)
+    assert all(line in spoken_text for couplet in TYGER for line in couplet)
+
+
+def test_a_page_that_opens_with_a_heading_as_large_as_the_contents_heading_ends_them(
+    tmp_path: Path,
+) -> None:
+    """A page that opens with a heading as large as the contents heading starts a section of
+    its own, though it holds no prose and half its lines end in a number as entries do (an
+    epigraph and its date)."""
+    preface_text = SAMPLE_CHAPTERS[0][1]
+    introduction_text = SAMPLE_CHAPTERS[1][1]
+    chapter_text = SAMPLE_CHAPTERS[2][1]
+    preface = _story_page("PREFACE.", [wrap(plain(p)) for p in preface_text])
+    contents = _contents_page(FOUR_MILLION, first=1, heading="CONTENTS.")
+    epigraph = PageBuilder().heading("INTRODUCTION", size=16).gap(40)
+    epigraph.line("Lost time is never found again.", x=150).gap(12)
+    epigraph.line("Poor Richard's Almanack, 1748", x=200)
+    introduction = _story_page(None, [wrap(p) for p in introduction_text])
+    chapter = _story_page("CHAPTER I.", [wrap(p) for p in chapter_text])
+    pages = [preface, contents, epigraph.page, introduction, chapter]
+    outline = [Bookmark("Preface", 0), Bookmark("Chapter I", 4)]
+    path = build_pdf(tmp_path / "contents.pdf", pages, outline=outline)
+
+    result = clean(read_pdf(path))
+
+    assert [c.title for c in result.book.chapters] == [
+        "Preface", "CONTENTS.", "INTRODUCTION", "Chapter I",
+    ]  # fmt: skip
+    assert result.matter == (None, Matter.CONTENTS, None, None)
+    assert "Lost time" in result.book.chapters[2].paragraphs[0]
+    _assert_all_spoken(result, [*preface_text, *introduction_text, *chapter_text])
+
+
+def test_a_large_heading_inside_the_contents_does_not_end_them(tmp_path: Path) -> None:
+    """Only a heading that opens a page ends the contents: a part's heading among their
+    entries, as large as the contents heading, is one of them, and so is the contents
+    heading again at the top of their next page. The chapter's page header, above its
+    bookmark, stays with them too, instead of making a section of its own."""
+    preface_text = SAMPLE_CHAPTERS[0][1]
+    chapter_text = SAMPLE_CHAPTERS[2][1]
+    preface = _story_page("PREFACE.", [wrap(plain(p)) for p in preface_text])
+    contents = _contents_page(FOUR_MILLION[:9], first=1, heading="CONTENTS.")
+    more_contents = PageBuilder().header("vi CONTENTS").heading("CONTENTS.", size=16)
+    for number, entry in enumerate(FOUR_MILLION[9:]):
+        if number == 4:
+            more_contents.gap(12).heading("PART II.", size=16)
+        more_contents.line(f"{entry} . . . . . . . . {64 + 7 * number}")
+    chapter = _story_page("CHAPTER I.", [wrap(p) for p in chapter_text])
+    chapter.lines.append(Line(150, PAGE_HEIGHT - 32, spans("THE FOUR MILLION", 9.0)))
+    pages = [preface, contents, more_contents.page, chapter]
+    outline = [Bookmark("Preface", 0), Bookmark("Chapter I", 3, top=PAGE_HEIGHT - MARGIN)]
+    path = build_pdf(tmp_path / "contents.pdf", pages, outline=outline)
+
+    result = clean(read_pdf(path))
+
+    assert [c.title for c in result.book.chapters] == ["Preface", "CONTENTS.", "Chapter I"]
+    assert result.matter == (None, Matter.CONTENTS, None)
+    contents_text = " ".join(result.book.chapters[1].paragraphs)
+    assert "PART II." in contents_text and FOUR_MILLION[-1] in contents_text
+    _assert_all_spoken(result, [*preface_text, *chapter_text])
+
+
+def test_a_contents_heading_over_prose_leaves_its_section_whole(tmp_path: Path) -> None:
+    """A "Contents" heading that no list of entries follows doesn't cut its section."""
+    preface_text = SAMPLE_CHAPTERS[0][1]
+    contents_text = SAMPLE_CHAPTERS[1][1]
+    chapter_text = SAMPLE_CHAPTERS[2][1]
+    preface = _story_page("PREFACE.", [wrap(plain(p)) for p in preface_text])
+    contents = _story_page("CONTENTS.", [wrap(plain(p)) for p in contents_text])
+    chapter = _story_page("CHAPTER I.", [wrap(p) for p in chapter_text])
+    outline = [Bookmark("Preface", 0), Bookmark("Chapter I", 2)]
+    path = build_pdf(tmp_path / "contents.pdf", [preface, contents, chapter], outline=outline)
+
+    result = clean(read_pdf(path))
+
+    assert [c.title for c in result.book.chapters] == ["Preface", "Chapter I"]
+    assert result.matter == (None, None)
+    _assert_all_spoken(result, [*preface_text, *contents_text, *chapter_text])
+
+
+ROMAN = ("I", "II", "III", "IV", "V", "VI")
+
+
+def test_an_analytical_contents_is_skipped_whole(tmp_path: Path) -> None:
+    """Contents that list each chapter's topics with their pages, in smaller type and run
+    together ("The Flat, 2. The Pier-Glass, 4."), are contents to their end, though no line
+    ends in a bare page number. The chapters' titles among them are set in body type."""
+    preface_text = SAMPLE_CHAPTERS[0][1]
+    chapter_text = SAMPLE_CHAPTERS[2][1]
+    preface = _story_page("PREFACE.", [wrap(plain(p)) for p in preface_text])
+    contents = [PageBuilder().heading("CONTENTS.", size=16), PageBuilder()]
+    for number, (title, _) in enumerate(SAMPLE_CHAPTERS * 2):
+        page = contents[number // 3]
+        page.heading(f"CHAPTER {ROMAN[number]}", size=13).line(title.split(". ")[1])
+        topics = " ".join(
+            f"{story}, {9 * number + n + 1}." for n, story in enumerate(FOUR_MILLION[:6])
+        )
+        page.paragraph(wrap(topics), indent=0, size=9.5).gap(8)
+    chapter = _story_page("CHAPTER I.", [wrap(p) for p in chapter_text])
+    pages = [preface, *(page.page for page in contents), chapter]
+    outline = [Bookmark("Preface", 0), Bookmark("Chapter I", 3)]
+    path = build_pdf(tmp_path / "contents.pdf", pages, outline=outline)
+
+    result = clean(read_pdf(path))
+
+    assert [c.title for c in result.book.chapters] == ["Preface", "CONTENTS.", "Chapter I"]
+    assert result.matter == (None, Matter.CONTENTS, None)
+    assert "CHAPTER VI" in " ".join(result.book.chapters[1].paragraphs)
+    _assert_all_spoken(result, [*preface_text, *chapter_text])
+
+
+def test_contents_that_open_their_bookmarked_section_are_left_in_it(tmp_path: Path) -> None:
+    """Contents at the start of their bookmark's section aren't cut from it: the bookmark
+    is theirs (here "Front Matter"), and its section is judged as contents by its lines."""
+    chapter_text = SAMPLE_CHAPTERS[2][1]
+    contents = _contents_page(FOUR_MILLION, first=1, heading="CONTENTS.")
+    chapter = _story_page("CHAPTER I.", [wrap(p) for p in chapter_text])
+    outline = [Bookmark("Front Matter", 0), Bookmark("Chapter I", 1)]
+    path = build_pdf(tmp_path / "contents.pdf", [contents, chapter], outline=outline)
+
+    result = clean(read_pdf(path))
+
+    assert [c.title for c in result.book.chapters] == ["Front Matter", "Chapter I"]
+    assert result.matter == (Matter.CONTENTS, None)
+
+
+def test_a_short_preface_before_the_contents_is_read(tmp_path: Path) -> None:
+    """As in "Calculus Made Easy": a preface of a few lines, under one bookmark with the
+    contents, is read, and only the contents are skipped."""
+    preface_text = (
+        "The surprising success of this work has led the author to add a few "
+        "chapters, and to explain a little more where it seemed to be needed.",
+    )
+    chapter_text = SAMPLE_CHAPTERS[2][1]
+    preface = _story_page("PREFACE TO THE SECOND EDITION.", [wrap(p) for p in preface_text])
+    contents = _contents_page(FOUR_MILLION, first=1, heading="CONTENTS.")
+    chapter = _story_page("CHAPTER I.", [wrap(p) for p in chapter_text])
+    outline = [Bookmark("Preface", 0), Bookmark("Chapter I", 2)]
+    path = build_pdf(tmp_path / "calculus.pdf", [preface, contents, chapter], outline=outline)
+
+    result = clean(read_pdf(path))
+
+    assert [c.title for c in result.book.chapters] == ["Preface", "CONTENTS.", "Chapter I"]
+    assert result.matter == (None, Matter.CONTENTS, None)
+    _assert_all_spoken(result, [*preface_text, *chapter_text])
+
+
+# --- Project Gutenberg ---------------------------------------------------------------------------
+
+GUTENBERG_HEADER = (
+    "The Project Gutenberg eBook of The Gift of the Magi",
+    "This eBook is for the use of anyone anywhere in the United States and",
+    "most other parts of the world at no cost and with almost no restrictions",
+    "whatsoever. You may copy it, give it away or re-use it under the terms",
+    "of the Project Gutenberg License included with this eBook or online.",
+)
+GUTENBERG_DETAILS = (
+    "Title: The Gift of the Magi",
+    "Author: O. Henry",
+    "Language: English",
+    "*** START OF THE PROJECT GUTENBERG EBOOK THE GIFT OF THE MAGI ***",
+    "Produced by volunteers.",  # after the marker, in its block: the book's, as in a TXT
+)
+GUTENBERG_LICENSE = (
+    "THE FULL PROJECT GUTENBERG LICENSE",
+    "PLEASE READ THIS BEFORE YOU DISTRIBUTE OR USE THIS WORK",
+    "To protect the Project Gutenberg mission of promoting the free",
+    "distribution of electronic works, by using or distributing this work",
+    "you agree to comply with all the terms of the Full Project Gutenberg",
+    "License available with this file or online.",
+)
+
+
+def _gutenberg_pages() -> list[PdfPage]:
+    """A Project Gutenberg PDF: its header page, two chapters, then its license, which
+    opens with its own heading and the note that announces the END marker."""
+    header = PageBuilder()
+    header.paragraph(GUTENBERG_HEADER, indent=0).gap(20)
+    for line in GUTENBERG_DETAILS:
+        header.line(line)
+    chapters = [
+        _story_page(title.split(". ")[0], [wrap(plain(p)) for p in paragraphs])
+        for title, paragraphs in SAMPLE_CHAPTERS[:2]
+    ]
+    license_page = PageBuilder()
+    license_page.heading("Project Gutenberg License", size=16)
+    license_page.line("End of the Project Gutenberg EBook of The Gift of the Magi, by O. Henry")
+    license_page.gap(14)
+    license_page.line("*** END OF THE PROJECT GUTENBERG EBOOK THE GIFT OF THE MAGI ***").gap(14)
+    license_page.paragraph(GUTENBERG_LICENSE, indent=0)
+    more_license = PageBuilder()
+    more_license.paragraph(["Section 1. General Terms of Use and Redistributing Project"], indent=0)
+    return [header.page, *chapters, license_page.page, more_license.page]
+
+
+@pytest.mark.parametrize("bookmarks", [True, False], ids=["bookmarks", "headings"])
+def test_project_gutenberg_header_and_license_are_dropped(tmp_path: Path, bookmarks: bool) -> None:
+    """As in a TXT or HTML book, only the text between the START and END markers is read,
+    and a bookmark for the license ("PG License.") leaves no chapter behind."""
+    outline = (
+        [
+            Bookmark("Project Gutenberg Boilerplate", 0),
+            Bookmark("I", 1),
+            Bookmark("II", 2),
+            Bookmark("Project Gutenberg License", 3),
+        ]
+        if bookmarks
+        else []
+    )
+    path = build_pdf(tmp_path / "pg.pdf", _gutenberg_pages(), outline=outline)
+
+    book = read_pdf(path)
+    result = clean(book)
+
+    as_found = [p for chapter in book.chapters for p in chapter.paragraphs]
+    assert as_found[0] == "Produced by volunteers."
+    assert not [p for p in as_found if "Gutenberg" in p or "Title:" in p or "Author:" in p]
+    assert "License" not in " ".join(chapter.title for chapter in book.chapters)
+    assert spoken(result) == [
+        (title.split(". ")[0], tuple(plain(p) for p in paragraphs))
+        for title, paragraphs in SAMPLE_CHAPTERS[:2]
+    ]
+    _assert_all_spoken(result, [p for _, paragraphs in SAMPLE_CHAPTERS[:2] for p in paragraphs])
+
+
+def test_a_pdf_without_project_gutenberg_markers_keeps_every_block(tmp_path: Path) -> None:
+    """Only the markers start and end the trimming: a book that mentions Project Gutenberg
+    in passing loses nothing."""
+    page = PageBuilder()
+    page.paragraph(["The Project Gutenberg eBook of The Gift of the Magi is free to read."])
+    page.gap(14).paragraph(["End of the Project Gutenberg EBook of The Gift of the Magi."])
+    path = build_pdf(tmp_path / "mention.pdf", [page.page])
+
+    assert read_pdf(path).chapters[0].paragraphs == (
+        "The Project Gutenberg eBook of The Gift of the Magi is free to read.",
+        "End of the Project Gutenberg EBook of The Gift of the Magi.",
+    )
+
+
+@pytest.mark.parametrize(
+    "end_line",
+    [
+        "End of Project Gutenberg's The Gift of the Magi, by O. Henry",
+        "End of The Project Gutenberg Etext of The Gift of the Magi",
+    ],
+    ids=["possessive", "etext"],
+)
+def test_an_older_gutenberg_book_ends_at_its_end_of_the_ebook_line(
+    tmp_path: Path, end_line: str
+) -> None:
+    """Older texts have no ``*** END`` line. As in the TXT reader, the book ends at "End of
+    Project Gutenberg's …" instead, and the license after it goes too. Their START line may
+    have two asterisks and say "Etext"."""
+    header = PageBuilder()
+    header.paragraph(GUTENBERG_HEADER, indent=0).gap(20)
+    header.line("** START OF THE PROJECT GUTENBERG ETEXT THE GIFT OF THE MAGI **")
+    chapters = [
+        _story_page(title.split(". ")[0], [wrap(plain(p)) for p in paragraphs])
+        for title, paragraphs in SAMPLE_CHAPTERS[:2]
+    ]
+    license_page = PageBuilder()
+    license_page.paragraph([end_line], indent=0).gap(14)
+    license_page.paragraph(GUTENBERG_LICENSE, indent=0)
+    path = build_pdf(tmp_path / "old.pdf", [header.page, *chapters, license_page.page])
+
+    book = read_pdf(path)
+    result = clean(book)
+
+    as_found = [p for chapter in book.chapters for p in chapter.paragraphs]
+    assert not [p for p in as_found if "gutenberg" in p.lower()]
+    assert spoken(result) == [
+        (title.split(". ")[0], tuple(plain(p) for p in paragraphs))
+        for title, paragraphs in SAMPLE_CHAPTERS[:2]
+    ]
+    _assert_all_spoken(result, [p for _, paragraphs in SAMPLE_CHAPTERS[:2] for p in paragraphs])
+
+
+def test_an_end_of_the_ebook_line_inside_a_paragraph_does_not_end_the_book(
+    tmp_path: Path,
+) -> None:
+    """The older end line counts only where a paragraph starts: a sentence that wraps just
+    before "End of the Project Gutenberg EBook" is read whole, and so is the rest of the book."""
+    paragraphs = [
+        [
+            "Della turned to the last page and read the line printed there, 'The",
+            "End of the Project Gutenberg EBook of Nothing,' and laughed at it.",
+        ],
+        ["Then she put the book away and went to the window."],
+    ]
+    header = PageBuilder()
+    header.line("*** START OF THE PROJECT GUTENBERG EBOOK THE GIFT OF THE MAGI ***")
+    story = _story_page("The Last Page", paragraphs)
+    end = PageBuilder()
+    end.line("*** END OF THE PROJECT GUTENBERG EBOOK THE GIFT OF THE MAGI ***")
+    path = build_pdf(tmp_path / "wrapped.pdf", [header.page, story, end.page])
+
+    result = clean(read_pdf(path))
+
+    _assert_all_spoken(result, [" ".join(lines) for lines in paragraphs])
+
+
+def test_what_follows_the_start_marker_in_its_block_starts_a_paragraph() -> None:
+    """The START marker's block may carry on the paragraph before it (the header's last
+    one): the book's text kept from that block starts a paragraph of its own."""
+
+    def block(*texts: str, page: int, continues: bool) -> _PageBlock:
+        lines = [_Line(text, MARGIN, 300, 500 - 14 * n, 11) for n, text in enumerate(texts)]
+        return _PageBlock(lines, page, 0, continues=continues)
+
+    header = block("of the Project Gutenberg License included with this eBook", page=0,
+                   continues=False)  # fmt: skip
+    marker = block(GUTENBERG_DETAILS[3], GUTENBERG_DETAILS[4], page=1, continues=True)
+    story = block("One dollar and eighty-seven cents.", page=1, continues=True)
+
+    blocks, _ = _without_gutenberg_boilerplate([header, marker, story], [])
+
+    assert [[line.text for line in b.lines] for b in blocks] == [
+        [GUTENBERG_DETAILS[4]], ["One dollar and eighty-seven cents."],
+    ]  # fmt: skip
+    assert [b.continues for b in blocks] == [False, True]
 
 
 # --- Layout ------------------------------------------------------------------------------------

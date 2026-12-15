@@ -2,8 +2,9 @@
 
 This takes the same path as an EPUB chapter document: the markup is turned into paragraphs by
 the shared walker in :mod:`tomecast.readers._markup`, with the same skipped markup (scripts,
-styles, page-break markers, Project Gutenberg boilerplate). Top-level headings (``<h1>`` and
-``<h2>``) start chapters and give them their titles; deeper headings stay as paragraphs.
+styles, page-break markers, Project Gutenberg boilerplate, hidden text, tagged back matter)
+and the same tagged notes. Top-level headings (``<h1>`` and ``<h2>``) start chapters and give
+them their titles; deeper headings stay as paragraphs.
 """
 
 from __future__ import annotations
@@ -18,7 +19,8 @@ from tomecast.readers._markup import (
     ChapterStart,
     DocumentWalker,
     Event,
-    assemble_chapters,
+    assemble_raw_chapters,
+    chapters_as_found,
     descendants,
     element_text,
     first,
@@ -50,14 +52,16 @@ def read_html(path: Path) -> Book:
     has_text = any(isinstance(event, Block) for event in events)
     if has_text and not any(isinstance(event, ChapterStart) for event in events):
         events.insert(0, ChapterStart(book_title))
-    chapters = assemble_chapters(events)
+    raw = assemble_raw_chapters(events)
+    chapters = chapters_as_found(raw)
     if not chapters:
         raise InvalidEbookError(f"{path.name} has no readable text")
     return Book(
         title=book_title,
         authors=_authors(root),
         language=_language(root),
-        chapters=tuple(chapters),
+        chapters=chapters,
+        raw=raw,
     )
 
 

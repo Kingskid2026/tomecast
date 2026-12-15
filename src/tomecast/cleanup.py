@@ -15,7 +15,8 @@ The rules (see "Cleanup" in docs/architecture.md):
     Superscript footnote markers ("Della¹ counted" reads "Della counted").
 ``footnotes``
     Footnote text: dropped (the default), read at the end of its chapter, or kept where
-    it was printed.
+    it was printed. A chapter that is nothing but notes (an "Endnotes" section) is dropped
+    whole, title and all, when its notes are.
 ``links``
     Web addresses and email addresses.
 ``captions``
@@ -250,9 +251,19 @@ def _clean_chapter(
             log.append(("footnotes", _plain(text), note.page))
 
     title = _finish(raw.title, options, [], None, links=False)
+    if title and not paragraphs and _only_notes(raw) and options.footnotes == "drop":
+        # A section of nothing but notes (an "Endnotes" chapter) goes with its notes, so its
+        # title isn't read on its own.
+        log.append(("footnotes", _plain(title), None))
+        return None, lines, listed
     if not title and not paragraphs:
         return None, lines, listed
     return Chapter(title, tuple(paragraphs)), lines, listed
+
+
+def _only_notes(raw: RawChapter) -> bool:
+    """Return whether a chapter has text and all of it is footnotes."""
+    return bool(raw.blocks) and all(block.role is Role.FOOTNOTE for block in raw.blocks)
 
 
 # --- Page furniture ----------------------------------------------------------------------------
@@ -579,7 +590,7 @@ SHORT_SECTION_WORDS = 400
 
 _TITLES: dict[Matter, re.Pattern[str]] = {
     Matter.CONTENTS: re.compile(r"^\W*(?:table\s+of\s+)?contents\W*$", re.IGNORECASE),
-    Matter.COPYRIGHT: re.compile(r"\b(?:copyright|imprint|legal\s+notice)\b", re.IGNORECASE),
+    Matter.COPYRIGHT: re.compile(r"\b(?:(?:un)?copyright|imprint|legal\s+notice)\b", re.I),
     Matter.INDEX: re.compile(r"^\W*(?:general\s+|subject\s+)?index\b", re.IGNORECASE),
     Matter.ALSO_BY: re.compile(
         r"^\W*(?:also\s+(?:by|available)|other\s+(?:books|titles|works)\s+by|"
@@ -629,6 +640,10 @@ _PREVIEW_TEXT = re.compile(
     r"an\s+excerpt\s+from|here\s+is\s+an?\s+(?:excerpt|preview|sneak\s+peek)|"
     r"a\s+sneak\s+peek|preview\s+of)\b",
     re.IGNORECASE,
+)
+# A preface, foreword, introduction or prologue is written to be read, however short.
+_WRITTEN_TO_BE_READ = re.compile(
+    r"^\W*(?:[\w'\u2019]+\s+)?(?:preface|foreword|introduction|prologue)\b", re.IGNORECASE
 )
 # A contents or index line ends with a page number after a word: "Down the Rabbit-Hole ..... 1"
 # or "Della, 3, 7". These patterns match the end of a line (see _ends_with), and are only
@@ -744,6 +759,15 @@ def _lists_chapters(chapter: Chapter) -> bool:
     return entries >= 3 and entries * 15 >= _words(chapter)
 
 
+def _is_short_preface(chapter: Chapter) -> bool:
+    """Whether a section under FRONT_MATTER_WORDS, with text, is titled as a preface,
+    foreword, introduction or prologue ("Author's Preface"). Those are written to be read,
+    however short. An empty "Introduction" (only a heading over the sections after it) isn't
+    one."""
+    words = _words(chapter)
+    return 0 < words < FRONT_MATTER_WORDS and bool(_WRITTEN_TO_BE_READ.match(chapter.title))
+
+
 def _front_by_look(chapter: Chapter, book_title: str, authors: Sequence[str]) -> Matter | None:
     """What a short section in the opening run is, when its title and text don't say outright.
 
@@ -819,11 +843,13 @@ def _find_matter(
     sections before the first one that is part of the book), except a title that is all a
     name for front matter ("Contents", "Frontispiece."), which counts anywhere in the
     opening part. In the opening run, a section under 100 words is also front matter if it
-    looks it (see _front_by_look); a short poem or prologue is kept. Back matter is looked
-    for after the last numbered chapter: index, "Also by", copyright, and previews of
-    another book, which run from their introduction ("Read on for an excerpt…") to the end.
-    In a book without numbered chapters, only the closing run of such sections counts. A
-    book that would be all front and back matter has none.
+    looks it (see _front_by_look); a short poem is kept. So is a short section with text
+    whose title says it's a preface, foreword, introduction or prologue: it's written to be
+    read, and the opening run goes on after it, so the front matter after it is still
+    found. Back matter is looked for after the last numbered chapter: index, "Also by",
+    copyright, and previews of another book, which run from their introduction ("Read on
+    for an excerpt…") to the end. In a book without numbered chapters, only the closing run
+    of such sections counts. A book that would be all front and back matter has none.
 
     ``listed`` holds, for each chapter, the lines a layout model marked as a contents list
     or index: most of a section's lines marked so make it contents (or an index, at the back).
@@ -836,7 +862,7 @@ def _find_matter(
     first = numbered[0] if numbered else None
     last = numbered[-1] if numbered else None
 
-    run = True  # still in the opening run: every section so far is front matter
+    run = True  # still in the opening run: every section so far is front matter (or a preface)
     for index in range(first if first is not None else min(count, OPENING_SECTIONS)):
         if first is None and not run and index >= count // 2:
             break  # without numbered chapters, the opening part is in the first half
@@ -852,6 +878,8 @@ def _find_matter(
             kind = _kind_by_text(chapter, lines[index], front=True, listed=marked[index])
             if kind is None and _lists_chapters(chapter):
                 kind = Matter.CONTENTS
+        if kind is None and run and _is_short_preface(chapter):
+            continue  # read however short, and the opening run goes on after it
         if kind is None and run and index < OPENING_SECTIONS:
             kind = _front_by_look(chapter, book_title, authors)
         if kind is Matter.INDEX:  # an index can't come first
