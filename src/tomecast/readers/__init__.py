@@ -61,12 +61,27 @@ def read_book(path: Path) -> Book:
             format (see the individual readers).
         OSError: if the file itself can't be opened.
     """
-    with path.open("rb") as stream:
-        head = stream.read(_SNIFF_BYTES)
-    format_ = _sniff(path, head) or _BY_SUFFIX.get(path.suffix.lower())
+    format_ = _format(path)
     if format_ is None:
         raise InvalidEbookError(_unsupported_message(path))
     return format_.read(path)
+
+
+def format_of(path: Path) -> str | None:
+    """The name of the format :func:`read_book` would read ``path`` as ("PDF", "EPUB"…), or
+    None if it can't read it. It looks at the file's first bytes, as :func:`read_book` does.
+
+    Raises:
+        OSError: if the file itself can't be opened.
+    """
+    format_ = _format(path)
+    return format_.name if format_ is not None else None
+
+
+def _format(path: Path) -> Format | None:
+    with path.open("rb") as stream:
+        head = stream.read(_SNIFF_BYTES)
+    return _sniff(path, head) or _BY_SUFFIX.get(path.suffix.lower())
 
 
 def _sniff(path: Path, head: bytes) -> Format | None:
@@ -105,6 +120,7 @@ __all__ = [
     "SUFFIXES",
     "Format",
     "InvalidEbookError",
+    "format_of",
     "read_book",
     "read_docx",
     "read_epub",

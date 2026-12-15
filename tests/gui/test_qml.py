@@ -676,6 +676,7 @@ def test_backend_property_list_matches_the_contract(backend: DemoBackend) -> Non
 
 
         "bookHasPages", "skipPageNumbers",
+        "aiLayout", "aiLayoutNote", "aiLayoutBusy", "aiLayoutPages", "aiLayoutPagesDone",
         "footnotesAtEnd", "previewAvailable", "downloadNote", "premiumNote", "stage",
         "downloadLabel",
         "chunksDone", "chunksTotal",
@@ -696,7 +697,7 @@ def test_backend_property_list_matches_the_contract(backend: DemoBackend) -> Non
         "setUseGpu",
 
 
-        "setSkipPageNumbers", "setFootnotesAtEnd",
+        "setSkipPageNumbers", "setFootnotesAtEnd", "setAiLayout", "stopAiLayout",
         "togglePreview",
         "startConversion", "pauseConversion", "resumeConversion", "cancelConversion",
         "openOutputFolder", "convertAnother",
@@ -1215,6 +1216,104 @@ def test_skip_switches_wrap_as_in_the_mockup(
         assert notes[0] == pages[0]  # wrapped to a second row, 10 px down
         assert notes[1] - (pages[1] + pages[3]) == 10
     assert all(box[3] == 44 for box in (pages, front, notes))
+    assert sticks_out(page, width) == []
+    assert_clean(messages)
+
+
+# -- "Read complex layouts with AI" (design 3A) -----------------------------------------------
+
+
+def test_the_ai_layout_switch_joins_the_skip_switches_for_pdfs(
+    app_window: Window, messages: Messages
+) -> None:
+    app_window.show("chapters")
+
+    assert app_window.text("aiLayoutSwitch") == "Read complex layouts with AI"
+    assert app_window.get("aiLayoutSwitch").property("checked") is False
+    assert _qml_type(app_window.get("aiLayoutSwitch")) == _qml_type(
+        app_window.get("footnotesAtEndSwitch")
+    )
+    assert app_window.get("aiLayoutSwitch").parentItem().objectName() == "skipSwitches"
+    # Its note names the model, its size and its licence: ticking it is the consent.
+    assert app_window.text("aiLayoutNote") == demo_backend.LAYOUT_NOTES["off"]
+    assert app_window.get("aiLayoutNote").property("color") == QColor("#7E7E7E")  # Theme.muted
+    assert not app_window.get("aiLayoutProgress").isVisible()
+
+    app_window.backend.set_book_has_pages(False)
+    app_window.settle()
+    assert not app_window.get("aiLayoutSwitch").isVisible()
+    assert not app_window.get("aiLayoutStatus").isVisible()
+    assert_clean(messages)
+
+
+def test_ticking_it_shows_the_pages_being_read_and_stop_ends_it(
+    app_window: Window, messages: Messages
+) -> None:
+    app_window.show("chapters")
+
+    app_window.click("aiLayoutSwitch")
+
+    assert ("setAiLayout", (True,)) in app_window.backend.calls
+    assert app_window.get("aiLayoutSwitch").property("checked") is True
+    assert app_window.text("aiLayoutNote") == (
+        "READING THE LAYOUT · PAGE 37 OF 192 · ABOUT 2 MIN LEFT"
+    )
+    assert app_window.get("aiLayoutNote").property("color") == QColor("#F2F2F2")  # Theme.text
+    dots = app_window.get("aiLayoutDots")
+    assert (dots.property("total"), dots.property("done")) == (192, 36)
+    assert (dots.property("dotSize"), dots.property("gap")) == (5, 3)
+    assert dots.property("columns") == 70
+    assert app_window.text("aiLayoutStop") == "Stop"
+    assert app_window.get("chooseVoiceButton").property("enabled") is False
+
+    app_window.click("aiLayoutStop")
+
+    assert ("stopAiLayout", ()) in app_window.backend.calls
+    assert app_window.get("aiLayoutSwitch").property("checked") is False
+    assert not app_window.get("aiLayoutProgress").isVisible()
+    assert app_window.text("aiLayoutNote") == demo_backend.LAYOUT_NOTES["off"]
+    assert app_window.get("chooseVoiceButton").property("enabled") is True
+    assert_clean(messages)
+
+
+def test_the_note_says_what_the_pass_found(app_window: Window, messages: Messages) -> None:
+    app_window.show("chapters")
+    app_window.backend.set_ai_layout("done")
+    app_window.settle()
+
+    assert app_window.get("aiLayoutSwitch").property("checked") is True
+    assert app_window.text("aiLayoutNote") == demo_backend.LAYOUT_NOTES["done"]
+    assert not app_window.get("aiLayoutProgress").isVisible()
+    assert app_window.get("chooseVoiceButton").property("enabled") is True
+
+    app_window.click("aiLayoutSwitch")
+    assert ("setAiLayout", (False,)) in app_window.backend.calls
+    assert app_window.text("aiLayoutNote") == demo_backend.LAYOUT_NOTES["off"]
+    assert_clean(messages)
+
+
+@pytest.mark.parametrize("state", ["off", "downloading", "reading", "done"])
+@pytest.mark.parametrize("width", [1200, 520, 400])
+def test_the_ai_layout_note_sits_under_the_switches_at_every_width(
+    app_window: Window, messages: Messages, width: int, state: str
+) -> None:
+    app_window.window.resize(width, 780)
+    page = app_window.show("chapters")
+    app_window.backend.set_ai_layout(state)
+    app_window.settle()
+
+    switches = _box(app_window, "skipSwitches")
+    note = _box(app_window, "aiLayoutNote")
+    assert note[0] == switches[0]
+    assert note[1] - (switches[1] + switches[3]) == 6  # the mockup's margin-top: -14px
+    assert _box(app_window, "chapterList")[1] > note[1] + note[3]
+    if state in ("downloading", "reading"):
+        dots, stop = _box(app_window, "aiLayoutDots"), _box(app_window, "aiLayoutStop")
+        assert dots[0] == switches[0]
+        assert dots[2] <= 560  # as wide as the mockup's, at most
+        assert stop[0] - (dots[0] + dots[2]) >= 16
+        assert app_window.get("aiLayoutDots").property("columns") == min(70, int(dots[2] // 8))
+    assert page.property("contentWidth") == width  # nothing scrolls sideways
     assert sticks_out(page, width) == []
     assert_clean(messages)
 

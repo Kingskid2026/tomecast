@@ -42,6 +42,21 @@ ENGINE_LABEL = f"KOKORO 82M · AUDIO.CPP {AUDIOCPP_VERSION} · EVERYTHING STAYS 
 # The "Use graphics card" note before a speed-up is measured (as in tomecast.gui.backend).
 GPU_NOTE_ON = "FASTER · USES THE DRIVER ALREADY INSTALLED"
 GPU_NOTE_OFF = "USING THE CPU · THE GRAPHICS CARD IS USUALLY SEVERAL TIMES FASTER"
+# The AI layout pass's note in each state, as the maintainer's mockup (layout-A.html) shows it
+# for Alice set as a 192-page PDF.
+LAYOUT_PAGES = 192
+LAYOUT_NOTES = {
+    "off": (
+        "COMPLEX LAYOUTS · AN AI MODEL READS COLUMNS, BOXES AND FOOTNOTES · HERON · "
+        "171 MB DOWNLOAD ONCE · APACHE 2.0"
+    ),
+    "downloading": "DOWNLOADING THE LAYOUT MODEL ONCE · 45% OF 171 MB",
+    "reading": "READING THE LAYOUT · PAGE 37 OF 192 · ABOUT 2 MIN LEFT",
+    "done": (
+        "LAYOUT READ BY AI · 192 PAGES · FOUND 186 HEADERS AND FOOTERS, 41 FOOTNOTES AND 12 "
+        "PICTURE CAPTIONS"
+    ),
+}
 
 QML_URI = "TomecastNative"
 DATA_PATH = Path(__file__).resolve().parent / "data" / "alice_demo.json"
@@ -243,6 +258,11 @@ class DemoBackend(QObject):
     bookHasPagesChanged = Signal()
     skipPageNumbersChanged = Signal()
     footnotesAtEndChanged = Signal()
+    aiLayoutChanged = Signal()
+    aiLayoutNoteChanged = Signal()
+    aiLayoutBusyChanged = Signal()
+    aiLayoutPagesChanged = Signal()
+    aiLayoutPagesDoneChanged = Signal()
     selectionSummaryChanged = Signal()
     voiceGroupsChanged = Signal()
     voiceChanged = Signal()
@@ -345,6 +365,11 @@ class DemoBackend(QObject):
             "bookHasPages": True,
             "skipPageNumbers": True,
             "footnotesAtEnd": False,
+            "aiLayout": False,
+            "aiLayoutNote": LAYOUT_NOTES["off"],
+            "aiLayoutBusy": False,
+            "aiLayoutPages": 0,
+            "aiLayoutPagesDone": 0,
             "selectionSummary": {},
             "voiceGroups": self._voice_groups(),
             "voice": "af_heart",
@@ -512,6 +537,21 @@ class DemoBackend(QObject):
 
     def set_book_has_pages(self, on: bool) -> None:
         self._set("bookHasPages", on)
+        if not on:
+            self._set("aiLayout", False)
+            self._set("aiLayoutBusy", False)
+        self._set("aiLayoutNote", LAYOUT_NOTES["off"] if on else "")
+
+    def set_ai_layout(self, state: str) -> None:
+        """Show the AI layout pass "off", "downloading", "reading" (page 37 of 192) or
+        "done", as in the mockup."""
+        busy = state in ("downloading", "reading")
+        self._set("aiLayout", state != "off")
+        self._set("aiLayoutBusy", busy)
+        self._set("aiLayoutPages", LAYOUT_PAGES if state != "off" else 0)
+        done = {"downloading": 0, "reading": 36, "done": LAYOUT_PAGES}.get(state, 0)
+        self._set("aiLayoutPagesDone", done)
+        self._set("aiLayoutNote", LAYOUT_NOTES[state])
 
     def set_names(self, names: list[list[Any]]) -> None:
         """Pretend the name finder found these ``[word, count]`` pairs (none: no Names step)."""
@@ -622,6 +662,20 @@ class DemoBackend(QObject):
     def setFootnotesAtEnd(self, on: bool) -> None:
         self._record("setFootnotesAtEnd", on)
         self._set("footnotesAtEnd", on)
+
+    @Slot(bool)
+    def setAiLayout(self, on: bool) -> None:
+        """On: the pass starts reading (shown at page 37 of 192, as in the mockup); off stops
+        it, or goes back to the rules' reading."""
+        self._record("setAiLayout", on)
+        if self._get("bookHasPages"):
+            self.set_ai_layout("reading" if on else "off")
+
+    @Slot()
+    def stopAiLayout(self) -> None:
+        self._record("stopAiLayout")
+        if self._get("aiLayoutBusy"):
+            self.set_ai_layout("off")
 
     # -- Voice ----------------------------------------------------------------------------------
 
@@ -791,6 +845,17 @@ class DemoBackend(QObject):
     )
     footnotesAtEnd = Property(
         bool, lambda self: self._get("footnotesAtEnd"), notify=footnotesAtEndChanged
+    )
+    aiLayout = Property(bool, lambda self: self._get("aiLayout"), notify=aiLayoutChanged)
+    aiLayoutNote = Property(str, lambda self: self._get("aiLayoutNote"), notify=aiLayoutNoteChanged)
+    aiLayoutBusy = Property(
+        bool, lambda self: self._get("aiLayoutBusy"), notify=aiLayoutBusyChanged
+    )
+    aiLayoutPages = Property(
+        int, lambda self: self._get("aiLayoutPages"), notify=aiLayoutPagesChanged
+    )
+    aiLayoutPagesDone = Property(
+        int, lambda self: self._get("aiLayoutPagesDone"), notify=aiLayoutPagesDoneChanged
     )
     selectionSummary = Property(
         dict, lambda self: self._get("selectionSummary"), notify=selectionSummaryChanged
