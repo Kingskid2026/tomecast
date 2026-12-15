@@ -29,6 +29,7 @@
 # Optional environment: CCACHE_DIR (use ccache), VULKAN_TOOLS (where to keep what
 # build-vulkan-tools.sh builds, so CI can cache it), BUILD_URL (for BUILD-INFO.txt).
 set -euo pipefail
+trap 'echo "build-llamacpp.sh: line $LINENO failed: $BASH_COMMAND" >&2' ERR
 
 variant=${1:?usage: build-llamacpp.sh cpu|vulkan SOURCE OUTPUT}
 src=$(realpath "${2:?missing SOURCE}")
@@ -272,11 +273,11 @@ for f in "${elves[@]}"; do
             exit 1
         fi
     fi
-    glibc=$(objdump -T "$path" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sort -uV | tail -n1)
+    glibc=$(objdump -T "$path" | { grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' || true; } | sort -uV | tail -n1)
     newest=$(printf '%s\n' "$newest" "${glibc:-GLIBC_2.0}" | sort -V | tail -n1)
     # No newer libstdc++ than GCC 8's (AlmaLinux 8), and no copy of libstdc++ inside.
     for v in GLIBCXX_3.4.25 CXXABI_1.3.11; do
-        need=$(objdump -T "$path" | grep -oE "\(${v%_*}_[0-9.]+\)" | tr -d '()' | sort -uV | tail -n1)
+        need=$(objdump -T "$path" | { grep -oE "\(${v%_*}_[0-9.]+\)" || true; } | tr -d '()' | sort -uV | tail -n1)
         if [ -n "$need" ] && [ "$(printf '%s\n' "$need" "$v" | sort -V | tail -n1)" != "$v" ]; then
             echo "$f needs $need, newer than GCC 8's libstdc++ ($v)" >&2
             exit 1
