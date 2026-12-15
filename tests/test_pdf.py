@@ -31,6 +31,7 @@ from pdf_factory import (
     build_pdf,
     build_sample_book,
     plain,
+    wrap,
 )
 
 from tomecast.book import MARKER_END, MARKER_START, Band, Book, Role
@@ -428,6 +429,218 @@ def test_short_pages_before_the_first_chapter_are_sections(tmp_path: Path) -> No
     ]
     assert result.matter == (Matter.FRONT, Matter.COPYRIGHT, Matter.FRONT, None)
     assert result.kept == [3]
+
+
+@pytest.mark.parametrize("cap_height", [0.69, 0.84])
+def test_a_bookmark_at_its_headings_capitals_starts_the_chapter_there(
+    tmp_path: Path, cap_height: float
+) -> None:
+    """LaTeX's hyperref points a bookmark at the top of its heading's capitals, a fraction of
+    an em below the heading's baseline plus its size. The heading still starts the chapter
+    (and goes, since it repeats the title), instead of ending the chapter before."""
+    pages, outline = [], []
+    for number, (heading, title, text) in enumerate(
+        [
+            ("LECTURE I.", "Lecture I.", "One dollar and eighty-seven cents. That was all."),
+            ("LECTURE II.", "Lecture II.", "And the next day would be Christmas."),
+        ]
+    ):
+        page = PageBuilder()
+        size, baseline = 14.3, PAGE_HEIGHT - MARGIN - 20
+        page.line(heading, size=size, y=baseline, x=MARGIN + 100)
+        page.y = baseline - 40
+        page.paragraph([text])
+        pages.append(page.page)
+        outline.append(Bookmark(title, number, top=baseline + cap_height * size))
+    path = build_pdf(tmp_path / "lectures.pdf", pages, outline=outline)
+
+    chapters = read_pdf(path).chapters
+
+    assert [(c.title, c.paragraphs) for c in chapters] == [
+        ("Lecture I.", ("One dollar and eighty-seven cents. That was all.",)),
+        ("Lecture II.", ("And the next day would be Christmas.",)),
+    ]
+
+
+# Contents entries: stories from O. Henry's "The Four Million" (1906).
+FOUR_MILLION = (
+    "Tobin's Palm", "The Gift of the Magi", "A Cosmopolite in a Cafe", "Between Rounds",
+    "The Skylight Room", "A Service of Love", "The Coming-Out of Maggie", "Man About Town",
+    "The Cop and the Anthem", "An Adjustment of Nature", "Memoirs of a Yellow Dog",
+    "The Love-Philtre of Ikey Schoenstein", "Mammon and the Archer", "Springtime a la Carte",
+    "The Green Door", "From the Cabby's Seat", "An Unfinished Story",
+    "Sisters of the Golden Circle",
+)  # fmt: skip
+
+
+def _contents_page(entries: Sequence[str], *, first: int, heading: str | None) -> PdfPage:
+    page = PageBuilder()
+    if heading is not None:
+        page.heading(heading, size=16)
+    for number, entry in enumerate(entries):
+        page.line(f"{entry} . . . . . . . . {first + 7 * number}")
+    return page.page
+
+
+def _spoken_text(result: CleanupResult) -> str:
+    return " ".join(p for index in result.kept for p in result.book.chapters[index].paragraphs)
+
+
+def _assert_all_spoken(result: CleanupResult, paragraphs: Sequence[str]) -> None:
+    """Every sentence of ``paragraphs`` is spoken, in order."""
+    text, position = _spoken_text(result), 0
+    for paragraph in paragraphs:
+        for sentence in split_sentences(plain(paragraph)):
+            found = text.find(sentence, position)
+            assert found >= 0, f"missing or out of order: {sentence!r}"
+            position = found + len(sentence)
+
+
+def test_a_contents_heading_inside_a_bookmarked_section_starts_a_section_of_its_own(
+    tmp_path: Path,
+) -> None:
+    """One bookmark covers the preface and the contents after it (as in "Calculus Made Easy"):
+    the preface is kept, and only the contents are skipped."""
+    preface_text = SAMPLE_CHAPTERS[0][1]
+    chapter_text = SAMPLE_CHAPTERS[2][1]
+    preface = _story_page("PREFACE.", [wrap(plain(p)) for p in preface_text])
+    contents = _contents_page(FOUR_MILLION, first=1, heading="CONTENTS.")
+    chapter = _story_page("CHAPTER I.", [wrap(p) for p in chapter_text])
+    outline = [Bookmark("Preface", 0), Bookmark("Chapter I", 2)]
+    path = build_pdf(tmp_path / "front-matter.pdf", [preface, contents, chapter], outline=outline)
+
+    result = clean(read_pdf(path))
+
+    assert [c.title for c in result.book.chapters] == ["Preface", "CONTENTS.", "Chapter I"]
+    assert result.matter == (None, Matter.CONTENTS, None)
+    assert spoken(result) == [
+        ("Preface", tuple(plain(p) for p in preface_text)),
+        ("Chapter I", chapter_text),
+    ]
+    _assert_all_spoken(result, [*preface_text, *chapter_text])
+
+
+def test_text_after_the_contents_in_the_same_bookmark_is_not_skipped_with_them(
+    tmp_path: Path,
+) -> None:
+    """The contents end where a page opens with a heading as large as theirs (the
+    introduction), not at one of their own entries ("CHAPTER II") at the top of a page."""
+    preface_text = SAMPLE_CHAPTERS[0][1]
+    introduction_text = SAMPLE_CHAPTERS[1][1]
+    chapter_text = SAMPLE_CHAPTERS[2][1]
+    preface = _story_page("PREFACE.", [wrap(plain(p)) for p in preface_text])
+    contents = _contents_page(FOUR_MILLION[:9], first=1, heading="CONTENTS.")
+    more_contents = PageBuilder().header("vi CONTENTS")
+    more_contents.line("CHAPTER II", x=180).gap(12)
+    for number, entry in enumerate(FOUR_MILLION[9:]):
+        more_contents.line(f"{entry} . . . . . . . . {64 + 7 * number}")
+    introduction = _story_page("INTRODUCTION", [wrap(p) for p in introduction_text])
+    chapter = _story_page("CHAPTER I.", [wrap(p) for p in chapter_text])
+    pages = [preface, contents, more_contents.page, introduction, chapter]
+    outline = [Bookmark("Preface", 0), Bookmark("Chapter I", 4)]
+    path = build_pdf(tmp_path / "front-matter.pdf", pages, outline=outline)
+
+    result = clean(read_pdf(path))
+
+    assert [c.title for c in result.book.chapters] == [
+        "Preface", "CONTENTS.", "INTRODUCTION", "Chapter I",
+    ]  # fmt: skip
+    assert result.matter == (None, Matter.CONTENTS, None, None)
+    contents_text = " ".join(result.book.chapters[1].paragraphs)
+    assert "CHAPTER II" in contents_text and "Sisters of the Golden Circle" in contents_text
+    _assert_all_spoken(result, [*preface_text, *introduction_text, *chapter_text])
+
+
+# --- Project Gutenberg ---------------------------------------------------------------------------
+
+GUTENBERG_HEADER = (
+    "The Project Gutenberg eBook of The Gift of the Magi",
+    "This eBook is for the use of anyone anywhere in the United States and",
+    "most other parts of the world at no cost and with almost no restrictions",
+    "whatsoever. You may copy it, give it away or re-use it under the terms",
+    "of the Project Gutenberg License included with this eBook or online.",
+)
+GUTENBERG_DETAILS = (
+    "Title: The Gift of the Magi",
+    "Author: O. Henry",
+    "Language: English",
+    "*** START OF THE PROJECT GUTENBERG EBOOK THE GIFT OF THE MAGI ***",
+    "Produced by volunteers.",  # after the marker, in its block: the book's, as in a TXT
+)
+GUTENBERG_LICENSE = (
+    "THE FULL PROJECT GUTENBERG LICENSE",
+    "PLEASE READ THIS BEFORE YOU DISTRIBUTE OR USE THIS WORK",
+    "To protect the Project Gutenberg mission of promoting the free",
+    "distribution of electronic works, by using or distributing this work",
+    "you agree to comply with all the terms of the Full Project Gutenberg",
+    "License available with this file or online.",
+)
+
+
+def _gutenberg_pages() -> list[PdfPage]:
+    """A Project Gutenberg PDF: its header page, two chapters, then its license, which
+    opens with its own heading and the note that announces the END marker."""
+    header = PageBuilder()
+    header.paragraph(GUTENBERG_HEADER, indent=0).gap(20)
+    for line in GUTENBERG_DETAILS:
+        header.line(line)
+    chapters = [
+        _story_page(title.split(". ")[0], [wrap(plain(p)) for p in paragraphs])
+        for title, paragraphs in SAMPLE_CHAPTERS[:2]
+    ]
+    license_page = PageBuilder()
+    license_page.heading("Project Gutenberg License", size=16)
+    license_page.line("End of the Project Gutenberg EBook of The Gift of the Magi, by O. Henry")
+    license_page.gap(14)
+    license_page.line("*** END OF THE PROJECT GUTENBERG EBOOK THE GIFT OF THE MAGI ***").gap(14)
+    license_page.paragraph(GUTENBERG_LICENSE, indent=0)
+    more_license = PageBuilder()
+    more_license.paragraph(["Section 1. General Terms of Use and Redistributing Project"], indent=0)
+    return [header.page, *chapters, license_page.page, more_license.page]
+
+
+@pytest.mark.parametrize("bookmarks", [True, False], ids=["bookmarks", "headings"])
+def test_project_gutenberg_header_and_license_are_dropped(tmp_path: Path, bookmarks: bool) -> None:
+    """As in a TXT or HTML book, only the text between the START and END markers is read,
+    and a bookmark for the license ("PG License.") leaves no chapter behind."""
+    outline = (
+        [
+            Bookmark("Project Gutenberg Boilerplate", 0),
+            Bookmark("I", 1),
+            Bookmark("II", 2),
+            Bookmark("Project Gutenberg License", 3),
+        ]
+        if bookmarks
+        else []
+    )
+    path = build_pdf(tmp_path / "pg.pdf", _gutenberg_pages(), outline=outline)
+
+    book = read_pdf(path)
+    result = clean(book)
+
+    as_found = [p for chapter in book.chapters for p in chapter.paragraphs]
+    assert as_found[0] == "Produced by volunteers."
+    assert not [p for p in as_found if "Gutenberg" in p or "Title:" in p or "Author:" in p]
+    assert "License" not in " ".join(chapter.title for chapter in book.chapters)
+    assert spoken(result) == [
+        (title.split(". ")[0], tuple(plain(p) for p in paragraphs))
+        for title, paragraphs in SAMPLE_CHAPTERS[:2]
+    ]
+    _assert_all_spoken(result, [p for _, paragraphs in SAMPLE_CHAPTERS[:2] for p in paragraphs])
+
+
+def test_a_pdf_without_project_gutenberg_markers_keeps_every_block(tmp_path: Path) -> None:
+    """Only the markers start and end the trimming: a book that mentions Project Gutenberg
+    in passing loses nothing."""
+    page = PageBuilder()
+    page.paragraph(["The Project Gutenberg eBook of The Gift of the Magi is free to read."])
+    page.gap(14).paragraph(["End of the Project Gutenberg EBook of The Gift of the Magi."])
+    path = build_pdf(tmp_path / "mention.pdf", [page.page])
+
+    assert read_pdf(path).chapters[0].paragraphs == (
+        "The Project Gutenberg eBook of The Gift of the Magi is free to read.",
+        "End of the Project Gutenberg EBook of The Gift of the Magi.",
+    )
 
 
 # --- Layout ------------------------------------------------------------------------------------
