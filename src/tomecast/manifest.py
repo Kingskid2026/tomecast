@@ -32,7 +32,7 @@ release's ``SHA256SUMS``.
 
 from __future__ import annotations
 
-from tomecast.downloads import Asset
+from tomecast.downloads import AddOn, Asset
 
 AUDIOCPP_VERSION = "0.9.8"
 # Tomecast's own build of that release, published as a release of the Tomecast repo by
@@ -118,9 +118,9 @@ KOKORO_Q8 = Asset(
 # The optional AI pass for PDF page layout (issue #12): Docling Heron, the official ONNX
 # export of docling-project/docling-layout-heron (Apache 2.0), FP32. There is no official
 # INT8 file, and FP32 runs at about 0.7 s a page on 4 threads (docs/architecture.md). It is
-# downloaded only when the user turns the AI pass on, and only needed with the "layout" extra
-# (onnxruntime). Not in ASSETS yet: `tomecast doctor` and the hardware scan don't know about
-# the AI pass.
+# downloaded only when the user turns the AI pass on (`--ai-layout`, or "Read complex layouts
+# with AI" in the window), and only needed with the "layout" extra (onnxruntime). It's an
+# add-on (LAYOUT_ADDON below), so it isn't in ASSETS.
 HERON_LAYOUT = Asset(
     id="docling-layout-heron",
     name="Docling Heron page layout model (43M, FP32 ONNX)",
@@ -176,6 +176,19 @@ ASSETS: tuple[Asset, ...] = (
     MING_Q8,
     RECOGNISER,
 )
+
+# The optional AI add-ons (0.3.0), in the order `tomecast doctor` lists them. Each is off by
+# default and downloads its files only after the user turns it on and agrees; none of their
+# files is in ASSETS. The OCR and AI cleanup add-ons join this list as they're wired in.
+LAYOUT_ADDON = AddOn(
+    name="AI page layout for PDFs (Docling Heron)",
+    switch="--ai-layout",
+    assets=(HERON_LAYOUT,),
+    licence="Apache 2.0",
+    extra="layout",
+    modules=("numpy", "onnxruntime"),
+)
+ADDONS: tuple[AddOn, ...] = (LAYOUT_ADDON,)
 
 LLAMACPP_VERSION = "1.1.1"
 # Tomecast's own build of that release (upstream build b12977), published as a release of the

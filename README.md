@@ -55,7 +55,7 @@ tomecast scan                                 # measure the speed here, retry en
 The window walks you through a book in a few steps:
 
 1. **Choose a book**, or drop it on the window.
-2. **Chapters:** tick the sections to convert, and choose what to leave out (page numbers, front matter, footnotes). It shows how long the audiobook will be and how long it will take to make here.
+2. **Chapters:** tick the sections to convert, and choose what to leave out (page numbers, front matter, footnotes). For a PDF, **Read complex layouts with AI** has a small AI model sort out columns, boxes and footnotes (see [AI page layout for PDFs](#ai-page-layout-for-pdfs)). It shows how long the audiobook will be and how long it will take to make here.
 3. **Voice:** pick a voice and speed and press play to hear it, choose M4B or MP3, and switch the graphics card on or off with **Use graphics card**.
 4. **Names**, when the book has unusual names: hear how each one is said, and type a fix if it's wrong (see [Saying names and numbers right](#saying-names-and-numbers-right)).
 5. **Converting:** the time left and the sentence being spoken. You can pause, resume or cancel.
@@ -69,17 +69,28 @@ The window never overwrites a file: it picks a free name ("book (2)").
 |---|---|
 | `tomecast convert BOOK` | Makes the audiobook. `-o PATH` sets where it goes, `--format mp3` makes one MP3 per chapter, `--voice NAME` and `--speed N` (0.5 to 3.0) change the voice, `--gpu` or `--no-gpu` turns the graphics card on or off, `-y` downloads without asking, and `-f` overwrites an existing file |
 | `tomecast convert` cleanup options | `--keep-page-numbers` reads page numbers and running headers and footers (PDF), `--keep-front-matter` reads the title page, copyright, contents, index, "Also by" lists and previews of other books, and `--footnotes end` reads footnotes at the end of their chapter (the default, `drop`, leaves them out) |
+| `tomecast convert` AI add-ons | `--ai-layout` reads a PDF's page layout with a small AI model (Docling Heron: 171 MB, downloaded once after asking; Apache 2.0). It needs the `layout` extra (see [AI page layout for PDFs](#ai-page-layout-for-pdfs)) |
 | `tomecast gui [BOOK]` | Opens the window, optionally with a book |
 | `tomecast voices` | Lists the 49 Kokoro voices, by language (Japanese isn't offered: the voice model Tomecast downloads can't speak it) |
-| `tomecast names BOOK` | Lists the names and unusual words in a book, with how many times each is used (`--min-count N`, `--limit N`) |
+| `tomecast names BOOK` | Lists the names and unusual words in a book, with how many times each is used (`--min-count N`, `--limit N`; `--ai-layout` and `-y` as for `convert`) |
 | `tomecast preview TEXT` | Says a word or sentence with your pronunciation fixes (`--voice`, `--speed`, `--book BOOK` for that book's list, `--raw` for none, `-o FILE.wav` to save it) |
-| `tomecast doctor` | Prints the distro, glibc, memory, power, graphics cards and installed engines, for bug reports |
+| `tomecast doctor` | Prints the distro, glibc, memory, power, graphics cards, installed engines and the optional add-ons (installed or not), for bug reports |
 | `tomecast scan` | Checks this computer again: retries engine updates that failed here before (after installing a graphics driver, say), and measures how fast it voices on the CPU and the graphics card (`--no-gpu` skips the card) |
 | `tomecast desktop-entry install` | Adds Tomecast to your app launcher, if the installer couldn't (`uninstall` removes it) |
 
 `--format mp3` writes `book/01 - Chapter title.mp3`, `02 - …` and so on, for players and car stereos that don't know `.m4b`. Each file is tagged (album, author, track n/total, chapter title) and carries the cover. MP3 is 64 kbps mono, about 29 MB per hour, the same as the M4B. Like the M4B, it never overwrites without `--force`, not even something that appears there while the book is being made (another run's book, say): the command stops with an error instead, and keeps the voiced audio, so running it again with another `-o` is quick.
 
 If a conversion stops (you press Ctrl-C, or the computer crashes), run the same command again: it picks up where it left off.
+
+### AI page layout for PDFs
+
+PDFs set in columns, with boxes, captions or footnotes, can come out in the wrong order. `tomecast convert BOOK.pdf --ai-layout` (or ticking **Read complex layouts with AI** in the window) has a small AI model, [Docling Heron](https://huggingface.co/docling-project/docling-layout-heron-onnx), look at each page and mark its columns, headers, footers, footnotes and captions. The words still come from the PDF itself, so the model never changes what the author wrote, and a page whose result can't be trusted is read the usual way. It runs on the CPU, about a second a page.
+
+It's off by default. The model (171 MB, Apache 2.0) is downloaded the first time you use it, after asking (`-y` allows it without asking). If it can't be downloaded or run, the book is read the usual way, with a note that says why. It runs on ONNX Runtime, which the installer doesn't add, so add it first:
+
+```sh
+uv tool install 'tomecast[layout]'
+```
 
 ### Speed, and your graphics card
 

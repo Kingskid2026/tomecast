@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -33,7 +34,7 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import QDesktopServices, QGuiApplication
 
-from tomecast import voices
+from tomecast import layout_pass, voices
 from tomecast.book import Book
 from tomecast.chunking import split_sentences
 from tomecast.cleanup import CleanupOptions, clean
@@ -56,6 +57,9 @@ from tomecast.gui.worker import (
     ConvertUpdate,
     DeviceScanner,
     EngineFactory,
+    LayoutJob,
+    LayoutRead,
+    LayoutUpdate,
     PreviewJob,
     ReadJob,
     ScanJob,
@@ -76,6 +80,7 @@ from tomecast.oslayer import xdg_config_home
 from tomecast.packaging import portable_name
 from tomecast.pronunciations import NOT_UTF8, book_list_path
 from tomecast.readers import FORMATS, SUFFIXES
+from tomecast.readers.heron import DEFAULT_THREADS as LAYOUT_THREADS
 from tomecast.speed import Speeds
 from tomecast.textprep import TextPrep
 
@@ -117,6 +122,21 @@ GPU_NOTE_OFF_MEASURED = "USING THE CPU · THE GRAPHICS CARD IS ABOUT {ratio}\u00
 GPU_NOTE_ON_NOT_FASTER = "NO FASTER THAN THE CPU HERE · USES THE DRIVER ALREADY INSTALLED"
 GPU_NOTE_OFF_NOT_FASTER = "USING THE CPU · THE GRAPHICS CARD WAS NO FASTER HERE"
 NAME_METER_DOTS = 11  # the Names screen's count meter
+# The AI layout pass for PDFs (issue #12, the maintainer's design 3A): "Read complex layouts
+# with AI" joins the skip switches, and its note under them says what it is, then how far it
+# has got, then what it found. The size is left out once the model is downloaded.
+LAYOUT_OFFER = (
+    "COMPLEX LAYOUTS · AN AI MODEL READS COLUMNS, BOXES AND FOOTNOTES · HERON · {download}{licence}"
+)
+LAYOUT_DOWNLOAD = "{mb} DOWNLOAD ONCE · "
+LAYOUT_READING = "READING THE LAYOUT"
+LAYOUT_DOWNLOADING = "DOWNLOADING THE LAYOUT MODEL ONCE · {percent}% OF {mb}"
+LAYOUT_DONE = "LAYOUT READ BY AI · {pages}"
+# Ticking the switch without the "layout" extra (ONNX Runtime), which the window can't add.
+LAYOUT_EXTRA_MISSING = (
+    "Reading complex layouts with AI needs Tomecast's layout extra. Add it with "
+    "{command}, then open Tomecast again."
+)
 
 # Voice menu groups, and the order of voices in each (as in the maintainer's mockup).
 VOICE_GROUPS = (
@@ -282,6 +302,46 @@ def _length(seconds: float) -> str:
     return f"{hours}:{minutes:02d}:{secs:02d}"
 
 
+def _about_minutes(seconds: float) -> str:
+    """``"ABOUT 2 MIN"``, ``"ABOUT 1 H 05 MIN"`` or ``"UNDER 1 MIN"``, rounded as the chapter
+    summary rounds."""
+    minutes = math.floor(seconds / 60 + 0.5)
+    if minutes < 1:
+        return "UNDER 1 MIN"
+    hours, rest = divmod(minutes, 60)
+    return f"ABOUT {hours} H {rest:02d} MIN" if hours else f"ABOUT {rest} MIN"
+
+
+def layout_progress_note(update: LayoutUpdate) -> str:
+    """The note while the AI layout pass works: ``"DOWNLOADING THE LAYOUT MODEL ONCE · 45% OF
+    171 MB"``, then ``"READING THE LAYOUT · PAGE 37 OF 192 · ABOUT 2 MIN LEFT"`` (the page
+    being read; the time once it can be measured)."""
+    if update.downloaded is not None:
+        size = update.download_size
+        percent = min(100, 100 * update.downloaded // size) if size > 0 else 100
+        return LAYOUT_DOWNLOADING.format(percent=percent, mb=megabytes(size))
+    parts = [LAYOUT_READING]
+    if update.pages > 0:
+        parts.append(f"PAGE {min(update.pages_done + 1, update.pages):,} OF {update.pages:,}")
+    if update.seconds_left is not None and update.pages_done < update.pages:
+        parts.append(f"{_about_minutes(update.seconds_left)} LEFT")
+    return " · ".join(parts)
+
+
+def layout_done_note(result: layout_pass.LayoutResult) -> str:
+    """The note once the pass has read the book: ``"LAYOUT READ BY AI · 192 PAGES · FOUND 186
+    HEADERS AND FOOTERS, 41 FOOTNOTES AND 12 PICTURE CAPTIONS"``, and how many pages the
+    usual reader read instead, if any (``" · 3 PAGES READ THE USUAL WAY"``)."""
+    pages = f"{result.pages:,} PAGE{'' if result.pages == 1 else 'S'}"
+    parts = [LAYOUT_DONE.format(pages=pages)]
+    if found := layout_pass.found_text(result.found):
+        parts.append(f"FOUND {found.upper()}")
+    if result.fallbacks:
+        count = len({page for page, _ in result.fallbacks})
+        parts.append(f"{count:,} PAGE{'' if count == 1 else 'S'} READ THE USUAL WAY")
+    return " · ".join(parts)
+
+
 def _took(seconds: float) -> str:
     """``"36 MIN"``, ``"1 H 05 MIN"`` or ``"40 SEC"``."""
     if seconds < 59.5:
@@ -382,6 +442,11 @@ class Backend(QObject):
     bookHasPagesChanged = Signal()
     skipPageNumbersChanged = Signal()
     footnotesAtEndChanged = Signal()
+    aiLayoutChanged = Signal()
+    aiLayoutNoteChanged = Signal()
+    aiLayoutBusyChanged = Signal()
+    aiLayoutPagesChanged = Signal()
+    aiLayoutPagesDoneChanged = Signal()
     selectionSummaryChanged = Signal()
 
     voiceGroupsChanged = Signal()
@@ -438,6 +503,7 @@ class Backend(QObject):
         device_scanner: DeviceScanner = scan_devices,
         speed_probe: SpeedProbe = probe_speeds,
         engine_check: SelfCheckFor | None = None,
+        make_layout: layout_pass.LayoutFactory = layout_pass.default_layout,
     ) -> None:
         super().__init__(parent)
         # A file in tomecast.oslayer.config_dir(), never the Windows registry: run() calls
@@ -457,6 +523,15 @@ class Backend(QObject):
         # from the speed test at start-up, then from what this session's conversions measured.
         self._speeds: dict[str, float] = {}
         self._raw_book: Book | None = None  # as read, before cleanup
+        # The two readings of a PDF: by the rules, and by the AI layout pass once it has run.
+        # _raw_book is one of them, as "Read complex layouts with AI" says.
+        self._rules_book: Book | None = None
+        self._layout_book: Book | None = None
+        self._rules_names: list[dict[str, Any]] = []  # the Names step's rows for each
+        self._layout_names: list[dict[str, Any]] = []
+        self._layout_job: int | None = None
+        self._layout_stop: threading.Event | None = None  # stops the pass in progress
+        self._layout_done = ""  # the note once the pass has read the book
         self._book: Book | None = None  # cleaned with the skip switches
         self._book_path: Path | None = None
         self._cover_count = 0
@@ -502,6 +577,11 @@ class Backend(QObject):
         self._bookHasPages = False
         self._skipPageNumbers = True
         self._footnotesAtEnd = False
+        self._aiLayout = False
+        self._aiLayoutNote = ""
+        self._aiLayoutBusy = False
+        self._aiLayoutPages = 0
+        self._aiLayoutPagesDone = 0
         self._chapters = ChapterModel(self)
         self._chapters.selectionChanged.connect(self._on_selection_changed)
         # Voice
@@ -562,6 +642,7 @@ class Backend(QObject):
             device_scanner=device_scanner,
             speed_probe=speed_probe,
             **({"engine_check": engine_check} if engine_check is not None else {}),
+            make_layout=make_layout,
         )
         self._worker.moveToThread(self._thread)
         self._jobRequested.connect(self._worker.run)
@@ -578,6 +659,8 @@ class Backend(QObject):
         self._worker.routed.connect(self._on_routed)
         self._worker.deviceChosen.connect(self._on_device)
         self._worker.speedsKnown.connect(self._on_speeds)
+        self._worker.layoutProgress.connect(self._on_layout_progress)
+        self._worker.layoutRead.connect(self._on_layout_read)
         self._thread.start()
         # The card's name, and how fast it and the CPU voice (measured once per engine build
         # and device, then remembered).
@@ -631,6 +714,11 @@ class Backend(QObject):
     bookHasPages: bool = _field(bool, "bookHasPages", bookHasPagesChanged)
     skipPageNumbers: bool = _field(bool, "skipPageNumbers", skipPageNumbersChanged)
     footnotesAtEnd: bool = _field(bool, "footnotesAtEnd", footnotesAtEndChanged)
+    aiLayout: bool = _field(bool, "aiLayout", aiLayoutChanged)
+    aiLayoutNote: str = _field(str, "aiLayoutNote", aiLayoutNoteChanged)
+    aiLayoutBusy: bool = _field(bool, "aiLayoutBusy", aiLayoutBusyChanged)
+    aiLayoutPages: int = _field(int, "aiLayoutPages", aiLayoutPagesChanged)
+    aiLayoutPagesDone: int = _field(int, "aiLayoutPagesDone", aiLayoutPagesDoneChanged)
 
     def _get_selection_summary(self) -> dict[str, str]:
         family = voices.engine_of(self._voice)
@@ -749,6 +837,8 @@ class Backend(QObject):
         elif screen == "chapters" and self._bookLoaded:
             self._show("chapters")
         elif screen == "voice" and self._bookLoaded and current in ("chapters", "done", "names"):
+            if self._aiLayoutBusy:
+                return  # Choose a voice waits for the layout pass (or Stop)
             if not self._chapters.selected_rows():
                 self._update("errorMessage", "Choose at least one section to convert.")
                 return
@@ -798,6 +888,8 @@ class Backend(QObject):
         self._settings.setValue("lastBookFolder", str(path.parent))
         self._settings.sync()
         self._update("errorMessage", "")
+        if self._aiLayoutBusy:
+            self._stop_layout()  # the new book replaces the one it reads
         self._update("loading", True)
         self._read_job = next(self._jobs)
         self._read_path = path
@@ -826,6 +918,52 @@ class Backend(QObject):
         if on != self._footnotesAtEnd:
             self._update("footnotesAtEnd", on)
             self._apply_cleanup(keep_selection=True)
+
+    @Slot(bool)
+    def setAiLayout(self, on: bool) -> None:
+        """Read the PDF again with the AI layout pass, on the worker (downloading its model
+        once first: ticking the switch is the asking), or go back to the rules' reading. The
+        rows are rebuilt from the reading in use, keeping their ticks. Only for books with
+        pages; off again stops a pass in progress."""
+        if on == self._aiLayout:
+            return
+        if not on:
+            self._stop_layout()
+            return
+        if (
+            not self._bookHasPages
+            or self._book_path is None
+            or self._loading
+            or self._screen == "converting"
+        ):
+            return
+        if self._layout_book is not None:  # read already: switch straight to it
+            self._update("aiLayout", True)
+            self._use_reading(self._layout_book, self._layout_names)
+            self._update("aiLayoutNote", self._layout_done)
+            return
+        addon = layout_pass.ADDON
+        if not addon.extra_installed():
+            self._update("errorMessage", LAYOUT_EXTRA_MISSING.format(command=addon.install_extra))
+            return
+        self._layout_stop = threading.Event()
+        self._layout_job = next(self._jobs)
+        self._update("aiLayout", True)
+        self._update("aiLayoutPages", 0)
+        self._update("aiLayoutPagesDone", 0)
+        self._update("aiLayoutNote", LAYOUT_READING)
+        self._update("aiLayoutBusy", True)
+        threads = max(1, min(LAYOUT_THREADS, self._cpu_threads))
+        self._jobRequested.emit(
+            LayoutJob(self._layout_job, self._book_path, self._layout_stop, threads)
+        )
+
+    @Slot()
+    def stopAiLayout(self) -> None:
+        """Stop the AI layout pass before its next page (or its download). The switch goes off,
+        and the rows stay as the rules read them."""
+        if self._aiLayoutBusy:
+            self._stop_layout()
 
     # --- Slots: voice ----------------------------------------------------------------------
 
@@ -1020,6 +1158,7 @@ class Backend(QObject):
         if self._shut_down:
             return
         self._shut_down = True
+        self._cancel_layout_job()
         self._worker.stop()
         # cancel() refuses (False) exactly when packaging has begun, deciding under the
         # control's own lock, so a commit can't slip in between looking and cancelling.
@@ -1062,14 +1201,20 @@ class Backend(QObject):
             self._update("loading", False)
             return
         book = read.book
-        self._raw_book = book
+        self._raw_book = self._rules_book = book
+        self._layout_book = None
         self._book_path = self._read_path
         self._fix_lists = read.fixes
-        self._update("names", name_rows(read.names))
+        self._rules_names, self._layout_names, self._layout_done = name_rows(read.names), [], ""
+        self._update("names", self._rules_names)
         self._refresh_fixes()
         list_name = book_list_path(self._book_path).name if self._book_path else ""
         self._update("bookListName", list_name)
         self._update("bookHasPages", book.has_pages)
+        self._update("aiLayout", False)
+        self._update("aiLayoutPages", 0)
+        self._update("aiLayoutPagesDone", 0)
+        self._update("aiLayoutNote", self._layout_offer() if book.has_pages else "")
         self._apply_cleanup(keep_selection=False)
         self._update("bookTitle", book.title)
         self._update("bookAuthors", ", ".join(book.authors))
@@ -1197,9 +1342,35 @@ class Backend(QObject):
         if job == self._convert_job:
             self._voicing_family = voices.engine_of(voice)
 
+    @Slot(int, object)
+    def _on_layout_progress(self, job: int, update: LayoutUpdate) -> None:
+        if job != self._layout_job:
+            return
+        self._update("aiLayoutPages", update.pages)
+        self._update("aiLayoutPagesDone", update.pages_done)
+        self._update("aiLayoutNote", layout_progress_note(update))
+
+    @Slot(int, object)
+    def _on_layout_read(self, job: int, read: LayoutRead) -> None:
+        """The AI layout pass has read the book: use its reading (kept, so unticking and
+        ticking again switches at once) and say what it found."""
+        if job != self._layout_job:
+            return
+        self._layout_job, self._layout_stop = None, None
+        result = read.result
+        self._layout_book = result.book
+        self._layout_names = name_rows(read.names)
+        self._layout_done = layout_done_note(result)
+        self._update("aiLayoutBusy", False)
+        self._update("aiLayoutPagesDone", result.pages)
+        self._use_reading(self._layout_book, self._layout_names)
+        self._update("aiLayoutNote", self._layout_done)
+
     @Slot(int, str)
     def _on_failed(self, job: int, message: str) -> None:
-        if job == self._read_job:
+        if job == self._layout_job:
+            self._stop_layout()
+        elif job == self._read_job:
             self._read_job = None
             self._update("loading", False)
         elif job == self._preview_job:
@@ -1215,9 +1386,13 @@ class Backend(QObject):
     # --- Helpers ---------------------------------------------------------------------------
 
     def _close_book(self) -> None:
-        """Forget the book, and any book still being read, keeping the voice and speed."""
+        """Forget the book, and any book still being read or having its layout read by AI,
+        keeping the voice and speed."""
         self._stop_preview()
+        self._cancel_layout_job()
         self._raw_book = None
+        self._rules_book = self._layout_book = None
+        self._rules_names, self._layout_names, self._layout_done = [], [], ""
         self._book = None
         self._book_path = None
         self._read_job = None
@@ -1227,7 +1402,8 @@ class Backend(QObject):
         for name, value in (
             ("bookLoaded", False), ("loading", False), ("bookTitle", ""), ("bookAuthors", ""),
             ("bookHasPages", False), ("names", []), ("nameFixes", {}), ("fixes", []),
-            ("bookListName", ""),
+            ("bookListName", ""), ("aiLayout", False), ("aiLayoutNote", ""),
+            ("aiLayoutPages", 0), ("aiLayoutPagesDone", 0),
             ("outputPath", ""), ("audioLength", ""), ("doneSummary", ""), ("warnings", []),
             ("errorMessage", ""),
         ):  # fmt: skip
@@ -1254,6 +1430,42 @@ class Backend(QObject):
             matter=result.matter,
             keep_selection=keep_selection,
         )
+
+    def _use_reading(self, book: Book | None, names: list[dict[str, Any]]) -> None:
+        """Use this reading of the book (the rules' or the AI layout pass's): clean it with the
+        switches as they are, and rebuild the rows, keeping their ticks."""
+        if book is None or book is self._raw_book:
+            return
+        self._raw_book = book
+        self._update("names", names)
+        self._apply_cleanup(keep_selection=True)
+
+    def _cancel_layout_job(self) -> None:
+        """Stop the AI layout pass in progress, if any: the worker stops before its next page
+        (or mid-download) and sends nothing back."""
+        if self._layout_stop is not None:
+            self._layout_stop.set()
+        self._layout_job, self._layout_stop = None, None
+        self._update("aiLayoutBusy", False)
+
+    def _stop_layout(self) -> None:
+        """Turn the AI layout pass off: stop it if it's running, and go back to the rules'
+        reading of the book."""
+        self._cancel_layout_job()
+        if self._aiLayout:
+            self._update("aiLayout", False)
+            self._use_reading(self._rules_book, self._rules_names)
+            self._update("aiLayoutNote", self._layout_offer() if self._bookHasPages else "")
+
+    def _layout_offer(self) -> str:
+        """The note under the switch while it's off: what it does, the download (until the
+        model is there) and the licence."""
+        download = (
+            LAYOUT_DOWNLOAD.format(mb=megabytes(layout_pass.MODEL.size))
+            if layout_pass.needs_download(self._data_root)
+            else ""
+        )
+        return LAYOUT_OFFER.format(download=download, licence=layout_pass.ADDON.licence.upper())
 
     def _update(self, name: str, value: object) -> None:
         """Set the property ``name`` and emit ``<name>Changed`` if its value changed."""
