@@ -18,8 +18,10 @@ from format_factory import (
     titles_of,
 )
 
+from tomecast.book import Chapter
 from tomecast.cleanup import CleanupOptions, clean
 from tomecast.readers import InvalidEbookError, read_html
+from tomecast.readers._markup import Block, DocumentWalker, parse_document
 
 
 def _page(body: str, *, head: str = "<title>Alice</title>", lang: str = "en") -> str:
@@ -146,6 +148,126 @@ def test_a_drop_cap_in_a_heading_of_its_own_starts_the_next_paragraph(tmp_path: 
 
     assert titles_of(book) == ["Alice"]
     assert paragraphs_of(book) == [["The quick fox."]]
+
+
+def test_ruby_text_over_a_word_is_not_read(tmp_path: Path) -> None:
+    """Ruby text is a reading guide set over a word (furigana in Japanese), and the brackets
+    in <rp> are for readers that can't draw it: only the word itself is read."""
+    body = (
+        "<h1>第一章</h1>"
+        "<p>吾輩は<ruby>猫<rp>（</rp><rt>ねこ</rt><rp>）</rp></ruby>である。名前はまだ無い。</p>"
+        "<p>The <ruby>漢<rt>kan</rt>字<rt>ji</rt></ruby> word, and "
+        "<ruby>東京<rtc><rt>とう</rt><rt>きょう</rt></rtc></ruby> too.</p>"
+    )
+
+    book = read_html(_write(tmp_path, _page(body, lang="ja")))
+
+    assert paragraphs_of(book) == [
+        ["吾輩は猫である。名前はまだ無い。", "The 漢字 word, and 東京 too."]
+    ]
+
+
+# Public-domain text: Jane Austen, Pride and Prejudice (1813), as Project Gutenberg's #1342
+# sets it, with Hugh Thomson's illustrations (1894).
+_BENNET = "MR. BENNET was among the earliest of those who waited on Mr. Bingley."
+_INTENDED = (
+    "He had always intended to visit him, though to the last always assuring his wife that he "
+    "should not go."
+)
+
+
+def test_a_caption_in_a_heading_is_read_after_it_and_kept_out_of_the_title(
+    tmp_path: Path,
+) -> None:
+    body = (
+        '<h2><a id="CHAPTER_II"></a><img alt="" src="i_005_a.jpg"><br>'
+        '<span class="caption">I hope Mr. Bingley will like it.</span><br><br>CHAPTER II.</h2>'
+        f"<p>{_BENNET}</p>"
+        '<div class="figcenter" role="figure"><img alt="" src="i_006.jpg">'
+        '<div class="caption"><p>“He came down to see the place”</p>'
+        "<p>[<i>Copyright 1894 by George Allen.</i>]</p></div></div>"
+        f"<p>{_INTENDED}</p>"
+    )
+
+    book = read_html(_write(tmp_path, _page(body)))
+
+    assert titles_of(book) == ["CHAPTER II."]
+    assert paragraphs_of(book) == [
+        [
+            "I hope Mr. Bingley will like it.",
+            _BENNET,
+            "“He came down to see the place”",
+            "[Copyright 1894 by George Allen.]",
+            _INTENDED,
+        ]
+    ]
+    assert clean(book).book.chapters == (Chapter("CHAPTER II.", (_BENNET, _INTENDED)),)
+
+
+def test_a_heading_with_only_a_caption_keeps_it_as_its_text(tmp_path: Path) -> None:
+    body = (
+        '<h2><img alt="" src="i.jpg"><br><span class="caption">The Netherfield Ball</span></h2>'
+        f"<p>{_BENNET}</p>"
+    )
+
+    book = read_html(_write(tmp_path, _page(body)))
+
+    assert titles_of(book) == ["The Netherfield Ball"]
+    assert paragraphs_of(book) == [[_BENNET]]
+
+
+_SONNET = "Shall I compare thee to a summer’s day? Thou art more lovely and more temperate."
+
+
+@pytest.mark.parametrize(
+    ("body", "captions"),
+    [
+        pytest.param(
+            '<figure><img src="a.png" alt=""><figcaption>Alice and the Rabbit</figcaption>'
+            "</figure>",
+            ["Alice and the Rabbit"],
+            id="figcaption",
+        ),
+        pytest.param(
+            '<div role="figure"><img src="a.png" alt=""><p>The Mad Tea-Party</p></div>',
+            ["The Mad Tea-Party"],
+            id="role-figure",
+        ),
+        pytest.param(
+            '<p class="center"><img src="a.png" alt=""><br><span class="caption">The Queen</span>'
+            "</p>",
+            ["The Queen"],
+            id="caption-class-by-a-picture",
+        ),
+        # Without a picture, a "caption" may be anything: a poem's attribution, or the text of a
+        # document the book reproduces (Les Misérables, Project Gutenberg's #135).
+        pytest.param(
+            f"<figure><blockquote><p>{_SONNET}</p></blockquote>"
+            "<figcaption>William Shakespeare</figcaption></figure>",
+            [],
+            id="figure-without-a-picture",
+        ),
+        pytest.param(
+            '<div class="fig"><span>[Illustration]</span><p class="caption">Learn this list by '
+            "heart. After so doing you will tear it up.</p></div>",
+            [],
+            id="caption-class-without-a-picture",
+        ),
+        # A long one isn't a caption, so a figure left open can't take the book's text with it.
+        pytest.param(
+            f'<div role="figure"><img src="a.png" alt=""><p>{ALICE_1}</p><p>{ALICE_3}</p></div>',
+            [],
+            id="too-long",
+        ),
+    ],
+)
+def test_what_counts_as_a_caption(body: str, captions: list[str]) -> None:
+    root = parse_document(_page(f"<h1>Alice</h1>{body}<p>{ALICE_2}</p>").encode(), "page.html")
+
+    blocks = [event for event in DocumentWalker({}).walk(root) if isinstance(event, Block)]
+
+    assert [block.text for block in blocks if block.caption] == captions
+    assert blocks[-1] == Block(ALICE_2)
 
 
 def test_metadata_comes_from_the_head(tmp_path: Path) -> None:

@@ -4,6 +4,7 @@ import codecs
 
 import pytest
 
+from tomecast.book import MARKER_END, MARKER_START
 from tomecast.readers._decoding import decode_markup, decode_text, readable_text
 
 
@@ -113,3 +114,12 @@ def test_readable_text_removes_what_is_never_read_and_keeps_whitespace() -> None
     text = "a\x00b\x01c\x08d\x1be\x7ff\ufffdg\x81h\x92i\t\n\r\f\vj"
 
     assert readable_text(text) == "abcdefgh’i\t\n\r\f\vj"
+
+
+def test_readable_text_removes_the_footnote_marker_characters_and_nothing_else() -> None:
+    # Readers wrap footnote markers in U+E000 and U+E001, and cleanup removes what lies between
+    # them, so the book's own copies (from a medieval or an icon font) must go first. Other
+    # private-use characters aren't markers and stay.
+    text = f"The scribe wrote {MARKER_START}every word{MARKER_END} here."
+
+    assert readable_text(text) == "The scribe wrote every word here."

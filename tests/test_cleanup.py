@@ -3,7 +3,11 @@ footnotes, and front and back matter."""
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
+from epub_factory import NavPoint, Page, build_epub
+from format_factory import build_docx, fb2_document
 
 from tomecast.book import MARKER_END, MARKER_START, Band, Block, Book, Chapter, RawChapter, Role
 from tomecast.chunking import split_sentences
@@ -17,6 +21,7 @@ from tomecast.cleanup import (
     is_page_number,
     join_lines,
 )
+from tomecast.readers import read_book
 
 WORDS_200 = " ".join(["word"] * 199) + " end."
 
@@ -221,6 +226,52 @@ def test_a_chapter_of_only_notes_goes_whole_with_them_and_keeps_its_name_otherwi
     for footnotes in ("end", "keep"):
         kept = clean(book, CleanupOptions(footnotes=footnotes)).book.chapters
         assert kept[1] == Chapter("Notes", ("A note.",))
+
+
+# The marker characters in a book's own text, as a medieval or an icon font puts them there:
+# raw, and as character references in markup.
+SCRIBE = (
+    "The scribe wrote {start} and then a long passage of real text that must be read aloud "
+    "{end} before the end."
+)
+SCRIBE_SPOKEN = (
+    "The scribe wrote and then a long passage of real text that must be read aloud before the end."
+)
+
+
+def _book_holding_the_marker_characters(folder: Path, suffix: str) -> Path:
+    raw = SCRIBE.format(start=MARKER_START, end=MARKER_END)
+    referenced = SCRIBE.format(start="&#xE000;", end="&#xE001;")
+    path = folder / f"scribe{suffix}"
+    if suffix == ".txt":
+        path.write_text(f"Chapter 1\n\n{raw}\n\n{raw}\n", encoding="utf-8")
+    elif suffix == ".html":
+        page = f"<html><body><h1>Chapter 1</h1><p>{raw}</p><p>{referenced}</p></body></html>"
+        path.write_text(page, encoding="utf-8")
+    elif suffix == ".epub":
+        body = f"<h1>Chapter 1</h1><p>{raw}</p><p>{referenced}</p>"
+        build_epub(path, [Page("c1.xhtml", body)], toc=[NavPoint("Chapter 1", "c1.xhtml")])
+    elif suffix == ".docx":
+        build_docx(path, [("Heading 1", "Chapter 1"), ("Normal", raw), ("Normal", raw)])
+    else:
+        body = f"<section><title><p>Chapter 1</p></title><p>{raw}</p><p>{referenced}</p></section>"
+        path.write_bytes(fb2_document(body))
+    return path
+
+
+@pytest.mark.parametrize("suffix", [".txt", ".html", ".epub", ".docx", ".fb2"])
+def test_the_marker_characters_in_a_books_own_text_lose_no_words(
+    tmp_path: Path, suffix: str
+) -> None:
+    """Readers wrap footnote markers in U+E000 and U+E001, and cleanup removes everything
+    between them. A book whose own text holds them keeps every word: they're removed as
+    characters that are never read, before any reader adds its markers."""
+    book = read_book(_book_holding_the_marker_characters(tmp_path, suffix))
+
+    result = clean(book)
+
+    assert result.book.chapters == (Chapter("Chapter 1", (SCRIBE_SPOKEN, SCRIBE_SPOKEN)),)
+    assert result.removed == ()
 
 
 # --- Links and captions ------------------------------------------------------------------------
