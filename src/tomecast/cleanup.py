@@ -459,9 +459,13 @@ _TLD = r"(?:com|org|net|edu|gov|int|mil|info|biz|io|co|uk|us|ca|au|de|fr|eu)"
 # "www.census.gov--and" where a plain-text book types its dashes), an ellipsis ("…" or
 # "...") or a closing bracket it didn't open. A bracketed part ("a(1)") stays in it, unless a
 # letter comes straight after the bracket ("a(1)and"). The "xn--" of a punycode domain name
-# isn't a dash.
-_URL_CHARACTER = r"[^\s<>\"\u201c\u201d()\[\]{}\u2014\u2013\u2026.-]|\.(?!\.\.)|-(?!-)|(?<=\bxn)--"
-_URL_INSIDE = r"[^\s<>\"\u201c\u201d()\[\]{}\u2014\u2013\u2026]*"
+# isn't a dash. The dashes are the em and en dashes, the horizontal bar some translations
+# use, the figure dash and the minus sign.
+_URL_DASHES = r"\u2014\u2013\u2015\u2012\u2212"
+_URL_CHARACTER = (
+    rf"[^\s<>\"\u201c\u201d()\[\]{{}}{_URL_DASHES}\u2026.-]|\.(?!\.\.)|-(?!-)|(?<=\bxn)--"
+)
+_URL_INSIDE = rf"[^\s<>\"\u201c\u201d()\[\]{{}}{_URL_DASHES}\u2026]*"
 _URL_BRACKETS = rf"\({_URL_INSIDE}\)|\[{_URL_INSIDE}\]|\{{{_URL_INSIDE}\}}"
 _URL_TAIL = rf"(?:{_URL_CHARACTER}|(?:{_URL_BRACKETS})(?![^\W\d_]))*(?:{_URL_BRACKETS})?"
 # A query that a line break split from its address after "?" or "&" ("title=...").

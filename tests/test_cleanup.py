@@ -438,6 +438,28 @@ def test_links_are_removed(paragraph: str, cleaned: str, removed: list[str]) -> 
             "info@example.org",
             "Write to me at --or better, come.",
         ),
+        # The rarer dashes: a horizontal bar (some translations' dash), a figure dash and a
+        # minus sign.
+        (
+            "Text www.ex.com/―and bar.",
+            "www.ex.com/",
+            "Text ―and bar.",
+        ),
+        (
+            "It is at www.example.org/news‒so they say.",
+            "www.example.org/news",
+            "It is at ‒so they say.",
+        ),
+        (
+            "He typed http://example.com/a−and then waited.",
+            "http://example.com/a",
+            "He typed −and then waited.",
+        ),
+        (
+            "See http://example.com/a(b―c) and the rest.",
+            "http://example.com/a",
+            "See (b―c) and the rest.",
+        ),
     ],
 )
 def test_a_link_takes_no_word_after_it(paragraph: str, address: str, cleaned: str) -> None:
@@ -798,6 +820,17 @@ def test_prose_titled_like_a_list_of_illustrations_is_read() -> None:
     spoken = " ".join(result.book.chapters[0].paragraphs)
     for sentence in split_sentences(PREFACE_PROSE):
         assert sentence in spoken
+
+
+def test_a_short_illustrations_note_that_isnt_a_list_is_still_front_matter() -> None:
+    """A section under 100 words titled as a list of illustrations, but not a list of them,
+    is front matter by its title (#107's rule), as it was before lists counted as contents."""
+    book = _book(
+        ("ILLUSTRATIONS", ("The pictures in this edition are by John Leech.",)),
+        ("CHAPTER I. Y-o-u-u Tom", (WORDS_200,)),
+        ("CHAPTER II. Strong Temptations", (WORDS_200,)),
+    )
+    assert find_matter(book) == (Matter.FRONT, None, None)
 
 
 @pytest.mark.parametrize("title", ["Contents of the Box", "The Contents", "Discontents"])
