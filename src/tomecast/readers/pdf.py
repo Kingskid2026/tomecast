@@ -30,15 +30,16 @@ the book from where the characters are:
    columns, two or more. Lines that cross a gap (a title over the columns, a short heading
    centred over the gutter) split the page into bands that are read in turn; within a band
    of columns they're read left to right, each top to bottom.
-5. **Lines → blocks:** lines are grouped into blocks (paragraphs) by size changes, wide gaps,
-   indents, a flush line after a short one that ended a sentence (where paragraphs don't
-   start with an indent), and a flush line after a centred title; a wrapped caption's lines
-   stay together. Text set narrower than the column (beside a figure) isn't a run of
-   one-line paragraphs. Small raised characters ("Della¹", "Della[1]") are footnote markers
-   and get wrapped in :data:`~tomecast.book.MARKER_START` and
-   :data:`~tomecast.book.MARKER_END`, unless they are an exponent ("10⁶" reads "10^6"), the
-   top of a stacked fraction ("8⁄9", with the fraction slash, which text prep always reads
-   as a fraction), or a label in round brackets ("f⁽ᵏ⁾(x)" reads "f(k)(x)").
+5. **Lines → blocks:** lines are grouped into blocks (paragraphs) by size changes, wide
+   gaps, indents, a flush line after a short one that ended a sentence (where paragraphs
+   don't start with an indent), and a flush line after a centred title; a caption's lines
+   stay together where it breaks a word or wraps after "the", "of" or "and". Text set
+   narrower than the column (beside a figure) isn't a run of one-line paragraphs. Small
+   raised characters ("Della¹", "Della[1]") are footnote markers and get wrapped in
+   :data:`~tomecast.book.MARKER_START` and :data:`~tomecast.book.MARKER_END`, unless they
+   are an exponent ("10⁶" reads "10^6"), the top of a stacked fraction ("8⁄9", with the
+   fraction slash, which text prep always reads as a fraction), or a label in round brackets
+   ("f⁽ᵏ⁾(x)" reads "f(k)(x)").
 6. **Roles:** small text at the foot of a page is a footnote if it shows it: it starts with a
    raised marker, or with a plain label ("1. ", or "1The" as LibreOffice sets it) that a
    raised marker in the page's text or a rule drawn above it confirms. Text noticeably
@@ -283,9 +284,13 @@ _CHAPTER_NUMBER = re.compile(
 _LAST_NUMBER = re.compile(r"(\d+)\s*$")
 # "II" or "II." on its own: a section's number, or a page's.
 _SECTION_NUMBER = re.compile(rf"(?:{ROMAN_PATTERN})\.?")
-# Where a caption's sentence ends: a full stop, a question or exclamation mark (before any
-# closing quotes or brackets), or the "]" of "[Illustration]". Not a colon ("Figure 1:").
-_CAPTION_END = re.compile(r"(?:[.!?\u2026][\"'\u201d\u2019)\]]*|\])$")
+# Words a caption's line can't end on, so the line under it carries it on: "Figure 2: The
+# Duchess, the cook and the" / "Cheshire Cat in the kitchen." Only articles, "of", joining
+# words and possessives, in lowercase: a word that can close a phrase ("by", "in", "over":
+# "the Rabbit hurrying by") or a label ("Plate A") isn't one.
+_CAPTION_GOES_ON = frozenset(
+    {"the", "an", "of", "and", "or", "nor", "its", "their", "our", "your", "&"}
+)
 _MARKER_SPAN = re.compile(f"{MARKER_START}[^{MARKER_END}]*{MARKER_END}")
 _LINE_NUMBER = re.compile(r"^[1-9][0-9]{0,3}$")
 _WORD = re.compile(r"[^\W\d_]{2,}")  # a word, not a symbol, a number or a variable
@@ -2364,46 +2369,50 @@ def _carries_caption(
     caption: _PageBlock, block: _PageBlock, edges: tuple[float, float], main_size: float
 ) -> bool:
     """Whether ``block`` carries on the caption block (``caption``) just above it, in a
-    column whose text runs between ``edges`` in ``main_size`` type: in the caption's type
-    size, right under it (a line apart, no more), and clear of the column's left edge (text
-    set flush there is the column's own). It must also be centred under the caption's last
-    line, itself clear of both edges, where the caption wrapped, or carry on its words (the
-    caption's last line ends in a hyphen, or the block starts in lowercase) in a caption set
-    smaller than the text. A line of text after a figure label run into it ("Fig. 33. this
-    decomposition…") is the column's, even in lowercase.
+    column whose text runs between ``edges`` in ``main_size`` type.
 
-    A caption wrapped where its last line is full: at least 0.7 of its widest line, which
-    reaches across half the column or more. A short caption ("Figure 1: The crocodile"), or
-    one that ends on its short last line, didn't wrap there, and one whose last line ends a
-    sentence (or "[Illustration]"'s "]") is finished: centred lines under either (verse, a
-    motto) are the page's own and are read. Only a caption that is still just its label
-    ("Fig. 12.") goes on under it either way. And the two together must still be a caption
-    to cleanup, or cleanup would read the caption too."""
+    Where it sits can't tell: centred verse or a motto set right under a caption, in its
+    type, looks just like the caption's next line, wherever the caption ends (a bare label,
+    "Plate IV.", or a line that reaches across the column), and a line joined to a caption
+    is left out with it. So the caption's own words must show it isn't finished: its last
+    line ends in a hyphen (a word broken in two) or in a word that can't end a caption
+    ("the", "of", "and": see :data:`_CAPTION_GOES_ON`). Nothing about the line under it is
+    enough, not even a lowercase start (a poem's first line may have one). A caption that
+    wraps anywhere else has the rest read on its own, out of place: a doubtful line read
+    rather than verse lost.
+
+    It must also be in the caption's type size, right under it (a line apart, no more), and
+    clear of the column's left edge (text set flush there is the column's own, even in
+    lowercase), and either centred under the caption's last line or under a caption set
+    smaller than the text. And the two together must still be a caption to cleanup, or
+    cleanup would read the caption too."""
     left, right = edges
     last, first = caption.lines[-1], block.lines[0]
     size = last.size
-    label = len(caption.text.split()) <= 2
-    ended = _CAPTION_END.search(_MARKER_SPAN.sub("", last.text).rstrip()) is not None
-    if not (
-        is_caption(caption.text)
-        and is_caption(join_lines(line.text for line in (*caption.lines, *block.lines)))
-        and (not ended or label)
-        and all(abs(line.size - size) <= 0.1 * size for line in block.lines)
-        and 0 < last.baseline - first.baseline <= 1.6 * size
-        and all(line.x0 > left + 0.8 * line.size for line in block.lines)
-    ):
-        return False
-    widest = max(line.x1 - line.x0 for line in caption.lines)
-    wrapped = widest >= 0.5 * (right - left) and last.x1 - last.x0 >= 0.7 * widest
     centred = (
-        (label or wrapped)
-        and last.x0 > left + 0.8 * size
+        last.x0 > left + 0.8 * size
         and last.x1 < right - 0.8 * size
         and abs((first.x0 + first.x1) - (last.x0 + last.x1)) <= 2 * size
     )
-    broken = last.text.endswith(("-", "\u00ad", "\u2010"))
-    run_on = broken or _first_letter_is_lowercase(first.text)
-    return centred or (run_on and size < 0.95 * main_size)
+    return (
+        _goes_on(last.text)
+        and is_caption(caption.text)
+        and is_caption(join_lines(line.text for line in (*caption.lines, *block.lines)))
+        and all(abs(line.size - size) <= 0.1 * size for line in block.lines)
+        and 0 < last.baseline - first.baseline <= 1.6 * size
+        and all(line.x0 > left + 0.8 * line.size for line in block.lines)
+        and (centred or size < 0.95 * main_size)
+    )
+
+
+def _goes_on(text: str) -> bool:
+    """Whether a caption's line can't be its last: it ends in a hyphen (a word broken over
+    the line) or in a word that always has more after it ("the", "of", "and")."""
+    text = _MARKER_SPAN.sub("", text).rstrip()
+    if text.endswith(("-", "\u00ad", "\u2010")):
+        return True
+    words = text.split()
+    return bool(words) and words[-1] in _CAPTION_GOES_ON
 
 
 def _labelled(line: _Line) -> bool:

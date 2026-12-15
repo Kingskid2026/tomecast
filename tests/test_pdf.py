@@ -3673,17 +3673,22 @@ def _centred(page: PageBuilder, text: str, *, size: float) -> None:
     [
         ("Figure 1: Alice falls down the rabbit-hole, past the book-", "shelves."),
         ("Figure 2: The Duchess, the baby, the cook and the", "Cheshire Cat in the kitchen."),
-        ("Figure 3: The Hatter, the March Hare and the", "Dormouse at a large table set out",
-         "under a tree."),
+        ("Figure 3: The Hatter, the March Hare and the",
+         "Dormouse at a large table set out under a tree in front of",
+         "the house."),
+        ("Figure 4: The Queen of Hearts and",
+         "the Knave."),
     ],
-    ids=["hyphen", "centred", "three-lines"],
+    ids=["hyphen", "the", "three-lines", "and"],
 )  # fmt: skip
 def test_a_wrapped_centred_caption_is_left_out_whole(
     tmp_path: Path, caption: tuple[str, ...]
 ) -> None:
     """A centred caption that wraps puts a shorter line under a longer one, so each line
     looks like a new paragraph. The captions rule finds the label ("Figure 1:") on the first
-    line only, so the lines under it must stay in its block, or they're read on their own."""
+    line only, so the lines under it must stay in its block, or they're read on their own.
+    The caption's words show it goes on: a word broken at a hyphen, or a line that ends on
+    "the", "of" or "and"."""
     page = PageBuilder()
     page.paragraph(WELL[:4]).gap(LEADING)
     for text in caption:
@@ -3780,9 +3785,36 @@ def test_centred_lines_under_a_wrapped_caption_that_ends_short_are_read(
     _assert_nothing_lost(path, " ".join(WELL[:4]), *caption, *CROCODILE, *MARGIN_PROSE)
 
 
-def test_a_centred_caption_under_its_label_is_left_out_with_it(tmp_path: Path) -> None:
-    """A figure's label on a line of its own ("Fig. 12.") isn't a finished caption: the
-    centred line under it is the caption's text, and both are left out together."""
+def test_the_rest_of_a_caption_that_wraps_at_a_finished_phrase_is_read(tmp_path: Path) -> None:
+    """A caption that wraps after a word that may end it ("…the Hatter and the Knave") gives
+    no sign that the line under it is its own: verse set there would look the same. So
+    that line is read, out of place, even when it starts in lowercase; only the caption's
+    first line is left out."""
+    caption = (
+        "Figure 4: The Queen of Hearts, in a fury, orders the Hatter and the Knave",
+        "beheaded at once, while the King looks on.",
+    )
+    page = PageBuilder()
+    page.paragraph(WELL[:4]).gap(LEADING)
+    for text in caption:
+        _centred(page, text, size=9)
+    page.gap(LEADING).paragraph(MARGIN_PROSE)
+    path = build_pdf(tmp_path / "caption.pdf", [page.page])
+
+    result = clean(read_pdf(path))
+
+    assert result.book.chapters[0].paragraphs == (
+        " ".join(WELL[:4]), caption[1], " ".join(MARGIN_PROSE),
+    )  # fmt: skip
+    assert [(r.rule, r.text) for r in result.removed] == [("captions", caption[0])]
+    _assert_nothing_lost(path, " ".join(WELL[:4]), *caption, *MARGIN_PROSE)
+
+
+def test_a_centred_line_under_a_bare_caption_label_is_read(tmp_path: Path) -> None:
+    """A figure's label on a line of its own ("Fig. 12.") may have its text on the centred
+    line under it, but that line can't be told from the first line of a poem set under a
+    plate ("Plate IV." over a stanza). So it's read, out of place, rather than risk losing
+    the poem: only the label is left out."""
     caption = ("Fig. 12.", "The White Rabbit looks at his watch.")
     page = PageBuilder()
     page.paragraph(WELL[:4]).gap(LEADING)
@@ -3793,9 +3825,61 @@ def test_a_centred_caption_under_its_label_is_left_out_with_it(tmp_path: Path) -
 
     result = clean(read_pdf(path))
 
-    assert result.book.chapters[0].paragraphs == (" ".join(WELL[:4]), " ".join(MARGIN_PROSE))
-    assert [(r.rule, r.text) for r in result.removed] == [("captions", " ".join(caption))]
+    assert result.book.chapters[0].paragraphs == (
+        " ".join(WELL[:4]), caption[1], " ".join(MARGIN_PROSE),
+    )  # fmt: skip
+    assert [(r.rule, r.text) for r in result.removed] == [("captions", caption[0])]
     _assert_nothing_lost(path, " ".join(WELL[:4]), *caption, *MARGIN_PROSE)
+
+
+# William Shakespeare, Sonnet 18 (1609).
+SONNET = (
+    "Shall I compare thee to a summer's day?",
+    "Thou art more lovely and more temperate:",
+    "Rough winds do shake the darling buds of May,",
+    "And summer's lease hath all too short a date;",
+    "Sometime too hot the eye of heaven shines,",
+)
+
+
+@pytest.mark.parametrize(
+    ("caption", "verse", "size"),
+    [
+        ("Figure 7: Shakespeare, from the Droeshout engraving", SONNET[1:], 9),
+        ("Fig. 7.", SONNET[1:], 9),
+        ("Plate IV.", SONNET[:4], BODY_SIZE),
+        ("Figure 1: The crocodile, from a drawing by John Tenniel", CROCODILE, 9),
+        ("Figure 7: William Shakespeare, from the Droeshout engraving in the Folio",
+         SONNET, 9),
+        ("Figure 7: William Shakespeare, from the Droeshout engraving in the Folio",
+         ("under the darling buds of May", "and the eye of heaven shining,", *SONNET[2:]), 9),
+        ("Figure 7: William Shakespeare, from the Droeshout engraving in the Folio",
+         ("and summer's lease hath all too short a date;", *SONNET[4:]), 9),
+    ],
+    ids=["one-line", "label", "plate", "tenniel", "full-line", "full-lowercase",
+         "full-lowercase-clause"],
+)  # fmt: skip
+def test_centred_verse_under_a_caption_is_read_whole(
+    tmp_path: Path, caption: str, verse: tuple[str, ...], size: float
+) -> None:
+    """Centred verse set right under a caption, in its type, looks like the caption's next
+    lines, wherever the caption ends: a one-line caption reaching across half the column or
+    all of it, a bare label ("Fig. 7.", "Plate IV."). Nothing in its words carries the
+    caption on (a broken word, a last "the", or a lowercase line that ends the caption), so
+    only the caption is left out and every line of the verse is read, the lines after the
+    first too."""
+    page = PageBuilder()
+    page.paragraph(WELL[:4])
+    for text in (caption, *verse):
+        _centred(page, text, size=size)
+    page.gap(LEADING).paragraph(MARGIN_PROSE)
+    path = build_pdf(tmp_path / "verse.pdf", [page.page])
+
+    result = clean(read_pdf(path))
+
+    assert [(r.rule, r.text) for r in result.removed] == [("captions", caption)]
+    _assert_every_sentence(_spoken_text(result), [*WELL[:4], *verse, *MARGIN_PROSE])
+    _assert_nothing_lost(path, " ".join(WELL[:4]), caption, *verse, *MARGIN_PROSE)
 
 
 @pytest.mark.parametrize(
