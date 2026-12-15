@@ -9,8 +9,10 @@ stops the server.
 
 It never stops a conversion. If the download is declined or fails, the server won't start,
 or the model keeps timing out or stops, the book is cleaned by the rules alone (or keeps the
-edits made before the pass stopped), and :attr:`PassResult.note` says so, for the user. Only
-the user stopping it (``cancelled``) stops it without a note.
+edits made before the pass stopped), and :attr:`PassResult.note` says so, for the user. So is
+it after any error the pass didn't expect, including a failed safety check
+(:class:`tomecast.ai.judge.EditCheckError`): the pass's edits are thrown away whole. Only the
+user stopping it (``cancelled``) stops it without a note.
 """
 
 from __future__ import annotations
@@ -95,9 +97,14 @@ def check_build(builds: Mapping[str, Path], current: Mapping[str, Path]) -> str 
     return None
 
 
+# The most characters of an error the user is shown (a failed check quotes the book's line).
+_ERROR_CHARACTERS = 200
+
+
 def _first_line(error: BaseException) -> str:
     text = str(error).strip()
-    return text.splitlines()[0] if text else type(error).__name__
+    line = text.splitlines()[0] if text else type(error).__name__
+    return line if len(line) <= _ERROR_CHARACTERS else line[: _ERROR_CHARACTERS - 1] + "\u2026"
 
 
 def run_pass(
@@ -120,6 +127,9 @@ def run_pass(
     ``progress`` after each chapter (done, total). ``threads`` defaults to what the
     hardware scan picks, and ``server`` starts the model (llama-server).
 
+    Any other error returns the book as read, with a note: the pass never stops a
+    conversion.
+
     Raises:
         tomecast.downloads.Cancelled: if ``cancelled`` said so while files were being
             downloaded or installed. A stop while judging returns the book as read instead.
@@ -133,9 +143,11 @@ def run_pass(
             on_download=on_download,
             cancelled=cancelled,
         )
+    except downloads.Cancelled:
+        raise
     except downloads.DownloadDeclined:
         return PassResult(book, None, DECLINED_NOTE)
-    except (downloads.DownloadError, OSError) as error:
+    except Exception as error:  # a failed download, a full disk, or a bug: never fatal
         return PassResult(
             book, None, f"The AI pass's files couldn't be downloaded ({_first_line(error)}), "
             f"{RULES_ALONE}."
@@ -152,12 +164,13 @@ def run_pass(
         start = server or _llama_server
         with start(folder / LLAMACPP_SERVER, model, threads or voice_threads()) as running:
             judged = judge_book(book, running, stats=stats, progress=progress, cancelled=cancelled)
-    except (LlamaError, OSError) as error:
+    except Exception as error:  # the server, the model, a failed check or a bug: never fatal
         if cancelled is not None and cancelled():
             return PassResult(book, None)
-        return PassResult(
-            book, None, f"The AI pass couldn't run ({_first_line(error)}), {RULES_ALONE}."
-        )
+        why = _first_line(error)
+        if not isinstance(error, LlamaError | OSError):
+            why = f"{type(error).__name__}: {why}"  # one it didn't expect: say what it was
+        return PassResult(book, None, f"The AI pass couldn't run ({why}), {RULES_ALONE}.")
     seconds = time.monotonic() - began
     if cancelled is not None and cancelled():
         return PassResult(book, None, None, seconds, stats)  # stopped by the user: discarded

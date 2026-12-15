@@ -164,6 +164,25 @@ def test_a_request_answered_in_time_is_read(tmp_path: Path) -> None:
         server.generate_json(CHAT, schema([1]), 10, timeout=10)
 
 
+@pytest.mark.parametrize(
+    "answer",
+    [
+        # The connection breaks partway through the reply (http.client.IncompleteRead).
+        'self.send_response(200); self.send_header("Content-Length", "100"); '
+        "self.end_headers(); self.wfile.write(b'{\"choi'); return",
+        # A reply that isn't JSON at all.
+        "self.send_response(200); self.end_headers(); self.wfile.write(b'<html>'); return",
+    ],
+)
+def test_a_broken_reply_is_a_model_error_the_judge_handles(tmp_path: Path, answer: str) -> None:
+    """Anything wrong with a reply is a LlamaError, so the judge stops the pass with a
+    message (and keeps what it did) instead of an error escaping it."""
+    fake = _fake_server(tmp_path, answer)
+    server = LlamaServer(fake, tmp_path / "m.gguf", threads=1, log=tmp_path / "log.txt")
+    with server, pytest.raises(LlamaError, match="couldn't reach llama-server"):
+        server.generate_json(CHAT, schema([1]), 10, timeout=10)
+
+
 def test_each_run_has_its_own_key_and_requests_without_it_are_refused(tmp_path: Path) -> None:
     """Only Tomecast can use the server: another program on this computer can reach
     127.0.0.1, but not without the key, which is never on the command line."""

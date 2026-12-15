@@ -1328,6 +1328,28 @@ def test_convert_with_ai_cleanup_without_yes_and_no_terminal_goes_on_with_the_ru
     assert (tmp_path / "story.m4b").is_file()
 
 
+def test_convert_with_ai_cleanup_goes_on_with_the_rules_when_the_pass_fails_its_check(
+    tmp_path: Path,
+    ai_pass: list[Sequence[Asset]],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed safety check (or any error the pass didn't expect) never stops the book."""
+    from tomecast.ai import judge
+
+    def check_chapters(*args: object) -> None:
+        raise judge.EditCheckError("kept line 3 changed")
+
+    monkeypatch.setattr(judge, "check_chapters", check_chapters)
+    assert cli.main(["convert", str(_story_txt(tmp_path)), "--ai-cleanup", "--yes"]) == 0
+    captured = capsys.readouterr()
+    assert "EditCheckError: kept line 3 changed" in captured.err
+    assert "cleaned by the rules alone" in captured.err
+    assert _DropAllServer.started == _DropAllServer.stopped == 1
+    assert "TRANSCRIBER'S NOTE" in " ".join(FakeKokoro.texts)  # the rules keep it
+    assert (tmp_path / "story.m4b").is_file()
+
+
 def test_convert_without_ai_cleanup_never_runs_the_pass(
     tmp_path: Path, ai_pass: list[Sequence[Asset]]
 ) -> None:
