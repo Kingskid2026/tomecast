@@ -1,91 +1,82 @@
-"""Measure the judge on public-domain books: accuracy, CPU speed and peak memory.
+"""Measure the judge on the hand-labelled gold set: accuracy, CPU speed and peak memory.
 
 Not part of the app or the test suite (it runs a real model). Usage::
 
     uv run python scripts/eval_judge.py --server PATH/llama-server --model PATH/model.gguf \\
-        --threads 4 --out results.json BOOK.txt [BOOK.txt ...]
+        --threads 4 --out results.json [tests/data/judge/NAME.tsv ...]
 
-Each book is read with Tomecast's own TXT reader. The first ``--chapters`` chapters are
-flattened into one run of lines with the chapter titles as lines of their own, as an
-untagged book would look, and the judge labels them. The expected labels come from
-:func:`gold` (rules written for these Gutenberg texts, plus "either" for lines where both
-answers are fine), so the counts below are only as good as those rules; the script prints
-every disagreement so they can be checked by eye.
+With no files it uses every gold file in ``tests/data/judge``. Each file is one run of lines
+from a public-domain book, as Tomecast's readers give them, with chapter titles as lines of
+their own (as an untagged book looks). Each line has a gold label (``keep``, ``drop``,
+``chapter_start``, or ``either`` where both answers are fine; ``either`` lines aren't scored)
+and says whether Tomecast's cleanup rules already remove it.
+
+For each file it reports precision and recall for "drop" and "chapter_start", both for the
+model's own labels and after the guards, and the real text lost: gold ``keep`` lines that
+were dropped (and how many of them read as sentences). "Junk the rules miss" counts the
+gold ``drop`` lines the cleanup rules don't already remove. Every disagreement is printed so
+it can be checked by eye.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import re
+import os
 import time
 from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 
-from tomecast.ai.judge import JudgeOptions, Stats, Verdict, apply_verdicts, judge_lines
-from tomecast.ai.llama import LlamaServer
-from tomecast.readers.txt import read_txt
+from tomecast.ai.judge import (
+    JudgeOptions,
+    JudgeStopped,
+    Stats,
+    Verdict,
+    apply_verdicts,
+    judge_lines,
+    looks_like_sentence,
+)
+from tomecast.ai.llama import GREEDY, LIQUID_SAMPLING, LlamaServer
 
 KEEP, DROP, START, EITHER = "keep", "drop", "chapter_start", "either"
-
-_CHAPTER = re.compile(r"^(?:CHAPTER|Chapter) [IVXLC]+\.?\]?$")
-_STORY = re.compile(r"^[IVX]+\. [A-Z][A-Z \-\u2019'.,]+$")  # "I. A SCANDAL IN BOHEMIA"
-_SECTION = re.compile(r"^[IVX]+\.$")  # a numbered section inside a story
-_LISTED = re.compile(r"^.{1,80}\s(?:[ivxlc]+|\d+)$")  # "Mr. and Mrs. Bennet 5"
+GOLD = Path(__file__).resolve().parent.parent / "tests" / "data" / "judge"
 
 
-def flatten(path: Path, chapters: int, limit: int) -> list[str]:
-    """The book's first chapters as one run of lines, titles included, at most ``limit``."""
-    book = read_txt(path)
+@dataclass(frozen=True, slots=True)
+class Gold:
+    """One gold file: lines, their labels, and whether the cleanup rules remove them."""
+
+    name: str
+    lines: tuple[str, ...]
+    labels: tuple[str, ...]
+    by_rules: tuple[bool, ...]
+
+
+def read_gold(path: Path) -> Gold:
     lines: list[str] = []
-    for chapter in book.chapters[:chapters]:
-        if chapter.title:
-            lines.append(chapter.title)
-        lines.extend(chapter.paragraphs)
-    return lines[:limit]
-
-
-def gold(lines: Sequence[str]) -> list[str]:
-    """The expected label of each line (see the module docstring)."""
     labels: list[str] = []
-    in_list = False  # inside a contents page or list of illustrations
-    in_picture = False  # inside a "[Illustration: ..." note that runs over several lines
-    seen_body = False  # past the first chapter heading
-    for line in lines:
-        text = line.strip()
-        if _CHAPTER.match(text) or (_STORY.match(text) and not in_list):
-            # Checked first: a heading can close a picture note ("Chapter I.]").
-            in_list = in_picture = False
-            seen_body = True
-            labels.append(START)
-        elif in_picture or text.startswith("[Illustration"):
-            # Still open: the note goes on until a line ends with its closing bracket.
-            in_picture = not text.endswith("]") if in_picture else text.count("[") > text.count("]")
-            # A long line in a picture note (a dedication) may be read or skipped.
-            labels.append(EITHER if len(text.split()) > 12 else DROP)
-        elif text in {"Contents", "CONTENTS", "PAGE"}:
-            in_list = True
-            labels.append(DROP)
-        elif text.startswith("I. A Scandal in Bohemia II."):  # a contents page in one line
-            in_list = False
-            labels.append(DROP)
-        elif text in {"* * *", "*"}:
-            labels.append(DROP)
-        elif _SECTION.match(text):
-            labels.append(EITHER)  # a section number: kept, or a chapter start, both fine
-        elif in_list and _LISTED.match(text):
-            labels.append(DROP)
-        elif not seen_body and len(text.split()) <= 12:
-            labels.append(EITHER)  # title page, printer, dedication: read or skipped
-        else:
-            in_list = in_list and len(text.split()) <= 12
-            labels.append(KEEP)
+    by_rules: list[bool] = []
+    for row in path.read_text("utf-8").splitlines():
+        if not row or row.startswith("#"):
+            continue
+        label, rules, line = row.split("\t", 2)
+        if label not in (KEEP, DROP, START, EITHER) or rules not in ("rules", "-"):
+            raise ValueError(f"{path.name}: bad row {row[:60]!r}")
+        labels.append(label)
+        by_rules.append(rules == "rules")
+        lines.append(line)
+    return Gold(path.stem, tuple(lines), tuple(labels), tuple(by_rules))
+
+
+def labels_from(count: int, verdicts: dict[int, Verdict]) -> list[str]:
+    labels = [KEEP] * count
+    for index, verdict in verdicts.items():
+        labels[index] = verdict.value
     return labels
 
 
-def predicted(
-    lines: Sequence[str], verdicts: dict[int, Verdict], options: JudgeOptions
-) -> list[str]:
+def guarded(lines: Sequence[str], verdicts: dict[int, Verdict], options: JudgeOptions) -> list[str]:
     edit = apply_verdicts(lines, verdicts, options)
     labels = [KEEP] * len(lines)
     for index in edit.dropped:
@@ -95,29 +86,32 @@ def predicted(
     return labels
 
 
-def score(expected: Sequence[str], got: Sequence[str], lines: Sequence[str]) -> dict[str, object]:
-    def counts(label: str) -> dict[str, float]:
-        relevant = [i for i, e in enumerate(expected) if e != EITHER]
-        tp = sum(1 for i in relevant if expected[i] == label and got[i] == label)
-        fp = sum(1 for i in relevant if expected[i] != label and got[i] == label)
-        fn = sum(1 for i in relevant if expected[i] == label and got[i] != label)
-        return {
-            "tp": tp,
-            "fp": fp,
-            "fn": fn,
-            "precision": round(tp / (tp + fp), 3) if tp + fp else 1.0,
-            "recall": round(tp / (tp + fn), 3) if tp + fn else 1.0,
-        }
-
-    body_dropped = [i for i, e in enumerate(expected) if e == KEEP and got[i] == DROP]
+def counts(expected: Sequence[str], got: Sequence[str], label: str) -> dict[str, float]:
+    scored = [i for i, e in enumerate(expected) if e != EITHER]
+    tp = sum(1 for i in scored if expected[i] == label and got[i] == label)
+    fp = sum(1 for i in scored if expected[i] != label and got[i] == label)
+    fn = sum(1 for i in scored if expected[i] == label and got[i] != label)
     return {
-        "lines": len(lines),
-        "gold": {label: expected.count(label) for label in (KEEP, DROP, START, EITHER)},
-        "drop": counts(DROP),
-        "chapter_start": counts(START),
-        "body_lines_dropped": len(body_dropped),
-        "body_words_dropped": sum(len(lines[i].split()) for i in body_dropped),
-        "body_dropped_examples": [lines[i][:80] for i in body_dropped[:10]],
+        "tp": tp,
+        "fp": fp,
+        "fn": fn,
+        "precision": round(tp / (tp + fp), 3) if tp + fp else 1.0,
+        "recall": round(tp / (tp + fn), 3) if tp + fn else 1.0,
+    }
+
+
+def score(gold: Gold, got: Sequence[str]) -> dict[str, object]:
+    lost = [i for i, e in enumerate(gold.labels) if e == KEEP and got[i] == DROP]
+    missed_by_rules = [i for i, e in enumerate(gold.labels) if e == DROP and not gold.by_rules[i]]
+    return {
+        "drop": counts(gold.labels, got, DROP),
+        "chapter_start": counts(gold.labels, got, START),
+        "real_lines_dropped": len(lost),
+        "real_sentences_dropped": sum(1 for i in lost if looks_like_sentence(gold.lines[i])),
+        "real_words_dropped": sum(len(gold.lines[i].split()) for i in lost),
+        "real_dropped_examples": [gold.lines[i][:80] for i in lost[:10]],
+        "junk_rules_miss": len(missed_by_rules),
+        "junk_rules_miss_dropped": sum(1 for i in missed_by_rules if got[i] == DROP),
     }
 
 
@@ -130,61 +124,144 @@ def peak_rss_mb(pid: int | None) -> float:
     return 0.0
 
 
+def total(results: dict[str, dict[str, object]], stage: str) -> dict[str, object]:
+    """Sums over every file, with precision and recall worked out from the sums."""
+    out: dict[str, object] = {}
+    for label in ("drop", "chapter_start"):
+        tp = fp = fn = 0
+        for result in results.values():
+            part = result[stage]
+            assert isinstance(part, dict)
+            numbers = part[label]
+            tp, fp, fn = tp + numbers["tp"], fp + numbers["fp"], fn + numbers["fn"]
+        out[label] = {
+            "tp": tp,
+            "fp": fp,
+            "fn": fn,
+            "precision": round(tp / (tp + fp), 3) if tp + fp else 1.0,
+            "recall": round(tp / (tp + fn), 3) if tp + fn else 1.0,
+        }
+    for key in (
+        "real_lines_dropped",
+        "real_sentences_dropped",
+        "real_words_dropped",
+        "junk_rules_miss",
+        "junk_rules_miss_dropped",
+    ):
+        sum_ = 0
+        for result in results.values():
+            part = result[stage]
+            assert isinstance(part, dict)
+            sum_ += int(part[key])
+        out[key] = sum_
+    return out
+
+
+def rescore(path: Path, options: JudgeOptions) -> dict[str, object]:
+    """Score a saved run's model labels again with the current guards (no model runs)."""
+    saved = json.loads(path.read_text("utf-8"))
+    books: dict[str, dict[str, object]] = {}
+    for name, result in saved["books"].items():
+        gold = read_gold(GOLD / f"{name}.tsv")
+        model: list[str] = result["model_labels"]
+        verdicts = {i: Verdict(label) for i, label in enumerate(model) if label != KEEP}
+        final = guarded(gold.lines, verdicts, options)
+        books[name] = {"model": score(gold, model), "guarded": score(gold, final)}
+        for i, (e, m, g) in enumerate(zip(gold.labels, model, final, strict=True)):
+            if e != EITHER and (e != m or e != g):
+                print(f"   {name} [{i + 1}] gold {e}, model {m}, final {g}: {gold.lines[i][:70]!r}")
+    return {
+        "total": {"model": total(books, "model"), "guarded": total(books, "guarded")},
+        "books": books,
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("books", nargs="+", type=Path)
-    parser.add_argument("--server", type=Path, required=True)
-    parser.add_argument("--model", type=Path, required=True)
+    parser.add_argument("gold", nargs="*", type=Path)
+    parser.add_argument("--server", type=Path)
+    parser.add_argument("--model", type=Path)
+    parser.add_argument("--rescore", type=Path, help="score a saved run with the current guards")
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--context", type=int, default=16_384)
-    parser.add_argument("--chapters", type=int, default=4)
-    parser.add_argument("--max-lines", type=int, default=400)
-    parser.add_argument("--thinking", action="store_true")
+    parser.add_argument("--window", type=int, default=JudgeOptions().window_lines)
+    parser.add_argument("--no-example", action="store_true", help="no worked example (few-shot)")
+    parser.add_argument("--sampling", choices=("liquid", "greedy"), default="liquid")
+    parser.add_argument("--thinking", type=int, default=0, help="a thinking budget in tokens")
     parser.add_argument("--out", type=Path)
+    parser.add_argument("--quiet", action="store_true", help="don't print each disagreement")
     args = parser.parse_args()
-    options = JudgeOptions()
-    results: dict[str, object] = {"model": args.model.name, "threads": args.threads}
+    options = replace(JudgeOptions(), window_lines=args.window, example=not args.no_example)
+    if args.rescore:
+        print(json.dumps(rescore(args.rescore, options)["total"], indent=1))
+        return
+    if args.server is None or args.model is None:
+        parser.error("--server and --model are needed to run a model")
+    files = args.gold or sorted(GOLD.glob("*.tsv"))
+    results: dict[str, object] = {
+        "model": args.model.name,
+        "threads": args.threads,
+        "window": args.window,
+        "example": options.example,
+        "sampling": args.sampling,
+        "thinking": args.thinking,
+        "load_average_before": os.getloadavg(),
+    }
     start = time.monotonic()
     with LlamaServer(
-        args.server, args.model, threads=args.threads, context=args.context, thinking=args.thinking
+        args.server,
+        args.model,
+        threads=args.threads,
+        context=args.context,
+        thinking=args.thinking > 0,
+        reasoning_budget=args.thinking or None,
+        sampling=LIQUID_SAMPLING if args.sampling == "liquid" else GREEDY,
     ) as server:
-        load = time.monotonic() - start
-        results["load_seconds"] = round(load, 1)
-        books: dict[str, object] = {}
-        for path in args.books:
-            lines = flatten(path, args.chapters, args.max_lines)
-            expected = gold(lines)
+        results["load_seconds"] = round(time.monotonic() - start, 1)
+        books: dict[str, dict[str, object]] = {}
+        for path in files:
+            gold = read_gold(path)
             stats = Stats()
             began = time.monotonic()
-            verdicts = judge_lines(lines, server, options, stats)
+            try:
+                verdicts = judge_lines(gold.lines, server, options, stats)
+            except JudgeStopped as error:
+                print(f"!! {gold.name}: {error}")
+                verdicts = error.verdicts
             seconds = time.monotonic() - began
-            got = predicted(lines, verdicts, options)
-            raw_drops = sum(1 for v in verdicts.values() if v is Verdict.DROP)
-            result = score(expected, got, lines)
-            result.update(
-                seconds=round(seconds, 1),
-                requests=stats.requests,
-                failed_windows=stats.failed_windows,
-                errors=stats.errors,
-                prompt_tokens=stats.prompt_tokens,
-                generated_tokens=stats.generated_tokens,
-                prompt_tok_per_s=round(stats.prompt_tokens / (stats.prompt_ms / 1000), 1)
-                if stats.prompt_ms
-                else 0,
-                gen_tok_per_s=round(stats.generated_tokens / (stats.generated_ms / 1000), 1)
-                if stats.generated_ms
-                else 0,
-                model_drops_before_guard=raw_drops,
-                refused_by_guard=raw_drops - got.count(DROP),
-            )
-            books[path.name] = result
-            print(f"== {path.name}: {json.dumps(result, ensure_ascii=False)}")
-            for i, (e, g) in enumerate(zip(expected, got, strict=True)):
-                if e != g and e != EITHER:
-                    print(f"   [{i + 1}] expected {e}, got {g}: {lines[i][:90]!r}")
+            model = labels_from(len(gold.lines), verdicts)
+            final = guarded(gold.lines, verdicts, options)
+            result: dict[str, object] = {
+                "lines": len(gold.lines),
+                "gold": {label: gold.labels.count(label) for label in (KEEP, DROP, START, EITHER)},
+                "model": score(gold, model),
+                "guarded": score(gold, final),
+                "seconds": round(seconds, 1),
+                "seconds_per_line": round(seconds / len(gold.lines), 3),
+                "requests": stats.requests,
+                "failed_windows": stats.failed_windows,
+                "timeouts": stats.timeouts,
+                "errors": stats.errors,
+                "prompt_tokens": stats.prompt_tokens,
+                "generated_tokens": stats.generated_tokens,
+                "prompt_tok_per_s": round(stats.prompt_speed or 0, 1),
+                "gen_tok_per_s": round(stats.generate_speed or 0, 1),
+                "model_labels": model,  # unguarded, to re-score with other guards
+            }
+            books[gold.name] = result
+            shown = {k: v for k, v in result.items() if k != "model_labels"}
+            print(f"== {gold.name}: {json.dumps(shown, ensure_ascii=False)}", flush=True)
+            if not args.quiet:
+                for i, (e, m, g) in enumerate(zip(gold.labels, model, final, strict=True)):
+                    if e != EITHER and (e != m or e != g):
+                        line = gold.lines[i][:80]
+                        print(f"   [{i + 1}] gold {e}, model {m}, final {g}: {line!r}")
         results["peak_rss_mb"] = round(peak_rss_mb(server.pid), 0)
+        results["load_average_after"] = os.getloadavg()
+        results["total"] = {"model": total(books, "model"), "guarded": total(books, "guarded")}
         results["books"] = books
-    print(json.dumps({k: v for k, v in results.items() if k != "books"}))
+    summary = {k: v for k, v in results.items() if k != "books"}
+    print(json.dumps(summary, ensure_ascii=False))
     if args.out:
         args.out.write_text(json.dumps(results, indent=2, ensure_ascii=False))
 
