@@ -209,3 +209,7 @@ def test_the_lfm3_licence_notice_names_the_revenue_cap_and_the_pinned_licence() 
     assert "US$10 million" in notice.summary and "non-commercial" in notice.summary
     commit = assets.LFM3_QAD_Q4_0.url.split("/resolve/")[1].split("/")[0]
     assert notice.url.endswith(f"/blob/{commit}/LICENSE")
+    # THIRD_PARTY.md links the same licence text, not whatever is on the main branch now.
+    third_party = (Path(__file__).parent.parent / "THIRD_PARTY.md").read_text("utf-8")
+    assert notice.url in third_party
+    assert "LFM3-1.7B-GGUF/blob/main/" not in third_party
