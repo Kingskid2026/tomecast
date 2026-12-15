@@ -43,6 +43,7 @@ tomecast convert book.docx                    # EPUB, PDF, DOCX, FB2, HTML and T
 tomecast convert book.epub --voice bm_george --speed 1.1   # speed: 0.5 to 3.0 (default 1.0)
 tomecast convert book.epub --format mp3       # a folder "book/" with one MP3 per chapter
 tomecast convert book.pdf --footnotes end     # read footnotes at the end of each chapter
+tomecast convert book.txt --ai-cleanup        # also leave out stray lines with a local AI model
 tomecast voices                               # list the 49 built-in voices
 tomecast names book.epub                      # list names the voice might get wrong
 tomecast preview "Galadriel"                  # hear a word (or -o word.wav to save it)
@@ -55,7 +56,7 @@ tomecast scan                                 # measure the speed here, retry en
 The window walks you through a book in a few steps:
 
 1. **Choose a book**, or drop it on the window.
-2. **Chapters:** tick the sections to convert, and choose what to leave out (page numbers, front matter, footnotes). For a PDF, **Read complex layouts with AI** has a small AI model sort out columns, boxes and footnotes (see [AI page layout for PDFs](#ai-page-layout-for-pdfs)). It shows how long the audiobook will be and how long it will take to make here.
+2. **Chapters:** tick the sections to convert, and choose what to leave out (page numbers, front matter, footnotes). For a PDF, **Read complex layouts with AI** has a small AI model sort out columns, boxes and footnotes (see [AI page layout for PDFs](#ai-page-layout-for-pdfs)). It shows how long the audiobook will be and how long it will take to make here. **Tidy up with AI** (off unless you tick it) also leaves out stray lines the rules miss, like leftover headers and picture labels, and lists them so you can put any back. See [The optional AI cleanup pass](#the-optional-ai-cleanup-pass).
 3. **Voice:** pick a voice and speed and press play to hear it, choose M4B or MP3, and switch the graphics card on or off with **Use graphics card**.
 4. **Names**, when the book has unusual names: hear how each one is said, and type a fix if it's wrong (see [Saying names and numbers right](#saying-names-and-numbers-right)).
 5. **Converting:** the time left and the sentence being spoken. You can pause, resume or cancel.
@@ -69,7 +70,7 @@ The window never overwrites a file: it picks a free name ("book (2)").
 |---|---|
 | `tomecast convert BOOK` | Makes the audiobook. `-o PATH` sets where it goes, `--format mp3` makes one MP3 per chapter, `--voice NAME` and `--speed N` (0.5 to 3.0) change the voice, `--language LANG` (`fr`, `en-GB`) sets the book's language when it doesn't say or says it wrong, `--gpu` or `--no-gpu` turns the graphics card on or off, `-y` downloads without asking, and `-f` overwrites an existing file |
 | `tomecast convert` cleanup options | `--keep-page-numbers` reads page numbers and running headers and footers (PDF), `--keep-front-matter` reads the title page, copyright, contents, index, "Also by" lists and previews of other books, and `--footnotes end` reads footnotes at the end of their chapter (the default, `drop`, leaves them out) |
-| `tomecast convert` AI add-ons | `--ai-layout` reads a PDF's page layout with a small AI model (Docling Heron: 171 MB, downloaded once after asking; Apache 2.0). It needs the `layout` extra (see [AI page layout for PDFs](#ai-page-layout-for-pdfs)) |
+| `tomecast convert` AI add-ons | `--ai-layout` reads a PDF's page layout with a small AI model (Docling Heron: 171 MB, downloaded once after asking; Apache 2.0). It needs the `layout` extra (see [AI page layout for PDFs](#ai-page-layout-for-pdfs)). `--ai-cleanup` runs the optional AI cleanup pass before the cleanup rules (see [The optional AI cleanup pass](#the-optional-ai-cleanup-pass)) |
 | `tomecast gui [BOOK]` | Opens the window, optionally with a book |
 | `tomecast voices` | Lists the 49 Kokoro voices, by language (Japanese isn't offered: the voice model Tomecast downloads can't speak it) |
 | `tomecast names BOOK` | Lists the names and unusual words in a book, with how many times each is used (`--min-count N`, `--limit N`; `--ai-layout` and `-y` as for `convert`) |
@@ -105,6 +106,14 @@ Before converting, Tomecast says how long the book will take on your computer, f
 ### Safe engine updates
 
 When a new version of Tomecast brings a new voice engine build, it's downloaded beside the one you have and checked on your computer with one test sentence before Tomecast switches to it. If the check fails, Tomecast keeps using the build that works and says so in one sentence. If a new build passes the check but then fails on the first book it makes, Tomecast goes back to the previous build; run the same command again (or start again in the window) to make the book. A build that failed is tried again after 3 days, after the next Tomecast update, or when you run `tomecast scan`.
+
+### The optional AI cleanup pass
+
+The rules leave out most of what isn't the book. The AI cleanup pass looks at what's left for the stray lines they miss: picture labels ("[Illustration]"), transcriber's notes, contents lists, page numbers and running headers a scan left in the text. It's off unless you ask for it: **Tidy up with AI** in the window, or `--ai-cleanup` on `tomecast convert`.
+
+- **It runs on your computer.** The model is [LFM3-1.7B](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF) by Liquid AI, run by Tomecast's own build of llama.cpp. The first time, Tomecast asks before downloading them (1.07 GB in all), and shows the model's licence: the LFM Open License v1.0, free for personal use, and for companies under US$10M a year in revenue (see [THIRD_PARTY.md](THIRD_PARTY.md)). `-y` agrees in the terminal.
+- **It never changes a word.** The model only labels lines, and Tomecast makes the edits. A line can only be left out when something besides its shape marks it as junk (a page number in the middle of a sentence, an entry in a contents list, a "[Illustration" note), so a short line of a poem, a dedication or a signature is always kept. The window lists every line it left out, and any of them can be put back.
+- **It never stops a book.** If it can't run (no download, too slow a computer), the book is cleaned by the rules alone, and Tomecast says so.
 
 ## What it does (and will do)
 
