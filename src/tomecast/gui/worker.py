@@ -27,7 +27,7 @@ import wave
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 
 from PySide6.QtCore import QObject, QThread, Signal, Slot
 
@@ -88,6 +88,10 @@ from tomecast.speed import Speeds, probe
 from tomecast.spoken_check import UncheckableTextError, not_the_builds_fault
 from tomecast.textprep import TextPrep
 from tomecast.workdirs import WorkFolderBusy, exclusive, work_folder
+
+if TYPE_CHECKING:  # the AI pass is only loaded when it's turned on
+    from tomecast.ai.cleanup_pass import ServerFactory
+    from tomecast.ai.judge import JudgedBook
 
 # Speed and time left are shown once this many chunks have been voiced in the current run.
 MIN_VOICED_FOR_ESTIMATES = 5
@@ -281,7 +285,26 @@ class ConvertJob:
     cpu_speedup: float | None = None
 
 
-Job = ReadJob | ScanJob | PreviewJob | LayoutJob | ConvertJob
+@dataclass(frozen=True, slots=True)
+class AiCleanupJob:
+    """Run the AI cleanup pass ("Tidy up with AI") over the book as read."""
+
+    job: int
+    book: Book
+    consented: bool  # the user chose "Download and tidy up": its files may be downloaded
+    cancel: threading.Event  # set by Stop (and when the window closes)
+
+
+@dataclass(frozen=True, slots=True)
+class AiRestoreJob:
+    """Make the judged book again with the dropped lines at ``places`` put back."""
+
+    job: int
+    judged: JudgedBook
+    places: frozenset[tuple[int, int]]
+
+
+Job = ReadJob | ScanJob | PreviewJob | LayoutJob | ConvertJob | AiCleanupJob | AiRestoreJob
 
 
 # --- Results (worker → window) ---------------------------------------------------------------
@@ -317,6 +340,18 @@ class LayoutRead:
 
     result: layout_pass.LayoutResult
     names: tuple[Name, ...] = ()  # find_book_names() on the book as the pass read it
+
+
+@dataclass(frozen=True, slots=True)
+class AiUpdate:
+    """The AI pass's progress: downloading its files (``percent`` of ``total_bytes``), or
+    judging (``done`` of ``total`` chapters)."""
+
+    stage: Literal["downloading", "judging"]
+    done: int = 0
+    total: int = 0
+    percent: int = 0
+    total_bytes: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -514,6 +549,10 @@ class ConversionWorker(QObject):
     speedsKnown = Signal(object)  # Speeds, from the start-up scan
     layoutProgress = Signal(int, object)  # job, LayoutUpdate
     layoutRead = Signal(int, object)  # job, LayoutRead
+    aiProgressed = Signal(int, object)  # job, AiUpdate
+    # job, the PassResult, or None if it was stopped while downloading or installing
+    aiFinished = Signal(int, object)
+    aiRestored = Signal(int, object)  # job, the JudgedBook made again
 
     def __init__(
         self,
@@ -526,8 +565,10 @@ class ConversionWorker(QObject):
         speed_probe: SpeedProbe = probe_speeds,
         engine_check: SelfCheckFor | None = None,
         make_layout: layout_pass.LayoutFactory = layout_pass.default_layout,
+        ai_server: ServerFactory | None = None,
     ) -> None:
         super().__init__()
+        self._ai_server = ai_server  # None: llama-server (a stand-in in the tests)
         self._engine_factory = engine_factory
         self._make_layout = make_layout
         self._assets_for = assets
@@ -563,6 +604,10 @@ class ConversionWorker(QObject):
                 self._preview(job)
             elif isinstance(job, LayoutJob):
                 self._layout(job)
+            elif isinstance(job, AiCleanupJob):
+                self._ai_cleanup(job)
+            elif isinstance(job, AiRestoreJob):
+                self.aiRestored.emit(job.job, job.judged.restore(job.places))
             else:
                 self._convert(job)
         except Exception as error:  # the worker must outlive any bug in a job
@@ -583,6 +628,55 @@ class ConversionWorker(QObject):
         thread, after the job in hand, which may be a preview starting one)."""
         if self._preview_gpu:
             self._close_preview_engine()
+
+    # --- The AI cleanup pass --------------------------------------------------------------
+
+    def _ai_cleanup(self, job: AiCleanupJob) -> None:
+        """Download the pass's files (only if the user agreed), start the model, judge the
+        book and stop the model (:func:`tomecast.ai.cleanup_pass.run_pass`). It never fails:
+        what went wrong is the result's note."""
+        from tomecast.ai import cleanup_pass  # only loaded when the pass is turned on
+        from tomecast.ai.judge import judged_lines
+
+        self._close_preview_engine()  # one model in memory at a time
+        missing: list[Asset] = []
+
+        def consent(assets: Sequence[Asset], updates: bool) -> bool:
+            missing[:] = assets
+            return job.consented
+
+        def on_download(asset: Asset, number: int, count: int) -> ProgressCallback:
+            total = sum(item.size for item in missing) or asset.size
+            before = sum(item.size for item in missing[: number - 1])
+
+            def report(done: int, size: int) -> None:
+                percent = min(100, (before + done) * 100 // total)
+                self.aiProgressed.emit(
+                    job.job, AiUpdate("downloading", percent=percent, total_bytes=total)
+                )
+
+            return report
+
+        def progress(done: int, total: int) -> None:
+            self.aiProgressed.emit(job.job, AiUpdate("judging", done, total))
+
+        def cancelled() -> bool:
+            return job.cancel.is_set() or self._stopping.is_set()
+
+        try:
+            result = cleanup_pass.run_pass(
+                job.book,
+                self._root,
+                consent=consent,
+                on_download=on_download,
+                progress=progress,
+                cancelled=cancelled,
+                on_start=lambda: progress(0, len(judged_lines(job.book))),
+                server=self._ai_server,
+            )
+        except Cancelled:
+            result = None
+        self.aiFinished.emit(job.job, result)
 
     # --- Start-up scan --------------------------------------------------------------------
 
