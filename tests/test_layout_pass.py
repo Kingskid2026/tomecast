@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import re
+import sys
 import threading
 from collections import Counter
 from pathlib import Path
@@ -22,7 +24,7 @@ from tomecast.book import Book
 from tomecast.chunking import split_sentences
 from tomecast.cleanup import CleanupResult, clean
 from tomecast.downloads import AddOn, Asset, Cancelled, DownloadDeclined, is_installed
-from tomecast.readers.heron import LayoutUnavailable
+from tomecast.readers.heron import HeronModel, LayoutUnavailable
 from tomecast.readers.pdf import read_pdf
 from tomecast.readers.pdf_layout import HeronLayout, Label, Region
 
@@ -233,11 +235,25 @@ def test_the_add_on_is_heron_and_stays_out_of_the_default_downloads() -> None:
     assert addon.assets == (manifest.HERON_LAYOUT,)
     assert addon.switch == "--ai-layout"
     assert addon.licence == "Apache 2.0"
-    assert addon.install_extra == "uv tool install 'tomecast[layout]'"
+    assert addon.install_extra.startswith("uv tool install --managed-python --python 3.1")
+    assert re.search(r" 'tomecast\[layout\]>=\d+\.\d+'$", addon.install_extra)
     assert addon.size == 171_220_471
     for every in manifest.ADDONS:
         assert all(asset.opt_in for asset in every.assets)
         assert not set(every.assets) & set(manifest.ASSETS)
+
+
+def test_a_model_without_onnx_runtime_says_the_command_that_adds_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(sys.modules, "onnxruntime", None)  # its import fails, as without it
+
+    with pytest.raises(LayoutUnavailable) as raised:
+        HeronModel(tmp_path / "model.onnx")
+
+    assert str(raised.value) == (
+        "The PDF layout add-on needs the 'layout' extra: " + layout_pass.ADDON.install_extra
+    )
 
 
 def test_the_extra_is_found_by_its_modules() -> None:

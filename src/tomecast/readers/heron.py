@@ -14,7 +14,8 @@ pass's own scan of the page) works as well: :meth:`HeronModel.detect_image` shri
 640 x 640 itself and gives the boxes in the picture's pixels.
 
 numpy and onnxruntime are imported only when a model is loaded, so the base install doesn't
-need them: ``uv tool install 'tomecast[layout]'`` adds them.
+need them: the ``layout`` extra adds them (``manifest.LAYOUT_ADDON.install_extra`` is the
+command).
 """
 
 from __future__ import annotations
@@ -69,8 +70,11 @@ class HeronModel:
             import numpy
             import onnxruntime
         except ImportError as error:
+            from tomecast import manifest
+
             raise LayoutUnavailable(
-                "The PDF layout add-on needs the 'layout' extra: uv tool install 'tomecast[layout]'"
+                "The PDF layout add-on needs the 'layout' extra: "
+                + manifest.LAYOUT_ADDON.install_extra
             ) from error
         self._np = numpy
         options = onnxruntime.SessionOptions()

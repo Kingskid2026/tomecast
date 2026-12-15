@@ -38,6 +38,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import tarfile
 import tempfile
 import time
@@ -170,8 +171,25 @@ class AddOn:
 
     @property
     def install_extra(self) -> str:
-        """The command that adds its extra to an installed Tomecast ("" if it needs none)."""
-        return f"uv tool install 'tomecast[{self.extra}]'" if self.extra else ""
+        """The command that adds its extra to an installed Tomecast ("" if it needs none).
+
+        It asks for uv's own Python, never the distro's, as the installer does: the version
+        this Tomecast runs on, so uv keeps its environment, or 3.14 if this one is newer (ONNX
+        Runtime has no build for 3.15 yet). And it asks for this release series or newer
+        (``>=0.3`` from any 0.3.x): without a floor, where the extra can't be installed, uv
+        quietly picks an older Tomecast that doesn't have it, or an early preview.
+        """
+        if not self.extra:
+            return ""
+        # The newest Python all of Tomecast has builds for: install.sh's PYTHON_VERSION.
+        newest = (3, 14)
+        major, minor = min((sys.version_info.major, sys.version_info.minor), newest)
+        series = re.match(r"\d+\.\d+", __version__)
+        floor = series.group() if series else "0.2"  # install.sh's MIN_VERSION
+        return (
+            f"uv tool install --managed-python --python {major}.{minor} "
+            f"'tomecast[{self.extra}]>={floor}'"
+        )
 
     def extra_installed(self) -> bool:
         """Whether the Python modules its extra brings can be imported (without importing
