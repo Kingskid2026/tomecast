@@ -403,6 +403,20 @@ def test_a_short_preface_or_prologue_is_read() -> None:
     assert find_matter(unnumbered) == (Matter.FRONT, None, Matter.CONTENTS, None)
 
 
+def test_only_a_short_section_titled_like_the_book_is_a_title_page() -> None:
+    # As in Project Gutenberg's illustrated Pride and Prejudice: the preface comes under a
+    # heading with the book's title.
+    book = _book(
+        ("PRIDE. and PREJUDICE", ("by Jane Austen",)),
+        ("PRIDE. and PREJUDICE", (WORDS_200,)),
+        ("Chapter I.", (WORDS_200,)),
+        title="Pride and Prejudice",
+    )
+
+    assert find_matter(book) == (Matter.FRONT, None, None)
+    assert clean(book).kept == [1, 2]
+
+
 def test_back_matter_after_the_last_numbered_chapter() -> None:
     book = _book(
         ("Chapter 1", (WORDS_200,)),
