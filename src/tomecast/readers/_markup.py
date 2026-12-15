@@ -1219,17 +1219,20 @@ _HTML_ENTITIES = frozenset(entity.removesuffix(";") for entity in html5)
 _SNIFF_BYTES = 4096
 
 
-def xml_parser(*, encoding: str | None = None) -> etree.XMLParser:
+def xml_parser(*, encoding: str | None = None, huge_tree: bool = False) -> etree.XMLParser:
     """A parser that's safe for untrusted XML: no entity expansion, DTDs or network access.
 
-    ``encoding`` overrides the encoding the document declares.
+    ``encoding`` overrides the encoding the document declares. ``huge_tree`` lifts libxml2's
+    limits on the size of one text (normally about 10 MB) and on nesting (256 levels, 2048
+    with it), for a format that stores pictures as base64 text (FB2). A caller that sets it
+    must cap the file's size and check the nesting depth itself.
     """
     return etree.XMLParser(
         encoding=encoding,
         resolve_entities=False,
         no_network=True,
         load_dtd=False,
-        huge_tree=False,
+        huge_tree=huge_tree,
         remove_comments=True,
         remove_pis=True,
     )

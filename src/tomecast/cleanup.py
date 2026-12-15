@@ -157,16 +157,22 @@ def clean(book: Book, options: CleanupOptions | None = None) -> CleanupResult:
     )
     furniture = _find_furniture(raw)
     chapters: list[Chapter] = []
+    # Each chapter's own text and lines, without its footnotes: what front and back matter
+    # are judged on, so a note ("Boswell, Life of Johnson, vol. ii, p. 41") can't make a
+    # chapter look like a contents page or an index, whatever the footnote switch says.
+    own_texts: list[Chapter] = []
     chapter_lines: list[list[str]] = []
     index_lines: list[list[str]] = []
     removed: list[Removal] = []
     for raw_index, raw_chapter in enumerate(raw):
         log: list[tuple[str, str, int | None]] = []
-        chapter, lines, listed = _clean_chapter(raw_chapter, raw_index, furniture, options, log)
-        index = len(chapters) if chapter is not None else None
+        cleaned_chapter = _clean_chapter(raw_chapter, raw_index, furniture, options, log)
+        index = len(chapters) if cleaned_chapter is not None else None
         removed.extend(Removal(rule, text, index, page) for rule, text, page in log)
-        if chapter is not None:
+        if cleaned_chapter is not None:
+            chapter, own_text, lines, listed = cleaned_chapter
             chapters.append(chapter)
+            own_texts.append(own_text)
             chapter_lines.append(lines)
             index_lines.append(listed)
 
@@ -179,7 +185,7 @@ def clean(book: Book, options: CleanupOptions | None = None) -> CleanupResult:
         raw=book.raw,
         warnings=book.warnings,
     )
-    matter = _find_matter(chapters, book.title, chapter_lines, index_lines, authors=book.authors)
+    matter = _find_matter(own_texts, book.title, chapter_lines, index_lines, authors=book.authors)
     skipped = frozenset(i for i, kind in enumerate(matter) if kind in options.skip)
     for index in sorted(skipped):
         kind = matter[index]
@@ -195,6 +201,10 @@ def find_matter(book: Book) -> tuple[Matter | None, ...]:
 
 
 _Log = list[tuple[str, str, int | None]]  # (rule, text, page)
+# A cleaned chapter, the same chapter without its footnotes, its lines as printed without
+# its footnotes (or its page furniture, when that's removed), and those of the lines that a
+# layout model marked as a contents list or index.
+_Cleaned = tuple[Chapter, Chapter, list[str], list[str]]
 
 
 def _clean_chapter(
@@ -203,9 +213,8 @@ def _clean_chapter(
     furniture: set[tuple[int, int]],
     options: CleanupOptions,
     log: _Log,
-) -> tuple[Chapter | None, list[str], list[str]]:
-    """Clean one chapter. Returns it (None if nothing is left), its lines as printed, and
-    the lines of those that a layout model marked as a contents list or index."""
+) -> _Cleaned | None:
+    """Clean one chapter. Returns None if nothing of it is left (see :data:`_Cleaned`)."""
     flow: list[Block] = []
     notes: list[Block] = []
     lines: list[str] = []
@@ -215,9 +224,10 @@ def _clean_chapter(
         if (raw_index, block_index) in furniture and options.page_numbers:
             log.append(("page-numbers", _plain(text), block.page))
             continue
-        lines.extend(block.lines)
-        if block.document_index:
-            listed.extend(block.lines)
+        if block.role is not Role.FOOTNOTE:
+            lines.extend(block.lines)
+            if block.document_index:
+                listed.extend(block.lines)
         if block.role is Role.TABLE and options.tables:
             log.append(("tables", _plain(" / ".join(block.lines)), block.page))
             continue
@@ -233,12 +243,15 @@ def _clean_chapter(
         flow.append(block)
 
     paragraphs: list[str] = []
+    own_text: list[str] = []  # the paragraphs that aren't footnotes
     for block in _join_fragments(flow):
         rows = block.lines if block.role is Role.TABLE else (join_lines(block.lines),)
         for row in rows:
             paragraph = _finish(row, options, log, block.page)
             if paragraph:
                 paragraphs.append(paragraph)
+                if block.role is not Role.FOOTNOTE:
+                    own_text.append(paragraph)
     for note in _join_fragments(notes):
         text = join_lines(note.lines)
         if options.footnote_markers:
@@ -255,10 +268,10 @@ def _clean_chapter(
         # A section of nothing but notes (an "Endnotes" chapter) goes with its notes, so its
         # title isn't read on its own.
         log.append(("footnotes", _plain(title), None))
-        return None, lines, listed
+        return None
     if not title and not paragraphs:
-        return None, lines, listed
-    return Chapter(title, tuple(paragraphs)), lines, listed
+        return None
+    return Chapter(title, tuple(paragraphs)), Chapter(title, tuple(own_text)), lines, listed
 
 
 def _only_notes(raw: RawChapter) -> bool:
@@ -486,7 +499,8 @@ def _finish(
 
     def marker(match: re.Match[str]) -> str:
         if options.footnote_markers:
-            log.append(("footnote-markers", match.group(1), page))
+            if match.group(1):  # an empty one (a note with no label) removes nothing
+                log.append(("footnote-markers", match.group(1), page))
             return ""
         return match.group(1)
 
