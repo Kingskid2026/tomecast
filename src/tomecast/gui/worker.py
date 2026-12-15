@@ -643,6 +643,8 @@ class ConversionWorker(QObject):
         try:
             self.layoutProgress.emit(job.job, LayoutUpdate(0, pages))
             layout_pass.download(self._root, on_download=on_download, cancelled=cancelled)
+            # The label goes from the download to the pages while the model loads.
+            self.layoutProgress.emit(job.job, LayoutUpdate(0, pages))
             result = layout_pass.read_with_layout(
                 job.path,
                 self._root,

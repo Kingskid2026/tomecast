@@ -32,6 +32,7 @@ from tomecast.gui.backend import (
     layout_progress_note,
 )
 from tomecast.gui.worker import LayoutUpdate
+from tomecast.readers.heron import LayoutUnavailable
 from tomecast.readers.pdf_layout import HeronLayout, Label, Region
 from tomecast.speed import Speeds
 
@@ -385,6 +386,52 @@ def test_a_download_that_cant_connect_says_to_turn_the_switch_on_again(
     )
     assert backend.aiLayout is False
     assert fake_pass.made == []
+
+
+def test_a_model_that_cant_be_loaded_turns_the_switch_off_and_says_why(
+    qtbot: QtBot, backend: Backend, tmp_path: Path, fake_pass: Pass, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unloadable(root: Path | None = None, *, threads: int = 4) -> HeronLayout:
+        raise LayoutUnavailable("The layout model docling-layout-heron.onnx can't be loaded: bad")
+
+    monkeypatch.setattr(layout_pass, "heron_layout", unloadable)
+    _open(qtbot, backend, _magi(tmp_path))
+    by_the_rules = _speakable_texts(backend)
+
+    backend.setAiLayout(True)
+    qtbot.waitUntil(lambda: bool(backend.errorMessage), timeout=PASS_TIMEOUT)
+
+    assert "docling-layout-heron.onnx can't be loaded: bad" in backend.errorMessage
+    assert backend.aiLayout is False
+    assert backend.aiLayoutBusy is False
+    assert backend.aiLayoutNote.startswith("COMPLEX LAYOUTS")
+    assert _speakable_texts(backend) == by_the_rules
+
+
+def test_the_note_leaves_the_download_while_the_model_loads(
+    qtbot: QtBot, backend: Backend, tmp_path: Path, fake_pass: Pass, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    loading, loaded = threading.Event(), threading.Event()
+
+    def slow_to_load(root: Path | None = None, *, threads: int = 4) -> HeronLayout:
+        loading.set()
+        loaded.wait(PASS_TIMEOUT / 1000)
+        return fake_pass(root, threads=threads)
+
+    monkeypatch.setattr(layout_pass, "heron_layout", slow_to_load)
+    _open(qtbot, backend, _magi(tmp_path))
+
+    backend.setAiLayout(True)
+    qtbot.waitUntil(loading.is_set, timeout=PASS_TIMEOUT)
+    try:  # downloaded, and the model is loading: not "DOWNLOADING … 100%" any more
+        qtbot.waitUntil(
+            lambda: backend.aiLayoutNote == "READING THE LAYOUT · PAGE 1 OF 7",
+            timeout=PASS_TIMEOUT,
+        )
+    finally:
+        loaded.set()
+    qtbot.waitUntil(lambda: not backend.aiLayoutBusy, timeout=PASS_TIMEOUT)
+    assert backend.aiLayoutNote.startswith("LAYOUT READ BY AI · 7 PAGES")
 
 
 def test_convert_another_forgets_the_pass(

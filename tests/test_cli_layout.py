@@ -21,6 +21,8 @@ from test_cli import FakeKokoro, no_real_engine  # noqa: F401  (the fixture make
 
 from tomecast import cli, layout_pass
 from tomecast.downloads import Asset, is_installed
+from tomecast.engines.audiocpp import EngineError
+from tomecast.readers.heron import LayoutUnavailable
 from tomecast.readers.pdf import read_pdf
 from tomecast.readers.pdf_layout import HeronLayout, Label, Region
 
@@ -91,6 +93,7 @@ def _epub(tmp_path: Path) -> Path:
 def _at_a_terminal(monkeypatch: pytest.MonkeyPatch, answer: str | None) -> None:
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
     monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+    monkeypatch.setattr("sys.stderr.isatty", lambda: True)
 
     def ask(prompt: object = "") -> str:
         if answer is None:
@@ -108,8 +111,9 @@ def test_convert_reads_a_pdf_with_the_ai_layout(
     assert cli.main(["convert", str(book), "--ai-layout", "--yes"]) == 0
 
     captured = capsys.readouterr()
-    assert "Docling Heron page layout model (43M, FP32 ONNX)" in captured.out  # what it gets
-    assert "Licence: Apache 2.0." in captured.out
+    # What it gets, on stderr with the rest of the pass's lines.
+    assert "Docling Heron page layout model (43M, FP32 ONNX)" in captured.err
+    assert "Licence: Apache 2.0." in captured.err
     assert re.search(
         r"^Read the layout with AI: 7 pages in \d+s; found \d+ headers and footers\.$",
         captured.err,
@@ -149,7 +153,7 @@ def test_a_book_that_isnt_a_pdf_is_read_as_usual(
         "Note: --ai-layout only changes how PDFs are read, so story.epub is read as usual."
         in captured.err
     )
-    assert "needs to download" not in captured.out
+    assert "needs to download" not in captured.out + captured.err
     assert fake_pass.made == []
     assert (tmp_path / "story.m4b").is_file()
 
@@ -166,7 +170,7 @@ def test_nobody_to_ask_means_no_download(
     assert cli.main(["convert", str(book), "--ai-layout"]) == 1
 
     captured = capsys.readouterr()
-    assert "Docling Heron page layout model (43M, FP32 ONNX) (0 MB)" in captured.out
+    assert "Docling Heron page layout model (43M, FP32 ONNX) (0 MB)" in captured.err
     assert "run again with --yes to allow it, or without --ai-layout" in captured.err
     assert fake_pass.made == []
     assert not is_installed(layout_pass.MODEL, tmp_path / "data")
@@ -187,7 +191,11 @@ def test_the_download_is_asked_about_at_a_terminal(
     code = cli.main(["names", str(_pdf(tmp_path)), "--ai-layout"])
 
     captured = capsys.readouterr()
-    assert "Tomecast needs to download these once:" in captured.out
+    # The listing and the question are on stderr: stdout is for the names.
+    assert "Tomecast needs to download these once:" in captured.err
+    assert "Download now? [y/N] " in captured.err
+    assert "needs to download" not in captured.out
+    assert "Download now?" not in captured.out
     assert is_installed(layout_pass.MODEL, tmp_path / "data") is agreed
     if agreed:
         assert code == 0
@@ -214,7 +222,7 @@ def test_once_downloaded_it_isnt_asked_again(
     assert cli.main(["names", str(book), "--ai-layout"]) == 0
 
     captured = capsys.readouterr()
-    assert "needs to download" not in captured.out
+    assert "needs to download" not in captured.out + captured.err
     assert "Read the layout with AI" in captured.err
     assert len(fake_pass.made) == 2
 
@@ -257,6 +265,110 @@ def test_pages_left_to_the_rules_are_reported_and_still_read(
     assert with_pass == FakeKokoro.texts  # the rules read every page: the same book
 
 
+def _unloadable(root: Path | None = None, *, threads: int = 4) -> HeronLayout:
+    # As onnxruntime says on a processor it can't run on, or of a model damaged after its check.
+    raise LayoutUnavailable("The layout model docling-layout-heron.onnx can't be loaded: bad")
+
+
+def _same_as_the_rules(book: Path) -> None:
+    """The book voiced now is word for word what it is without --ai-layout."""
+    with_switch = list(FakeKokoro.texts)
+    FakeKokoro.texts = []
+    assert cli.main(["convert", str(book), "--force"]) == 0
+    assert with_switch == FakeKokoro.texts
+    assert with_switch
+
+
+def test_a_model_that_cant_be_loaded_leaves_the_book_to_the_usual_reader(
+    tmp_path: Path,
+    fake_pass: Pass,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(layout_pass, "heron_layout", _unloadable)
+    book = _pdf(tmp_path)
+
+    assert cli.main(["convert", str(book), "--ai-layout", "--yes"]) == 0
+
+    err = capsys.readouterr().err
+    assert (
+        "Note: the AI layout model couldn't be used, so magi.pdf is read as usual:\n"
+        "  The layout model docling-layout-heron.onnx can't be loaded: bad\n" in err
+    )
+    assert "Reading the layout with AI: page" not in err  # the pass never started
+    assert "Read the layout with AI" not in err
+    assert "tomecast: error" not in err
+    assert book.with_suffix(".m4b").is_file()
+    _same_as_the_rules(book)  # every sentence is still spoken
+
+
+@pytest.mark.parametrize("problem", ["no connection", "wrong file"])
+def test_a_model_that_cant_be_downloaded_leaves_the_book_to_the_usual_reader(
+    tmp_path: Path,
+    fake_pass: Pass,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    problem: str,
+) -> None:
+    model = layout_pass.MODEL
+    if problem == "no connection":
+        url = (tmp_path / "not-there.onnx").as_uri()
+        model = dataclasses.replace(model, url=url)
+    else:
+        model = dataclasses.replace(model, sha256="0" * 64)
+    monkeypatch.setattr(layout_pass, "MODEL", model)
+    book = _pdf(tmp_path)
+
+    assert cli.main(["convert", str(book), "--ai-layout", "--yes"]) == 0
+
+    err = capsys.readouterr().err
+    assert "Note: the AI layout model couldn't be used, so magi.pdf is read as usual:\n" in err
+    reason = (
+        f"couldn't download {model.name} from"
+        if problem == "no connection"
+        else f"{model.name} failed its checksum check"
+    )
+    assert f"read as usual:\n  {reason}" in err  # on a line of its own, under the note
+    assert fake_pass.made == []
+    assert not is_installed(layout_pass.MODEL, tmp_path / "data")
+    assert book.with_suffix(".m4b").is_file()
+    _same_as_the_rules(book)
+
+
+def test_names_falls_back_too_and_keeps_its_stdout_for_the_names(
+    tmp_path: Path,
+    fake_pass: Pass,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(layout_pass, "heron_layout", _unloadable)
+
+    assert cli.main(["names", str(_pdf(tmp_path)), "--ai-layout", "--yes"]) == 0
+
+    captured = capsys.readouterr()
+    assert "Dillingham" in captured.out
+    assert "couldn't be used" in captured.err
+    assert "AI layout" not in captured.out
+
+
+def test_the_system_is_checked_before_the_pass(
+    tmp_path: Path,
+    fake_pass: Pass,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def unsupported() -> None:
+        raise EngineError("The Kokoro voice engine needs a 64-bit Intel or AMD processor")
+
+    monkeypatch.setattr(cli, "check_system", unsupported)
+
+    assert cli.main(["convert", str(_pdf(tmp_path)), "--ai-layout", "--yes"]) == 1
+
+    assert "needs a 64-bit Intel or AMD processor" in capsys.readouterr().err
+    assert fake_pass.made == []  # no pass to wait for first
+    assert not is_installed(layout_pass.MODEL, tmp_path / "data")  # and nothing downloaded
+
+
 def test_names_reads_a_pdf_with_the_ai_layout(
     tmp_path: Path, fake_pass: Pass, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -267,6 +379,10 @@ def test_names_reads_a_pdf_with_the_ai_layout(
     captured = capsys.readouterr()
     assert "Dillingham" in captured.out
     assert "Read the layout with AI: 7 pages" in captured.err
+    # The download's listing went to stderr with the rest: stdout is the names and the hint.
+    assert "Tomecast needs to download these once:" in captured.err
+    for line in ("needs to download", "Total:", "Licence", "Docling Heron"):
+        assert line not in captured.out
     assert read_pdf(book).chapters  # the book itself is untouched
 
 

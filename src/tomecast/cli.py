@@ -37,6 +37,7 @@ from tomecast.downloads import (
     AddOn,
     Asset,
     Consent,
+    DownloadDeclined,
     DownloadError,
     Prepared,
     ProgressCallback,
@@ -498,8 +499,10 @@ def _convert(args: argparse.Namespace) -> int:
 
     root = data_dir()
     try:
-        book = _read_book(book_path, root, ai_layout=args.ai_layout, assume_yes=args.yes)
+        # The system first: the AI layout pass can take minutes, and a computer the voice
+        # can't run on shouldn't be found out after it.
         check_system()
+        book = _read_book(book_path, root, ai_layout=args.ai_layout, assume_yes=args.yes)
     except (InvalidEbookError, EngineError, OSError) as error:
         raise CliError(str(error)) from error
     cleaned = clean(book, _cleanup_options(args))
@@ -1041,7 +1044,9 @@ def _read_book(path: Path, root: Path, *, ai_layout: bool, assume_yes: bool) -> 
     Raises:
         InvalidEbookError: if the book can't be read.
         OSError: if the file can't be opened.
-        CliError: if the pass can't run (its extra or its model is missing).
+        CliError: if the pass can't be offered (its extra is missing, or the download of its
+            model wasn't allowed). A model that fails to download or load doesn't stop it:
+            the book is read as usual, with a note.
     """
     if ai_layout:
         if layout_pass.is_pdf(path):
@@ -1056,13 +1061,20 @@ def _read_book(path: Path, root: Path, *, ai_layout: bool, assume_yes: bool) -> 
 
 def _read_with_layout(path: Path, root: Path, *, assume_yes: bool) -> Book:
     """Read a PDF with the AI layout pass, and say what it found and which pages (if any) the
-    usual reader read instead."""
+    usual reader read instead. Everything it prints goes to stderr, the download's question
+    too, so ``tomecast names`` prints only the names on stdout.
+
+    If the model can't be downloaded (no connection, a full disk, a file that fails its
+    checksum) or loaded (a damaged file, a processor ONNX Runtime can't run on), the usual
+    reader reads the whole book instead, as the window does, with a note that says why.
+    """
     addon = layout_pass.ADDON
     if not addon.extra_installed():
         raise CliError(
             f"{addon.switch} needs Tomecast's {addon.extra} extra (ONNX Runtime). Add it with: "
             f"{addon.install_extra}"
         )
+    printer = _DownloadPrinter()
     try:
         layout_pass.download(
             root,
@@ -1073,21 +1085,26 @@ def _read_with_layout(path: Path, root: Path, *, assume_yes: bool) -> Book:
                 f"it, or without {addon.switch}",
                 refused=f"nothing was downloaded, so the book can't be read with {addon.switch}",
                 note=lambda missing: f"Licence: {addon.licence}.",
+                on_stderr=True,
             ),
-            on_download=_download_printer,
-            on_wait=_waiting_for_install,
+            on_download=printer,
+            on_wait=lambda: print(_WAITING_FOR_INSTALL, file=sys.stderr, flush=True),
         )
-    except DownloadError as error:
+    except DownloadDeclined as error:  # a "no" stops, as it says (it's not a failure)
         raise CliError(str(error)) from error
+    except DownloadError as error:
+        printer.end_line()  # a download stopped partway: the note goes on a line of its own
+        return _read_without_layout(path, error)
     pages = _PagePrinter(sys.stderr)
     try:
         result = layout_pass.read_with_layout(
             path, root, threads=layout_pass.threads(), on_page=pages.update
         )
     except LayoutUnavailable as error:
-        raise CliError(str(error)) from error
+        pages.finish()  # the note goes on a line of its own
+        return _read_without_layout(path, error)
     finally:
-        pages.finish()
+        pages.finish()  # (once is enough: it ends the line only if one is open)
     found = layout_pass.found_text(result.found)
     print(
         f"Read the layout with AI: {_plural(result.pages, 'page')} in "
@@ -1109,6 +1126,17 @@ def _read_with_layout(path: Path, root: Path, *, assume_yes: bool) -> Book:
 
 
 FALLBACKS_SHOWN = 5  # the pages whose reasons are printed (they're listed in full above)
+
+
+def _read_without_layout(path: Path, error: Exception) -> Book:
+    """Read the book as usual, because the AI layout model couldn't be downloaded or loaded,
+    and say so (with why): the pass is an add-on, and the book can be read without it."""
+    print(
+        f"Note: the AI layout model couldn't be used, so {path.name} is read as usual:",
+        file=sys.stderr,
+    )
+    print(f"  {error}", file=sys.stderr)
+    return read_book(path)
 
 
 class _PagePrinter:
@@ -1389,58 +1417,78 @@ def _consent(
     needed: str,
     refused: str,
     note: Callable[[Sequence[Asset]], str | None] = voices.premium_note,
+    on_stderr: bool = False,
 ) -> Consent:
     """Ask before downloading (:data:`tomecast.downloads.Consent`): list what and how big,
     then ``note(missing)`` (the premium voice's, an add-on's licence) if there is one. With
     ``assume_yes`` it goes ahead. Where nobody can see the question (no terminal, or the
     output going to a file), a needed download stops with ``needed`` (what to do), and an
-    update is skipped. Saying no skips an update, or stops with ``refused``."""
+    update is skipped. Saying no skips an update, or stops with ``refused``.
+
+    It all goes to stdout, or to stderr with ``on_stderr`` (an add-on's download, which
+    ``tomecast names`` asks about: its stdout is the names)."""
 
     def consent(missing: Sequence[Asset], updates: bool) -> bool:
+        out = sys.stderr if on_stderr else sys.stdout
+
+        def say(text: str = "") -> None:
+            print(text, file=out)
+
         total = sum(asset.size for asset in missing)
         on_disk = sum(asset.installed_size for asset in missing)
-        print(
+        say(
             "Tomecast has an update to download:"
             if updates
             else "Tomecast needs to download these once:"
         )
         for asset in missing:
-            print(f"  • {asset.name} ({_megabytes(asset.size)})")
-        print(
+            say(f"  • {asset.name} ({_megabytes(asset.size)})")
+        say(
             f"Total: {_megabytes(total)} to download, about {_megabytes(on_disk)} on disk, "
             f"saved in {root}"
         )
         if said := note(missing):
-            print(said)
+            say(said)
         if assume_yes:
             return True
         # Only asked where the question can be seen: with the output going to a file, it
         # would end up in the file, and the command would seem to hang.
-        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        if not (sys.stdin.isatty() and out.isatty()):
             if updates:
-                print(
+                say(
                     "Note: Tomecast will keep using the version it has; run again with --yes "
                     "to download the update."
                 )
                 return False
             raise CliError(needed)
         try:
-            answer = input("Download now? [y/N] ")
+            if on_stderr:
+                out.write(_DOWNLOAD_QUESTION)
+                out.flush()
+                answer = input()
+            else:
+                answer = input(_DOWNLOAD_QUESTION)
         except EOFError:  # Ctrl-D: no
-            print()
+            say()
             answer = ""
         if answer.strip().lower() in {"y", "yes"}:
             return True
         if updates:
-            print("Tomecast will keep using the version it has.")
+            say("Tomecast will keep using the version it has.")
             return False
         raise CliError(refused)
 
     return consent
 
 
+_DOWNLOAD_QUESTION = "Download now? [y/N] "
+
+
+_WAITING_FOR_INSTALL = "Waiting for another Tomecast to finish installing…"
+
+
 def _waiting_for_install() -> None:
-    print("Waiting for another Tomecast to finish installing…", flush=True)
+    print(_WAITING_FOR_INSTALL, flush=True)
 
 
 class _DownloadPrinter:

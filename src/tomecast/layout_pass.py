@@ -152,8 +152,10 @@ def read_with_layout(
 ) -> LayoutResult:
     """Read the PDF at ``path`` with the AI layout pass (the model must be downloaded).
 
-    ``on_page`` hears how far it got after each page, and ``cancelled`` is asked before each
-    page: the read stops there, raising :class:`~tomecast.downloads.Cancelled`.
+    ``on_page`` hears how far it got: first ``(0, pages, None)`` once the model has loaded
+    (so a model that can't be loaded shows no progress for a pass that never started), then
+    after each page. ``cancelled`` is asked before the model loads and before each page: the
+    read stops there, raising :class:`~tomecast.downloads.Cancelled`.
 
     Raises:
         LayoutUnavailable: if the ``layout`` extra isn't installed, or the model isn't
@@ -164,11 +166,11 @@ def read_with_layout(
     """
     started = time.monotonic()
     pages = page_count(path)
-    if on_page is not None:
-        on_page(0, pages, None)
     if cancelled is not None and cancelled():
         raise Cancelled
     layout = make_layout(root, threads)
+    if on_page is not None:
+        on_page(0, pages, None)
     book = read_pdf(path, layout=_Watched(layout, pages, on_page, cancelled))
     return LayoutResult(
         book=book,

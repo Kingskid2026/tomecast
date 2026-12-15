@@ -21,6 +21,7 @@ from tomecast.book import Book
 from tomecast.chunking import split_sentences
 from tomecast.cleanup import CleanupResult, clean
 from tomecast.downloads import AddOn, Asset, Cancelled, DownloadDeclined, is_installed
+from tomecast.readers.heron import LayoutUnavailable
 from tomecast.readers.pdf import read_pdf
 from tomecast.readers.pdf_layout import HeronLayout, Label, Region
 
@@ -149,6 +150,31 @@ def test_a_stop_before_it_starts_loads_no_model(tmp_path: Path) -> None:
 
     with pytest.raises(Cancelled):
         layout_pass.read_with_layout(path, tmp_path, cancelled=lambda: True, make_layout=no_model)
+
+
+def test_no_progress_is_reported_until_the_model_has_loaded(tmp_path: Path) -> None:
+    path = build_sample_book(tmp_path / "magi.pdf")
+    reports: list[tuple[int, int, float | None]] = []
+
+    def unloadable(root: Path, threads: int) -> HeronLayout:
+        raise LayoutUnavailable("The layout model docling-layout-heron.onnx can't be loaded: bad")
+
+    with pytest.raises(LayoutUnavailable):
+        layout_pass.read_with_layout(
+            path, tmp_path, on_page=lambda *report: reports.append(report),
+            make_layout=unloadable,
+        )  # fmt: skip
+
+    assert reports == []  # no "page 1 of 7" for a pass that never started
+
+    def loads(root: Path, threads: int) -> HeronLayout:
+        assert reports == []  # still nothing while it loads
+        return HeronLayout(WholePage())
+
+    layout_pass.read_with_layout(
+        path, tmp_path, on_page=lambda *report: reports.append(report), make_layout=loads
+    )
+    assert reports[0] == (0, 7, None)
 
 
 def test_the_real_pass_is_heron_from_the_data_folder(
