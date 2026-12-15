@@ -1,5 +1,6 @@
 // A 36 px button with a mono caps label, smaller than PillButton: the Names screen's
-// THIS BOOK / EVERY BOOK pill, and (plain: no outline, muted) its REMOVE.
+// THIS BOOK / EVERY BOOK pill, and (plain: no outline, muted) its REMOVE. A plain one with
+// strongText is in the text colour, like the AI pass's LEAVE OUT (the mockup's "tag plain t").
 import QtQuick
 import QtQuick.Templates as T
 import ".."
@@ -8,6 +9,7 @@ T.AbstractButton {
     id: control
 
     property bool plain: false
+    property bool strongText: false
     readonly property int textSize: 11
 
     // Fractional text width plus padding and the 1 px border on each side, like the mockup's CSS.
@@ -36,7 +38,8 @@ T.AbstractButton {
     contentItem: Text {
         text: control.text
         font: control.font
-        color: !control.plain || control.hovered || control.down ? Theme.text : Theme.muted
+        color: !control.plain || control.strongText || control.hovered || control.down
+               ? Theme.text : Theme.muted
         horizontalAlignment: Text.AlignHCenter
         verticalAlignment: Text.AlignVCenter
         textFormat: Text.PlainText

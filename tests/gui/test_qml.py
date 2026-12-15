@@ -697,12 +697,15 @@ def test_backend_property_list_matches_the_contract(backend: DemoBackend) -> Non
         "chapterLabel", "timeLeft", "progressLabel", "speedLabel", "nowSpeaking", "paused",
         "outputPath", "audioLength", "doneSummary", "warnings",
         "names", "nameFixes", "fixes", "bookListName", "playingName", "tryPlaying",
+        "aiCleanup", "aiStep", "aiNote", "aiProgressLabel", "aiChaptersDone", "aiChaptersTotal",
+        "aiLeftOut", "aiLeftOutLabel", "aiListShown",
     }  # fmt: skip
     meta = backend.metaObject()
     names = {meta.property(i).name() for i in range(meta.propertyCount())}
     assert contract <= names
     constants = {"minSpeed", "maxSpeed", "speedStep", "engineLabel"}  # no notify signal
     assert constants <= names
+    assert {"aiExplanation", "aiModelLine", "aiLicenceLine"} <= names
     for name in contract:
         assert meta.property(meta.indexOfProperty(name)).hasNotifySignal(), name
     slots = {
@@ -716,6 +719,8 @@ def test_backend_property_list_matches_the_contract(backend: DemoBackend) -> Non
         "startConversion", "pauseConversion", "resumeConversion", "cancelConversion",
         "openOutputFolder", "convertAnother",
         "setNameFix", "removeFix", "toggleFixScope", "playName", "playText",
+        "setAiCleanup", "acceptAiDownload", "openAiLicence", "stopAiCleanup", "restoreAiLine",
+        "leaveOutAiLine", "setAiListShown",
     }  # fmt: skip
     methods = {bytes(meta.method(i).name().data()).decode() for i in range(meta.methodCount())}
     assert slots <= methods

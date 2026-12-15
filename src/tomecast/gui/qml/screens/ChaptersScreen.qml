@@ -1,7 +1,9 @@
 // Chapters: the cover and summary, the skip switches, and a spec table of sections
 // (Chapters.dc.html). Narrow windows drop the word count and the meter from the rows.
 // A PDF also gets "Read complex layouts with AI" among the switches, with its note under
-// them (the maintainer's design 3A, layout-A.html).
+// them (the maintainer's design 3A, layout-A.html). "Tidy up with AI" is one more switch,
+// with its consent, progress and the lines it left out under them (design 1A,
+// mockups/0.3.0/ai-pass-A.html).
 import QtQuick
 import QtQuick.Layouts
 import TomecastNative
@@ -16,8 +18,80 @@ ScreenPage {
                                             || Backend.selectionSummary.make === "NOTHING TO MAKE"
     readonly property string coverDescription: "Cover of " + Backend.bookTitle + ", shown as dots"
 
+    // The list of lines the AI pass left out shows the 8 most frequent until "Show all", as
+    // the Names table does.
+    readonly property int aiFirstRows: 8
+    property bool aiShowAll: false
+    readonly property int aiShownCount: aiShowAll ? Backend.aiLeftOut.length
+                                                  : Math.min(aiFirstRows, Backend.aiLeftOut.length)
+
     objectName: "chaptersScreen"
     designHeight: 980
+
+    // One group of lines the AI pass left out: the line, how many times, where, and Restore
+    // (or, once put back, Leave out). In a narrow window the "where" column goes.
+    component AiLeftOutRow: Item {
+        id: leftRow
+
+        required property int index
+        readonly property var group: Backend.aiLeftOut[index] || ({})
+        readonly property bool back: group.back === true
+
+        objectName: "aiLeftOutRow" + index
+        // 48 px plus the 1 px rule under it.
+        implicitHeight: Math.max(49, rowCells.implicitHeight + 1)
+
+        RowLayout {
+            id: rowCells
+            width: parent.width
+            height: 48
+            spacing: page.narrow ? 10 : 12
+
+            Text {
+                objectName: "aiLeftOutText" + leftRow.index
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                text: leftRow.group.text || ""
+                color: leftRow.back ? Theme.text : Theme.muted
+                font.family: Theme.sans
+                font.pixelSize: 15
+                elide: Text.ElideRight
+                maximumLineCount: 1
+                textFormat: Text.PlainText
+            }
+
+            MonoLabel {
+                Layout.preferredWidth: page.narrow ? 34 : 44
+                text: leftRow.group.count || ""
+                tracking: 0
+            }
+
+            MonoLabel {
+                visible: !page.narrow
+                Layout.preferredWidth: 190
+                size: 10
+                text: leftRow.group.where || ""
+                elide: Text.ElideRight
+            }
+
+            TagButton {
+                objectName: "aiRestore" + leftRow.index
+                plain: true
+                strongText: leftRow.back
+                text: leftRow.back ? "Leave out" : "Restore"
+                Accessible.name: (leftRow.back ? "Leave out " : "Restore ") + (leftRow.group.text || "")
+                onClicked: leftRow.back ? Backend.leaveOutAiLine(leftRow.index)
+                                        : Backend.restoreAiLine(leftRow.index)
+            }
+        }
+
+        Rectangle {
+            y: 48
+            width: leftRow.width
+            height: 1
+            color: Theme.line
+        }
+    }
     Accessible.role: Accessible.Pane
     Accessible.name: "Chapters"
 
@@ -35,8 +109,10 @@ ScreenPage {
             objectName: "chooseVoiceButton"
             variant: "filled"
             text: "Choose a voice"
-            // It waits for the AI layout pass, which may rebuild the rows.
+            // It waits for the AI layout pass, which may rebuild the rows, and while the AI
+            // cleanup pass works (mockup ai-pass-A, state 3).
             enabled: !page.nothingSelected && !Backend.aiLayoutBusy
+                     && Backend.aiStep !== "working"
             onClicked: Backend.goTo("voice")
         }
     }
@@ -174,14 +250,27 @@ ScreenPage {
                     }
                 }
 
-                CheckRow {
+                Item {
                     // Only PDFs: the AI layout pass reads pages. Its note (below) gives the
                     // model, its size and its licence, so ticking it is the consent.
-                    objectName: "aiLayoutSwitch"
                     visible: Backend.bookHasPages
-                    text: "Read complex layouts with AI"
-                    checked: Backend.aiLayout
-                    onClicked: Backend.setAiLayout(!Backend.aiLayout)
+                    implicitWidth: aiLayoutSwitch.implicitWidth + switches.extraGap
+                    implicitHeight: aiLayoutSwitch.implicitHeight
+
+                    CheckRow {
+                        id: aiLayoutSwitch
+                        objectName: "aiLayoutSwitch"
+                        text: "Read complex layouts with AI"
+                        checked: Backend.aiLayout
+                        onClicked: Backend.setAiLayout(!Backend.aiLayout)
+                    }
+                }
+
+                CheckRow {
+                    objectName: "aiCleanupSwitch"
+                    text: "Tidy up with AI"
+                    checked: Backend.aiCleanup
+                    onClicked: Backend.setAiCleanup(!Backend.aiCleanup)
                 }
             }
 
@@ -236,6 +325,215 @@ ScreenPage {
                         text: "Stop"
                         Accessible.name: "Stop reading the layout"
                         onClicked: Backend.stopAiLayout()
+                    }
+                }
+            }
+
+            // Under the switches (the mockup's 6 px gap, from its -14 px margin): what "Tidy up
+            // with AI" does, its consent, its progress, or what it left out (ai-pass-A, 1A).
+            MonoLabel {
+                objectName: "aiNote"
+                visible: Backend.aiStep === "off"
+                Layout.fillWidth: true
+                Layout.topMargin: -14
+                text: Backend.aiNote
+                wrapMode: Text.Wrap
+            }
+
+            ColumnLayout {
+                objectName: "aiConsent"
+                visible: Backend.aiStep === "consent"
+                Layout.fillWidth: true
+                Layout.maximumWidth: 660
+                Layout.topMargin: -14 + 6
+                spacing: 14
+
+                Text {
+                    objectName: "aiExplanation"
+                    Layout.fillWidth: true
+                    Layout.maximumWidth: 620
+                    text: Backend.aiExplanation
+                    color: Theme.muted
+                    font.family: Theme.sans
+                    font.pixelSize: 15
+                    lineHeightMode: Text.FixedHeight
+                    lineHeight: 24
+                    wrapMode: Text.Wrap
+                    textFormat: Text.PlainText
+                }
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 6
+
+                    MonoLabel {
+                        objectName: "aiModelLine"
+                        Layout.fillWidth: true
+                        text: Backend.aiModelLine
+                        wrapMode: Text.Wrap
+                    }
+
+                    MonoLabel {
+                        objectName: "aiLicenceLine"
+                        Layout.fillWidth: true
+                        text: Backend.aiLicenceLine
+                        wrapMode: Text.Wrap
+                    }
+                }
+
+                Flow {
+                    Layout.fillWidth: true
+                    Layout.topMargin: 4
+                    spacing: 10
+
+                    PillButton {
+                        objectName: "aiDownloadButton"
+                        variant: "strong"
+                        tracking: 0.14
+                        text: "Download and tidy up"
+                        onClicked: Backend.acceptAiDownload()
+                    }
+
+                    PillButton {
+                        objectName: "aiLicenceButton"
+                        text: "Read the licence"
+                        onClicked: Backend.openAiLicence()
+                    }
+
+                    PillButton {
+                        objectName: "aiNotNowButton"
+                        text: "Not now"
+                        onClicked: Backend.setAiCleanup(false)
+                    }
+                }
+            }
+
+            ColumnLayout {
+                objectName: "aiProgress"
+                visible: Backend.aiStep === "working"
+                Layout.fillWidth: true
+                Layout.topMargin: -14
+                spacing: 6
+
+                MonoLabel {
+                    objectName: "aiProgressLabel"
+                    Layout.fillWidth: true
+                    text: Backend.aiProgressLabel
+                    color: Theme.text
+                    wrapMode: Text.Wrap
+                }
+
+                // The dots, then Stop. Plain positioning, not a RowLayout: the dots' width follows
+                // the row's, and they wrap when a long book has more dots than fit.
+                Item {
+                    Layout.fillWidth: true
+                    implicitHeight: Math.max(aiDots.height, aiStop.implicitHeight)
+
+                    // One dot per chapter: done, the one being read (the accent), waiting.
+                    DotMeter {
+                        id: aiDots
+                        objectName: "aiDots"
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: Math.max(0, Math.min(implicitWidth,
+                                                    parent.width - 16 - aiStop.implicitWidth))
+                        count: Backend.aiChaptersTotal
+                        lit: Backend.aiChaptersDone
+                        colorAt: function(index) {
+                            if (index < Backend.aiChaptersDone)
+                                return Theme.text
+                            return index === Backend.aiChaptersDone ? Theme.accent : Theme.wait
+                        }
+                        Accessible.name: "Chapter " + Math.min(Backend.aiChaptersDone + 1,
+                                                                Backend.aiChaptersTotal)
+                                         + " of " + Backend.aiChaptersTotal
+                    }
+
+                    TagButton {
+                        id: aiStop
+                        objectName: "aiStopButton"
+                        x: aiDots.width + 16
+                        anchors.verticalCenter: parent.verticalCenter
+                        plain: true
+                        text: "Stop"
+                        Accessible.name: "Stop the AI pass"
+                        onClicked: Backend.stopAiCleanup()
+                    }
+                }
+            }
+
+            ColumnLayout {
+                objectName: "aiLeftOut"
+                visible: Backend.aiStep === "done"
+                Layout.fillWidth: true
+                Layout.topMargin: -14
+                Layout.bottomMargin: 8
+                spacing: 10
+
+                // The heading and Hide, wrapping like the mockup's .lhead.
+                Flow {
+                    Layout.fillWidth: true
+                    spacing: 10
+
+                    // Hide goes to the next line when both don't fit; the heading wraps if it
+                    // still doesn't.
+                    Item {
+                        readonly property bool fits: aiLeftOutMetrics.advanceWidth + 10
+                                                     + aiHide.implicitWidth <= parent.width
+                        width: fits ? parent.width - 10 - aiHide.implicitWidth : parent.width
+                        height: Math.max(aiLeftOutLabel.implicitHeight, aiHide.implicitHeight)
+
+                        MonoLabel {
+                            id: aiLeftOutLabel
+                            objectName: "aiLeftOutLabel"
+                            anchors.verticalCenter: parent.verticalCenter
+                            width: parent.width
+                            text: Backend.aiLeftOutLabel
+                            tracking: 0.14
+                            wrapMode: Text.Wrap
+                        }
+
+                        TextMetrics {
+                            id: aiLeftOutMetrics
+                            font: aiLeftOutLabel.font
+                            text: aiLeftOutLabel.text
+                        }
+                    }
+
+                    TagButton {
+                        id: aiHide
+                        objectName: "aiHideButton"
+                        text: Backend.aiListShown ? "Hide" : "Show"
+                        Accessible.name: Backend.aiListShown ? "Hide the lines the AI pass left out"
+                                                             : "Show the lines the AI pass left out"
+                        onClicked: Backend.setAiListShown(!Backend.aiListShown)
+                    }
+                }
+
+                ColumnLayout {
+                    visible: Backend.aiListShown
+                    Layout.fillWidth: true
+                    spacing: 0
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        implicitHeight: 1
+                        color: Theme.line
+                    }
+
+                    Repeater {
+                        model: page.aiShownCount
+                        delegate: AiLeftOutRow {
+                            Layout.fillWidth: true
+                        }
+                    }
+
+                    PillButton {
+                        objectName: "aiShowAll"
+                        visible: Backend.aiLeftOut.length > page.aiFirstRows
+                        Layout.topMargin: 14
+                        text: page.aiShowAll ? "Show fewer"
+                                             : "Show all " + Backend.aiLeftOut.length + " lines"
+                        onClicked: page.aiShowAll = !page.aiShowAll
                     }
                 }
             }

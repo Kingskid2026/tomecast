@@ -17,9 +17,10 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from PySide6.QtCore import (
     Property,
@@ -50,6 +51,9 @@ from tomecast.gui.fixes import BadFix, FixLists, FixNotSaved, Scope
 from tomecast.gui.images import CoverSink, usable_cover
 from tomecast.gui.models import DEFAULT_SPEEDUP, ChapterModel
 from tomecast.gui.worker import (
+    AiCleanupJob,
+    AiRestoreJob,
+    AiUpdate,
     BookRead,
     ConversionWorker,
     ConvertJob,
@@ -74,7 +78,7 @@ from tomecast.gui.worker import (
 )
 from tomecast.hardware import short_name, vulkan_possible
 from tomecast.machine import recommend, scan_machine
-from tomecast.manifest import AUDIOCPP_VERSION
+from tomecast.manifest import AI_CLEANUP_ASSETS, AUDIOCPP_VERSION, LFM3_LICENCE
 from tomecast.names import Name
 from tomecast.oslayer import xdg_config_home
 from tomecast.packaging import portable_name
@@ -83,6 +87,10 @@ from tomecast.readers import FORMATS, SUFFIXES
 from tomecast.readers.heron import DEFAULT_THREADS as LAYOUT_THREADS
 from tomecast.speed import Speeds
 from tomecast.textprep import TextPrep
+
+if TYPE_CHECKING:  # the AI pass is only loaded when it's turned on
+    from tomecast.ai.cleanup_pass import PassResult, ServerFactory
+    from tomecast.ai.judge import JudgedBook, LeftOut
 
 SCREENS = ("drop", "chapters", "voice", "names", "converting", "done")
 THEME_SETTINGS = ("system", "dark", "light")
@@ -137,6 +145,47 @@ LAYOUT_EXTRA_MISSING = (
     "Reading complex layouts with AI needs Tomecast's layout extra. Add it with "
     "{command}, then open Tomecast again."
 )
+
+# "Tidy up with AI" (mockup ai-pass-A, design 1A): the muted note under the switches, the
+# consent block's lines, and the labels while it works and after.
+AI_DOWNLOAD = f"{sum(asset.size for asset in AI_CLEANUP_ASSETS) / 1e9:.2f} GB"  # "1.07 GB"
+AI_NOTE = "TIDY UP WITH AI LEAVES OUT STRAY LINES, LIKE LEFTOVER HEADERS"
+AI_NOTE_DOWNLOAD = f"{AI_NOTE} · {AI_DOWNLOAD} DOWNLOAD ONCE"
+AI_EXPLANATION = (
+    "The AI pass reads the book\u2019s short lines and leaves out the ones that aren\u2019t part "
+    "of it, like leftover headers and picture labels. It never changes a word. You can put "
+    "back anything it leaves out."
+)
+AI_MODEL_LINE = f"LFM3-1.7B BY LIQUID AI · {AI_DOWNLOAD}, DOWNLOADED ONCE · RUNS ON THIS COMPUTER"
+AI_LICENCE_LINE = f"LICENCE · {LFM3_LICENCE.name} · {LFM3_LICENCE.short}".upper()
+AI_STEPS = ("off", "consent", "working", "done")
+
+
+def _ai_minutes_left(seconds: float) -> str:
+    """``"ABOUT 2 MIN LEFT"``."""
+    return f"ABOUT {max(1, math.ceil(seconds / 60 - 0.25))} MIN LEFT"
+
+
+def ai_rows(
+    groups: Sequence[LeftOut], restored: frozenset[tuple[int, int]]
+) -> list[dict[str, Any]]:
+    """The rows of the "Left out by the AI pass" list: each group's text, how many times it
+    was left out ("25" and a multiplication sign), where ("IN 11 CHAPTERS", or the one
+    chapter's title), and whether it was put back."""
+    rows = []
+    for group in groups:
+        chapters = len(group.chapters)
+        where = f"IN {chapters} CHAPTERS" if chapters > 1 else (group.chapters or ("",))[0].upper()
+        rows.append(
+            {
+                "text": group.text,
+                "count": f"{len(group.places)}\u00d7",
+                "where": where,
+                "back": set(group.places) <= restored,
+            }
+        )
+    return rows
+
 
 # Voice menu groups, and the order of voices in each (as in the maintainer's mockup).
 VOICE_GROUPS = (
@@ -482,6 +531,16 @@ class Backend(QObject):
     audioLengthChanged = Signal()
     doneSummaryChanged = Signal()
     warningsChanged = Signal()
+    # AI pass
+    aiCleanupChanged = Signal()
+    aiStepChanged = Signal()
+    aiNoteChanged = Signal()
+    aiProgressLabelChanged = Signal()
+    aiChaptersDoneChanged = Signal()
+    aiChaptersTotalChanged = Signal()
+    aiLeftOutChanged = Signal()
+    aiLeftOutLabelChanged = Signal()
+    aiListShownChanged = Signal()
 
     # To the worker (queued: the worker lives on its own thread).
     _jobRequested = Signal(object)
@@ -504,6 +563,7 @@ class Backend(QObject):
         speed_probe: SpeedProbe = probe_speeds,
         engine_check: SelfCheckFor | None = None,
         make_layout: layout_pass.LayoutFactory = layout_pass.default_layout,
+        ai_server: ServerFactory | None = None,
     ) -> None:
         super().__init__(parent)
         # A file in tomecast.oslayer.config_dir(), never the Windows registry: run() calls
@@ -628,6 +688,24 @@ class Backend(QObject):
         self._audioLength = ""
         self._doneSummary = ""
         self._warnings: list[str] = []
+        # AI pass ("Tidy up with AI"): off for every book until ticked.
+        self._aiCleanup = False
+        self._aiStep = "off"
+        self._aiNote = ""
+        self._aiProgressLabel = ""
+        self._aiChaptersDone = 0
+        self._aiChaptersTotal = 0
+        self._aiLeftOut: list[dict[str, Any]] = []
+        self._aiLeftOutLabel = ""
+        self._aiListShown = True
+        self._ai_job: int | None = None
+        self._ai_cancel: threading.Event | None = None
+        self._ai_started: float | None = None  # when it started judging (for the time left)
+        self._judged: JudgedBook | None = None  # this book's AI pass, kept while it's open
+        self._ai_groups: list[LeftOut] = []
+        self._ai_restored: frozenset[tuple[int, int]] = frozenset()
+        self._ai_restore_job: int | None = None
+        self._refresh_ai_note()
 
         hints = QGuiApplication.styleHints()
         hints.colorSchemeChanged.connect(self._update_theme)
@@ -644,6 +722,7 @@ class Backend(QObject):
             speed_probe=speed_probe,
             **({"engine_check": engine_check} if engine_check is not None else {}),
             make_layout=make_layout,
+            ai_server=ai_server,
         )
         self._worker.moveToThread(self._thread)
         self._jobRequested.connect(self._worker.run)
@@ -662,6 +741,9 @@ class Backend(QObject):
         self._worker.speedsKnown.connect(self._on_speeds)
         self._worker.layoutProgress.connect(self._on_layout_progress)
         self._worker.layoutRead.connect(self._on_layout_read)
+        self._worker.aiProgressed.connect(self._on_ai_progress)
+        self._worker.aiFinished.connect(self._on_ai_finished)
+        self._worker.aiRestored.connect(self._on_ai_restored)
         self._thread.start()
         # The card's name, and how fast it and the CPU voice (measured once per engine build
         # and device, then remembered).
@@ -791,6 +873,21 @@ class Backend(QObject):
     doneSummary: str = _field(str, "doneSummary", doneSummaryChanged)
     warnings: list[str] = _field(list, "warnings", warningsChanged)
 
+    # --- Properties: the AI pass -----------------------------------------------------------
+
+    aiCleanup: bool = _field(bool, "aiCleanup", aiCleanupChanged)
+    aiStep: str = _field(str, "aiStep", aiStepChanged)
+    aiNote: str = _field(str, "aiNote", aiNoteChanged)
+    aiProgressLabel: str = _field(str, "aiProgressLabel", aiProgressLabelChanged)
+    aiChaptersDone: int = _field(int, "aiChaptersDone", aiChaptersDoneChanged)
+    aiChaptersTotal: int = _field(int, "aiChaptersTotal", aiChaptersTotalChanged)
+    aiLeftOut: list[dict[str, Any]] = _field(list, "aiLeftOut", aiLeftOutChanged)
+    aiLeftOutLabel: str = _field(str, "aiLeftOutLabel", aiLeftOutLabelChanged)
+    aiListShown: bool = _field(bool, "aiListShown", aiListShownChanged)
+    aiExplanation = cast(str, Property(str, lambda self: AI_EXPLANATION, constant=True))
+    aiModelLine = cast(str, Property(str, lambda self: AI_MODEL_LINE, constant=True))
+    aiLicenceLine = cast(str, Property(str, lambda self: AI_LICENCE_LINE, constant=True))
+
     # --- Slots: app ------------------------------------------------------------------------
 
     @Slot(str)
@@ -837,6 +934,10 @@ class Backend(QObject):
         current = self._screen
         if screen == current or current == "converting":
             return
+        if screen in ("voice", "names") and self._aiStep == "working":
+            return  # Choose a voice waits for the AI pass
+        if screen == "voice" and self._aiStep == "consent":
+            self.setAiCleanup(False)  # going on without saying yes to the download: not now
         if screen == "drop":
             self._close_book()  # the drop screen is where no book is loaded yet
             self._show("drop")
@@ -975,6 +1076,65 @@ class Backend(QObject):
         if self._aiLayoutBusy:
             self._stop_layout()
 
+    # --- Slots: the AI pass ("Tidy up with AI") -------------------------------------------
+
+    @Slot(bool)
+    def setAiCleanup(self, on: bool) -> None:
+        """Tick or untick "Tidy up with AI". The first tick shows what it downloads and its
+        licence (``aiStep`` "consent") unless its files are already here, when it starts at
+        once. Unticking puts the book back as the rules alone clean it, and stops a pass that's
+        running; ticking again uses this book's pass, if it ran."""
+        if on == self._aiCleanup or self._screen == "converting" or self._raw_book is None:
+            return
+        if not on:
+            self._stop_ai()
+            self._update("aiCleanup", False)
+            self._update("aiStep", "off")
+            self._apply_cleanup(keep_selection=True)
+            return
+        self._update("aiCleanup", True)
+        if self._judged is not None:
+            self._update("aiStep", "done")
+            self._apply_cleanup(keep_selection=True)
+        elif self._ai_installed():
+            self._start_ai(consented=False)
+        else:
+            self._update("aiStep", "consent")
+
+    @Slot()
+    def acceptAiDownload(self) -> None:
+        """ "Download and tidy up": the user's consent to the download, after the licence."""
+        if self._aiStep == "consent":
+            self._start_ai(consented=True)
+
+    @Slot()
+    def openAiLicence(self) -> None:
+        """ "Read the licence": the LFM Open License v1.0, at the pinned model's commit."""
+        QDesktopServices.openUrl(QUrl(LFM3_LICENCE.url))
+
+    @Slot()
+    def stopAiCleanup(self) -> None:
+        """Stop the pass now: what it did so far is dropped and the switch unticked."""
+        if self._aiStep == "working":
+            self.setAiCleanup(False)
+
+    @Slot(int)
+    def restoreAiLine(self, row: int) -> None:
+        """Put back every line of the row's group (on the worker; the book follows)."""
+        if 0 <= row < len(self._ai_groups):
+            self._set_restored(self._ai_restored | set(self._ai_groups[row].places))
+
+    @Slot(int)
+    def leaveOutAiLine(self, row: int) -> None:
+        """Leave the row's lines out again."""
+        if 0 <= row < len(self._ai_groups):
+            self._set_restored(self._ai_restored - set(self._ai_groups[row].places))
+
+    @Slot(bool)
+    def setAiListShown(self, on: bool) -> None:
+        """ "Hide" folds the list of left-out lines to its heading; "Show" opens it again."""
+        self._update("aiListShown", on)
+
     # --- Slots: voice ----------------------------------------------------------------------
 
     @Slot(str)
@@ -1064,6 +1224,7 @@ class Backend(QObject):
         if (
             self._screen == "converting"
             or self._loading  # a book is being read: the result would replace this one
+            or self._aiStep == "working"
             or self._book is None
             or self._book_path is None
         ):
@@ -1170,6 +1331,7 @@ class Backend(QObject):
         self._shut_down = True
         self._cancel_layout_job()
         self._worker.stop()
+        self._stop_ai()  # the AI pass's llama-server stops at once, too
         # cancel() refuses (False) exactly when packaging has begun, deciding under the
         # control's own lock, so a commit can't slip in between looking and cancelling.
         packaging = self._control is not None and not self._control.cancel()
@@ -1211,6 +1373,7 @@ class Backend(QObject):
             self._update("loading", False)
             return
         book = read.book
+        self._reset_ai()  # off for every book until ticked
         self._raw_book = self._rules_book = book
         self._layout_book = None
         self._book_path = self._read_path
@@ -1400,6 +1563,7 @@ class Backend(QObject):
         keeping the voice and speed."""
         self._stop_preview()
         self._cancel_layout_job()
+        self._reset_ai()  # a pass that's running stops, and the switch goes off
         self._raw_book = None
         self._rules_book = self._layout_book = None
         self._rules_names, self._layout_names, self._layout_done = [], [], ""
@@ -1429,13 +1593,16 @@ class Backend(QObject):
         )
 
     def _apply_cleanup(self, *, keep_selection: bool, read: BookRead | None = None) -> None:
-        """Clean the book as read with the current switches and refresh the chapter list. The
-        worker cleans a book as it reads it (``read``): that result is used if the switches
-        haven't changed since."""
+        """Clean the book as read (or as the AI pass left it) with the current switches and
+        refresh the chapter list. The worker cleans a book as it reads it (``read``): that
+        result is used if the switches haven't changed since and the AI pass hasn't run."""
         if self._raw_book is None:
             return
         options = self._cleanup_options()
-        if read is not None and read.cleaned is not None and read.cleaned_with == options:
+        judged = self._judged if self._aiCleanup and self._aiStep == "done" else None
+        if judged is not None:
+            result = clean(judged.book, options)
+        elif read is not None and read.cleaned is not None and read.cleaned_with == options:
             result = read.cleaned
         else:
             result = clean(self._raw_book, options)
@@ -1489,6 +1656,136 @@ class Backend(QObject):
             else ""
         )
         return LAYOUT_OFFER.format(download=download, licence=layout_pass.ADDON.licence.upper())
+
+    # --- The AI pass ------------------------------------------------------------------------
+
+    def _ai_installed(self) -> bool:
+        """Whether the AI pass's files are here, so ticking it downloads nothing."""
+        return not any(
+            needs_download(asset, self._data_root, verify=False) for asset in AI_CLEANUP_ASSETS
+        )
+
+    def _refresh_ai_note(self) -> None:
+        self._update("aiNote", AI_NOTE if self._ai_installed() else AI_NOTE_DOWNLOAD)
+
+    def _start_ai(self, *, consented: bool) -> None:
+        """Run the AI pass on the worker. Its progress shows under the switches."""
+        if self._raw_book is None:
+            return
+        units = len(self._raw_book.raw) if self._raw_book.raw else len(self._raw_book.chapters)
+        self._ai_job = next(self._jobs)
+        self._ai_cancel = threading.Event()
+        self._ai_started = None
+        self._update("aiChaptersDone", 0)
+        self._update("aiChaptersTotal", units)
+        if consented and not self._ai_installed():
+            self._update("aiProgressLabel", f"AI PASS · DOWNLOADING ONCE · 0% OF {AI_DOWNLOAD}")
+        else:
+            self._update("aiProgressLabel", f"AI PASS · CHAPTER 1 OF {units}")
+        self._update("aiStep", "working")
+        self._jobRequested.emit(
+            AiCleanupJob(self._ai_job, self._raw_book, consented, self._ai_cancel)
+        )
+
+    def _stop_ai(self) -> None:
+        """Stop a pass that's running, now: its llama-server is stopped, so a request
+        waiting on it ends at once. Its result, when the worker gets there, is dropped."""
+        self._ai_job = None
+        if self._ai_cancel is not None:
+            self._ai_cancel.set()
+            self._ai_cancel = None
+            if "tomecast.ai.llama" in sys.modules:  # loaded only once a pass has run
+                from tomecast.ai.llama import stop_all_servers
+
+                stop_all_servers()
+
+    def _reset_ai(self) -> None:
+        """Forget the AI pass (a new book, or none): the switch goes off."""
+        self._stop_ai()
+        self._judged = None
+        self._ai_groups = []
+        self._ai_restored = frozenset()
+        self._ai_restore_job = None
+        for name, value in (
+            ("aiCleanup", False), ("aiStep", "off"), ("aiProgressLabel", ""),
+            ("aiChaptersDone", 0), ("aiChaptersTotal", 0), ("aiLeftOut", []),
+            ("aiLeftOutLabel", ""), ("aiListShown", True),
+        ):  # fmt: skip
+            self._update(name, value)
+        self._refresh_ai_note()
+
+    def _set_restored(self, places: set[tuple[int, int]] | frozenset[tuple[int, int]]) -> None:
+        """Put back exactly these left-out lines: the list shows it now, and the book is made
+        again on the worker."""
+        if self._judged is None or frozenset(places) == self._ai_restored:
+            return
+        self._ai_restored = frozenset(places)
+        self._refresh_ai_list()
+        self._ai_restore_job = next(self._jobs)
+        self._jobRequested.emit(AiRestoreJob(self._ai_restore_job, self._judged, self._ai_restored))
+
+    def _refresh_ai_list(self) -> None:
+        rows = ai_rows(self._ai_groups, self._ai_restored)
+        lines = sum(len(group.places) for group in self._ai_groups)
+        back = sum(
+            len(group.places)
+            for group, row in zip(self._ai_groups, rows, strict=True)
+            if row["back"]
+        )
+        label = f"LEFT OUT BY THE AI PASS · {lines:,} LINE{'' if lines == 1 else 'S'}"
+        self._update("aiLeftOutLabel", f"{label} · {back:,} PUT BACK" if back else label)
+        self._update("aiLeftOut", rows)
+
+    @Slot(int, object)
+    def _on_ai_progress(self, job: int, update: AiUpdate) -> None:
+        if job != self._ai_job:
+            return
+        if update.stage == "downloading":
+            size = f"{update.total_bytes / 1e9:.2f} GB" if update.total_bytes else AI_DOWNLOAD
+            label = f"AI PASS · DOWNLOADING ONCE · {update.percent}% OF {size}"
+            self._update("aiProgressLabel", label)
+            return
+        if self._ai_started is None:
+            self._ai_started = time.monotonic()
+        total = max(1, update.total)
+        self._update("aiChaptersTotal", update.total)
+        self._update("aiChaptersDone", update.done)
+        label = f"AI PASS · CHAPTER {min(update.done + 1, total)} OF {total}"
+        elapsed = time.monotonic() - self._ai_started
+        if 0 < update.done < total and elapsed > 0:
+            label += " · " + _ai_minutes_left(elapsed / update.done * (total - update.done))
+        self._update("aiProgressLabel", label)
+
+    @Slot(int, object)
+    def _on_ai_finished(self, job: int, result: PassResult | None) -> None:
+        if job != self._ai_job:
+            return  # stopped, or another book opened meanwhile
+        self._ai_job = None
+        self._ai_cancel = None
+        self._refresh_ai_note()
+        if result is None or result.judged is None:
+            # It didn't run: the book is cleaned by the rules alone, and the banner says why.
+            self._update("aiCleanup", False)
+            self._update("aiStep", "off")
+            if result is not None and result.note:
+                self._update("errorMessage", result.note)
+            return
+        self._judged = result.judged
+        self._ai_groups = result.judged.left_out()
+        self._ai_restored = frozenset()
+        self._refresh_ai_list()
+        self._update("aiStep", "done")
+        self._apply_cleanup(keep_selection=True)
+        if result.note:  # it stopped partway: what it did is kept, and the banner says so
+            self._update("errorMessage", result.note)
+
+    @Slot(int, object)
+    def _on_ai_restored(self, job: int, judged: JudgedBook) -> None:
+        if job != self._ai_restore_job:
+            return  # a later click is on its way
+        self._ai_restore_job = None
+        self._judged = judged
+        self._apply_cleanup(keep_selection=True)
 
     def _update(self, name: str, value: object) -> None:
         """Set the property ``name`` and emit ``<name>Changed`` if its value changed."""
