@@ -862,7 +862,7 @@ _STEPS: tuple[Callable[[str], str], ...] = (
 
 # The one-word abbreviations the rules above can say in full when they're written with a full
 # stop, in lowercase: "Mr." is "Mister", "St." is "Saint" or "Street", "Vol. 2" is "volume
-# two". The name finder doesn't list them (tomecast.names).
+# two". The name finder asks the rules where they do, and doesn't count those (tomecast.names).
 EXPANDED_ABBREVIATIONS = frozenset(
     {key.lower() for key in (*_TITLES, *_STREETS, *_SUFFIXES)}
     | {a.lower() for a in _MONTH_ABBREVIATIONS}
