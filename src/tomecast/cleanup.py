@@ -16,7 +16,7 @@ The rules (see "Cleanup" in docs/architecture.md):
 ``footnotes``
     Footnote text: dropped (the default), read at the end of its chapter, or kept where
     it was printed. A chapter that is nothing but notes (an "Endnotes" section) is dropped
-    whole, title and all, when its notes are.
+    whole, title and all, when its notes are, unless its title refers to a note.
 ``links``
     Web addresses and email addresses.
 ``captions``
@@ -275,8 +275,16 @@ def _clean_chapter(
 
 
 def _only_notes(raw: RawChapter) -> bool:
-    """Return whether a chapter has text and all of it is footnotes."""
-    return bool(raw.blocks) and all(block.role is Role.FOOTNOTE for block in raw.blocks)
+    """Return whether a chapter is a section of notes: it has text, all of it footnotes.
+
+    A title with a note reference in it ("Part One¹") isn't a notes section's title: it heads
+    a chapter with no text of its own, followed only by the note on the title.
+    """
+    return (
+        bool(raw.blocks)
+        and all(block.role is Role.FOOTNOTE for block in raw.blocks)
+        and MARKER_START not in raw.title
+    )
 
 
 # --- Page furniture ----------------------------------------------------------------------------

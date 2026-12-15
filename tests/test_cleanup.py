@@ -276,6 +276,23 @@ def test_the_marker_characters_in_a_books_own_text_lose_no_words(
     assert result.removed == ()
 
 
+def test_a_title_with_a_note_over_only_that_note_is_not_a_section_of_notes() -> None:
+    """A part's title with a note on it, and no text of its own, is followed by nothing but
+    that note. Its title is still read when the note is dropped."""
+    part = RawChapter(
+        f"Part One{MARKER_START}1{MARKER_END}",
+        (Block((f"{MARKER_START}1{MARKER_END} A note on the part.",), role=Role.FOOTNOTE),),
+    )
+    story = RawChapter("Chapter 1", (Block(("The story.",)),))
+    book = Book("B", (), None, (), raw=(part, story))
+
+    dropped = clean(book)
+    assert dropped.book.chapters == (Chapter("Part One", ()), Chapter("Chapter 1", ("The story.",)))
+    assert [(r.rule, r.text) for r in dropped.removed] == [("footnotes", "A note on the part.")]
+    at_end = clean(book, CleanupOptions(footnotes="end")).book.chapters
+    assert at_end[0] == Chapter("Part One", ("A note on the part.",))
+
+
 # --- Links and captions ------------------------------------------------------------------------
 
 
