@@ -33,7 +33,7 @@ from tomecast.downloads import Cancelled, Consent, DownloadReporter, IsCancelled
 from tomecast.machine import voice_threads
 from tomecast.readers import format_of
 from tomecast.readers.heron import DEFAULT_THREADS, heron_layout
-from tomecast.readers.pdf import _Char, _page_list, _PageBlock, read_pdf
+from tomecast.readers.pdf import ScannedPages, _Char, _page_list, _PageBlock, read_pdf
 from tomecast.readers.pdf_layout import HeronLayout, Label
 
 ADDON = manifest.LAYOUT_ADDON
@@ -149,8 +149,12 @@ def read_with_layout(
     on_page: PageProgress | None = None,
     cancelled: IsCancelled | None = None,
     make_layout: LayoutFactory = default_layout,
+    scanned: ScannedPages | None = None,
 ) -> LayoutResult:
     """Read the PDF at ``path`` with the AI layout pass (the model must be downloaded).
+    ``scanned`` holds pages the OCR add-on read (:mod:`tomecast.ocr`): they're taken as it
+    read them (the pass reads the pages with text), so a book read with OCR can be read
+    with the pass too.
 
     ``on_page`` hears how far it got: first ``(0, pages, None)`` once the model has loaded
     (so a model that can't be loaded shows no progress for a pass that never started), then
@@ -171,7 +175,7 @@ def read_with_layout(
     layout = make_layout(root, threads)
     if on_page is not None:
         on_page(0, pages, None)
-    book = read_pdf(path, layout=_Watched(layout, pages, on_page, cancelled))
+    book = read_pdf(path, layout=_Watched(layout, pages, on_page, cancelled), scanned=scanned)
     return LayoutResult(
         book=book,
         pages=pages,

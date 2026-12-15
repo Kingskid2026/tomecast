@@ -18,6 +18,7 @@ import sys
 import tempfile
 import threading
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -34,12 +35,12 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import QDesktopServices, QGuiApplication
 
-from tomecast import layout_pass, voices
+from tomecast import layout_pass, ocr, voices
 from tomecast.book import Book
 from tomecast.chunking import split_sentences
 from tomecast.cleanup import CleanupOptions, clean
 from tomecast.downloads import Asset, build_in_use, data_dir, needs_download
-from tomecast.engines import ming
+from tomecast.engines import llamacpp, ming
 from tomecast.engines.audiocpp import (
     DEFAULT_VOICE,
     VOICES,
@@ -48,7 +49,7 @@ from tomecast.engines.audiocpp import (
 )
 from tomecast.gui.fixes import BadFix, FixLists, FixNotSaved, Scope
 from tomecast.gui.images import CoverSink, usable_cover
-from tomecast.gui.models import DEFAULT_SPEEDUP, ChapterModel
+from tomecast.gui.models import DEFAULT_SPEEDUP, ChapterModel, about_time
 from tomecast.gui.worker import (
     BookRead,
     ConversionWorker,
@@ -60,12 +61,14 @@ from tomecast.gui.worker import (
     LayoutJob,
     LayoutRead,
     LayoutUpdate,
+    OcrJob,
     PreviewJob,
     ReadJob,
     ScanJob,
     SelfCheckFor,
     SpeedProbe,
     TimedControl,
+    gigabytes,
     kokoro_engine,
     megabytes,
     preview_file,
@@ -81,6 +84,7 @@ from tomecast.packaging import portable_name
 from tomecast.pronunciations import NOT_UTF8, book_list_path
 from tomecast.readers import FORMATS, SUFFIXES
 from tomecast.readers.heron import DEFAULT_THREADS as LAYOUT_THREADS
+from tomecast.readers.scanned import ScannedText, seconds_per_page
 from tomecast.speed import Speeds
 from tomecast.textprep import TextPrep
 
@@ -97,6 +101,10 @@ FORMATS_LABEL = " · ".join(FORMATS)  # only what Tomecast can read today
 COMING_SOON: dict[str, str] = {}
 _FORMAT_LIST = f"{', '.join(FORMATS[:-1])} and {FORMATS[-1]}"
 STOPPED_MESSAGE = "Stopped. Start again to continue where you left off."
+# The drop screen when a scan is dropped (design 2A): the question, then the page grid.
+SCAN_TITLE = "THIS PDF IS A SCAN"
+SCAN_READING = "READING PAGE {page:,} OF {pages:,}"
+SCAN_DOWNLOAD = "DOWNLOADING THE OCR MODEL ONCE · 0% OF {size}"
 UNKNOWN_TIME = "--:--:--"
 # How long closing the window waits for the worker, twice over (packaging aside).
 SHUTDOWN_WAIT_MS = 7_500
@@ -483,6 +491,17 @@ class Backend(QObject):
     doneSummaryChanged = Signal()
     warningsChanged = Signal()
 
+    scanStateChanged = Signal()
+    scanTitleChanged = Signal()
+    scanFactsChanged = Signal()
+    scanModelLineChanged = Signal()
+    scanStatusChanged = Signal()
+    scanPagesChanged = Signal()
+    scanDoneChanged = Signal()
+    scanCurrentChanged = Signal()
+    scanUnreadChanged = Signal()
+    scanFileChanged = Signal()
+
     # To the worker (queued: the worker lives on its own thread).
     _jobRequested = Signal(object)
     _shutdownRequested = Signal()
@@ -533,6 +552,8 @@ class Backend(QObject):
         self._layout_job: int | None = None
         self._layout_stop: threading.Event | None = None  # stops the pass in progress
         self._layout_done = ""  # the note once the pass has read the book
+        # The pages OCR read, for a scan (or a PDF's picture pages): the pass reads them so too.
+        self._scanned: ScannedText | None = None
         self._book: Book | None = None  # cleaned with the skip switches
         self._book_path: Path | None = None
         self._cover_count = 0
@@ -545,6 +566,10 @@ class Backend(QObject):
         self._notice = ""  # the banner's sentence while a book goes on (it moved to the CPU)
         self._preview_cache: Path | None = None
         self._shut_down = False
+        # A scan dropped on the window: what reading it takes, and the job reading it.
+        self._scan_offer: ocr.Offer | None = None
+        self._scan_job: int | None = None
+        self._scan_control: ocr.ScanControl | None = None
         fixed_assets = None if assets is None else tuple(assets)
         # The files a run needs depend on the voice (Kokoro or Ming) and whether it uses the
         # graphics card.
@@ -628,6 +653,17 @@ class Backend(QObject):
         self._audioLength = ""
         self._doneSummary = ""
         self._warnings: list[str] = []
+        # Scan (the drop screen, while a scan is asked about or read)
+        self._scanState = ""  # "", "question" or "reading"
+        self._scanTitle = ""
+        self._scanFacts = ""
+        self._scanModelLine = ""
+        self._scanStatus = ""
+        self._scanPages = 0
+        self._scanDone = 0
+        self._scanCurrent = -1  # the page being read (its dot is the accent), -1 for none
+        self._scanUnread: list[int] = []
+        self._scanFile = ""
 
         hints = QGuiApplication.styleHints()
         hints.colorSchemeChanged.connect(self._update_theme)
@@ -662,6 +698,9 @@ class Backend(QObject):
         self._worker.speedsKnown.connect(self._on_speeds)
         self._worker.layoutProgress.connect(self._on_layout_progress)
         self._worker.layoutRead.connect(self._on_layout_read)
+        self._worker.scanFound.connect(self._on_scan_found)
+        self._worker.scanProgress.connect(self._on_scan_progress)
+        self._worker.cancelled.connect(self._on_cancelled)
         self._thread.start()
         # The card's name, and how fast it and the CPU voice (measured once per engine build
         # and device, then remembered).
@@ -720,6 +759,19 @@ class Backend(QObject):
     aiLayoutBusy: bool = _field(bool, "aiLayoutBusy", aiLayoutBusyChanged)
     aiLayoutPages: int = _field(int, "aiLayoutPages", aiLayoutPagesChanged)
     aiLayoutPagesDone: int = _field(int, "aiLayoutPagesDone", aiLayoutPagesDoneChanged)
+
+    # --- Properties: a scan (the drop screen, design 2A) -----------------------------------
+
+    scanState: str = _field(str, "scanState", scanStateChanged)
+    scanTitle: str = _field(str, "scanTitle", scanTitleChanged)
+    scanFacts: str = _field(str, "scanFacts", scanFactsChanged)
+    scanModelLine: str = _field(str, "scanModelLine", scanModelLineChanged)
+    scanStatus: str = _field(str, "scanStatus", scanStatusChanged)
+    scanPages: int = _field(int, "scanPages", scanPagesChanged)
+    scanDone: int = _field(int, "scanDone", scanDoneChanged)
+    scanCurrent: int = _field(int, "scanCurrent", scanCurrentChanged)
+    scanUnread: list[int] = _field(list, "scanUnread", scanUnreadChanged)
+    scanFile: str = _field(str, "scanFile", scanFileChanged)
 
     def _get_selection_summary(self) -> dict[str, str]:
         family = voices.engine_of(self._voice)
@@ -863,7 +915,7 @@ class Backend(QObject):
     @Slot(QUrl)
     def openBook(self, url: QUrl | str) -> None:
         """Read a book (a ``file://`` URL or a path) on the worker, then show its chapters."""
-        if self._screen == "converting" or self._shut_down:
+        if self._screen == "converting" or self._shut_down or self._scanState == "reading":
             return
         path = _local_path(url)
         if path is None:
@@ -891,14 +943,51 @@ class Backend(QObject):
         self._update("errorMessage", "")
         if self._aiLayoutBusy:
             self._stop_layout()  # the new book replaces the one it reads
+        self._clear_scan()
         self._update("loading", True)
         self._cancel_read_job()  # the new book replaces one still being read
         self._read_job = next(self._jobs)
         self._read_path = path
         self._read_stop = threading.Event()
         self._jobRequested.emit(
-            ReadJob(self._read_job, path, self._cleanup_options(), stop=self._read_stop)
+            ReadJob(
+                self._read_job,
+                path,
+                self._cleanup_options(),
+                stop=self._read_stop,
+                use_gpu=self._using_gpu,
+                threads=self._cpu_threads,
+            )
         )
+
+    # --- Slots: a scan ---------------------------------------------------------------------
+
+    @Slot()
+    def readScannedPages(self) -> None:
+        """Read the pages: the answer to the scan question, and the consent to download the
+        OCR add-on (its size is on the question). The page grid shows the progress."""
+        offer = self._scan_offer
+        if offer is None or self._scanState != "question" or self._shut_down:
+            return
+        self._update("errorMessage", "")
+        self._start_scan(offer)
+
+    @Slot()
+    def cancelScan(self) -> None:
+        """Stop reading the pages now. The pages read are kept: the question comes back, and
+        reading again carries on from there."""
+        if self._scan_control is None:
+            return
+        self._scan_control.cancel()
+        self._scan_control = None
+        self._scan_job = None  # what the worker still sends about it is old news
+        self._ask_about_scan()
+
+    @Slot()
+    def dismissScan(self) -> None:
+        """Back to the plain drop screen (Choose another book)."""
+        if self._scanState == "question":
+            self._clear_scan()
 
     @Slot(int, bool)
     def setChapterSelected(self, row: int, selected: bool) -> None:
@@ -960,7 +1049,7 @@ class Backend(QObject):
         self._update("aiLayoutBusy", True)
         threads = max(1, min(LAYOUT_THREADS, self._cpu_threads))
         self._jobRequested.emit(
-            LayoutJob(self._layout_job, self._book_path, self._layout_stop, threads)
+            LayoutJob(self._layout_job, self._book_path, self._layout_stop, threads, self._scanned)
         )
 
     @Slot()
@@ -1168,14 +1257,18 @@ class Backend(QObject):
         # cancel() refuses (False) exactly when packaging has begun, deciding under the
         # control's own lock, so a commit can't slip in between looking and cancelling.
         packaging = self._control is not None and not self._control.cancel()
+        if self._scan_control is not None:
+            self._scan_control.cancel()  # stops the OCR server too
         self._stop_preview()
         self._shutdownRequested.emit()
         if packaging:
             self._thread.wait()
         else:
             stop_all_engines()  # a start-up or request in progress ends now
+            llamacpp.stop_all_servers()
             if not self._thread.wait(SHUTDOWN_WAIT_MS):
                 stop_all_engines()  # one that started meanwhile
+                llamacpp.stop_all_servers()
                 if not self._thread.wait(SHUTDOWN_WAIT_MS):
                     print(
                         "tomecast: the worker didn't stop in time; closing anyway.", file=sys.stderr
@@ -1197,9 +1290,16 @@ class Backend(QObject):
 
     @Slot(int, object)
     def _on_book_read(self, job: int, read: BookRead) -> None:
-        if job != self._read_job:
+        if job == self._scan_job:  # the scan's pages were read
+            if self._scan_offer is not None:
+                self._read_path = self._scan_offer.path
+            self._scan_job = None
+            self._scan_control = None
+            self._clear_scan()
+        elif job == self._read_job:
+            self._read_job = None
+        else:
             return
-        self._read_job = None
         if self._screen == "converting":
             # A book finished reading while another is being converted. Drop it: showing
             # it would strand the conversion that is running.
@@ -1208,6 +1308,7 @@ class Backend(QObject):
         book = read.book
         self._raw_book = self._rules_book = book
         self._layout_book = None
+        self._scanned = read.scanned
         self._book_path = self._read_path
         self._fix_lists = read.fixes
         self._rules_names, self._layout_names, self._layout_done = name_rows(read.names), [], ""
@@ -1227,8 +1328,10 @@ class Backend(QObject):
         self._update("bookLoaded", True)
         self._update("loading", False)
         self._show("chapters")
-        if problem := unreadable_lists(read.fixes):
-            self._update("errorMessage", problem)
+        # Scanned pages read only in part, a PDF's pages that are pictures (left out), and
+        # pronunciation lists that couldn't be read, are named over the chapters.
+        if banner := " ".join(part for part in (read.notice, unreadable_lists(read.fixes)) if part):
+            self._update("errorMessage", banner)
 
     @Slot(str, bool)
     def _on_device(self, description: str, asked: bool) -> None:
@@ -1278,6 +1381,43 @@ class Backend(QObject):
     def _on_download_progress(self, job: int, label: str) -> None:
         if job == self._convert_job:
             self._update("downloadLabel", label)
+        elif job == self._scan_job:  # before page 1, the title shows the download
+            self._update("scanTitle", label)
+            self._update("scanCurrent", -1)
+
+    @Slot(int, object)
+    def _on_scan_found(self, job: int, offer: ocr.Offer) -> None:
+        if job != self._read_job:
+            return
+        self._read_job = None
+        self._update("loading", False)
+        if self._screen == "converting":
+            return
+        self._scan_offer = offer
+        if offer.done == len(offer.pages) and offer.download == 0:
+            self._start_scan(offer)  # read before: the pages come from the cache at once
+            return
+        self._ask_about_scan()
+        self._show("drop")
+
+    @Slot(int, object)
+    def _on_scan_progress(self, job: int, step: ocr.Progress) -> None:
+        if job != self._scan_job:
+            return
+        reading = step.done < step.total
+        self._update("scanDone", step.done)
+        self._update("scanCurrent", step.done if reading else -1)
+        self._update("scanUnread", list(step.unread))
+        page = min(step.done + 1, step.total)
+        self._update("scanTitle", SCAN_READING.format(page=page, pages=step.total))
+        self._update("scanStatus", self._scan_status(step.seconds_left, len(step.unread)))
+
+    @Slot(int)
+    def _on_cancelled(self, job: int) -> None:
+        if job == self._scan_job:  # stopped other than by Cancel (a download's own stop)
+            self._scan_job = None
+            self._scan_control = None
+            self._ask_about_scan()
 
     @Slot(int, object)
     def _on_progress(self, job: int, update: ConvertUpdate) -> None:
@@ -1384,6 +1524,10 @@ class Backend(QObject):
         elif job == self._convert_job:
             self._end_conversion()
             self._show("voice")
+        elif job == self._scan_job:
+            self._scan_job = None
+            self._scan_control = None
+            self._ask_about_scan()  # the pages read are kept: Read the pages carries on
         else:
             return  # a job the window no longer waits for
         self._update("errorMessage", message)
@@ -1391,13 +1535,14 @@ class Backend(QObject):
     # --- Helpers ---------------------------------------------------------------------------
 
     def _close_book(self) -> None:
-        """Forget the book, and any book still being read or having its layout read by AI,
-        keeping the voice and speed."""
+        """Forget the book, and any book still being read (a scan's pages too) or having its
+        layout read by AI, keeping the voice and speed."""
         self._stop_preview()
         self._cancel_layout_job()
         self._raw_book = None
         self._rules_book = self._layout_book = None
         self._rules_names, self._layout_names, self._layout_done = [], [], ""
+        self._scanned = None
         self._book = None
         self._book_path = None
         self._cancel_read_job()
@@ -1413,6 +1558,7 @@ class Backend(QObject):
             ("errorMessage", ""),
         ):  # fmt: skip
             self._update(name, value)
+        self._clear_scan()
 
     def _cleanup_options(self) -> CleanupOptions:
         """The cleanup the switches ask for. Front and back matter is found but not removed:
@@ -1484,6 +1630,88 @@ class Backend(QObject):
             else ""
         )
         return LAYOUT_OFFER.format(download=download, licence=layout_pass.ADDON.licence.upper())
+
+    def _start_scan(self, offer: ocr.Offer) -> None:
+        """Read the scan's pages on the worker, showing the page grid."""
+        self._scan_job = next(self._jobs)
+        self._scan_control = ocr.ScanControl()
+        pages = len(offer.pages)
+        self._update("scanState", "reading")
+        self._update("scanPages", pages)
+        self._update("scanDone", offer.done)
+        self._update("scanUnread", [])
+        self._update("scanFile", offer.path.name.upper())
+        if offer.download:
+            self._update("scanTitle", SCAN_DOWNLOAD.format(size=gigabytes(offer.download)))
+            self._update("scanCurrent", -1)
+        else:
+            page = min(offer.done + 1, pages)
+            self._update("scanTitle", SCAN_READING.format(page=page, pages=pages))
+            self._update("scanCurrent", offer.done if offer.done < pages else -1)
+        self._update("scanStatus", self._scan_status(offer.seconds, 0))
+        self._show("drop")
+        self._jobRequested.emit(
+            OcrJob(
+                self._scan_job,
+                offer,
+                self._scan_control,
+                use_gpu=offer.on_card,
+                threads=self._cpu_threads,
+                options=self._cleanup_options(),
+            )
+        )
+
+    def _ask_about_scan(self) -> None:
+        """The question (design 2A, s1): the page count and the time here, what downloads
+        first, and the licence. After a stop, the time is for the pages still to read."""
+        offer = self._scan_offer
+        if offer is None:
+            self._clear_scan()
+            return
+        if self._scanState == "reading":  # stopped part way: count the pages read since
+            done = max(offer.done, min(self._scanDone, len(offer.pages)))
+            per_page = seconds_per_page(threads=self._cpu_threads, gpu=offer.on_card)
+            offer = replace(
+                offer,
+                done=done,
+                seconds=(len(offer.pages) - done) * per_page,
+                download=ocr.download_size(self._data_root, offer.on_card),
+            )
+            self._scan_offer = offer
+        self._update("scanState", "question")
+        self._update("scanTitle", SCAN_TITLE)
+        pages = len(offer.pages)
+        self._update(
+            "scanFacts",
+            f"{offer.path.name.upper()} · {pages:,} PAGE{'' if pages == 1 else 'S'} · "
+            f"ABOUT {about_time(offer.seconds)} HERE",
+        )
+        download = f" · {gigabytes(offer.download)} DOWNLOAD ONCE" if offer.download else ""
+        self._update("scanModelLine", f"{ocr.MODEL.upper()}{download} · {ocr.LICENCE.upper()}")
+        self._update("scanStatus", "")
+        self._update("scanCurrent", -1)
+
+    def _clear_scan(self) -> None:
+        if self._scan_control is not None:
+            self._scan_control.cancel()
+        self._scan_offer = None
+        self._scan_job = None
+        self._scan_control = None
+        for name, value in (
+            ("scanState", ""), ("scanTitle", ""), ("scanFacts", ""), ("scanModelLine", ""),
+            ("scanStatus", ""), ("scanPages", 0), ("scanDone", 0), ("scanCurrent", -1),
+            ("scanUnread", []), ("scanFile", ""),
+        ):  # fmt: skip
+            self._update(name, value)
+
+    @staticmethod
+    def _scan_status(seconds_left: float, unread: int) -> str:
+        """``"ABOUT 32 MIN LEFT · 1 PAGE COULDN'T BE READ"``."""
+        status = f"ABOUT {about_time(seconds_left)} LEFT"
+        if unread:
+            pages = f"{unread:,} PAGE{'' if unread == 1 else 'S'}"
+            status += f" · {pages} COULDN\u2019T BE READ"
+        return status
 
     def _update(self, name: str, value: object) -> None:
         """Set the property ``name`` and emit ``<name>Changed`` if its value changed."""
