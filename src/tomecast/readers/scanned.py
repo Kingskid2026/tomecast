@@ -19,7 +19,7 @@ A scanned PDF's pages are pictures. Tomecast reads them like this:
    (``merge_area``): fewer, bigger reads. The less sure header and footer lines of a page are
    stacked into one picture and read in one go (:func:`read_together`). Printed lines that lie
    outside every box (:func:`unboxed_text`: a paragraph or heading the layout model missed,
-   or a page of text it took for a picture) aren't read, so their page is flagged.
+   or text it took for a picture it isn't sure of) aren't read, so their page is flagged.
 4. **One block at a time.** Each box is cut from the page drawn at 144 dpi (as MiniCPM-OCR's
    own tools draw PDF pages), with a little margin, and read by the OCR model (MiniCPM-OCR 1.0
    on llama.cpp: :mod:`tomecast.llama_ocr`) behind the small :class:`BlockReader` interface.
@@ -139,7 +139,7 @@ UNBOXED_SOLID = 0.6
 UNBOXED_INK = 64
 INK_SHARE = 0.6  # a pixel is ink if it's darker than this share of the paper's brightness
 LIVE_AFTER = 2  # pages read before the time left comes from this machine's own timing
-PIPELINE_VERSION = "4"  # part of the cache key: bump it when reading changes
+PIPELINE_VERSION = "5"  # part of the cache key: bump it when reading changes
 # Paragraphs in a column are read as one box up to this many square points: about a million
 # pixels at 144 dpi, within the nine tiles of about 448 x 448 MiniCPM-OCR cuts a picture
 # into, so the text isn't shrunk. Measured on a 1906 book: the same accuracy as box by box,
@@ -1096,14 +1096,18 @@ def _left_out_lines(
 ) -> str | None:
     """Why some of the page's printed text wasn't read, if some wasn't: printed lines outside
     every box (:func:`unboxed_text`), as the layout model leaves out a paragraph or a heading
-    now and then. Pictures and furniture count as boxes, but on a page with nothing to read,
-    a picture the layout model isn't sure of (under :data:`FURNITURE_SCORE`) doesn't: a faint
-    or decorated page of text can be taken for one."""
+    now and then. Furniture and pictures count as boxes, except a picture the layout model
+    isn't sure of (under :data:`FURNITURE_SCORE`), whatever else the page has: it can take
+    faint or decorated text for one, a whole page or the body under a chapter's heading, and
+    that text isn't read. A real picture's ink is mostly too tall or too solid to be taken
+    for printed lines (:func:`unboxed_text`)."""
     if image.ink < UNBOXED_INK:
         return None
-    boxes = [*regions, *(item.region for item in planned)]
-    if not planned:
-        boxes = [r for r in boxes if r.label is not Label.PICTURE or r.score >= FURNITURE_SCORE]
+    boxes = [
+        region
+        for region in [*regions, *(item.region for item in planned)]
+        if region.label is not Label.PICTURE or region.score >= FURNITURE_SCORE
+    ]
     found = unboxed_text(image, [pixel_box(to_pixel, r, CROP_MARGIN) for r in boxes], scale)
     if found.marks < UNBOXED_MARKS:
         return None
