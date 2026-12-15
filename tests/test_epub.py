@@ -1,26 +1,32 @@
 """Tests for the EPUB reader. Every book here is built on the fly by ``epub_factory``."""
 
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
+from xml.sax.saxutils import escape
 
 import pytest
 from epub_factory import (
+    DEFLATE64,
     XHTML_1_1_DOCTYPE,
     NavPoint,
     Page,
+    break_checksum,
     build_epub,
     damage_file,
+    mark_compression,
     replace_in_file,
     tiny_png,
     without_file,
     xhtml,
 )
 from format_factory import ALICE_1, ALICE_2, ALICE_3, ISHMAEL, sentences_of
+from lxml import etree
 
 from tomecast.book import Book, Chapter, Cover
 from tomecast.cleanup import CleanupOptions, Footnotes, clean
-from tomecast.readers import InvalidEbookError, epub, read_epub
+from tomecast.readers import InvalidEbookError, _markup, epub, read_epub
 
 
 def spoken_text(book: Book) -> list[str]:
@@ -600,7 +606,7 @@ def test_an_unknown_spine_idref_is_an_error_not_a_skipped_chapter(tmp_path: Path
     path = build_epub(tmp_path / "book.epub", pages)
     replace_in_file(path, "OEBPS/content.opf", 'idref="page2"', 'idref="chapter-two"')
 
-    with pytest.raises(InvalidEbookError, match="'chapter-two', which isn't in the manifest"):
+    with pytest.raises(InvalidEbookError, match="'chapter-two', which isn't in its manifest"):
         read_epub(path)
 
 
@@ -1078,16 +1084,26 @@ def test_utf16_without_a_byte_order_mark_is_decoded(tmp_path: Path, encoding: st
 
 
 @pytest.mark.parametrize(
-    "body",
+    ("body", "problem"),
     [
-        pytest.param("<div>" * 300 + "<p>Deep inside.</p>" + "</div>" * 300, id="300-levels-deep"),
-        pytest.param("<p>" + "word " * 2_100_000 + "</p>", id="10-mb-paragraph"),
+        pytest.param(
+            "<div>" * 300 + "<p>Deep inside.</p>" + "</div>" * 300,
+            "is nested too deeply to read safely",
+            id="300-levels-deep",
+        ),
+        pytest.param(
+            "<p>" + "word " * 2_100_000 + "</p>",
+            "has a single block of text too long to read safely",
+            id="10-mb-paragraph",
+        ),
     ],
 )
-def test_text_past_a_parser_limit_is_an_error_not_silently_lost(tmp_path: Path, body: str) -> None:
+def test_text_past_a_parser_limit_is_an_error_not_silently_lost(
+    tmp_path: Path, body: str, problem: str
+) -> None:
     pages = [Page("book.xhtml", body + "<p>Text after the limit.</p>")]
 
-    with pytest.raises(InvalidEbookError, match=r"book\.xhtml can't be read completely"):
+    with pytest.raises(InvalidEbookError, match=rf"^OEBPS/book\.xhtml {problem}$"):
         read_epub(build_epub(tmp_path / "book.epub", pages))
 
 
@@ -1604,7 +1620,9 @@ def test_a_zip_without_container_xml_is_invalid(tmp_path: Path) -> None:
     path = build_epub(tmp_path / "book.epub", [Page("book.xhtml", "<p>Text.</p>")])
     without_file(path, "META-INF/container.xml")
 
-    with pytest.raises(InvalidEbookError, match=r"container\.xml"):
+    with pytest.raises(
+        InvalidEbookError, match=r"^it's damaged: it has no META-INF/container\.xml$"
+    ):
         read_epub(path)
 
 
@@ -1612,7 +1630,10 @@ def test_a_missing_package_document_is_invalid(tmp_path: Path) -> None:
     path = build_epub(tmp_path / "book.epub", [Page("book.xhtml", "<p>Text.</p>")])
     without_file(path, "OEBPS/content.opf")
 
-    with pytest.raises(InvalidEbookError, match="package document"):
+    with pytest.raises(
+        InvalidEbookError,
+        match=r"^it's damaged: its package document OEBPS/content\.opf is missing$",
+    ):
         read_epub(path)
 
 
@@ -1620,7 +1641,7 @@ def test_a_missing_reading_order_file_fails_loudly(tmp_path: Path) -> None:
     pages = [Page("one.xhtml", "<p>One.</p>"), Page("two.xhtml", "<p>Two.</p>")]
     path = without_file(build_epub(tmp_path / "book.epub", pages), "OEBPS/two.xhtml")
 
-    with pytest.raises(InvalidEbookError, match=r"missing OEBPS/two\.xhtml"):
+    with pytest.raises(InvalidEbookError, match=r"^it's damaged: OEBPS/two\.xhtml is missing$"):
         read_epub(path)
 
 
@@ -1646,7 +1667,10 @@ def test_drm_protected_books_are_refused(tmp_path: Path) -> None:
         extra_files={"META-INF/encryption.xml": encryption},
     )
 
-    with pytest.raises(InvalidEbookError, match="DRM"):
+    with pytest.raises(
+        InvalidEbookError,
+        match=r"^it's DRM-protected, and Tomecast can only read DRM-free books$",
+    ):
         read_epub(path)
 
 
@@ -1684,3 +1708,223 @@ def test_too_much_data_in_total_is_refused(tmp_path: Path, monkeypatch: pytest.M
 
     with pytest.raises(InvalidEbookError, match="too large"):
         read_epub(build_epub(tmp_path / "book.epub", pages))
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "message"),
+    [
+        ("manifest>", "inventory>", r"^it's damaged: its package document has no manifest$"),
+        (
+            "spine>",
+            "order>",
+            r"^it's damaged: its package document has no reading order \(spine\)$",
+        ),
+        (
+            "<spine>",
+            '<spine><itemref idref="nowhere"/>',
+            r"^it's damaged: its reading order names 'nowhere', which isn't in its manifest$",
+        ),
+    ],
+)
+def test_a_damaged_package_document_is_refused_in_words_that_follow_the_file_name(
+    tmp_path: Path, old: str, new: str, message: str
+) -> None:
+    """The window and the command line show these after "couldn't read book.epub:"."""
+    path = build_epub(tmp_path / "book.epub", [Page("book.xhtml", "<p>Text.</p>")])
+    replace_in_file(path, "OEBPS/content.opf", old, new)
+
+    with pytest.raises(InvalidEbookError, match=message):
+        read_epub(path)
+
+
+# --- Damaged files -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("damage", [break_checksum, damage_file])
+@pytest.mark.parametrize(("version", "toc_file"), [(3, "OEBPS/nav.xhtml"), (2, "OEBPS/toc.ncx")])
+def test_a_damaged_table_of_contents_leaves_the_chapters_to_the_headings(
+    tmp_path: Path,
+    damage: Callable[[Path, str], Path],
+    version: Literal[2, 3],
+    toc_file: str,
+) -> None:
+    """The table of contents isn't book text, so a damaged one doesn't stop the book: each
+    file starts a chapter titled by its heading, and the book says why."""
+    pages = [
+        Page("one.xhtml", "<h1>Loomings</h1><p>Call me Ishmael.</p>"),
+        Page("two.xhtml", "<h1>The Carpet-Bag</h1><p>I stuffed a shirt or two.</p>"),
+    ]
+    toc = [NavPoint("I. Loomings", "one.xhtml"), NavPoint("II. The Carpet-Bag", "two.xhtml")]
+    path = damage(build_epub(tmp_path / "book.epub", pages, version=version, toc=toc), toc_file)
+
+    book = read_epub(path)
+
+    assert book.chapters == (
+        Chapter("Loomings", ("Call me Ishmael.",)),
+        Chapter("The Carpet-Bag", ("I stuffed a shirt or two.",)),
+    )
+    assert book.warnings == (
+        "The book's table of contents is damaged, so its chapters come from its headings.",
+    )
+
+
+def test_a_book_with_a_readable_table_of_contents_has_no_warnings(tmp_path: Path) -> None:
+    pages = [Page("one.xhtml", "<h1>Loomings</h1><p>Call me Ishmael.</p>")]
+
+    book = read_epub(build_epub(tmp_path / "book.epub", pages, toc=[NavPoint("I", "one.xhtml")]))
+
+    assert book.warnings == ()
+
+
+@pytest.mark.parametrize(
+    ("damage", "problem"),
+    [(break_checksum, "fails its checksum"), (damage_file, "can't be decompressed")],
+)
+def test_a_damaged_file_in_the_reading_order_is_refused_by_name(
+    tmp_path: Path, damage: Callable[[Path, str], Path], problem: str
+) -> None:
+    """Its text can't be read, so the book is refused rather than read without it."""
+    pages = [Page("one.xhtml", "<p>One.</p>"), Page("two.xhtml", "<p>Two.</p>")]
+    path = damage(build_epub(tmp_path / "book.epub", pages), "OEBPS/two.xhtml")
+
+    with pytest.raises(InvalidEbookError, match=rf"^it's damaged: OEBPS/two\.xhtml {problem}$"):
+        read_epub(path)
+
+
+def test_a_file_compressed_in_a_way_zipfile_cant_read_is_refused_by_name(tmp_path: Path) -> None:
+    """zipfile's error for it (NotImplementedError) is a RuntimeError, like its error for a
+    file locked with a password, so it was called locked."""
+    pages = [Page("one.xhtml", "<p>One.</p>"), Page("two.xhtml", "<p>Two.</p>")]
+    path = mark_compression(build_epub(tmp_path / "book.epub", pages), "OEBPS/two.xhtml", DEFLATE64)
+
+    with pytest.raises(
+        InvalidEbookError,
+        match=r"^OEBPS/two\.xhtml is compressed in a way Tomecast can't read$",
+    ):
+        read_epub(path)
+
+
+def test_a_cover_that_fails_its_checksum_is_left_out(tmp_path: Path) -> None:
+    pages = [Page("book.xhtml", "<p>Text.</p>")]
+    cover = tiny_png() + bytes(100)
+    path = break_checksum(
+        build_epub(tmp_path / "book.epub", pages, cover=cover), "OEBPS/images/cover.png"
+    )
+
+    book = read_epub(path)
+
+    assert (book.cover, all_paragraphs(book)) == (None, ["Text."])
+
+
+# --- Limits on markup ----------------------------------------------------------------------
+
+
+def test_dense_markup_is_refused_before_it_is_parsed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A small EPUB can unzip to millions of tags, which take far more memory parsed than
+    their bytes: 16 MB of "<p>a</p>" in a 25 KB file took 700 MB to read. With the real limits,
+    a file of 2.2 million tags is refused before it's parsed."""
+    path = build_epub(tmp_path / "dense.epub", [Page("dense.xhtml", "<p>a</p>" * 1_100_000)])
+    assert path.stat().st_size < 100_000
+
+    def parse(data: bytes, name: str) -> etree._Element:
+        raise AssertionError(f"{name} was parsed")
+
+    monkeypatch.setattr(epub, "parse_document", parse)
+
+    with pytest.raises(
+        InvalidEbookError, match=r"^dense\.epub has more text than Tomecast can read safely$"
+    ):
+        read_epub(path)
+
+
+def test_a_markup_file_too_large_to_parse_safely_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_markup, "MAX_DOCUMENT_BYTES", 5_000)
+    pages = [Page("small.xhtml", "<p>Small.</p>"), Page("big.xhtml", f"<p>{'word ' * 2_000}</p>")]
+
+    with pytest.raises(InvalidEbookError, match=r"^OEBPS/big\.xhtml is too large to read safely$"):
+        read_epub(build_epub(tmp_path / "book.epub", pages))
+
+
+def test_a_book_with_too_much_markup_in_all_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_markup, "MAX_BOOK_MARKUP_BYTES", 30_000)
+    pages = [Page(f"part{n}.xhtml", f"<p>{'word ' * 1_000}</p>") for n in range(10)]
+
+    with pytest.raises(
+        InvalidEbookError, match=r"^book\.epub has more text than Tomecast can read safely$"
+    ):
+        read_epub(build_epub(tmp_path / "book.epub", pages))
+
+
+def test_a_book_with_too_many_tags_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_markup, "MAX_TAGS", 5_000)
+    pages = [Page(f"part{n}.xhtml", "<p>a</p>" * 300) for n in range(10)]
+
+    with pytest.raises(InvalidEbookError, match="has more text than Tomecast can read safely"):
+        read_epub(build_epub(tmp_path / "book.epub", pages))
+
+
+def test_pictures_dont_count_toward_the_limits_on_markup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_markup, "MAX_DOCUMENT_BYTES", 10_000)
+    monkeypatch.setattr(_markup, "MAX_BOOK_MARKUP_BYTES", 20_000)
+    cover = tiny_png() + b"<" * 50_000  # larger than all the markup allowed, and full of "<"
+    path = build_epub(tmp_path / "book.epub", [Page("book.xhtml", "<p>Text.</p>")], cover=cover)
+
+    book = read_epub(path)
+
+    assert book.cover == Cover(cover, "image/png")
+    assert all_paragraphs(book) == ["Text."]
+
+
+def test_base64_in_text_counts_toward_the_limit_on_markup_in_all(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Base64 that's text is text the reader keeps, so it counts toward the book's limit: an
+    EPUB of 34 files, each of 15 MB of "data:text/plain;base64,QUJD…" in paragraphs, took
+    2.1 GB to read when it didn't. Each file here is under the limit on one file."""
+    monkeypatch.setattr(_markup, "MAX_DOCUMENT_BYTES", 20_000)
+    monkeypatch.setattr(_markup, "MAX_BOOK_MARKUP_BYTES", 60_000)
+    text = "data:text/plain;base64," + "QUJD" * 3_000
+    pages = [Page(f"part{n}.xhtml", f"<p>{text}</p>") for n in range(5)]
+
+    assert all_paragraphs(read_epub(build_epub(tmp_path / "one.epub", pages[:1]))) == [text]
+    with pytest.raises(
+        InvalidEbookError, match=r"^book\.epub has more text than Tomecast can read safely$"
+    ):
+        read_epub(build_epub(tmp_path / "book.epub", pages))
+
+
+def test_a_book_as_large_as_the_complete_works_of_shakespeare_is_read_completely(
+    tmp_path: Path,
+) -> None:
+    """The limits leave real books far below them. Project Gutenberg's Complete Works of
+    Shakespeare has 280 files, 40,000 paragraphs, 230,000 tags and 7 MB of markup; so does
+    this book (of public-domain text), and every paragraph of it is read."""
+    texts = [ALICE_1, ALICE_2, ALICE_3, ISHMAEL]
+    pages: list[Page] = []
+    expected: list[str] = []
+    number = 0
+    for file_number in range(1, 281):
+        title = f"Part {file_number}"
+        body = [f"<h2>{title}</h2>"]
+        expected.append(title)
+        for _ in range(145):
+            number += 1
+            text = texts[number % len(texts)]
+            body.append(f'<p id="p{number}"><span>{number}.</span> <em>{escape(text)}</em></p>')
+            expected.append(f"{number}. {text}")
+        pages.append(Page(f"part{file_number}.xhtml", "\n".join(body)))
+    path = build_epub(tmp_path / "shakespeare.epub", pages)
+
+    book = read_epub(path)
+
+    assert spoken_text(book) == expected

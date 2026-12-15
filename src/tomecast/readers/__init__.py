@@ -16,7 +16,7 @@ from pathlib import Path
 from tomecast.book import Book
 from tomecast.readers.docx import read_docx
 from tomecast.readers.epub import read_epub
-from tomecast.readers.errors import InvalidEbookError
+from tomecast.readers.errors import InvalidEbookError, naming_the_book
 from tomecast.readers.fb2 import read_fb2
 from tomecast.readers.html import read_html
 from tomecast.readers.pdf import read_pdf
@@ -134,6 +134,7 @@ __all__ = [
     "Format",
     "InvalidEbookError",
     "format_of",
+    "naming_the_book",
     "read_book",
     "read_docx",
     "read_epub",
