@@ -46,6 +46,7 @@ from typing import IO
 import imageio_ffmpeg  # type: ignore[import-untyped]
 
 from tomecast.book import Cover
+from tomecast.language import normalize_language
 
 _SAMPLE_WIDTH = 2  # bytes per sample: 16-bit PCM
 _BLOCK_FRAMES = 32_768  # frames copied per step: 64 KiB of mono 16-bit audio
@@ -423,12 +424,15 @@ def _tag_text(value: str, limit: int) -> str:
 
 
 def _language_tag(language: str | None) -> str:
-    """The book's language as an ISO 639-2 code ("en", " en" and "en-GB" are "eng"), or ""
-    for none or one not in the table. A three-letter code already is ISO 639-2, so it's kept."""
+    """The book's language as an ISO 639-2 code ("en", " en", "en-GB" and "English" are
+    "eng"), or "" for none or one not in the table. A three-letter code already is ISO 639-2,
+    so it's kept. Anything else is read by :func:`tomecast.language.normalize_language`, the
+    one reader of language tags that text prep and routing use too."""
     primary = (language or "").strip().lower().replace("_", "-").split("-")[0]
     if len(primary) == 3 and primary.isascii() and primary.isalpha():
         return primary
-    return _ISO_639_2.get(primary, "")
+    code = normalize_language(language)
+    return "" if code is None else _ISO_639_2.get(code, "")
 
 
 def _mp3_command(
