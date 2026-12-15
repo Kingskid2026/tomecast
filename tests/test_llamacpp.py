@@ -1,0 +1,297 @@
+"""The shared llama-server runner (tomecast.engines.llamacpp): its command line, its security
+(127.0.0.1, a random key per run), replies and errors, always stopping, and picking the build
+and the card.
+
+No model runs here: a stand-in server (tests/fake_llama.py) answers with canned text.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+import time
+from collections.abc import Iterator
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fake_llama import fake_server
+
+from tomecast import manifest
+from tomecast.engines import llamacpp
+from tomecast.engines.llamacpp import (
+    LlamaDevice,
+    LlamaServer,
+    LlamaServerError,
+    Placement,
+    ServerConfig,
+    device_for,
+    parse_devices,
+    read_events,
+    server_command,
+    stop_all_servers,
+)
+from tomecast.hardware import GpuDevice
+
+
+def _config(**changes: Any) -> ServerConfig:
+    return replace(ServerConfig(Path("llama-server"), Path("m.gguf"), threads=4), **changes)
+
+
+# --- The command line -------------------------------------------------------------------------
+
+
+def test_the_server_listens_on_127_0_0_1_only_and_keeps_its_key_off_the_command_line() -> None:
+    command = server_command(_config(), 8123)
+    assert command[:3] == ["llama-server", "--model", "m.gguf"]
+    assert command[command.index("--host") + 1] == "127.0.0.1"
+    assert command[command.index("--port") + 1] == "8123"
+    assert "--api-key" not in command and "0.0.0.0" not in command
+    assert command[command.index("--threads") + 1] == "4"
+    assert command[-2:] == ["--device", "none"]  # the CPU: a Vulkan build leaves the card alone
+
+
+def test_a_vision_model_brings_its_picture_part_and_keeps_it_off_the_card_on_the_cpu() -> None:
+    command = server_command(_config(mmproj=Path("v.gguf")), 8123)
+    assert command[command.index("--mmproj") + 1] == "v.gguf"
+    assert command[-3:] == ["--device", "none", "--no-mmproj-offload"]
+
+
+def test_on_the_card_the_command_names_it_and_takes_the_add_on_s_own_options() -> None:
+    config = _config(gpu_layers=99, device="Vulkan0", extra_args=("--jinja",))
+    command = server_command(config, 8123)
+    assert command[command.index("--n-gpu-layers") + 1] == "99"
+    assert command[command.index("--device") + 1] == "Vulkan0"
+    assert command[-1] == "--jinja"
+    assert "--device" not in server_command(_config(gpu_layers=99), 8123)
+
+
+# --- Reading a streamed reply -----------------------------------------------------------------
+
+
+def _events(pieces: list[str], finish: str | None = "stop") -> Iterator[bytes]:
+    for piece in pieces:
+        yield b"data: " + json.dumps({"choices": [{"delta": {"content": piece}}]}).encode()
+        yield b""
+    if finish is not None:
+        end = {"choices": [{"delta": {}, "finish_reason": finish}], "timings": {"prompt_n": 786}}
+        yield b"data: " + json.dumps(end).encode()
+        yield b"data: [DONE]"
+
+
+def test_a_streamed_reply_is_put_together() -> None:
+    reply = read_events(_events(["One dollar ", "and eighty-seven cents."]))
+    assert (reply.text, reply.finish, reply.stopped) == (
+        "One dollar and eighty-seven cents.",
+        "stop",
+        None,
+    )
+    assert (reply.prompt_tokens, reply.generated_tokens) == (786, 0)
+
+
+def test_the_guard_stops_reading_a_reply_part_way() -> None:
+    events = _events(["So Della did it. "] + ["and the "] * 500)
+    reply = read_events(events, lambda text: "loop" if text.count("and the") > 5 else None)
+    assert reply.stopped == "loop" and reply.finish is None and len(reply.text) < 200
+    assert len(list(events)) > 100  # the rest was never read
+
+
+def test_a_garbled_stream_is_an_error() -> None:
+    with pytest.raises(LlamaServerError, match="unexpected reply"):
+        read_events(iter([b"data: {not json"]))
+
+
+def test_an_error_part_way_through_a_reply_is_an_error_not_a_short_reply() -> None:
+    # How llama-server reports a failure once streaming has started, then ends the stream.
+    events = [
+        b"data: " + json.dumps({"choices": [{"delta": {"content": "Della "}}]}).encode(),
+        b"",
+        b"data: " + json.dumps({"error": {"code": 500, "message": "slot failed"}}).encode(),
+    ]
+    with pytest.raises(LlamaServerError, match="part way through a reply: slot failed"):
+        read_events(iter(events))
+
+
+def test_a_stream_that_just_ends_is_an_error_not_a_short_reply() -> None:
+    with pytest.raises(LlamaServerError, match="broke off"):
+        read_events(_events(["Della "], finish=None))
+    # Unless the guard had already stopped it: then the reply is what it read, marked.
+    reply = read_events(_events(["Della "], finish=None), lambda text: "enough")
+    assert reply.stopped == "enough"
+
+
+# --- A running server -------------------------------------------------------------------------
+
+
+def _server(tmp_path: Path, **env: str) -> LlamaServer:
+    record = tmp_path / "record.jsonl"
+    environment = {"FAKE_RECORD": str(record), **env}
+    return LlamaServer(_config(executable=fake_server(tmp_path), extra_env=environment))
+
+
+def _records(tmp_path: Path) -> list[dict[str, Any]]:
+    lines = (tmp_path / "record.jsonl").read_text().splitlines()
+    return [json.loads(line) for line in lines]
+
+
+def test_each_run_gets_its_own_random_key_and_every_request_carries_it(tmp_path: Path) -> None:
+    for _ in range(2):
+        with _server(tmp_path, FAKE_PIECES='["So Della ", "did it."]') as server:
+            reply = server.stream_chat({"messages": []}, timeout=30)
+            assert reply.text == "So Della did it."
+            assert server.chat({"messages": []}, timeout=30)["choices"][0]["message"] == {
+                "content": "So Della did it."
+            }
+    starts = [entry for entry in _records(tmp_path) if "key" in entry]
+    keys = [entry["key"] for entry in starts]
+    assert len(keys) == 2 and keys[0] != keys[1] and all(len(key) >= 40 for key in keys)
+    for entry in starts:
+        assert entry["key"] not in " ".join(entry["argv"])  # not readable from the process list
+        assert entry["argv"][entry["argv"].index("--host") + 1] == "127.0.0.1"
+    bodies = [entry["body"] for entry in _records(tmp_path) if "body" in entry]
+    assert [body["stream"] for body in bodies] == [True, False, True, False]
+
+
+def test_a_request_without_the_key_is_refused(tmp_path: Path) -> None:
+    import urllib.error
+    import urllib.request
+
+    with _server(tmp_path) as server:
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{server.port}/v1/chat/completions", data=b"{}"
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            opener.open(request, timeout=10)
+        assert refused.value.code == 401
+
+
+def test_the_server_is_stopped_on_the_way_out_even_after_an_error(tmp_path: Path) -> None:
+    server = _server(tmp_path, FAKE_PIECES='["Della "]', FAKE_ERROR="slot failed")
+    with pytest.raises(LlamaServerError, match="slot failed"), server:
+        pid = server.pid
+        server.stream_chat({"messages": []}, timeout=30)
+    assert pid is not None and not server.running and server.pid is None
+    assert not _alive(pid)
+    with pytest.raises(LlamaServerError, match="isn't running"):
+        server.stream_chat({"messages": []}, timeout=30)
+
+
+def test_a_reply_that_breaks_off_is_an_error(tmp_path: Path) -> None:
+    with (
+        _server(tmp_path, FAKE_PIECES='["Della "]', FAKE_FINISH="none") as server,
+        pytest.raises(LlamaServerError, match="broke off"),
+    ):
+        server.stream_chat({"messages": []}, timeout=30)
+
+
+def test_a_server_that_will_not_start_is_an_error_with_its_log(tmp_path: Path) -> None:
+    server = _server(tmp_path, FAKE_FAIL_START="1")
+    with pytest.raises(LlamaServerError, match="stopped while loading the model") as failed:
+        server.start()
+    assert "out of device memory" in str(failed.value)
+    assert not server.running
+
+
+def test_a_missing_program_is_an_error(tmp_path: Path) -> None:
+    with pytest.raises(LlamaServerError, match="couldn't be started"):
+        LlamaServer(_config(executable=tmp_path / "nowhere")).start()
+
+
+def test_aborting_stops_a_reply_part_way_as_an_error(tmp_path: Path) -> None:
+    pieces = json.dumps(["and the "] * 2000)
+    with _server(tmp_path, FAKE_PIECES=pieces, FAKE_DELAY="0.01") as server:
+        threading.Timer(0.3, stop_all_servers).start()
+        started = time.monotonic()
+        with pytest.raises(LlamaServerError, match="was stopped"):
+            server.stream_chat({"messages": []}, timeout=30)
+        assert time.monotonic() - started < 10
+        assert not server.running
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    # A zombie (not reaped yet) counts as stopped.
+    status = Path(f"/proc/{pid}/status")
+    return not status.exists() or "zombie" not in status.read_text()
+
+
+# --- Which build, and which card --------------------------------------------------------------
+
+LISTING = """\
+load_backend: loaded Vulkan backend
+Available devices:
+  Vulkan0: NVIDIA RTX PRO 1000 Blackwell Generation Laptop GPU (8151 MiB, 7130 MiB free)
+  Vulkan1: AMD Radeon 860M Graphics (RADV KRACKAN1) (16136 MiB, 14475 MiB free)
+"""
+NVIDIA = GpuDevice(1, "Vulkan1", "NVIDIA RTX PRO 1000 Blackwell Generation Laptop GPU", "gpu", 7, 8)
+
+
+def test_the_cards_llama_server_lists_are_read() -> None:
+    devices = parse_devices(LISTING)
+    assert [device.name for device in devices] == ["Vulkan0", "Vulkan1"]
+    assert devices[1].description == "AMD Radeon 860M Graphics (RADV KRACKAN1)"
+    assert (devices[0].total_mib, devices[0].free_mib) == (8151, 7130)
+    assert parse_devices("Available devices:\n") == []
+
+
+def test_the_card_is_the_voice_engine_s_matched_by_name_not_number() -> None:
+    devices = parse_devices(LISTING)
+    # audio.cpp numbers the NVIDIA card 1, llama.cpp 0: the name decides.
+    assert device_for(NVIDIA, devices) == devices[0]
+    assert device_for(None, devices) is None
+    assert device_for(replace(NVIDIA, description="Intel Arc A770"), devices) is None
+
+
+def test_the_vulkan_build_is_downloaded_for_the_card_and_the_cpu_build_otherwise() -> None:
+    assert llamacpp.build_for(True) is manifest.LLAMACPP_VULKAN
+    assert llamacpp.build_for(False) is manifest.LLAMACPP_CPU
+    for asset in manifest.LLAMACPP_ASSETS:
+        assert asset.opt_in and asset.archive == "tar.gz" and len(asset.sha256) == 64
+        assert "/releases/download/llamacpp-v" in asset.url
+
+
+def _builds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, cpu: bool, vulkan: bool) -> None:
+    programs = {
+        manifest.LLAMACPP_CPU: fake_server(tmp_path / "cpu") if cpu else None,
+        manifest.LLAMACPP_VULKAN: fake_server(tmp_path / "vulkan") if vulkan else None,
+    }
+    monkeypatch.setattr(llamacpp, "executable", lambda asset, root: programs[asset])
+
+
+def test_placement_follows_the_voice_engine_s_card(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _builds(tmp_path, monkeypatch, cpu=False, vulkan=True)
+    monkeypatch.setattr(llamacpp, "voice_card", lambda root, use_gpu: NVIDIA if use_gpu else None)
+    monkeypatch.setattr(llamacpp, "llama_devices", lambda program: parse_devices(LISTING))
+    vulkan = tmp_path / "vulkan" / "llama-server"
+    assert llamacpp.placement(tmp_path, True) == Placement(vulkan, "Vulkan0", NVIDIA.description)
+    # Not wanted, or no card the voice engine would use: the CPU, with the build that's there.
+    assert llamacpp.placement(tmp_path, False) == Placement(vulkan)
+    monkeypatch.setattr(llamacpp, "voice_card", lambda root, use_gpu: None)
+    assert llamacpp.placement(tmp_path, True) == Placement(vulkan)
+
+
+def test_placement_prefers_the_cpu_build_on_the_cpu_and_needs_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _builds(tmp_path, monkeypatch, cpu=True, vulkan=True)
+    monkeypatch.setattr(llamacpp, "voice_card", lambda root, use_gpu: None)
+    assert llamacpp.placement(tmp_path, False) == Placement(tmp_path / "cpu" / "llama-server")
+    _builds(tmp_path, monkeypatch, cpu=False, vulkan=False)
+    assert llamacpp.placement(tmp_path, True) is None
+
+
+def test_the_listing_comes_from_the_program(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    program = fake_server(tmp_path)
+    monkeypatch.setenv("FAKE_DEVICES", "  Vulkan0: Some Card (4096 MiB, 4000 MiB free)")
+    assert llamacpp.llama_devices(program) == [LlamaDevice("Vulkan0", "Some Card", 4096, 4000)]
+    assert llamacpp.llama_devices(tmp_path / "missing") is None

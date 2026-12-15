@@ -24,7 +24,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Literal, TextIO, cast
 
-from tomecast import __version__, layout_pass, listen_back, pronunciations, voices
+from tomecast import __version__, layout_pass, listen_back, manifest, ocr, pronunciations, voices
 from tomecast import speed as speed_tests
 from tomecast.audio import concatenate_wavs
 from tomecast.book import Book, Chapter
@@ -77,6 +77,7 @@ from tomecast.engines.audiocpp import (
     check_system,
     glibc_version,
 )
+from tomecast.engines.llamacpp import LlamaServerError
 from tomecast.engines.ming import AutoMing
 from tomecast.hardware import GpuDevice, list_devices, pick_device, vulkan_possible
 from tomecast.language import (
@@ -102,8 +103,9 @@ from tomecast.manifest import ADDONS, ASSETS
 from tomecast.names import DEFAULT_MIN_COUNT, find_book_names
 from tomecast.packaging import OutputExistsError, PackagingError, stretch_wav
 from tomecast.playback import PLAYERS, find_player, play
-from tomecast.readers import FORMATS, InvalidEbookError, read_book
+from tomecast.readers import FORMATS, InvalidEbookError, ScannedPdfError, read_book
 from tomecast.readers.heron import LayoutUnavailable
+from tomecast.readers.scanned import OcrUnavailable, ScannedText
 from tomecast.speed import (
     audio_minutes,
     audiobook_bytes,
@@ -208,6 +210,12 @@ def build_parser() -> argparse.ArgumentParser:
         "finishes the book with the closest Kokoro voice (default), cpu carries on with the "
         "premium voice on the CPU (much slower), stop stops and keeps what's made, so running "
         "the same command again on a working card finishes it",
+    )  # fmt: skip
+    convert.add_argument(
+        "--ocr", action="store_true",
+        help="read a scanned PDF's pages (pictures of text) with OCR, right on this computer. "
+        f"{ocr.MODEL} is downloaded the first time, after asking (about "
+        f"{_gigabytes(sum(asset.size for asset in manifest.OCR_ASSETS))})",
     )  # fmt: skip
     cleanup = convert.add_argument_group(
         "cleanup", "What to leave out. By default Tomecast reads the book, not the page."
@@ -539,15 +547,55 @@ def _convert(args: argparse.Namespace) -> int:
     _check_output(output, output_format, book_path, force=args.force)
 
     root = data_dir()
+    scan: ScannedPdfError | None = None
     try:
         # The system first: the AI layout pass can take minutes, and a computer the voice
         # can't run on shouldn't be found out after it.
         check_system()
-        book = _read_book(book_path, root, ai_layout=args.ai_layout, assume_yes=args.yes)
+        # With --ocr the usual reader reads the book first (in moments), for pages that are
+        # pictures: then the AI layout pass, if it's asked for too, reads the book once, with
+        # the pages OCR read.
+        book = _read_book(
+            book_path, root, ai_layout=args.ai_layout and not args.ocr, assume_yes=args.yes
+        )
+        if args.ai_layout and args.ocr and not book.picture_pages:
+            book = _read_book(book_path, root, ai_layout=True, assume_yes=args.yes)
+    except ScannedPdfError as error:
+        if not args.ocr:
+            raise CliError(f"{error}. {_ocr_hint(book_path, error)}") from error
+        scan = error
     except (InvalidEbookError, EngineError) as error:
         raise CliError(str(error)) from error
     except OSError as error:
         raise CliError(_os_problem(error, book_path, "open")) from error
+    if scan is not None:  # with --ocr: the whole scan, read with OCR
+        book, _ = _read_scan(args, book_path, scan.pages, scan.page_count)
+        if args.ai_layout:
+            print(
+                f"Note: {layout_pass.ADDON.switch} changes nothing on a scan: OCR reads each "
+                "page by its layout already.",
+                file=sys.stderr,
+            )
+    elif book.picture_pages:
+        if args.ocr:  # a few pages that are pictures: read them with OCR
+            book, scanned = _read_scan(
+                args, book_path, book.picture_pages, len(book.picture_pages)
+            )
+            if args.ai_layout:  # the pages with text, with the AI layout pass
+                try:
+                    book = _read_with_layout(book_path, root, assume_yes=args.yes, scanned=scanned)
+                except InvalidEbookError as error:
+                    raise CliError(str(error)) from error
+                except OSError as error:
+                    raise CliError(_os_problem(error, book_path, "open")) from error
+                book = ocr.with_unread_warning(book, scanned)
+        else:
+            one = len(book.picture_pages) == 1
+            print(
+                f"Note: {ocr.page_list(book.picture_pages).capitalize()} of {book_path.name} "
+                f"{'is a picture' if one else 'are pictures'} with little or no text; run again "
+                f"with --ocr to read {'it' if one else 'them'} with OCR."
+            )
     if args.language is not None:  # for the rules, routing, the voice check and the tags
         book = dataclasses.replace(book, language=args.language)
     cleaned = clean(book, _cleanup_options(args))
@@ -1295,10 +1343,13 @@ def _read_book(path: Path, root: Path, *, ai_layout: bool, assume_yes: bool) -> 
     return read_book(path)
 
 
-def _read_with_layout(path: Path, root: Path, *, assume_yes: bool) -> Book:
+def _read_with_layout(
+    path: Path, root: Path, *, assume_yes: bool, scanned: ScannedText | None = None
+) -> Book:
     """Read a PDF with the AI layout pass, and say what it found and which pages (if any) the
     usual reader read instead. Everything it prints goes to stderr, the download's question
-    too, so ``tomecast names`` prints only the names on stdout.
+    too, so ``tomecast names`` prints only the names on stdout. ``scanned`` holds the pages
+    OCR read (``convert --ocr``), which are taken as it read them.
 
     If the model can't be downloaded (no connection, a full disk, a file that fails its
     checksum) or loaded (a damaged file, a processor ONNX Runtime can't run on), the usual
@@ -1330,15 +1381,15 @@ def _read_with_layout(path: Path, root: Path, *, assume_yes: bool) -> Book:
         raise CliError(str(error)) from error
     except DownloadError as error:
         printer.end_line()  # a download stopped partway: the note goes on a line of its own
-        return _read_without_layout(path, error)
+        return _read_without_layout(path, error, scanned)
     pages = _PagePrinter(sys.stderr)
     try:
         result = layout_pass.read_with_layout(
-            path, root, threads=layout_pass.threads(), on_page=pages.update
+            path, root, threads=layout_pass.threads(), on_page=pages.update, scanned=scanned
         )
     except LayoutUnavailable as error:
         pages.finish()  # the note goes on a line of its own
-        return _read_without_layout(path, error)
+        return _read_without_layout(path, error, scanned)
     finally:
         pages.finish()  # (once is enough: it ends the line only if one is open)
     found = layout_pass.found_text(result.found)
@@ -1364,15 +1415,18 @@ def _read_with_layout(path: Path, root: Path, *, assume_yes: bool) -> Book:
 FALLBACKS_SHOWN = 5  # the pages whose reasons are printed (they're listed in full above)
 
 
-def _read_without_layout(path: Path, error: Exception) -> Book:
-    """Read the book as usual, because the AI layout model couldn't be downloaded or loaded,
-    and say so (with why): the pass is an add-on, and the book can be read without it."""
+def _read_without_layout(
+    path: Path, error: Exception, scanned: ScannedText | None = None
+) -> Book:
+    """Read the book as usual (with the pages OCR read, if any), because the AI layout model
+    couldn't be downloaded or loaded, and say so (with why): the pass is an add-on, and the
+    book can be read without it."""
     print(
         f"Note: the AI layout model couldn't be used, so {path.name} is read as usual:",
         file=sys.stderr,
     )
     print(f"  {error}", file=sys.stderr)
-    return read_book(path)
+    return read_book(path, scanned=scanned)
 
 
 class _PagePrinter:
@@ -1415,6 +1469,152 @@ def _text_prep(book: Book, book_path: Path | None, root: Path) -> tuple[TextPrep
     global one, then the one next to the book file), and warnings about any bad list lines."""
     fixes, warnings = pronunciations.load_for_book(root, book_path)
     return TextPrep.for_language(book.language, fixes), warnings
+
+
+def _ocr_gpu(requested: bool | None) -> bool:
+    """Whether OCR uses the graphics card: as ``--gpu`` / ``--no-gpu`` say, else when a Vulkan
+    driver and a graphics device are there (quietly: the voice's own check says why not)."""
+    return requested is not False and vulkan_possible()
+
+
+def _ocr_hint(book_path: Path, error: ScannedPdfError) -> str:
+    """How to read a refused scan: "Run again with --ocr to read its 10 pages with OCR (about
+    3 min here, after a 1.9 GB download, once)."."""
+    root = data_dir()
+    use_gpu = _ocr_gpu(None)
+    try:
+        offer = ocr.make_offer(
+            book_path,
+            error.pages,
+            error.page_count,
+            root=root,
+            use_gpu=use_gpu,
+            threads=recommend(scan_machine()).threads,
+        )
+    except OSError:
+        return "Run again with --ocr to read it with OCR."
+    where = f"{_rough_minutes(offer.seconds / 60)} here"
+    if offer.download:
+        where += f", after a {_gigabytes(offer.download)} download, once"
+    pages = _plural(len(error.pages), "page")
+    return f"Run again with --ocr to read its {pages} with OCR ({where})."
+
+
+def _read_scan(
+    args: argparse.Namespace, book_path: Path, pages: Sequence[int], page_count: int
+) -> tuple[Book, ScannedText]:
+    """Read ``pages`` of the PDF with the OCR add-on (``--ocr``), downloading it first after
+    asking, and return the book and the pages as read. The pages are saved as they're read,
+    so a run stopped with Ctrl-C carries on where it was."""
+    if (why := ocr.layout_extra_missing()) is not None:
+        raise CliError(why)
+    root = data_dir()
+    use_gpu = _ocr_gpu(args.gpu)
+    threads = recommend(scan_machine()).threads
+    try:
+        offer = ocr.make_offer(
+            book_path, pages, page_count, root=root, use_gpu=use_gpu, threads=threads
+        )
+    except OSError as error:
+        raise CliError(str(error)) from error
+    already = f" ({_plural(offer.done, 'page')} read already)" if offer.done else ""
+    print(
+        f"Reading {_plural(len(pages), 'scanned page')} with OCR{already}: "
+        f"{_rough_minutes(offer.seconds / 60)} here. {ocr.ABOUT}."
+    )
+
+    downloads = _DownloadPrinter()
+    try:
+        ocr.prepare(
+            root,
+            use_gpu,
+            consent=_consent(
+                root,
+                args.yes,
+                needed="the OCR add-on needs downloading; run again with --yes to allow it",
+                refused="nothing was downloaded, so the scanned pages can't be read",
+                note=lambda missing: f"Licences: {ocr.LICENCES}.",
+            ),
+            on_download=downloads,
+            on_wait=_waiting_for_install,
+        )
+    except (DownloadError, OcrUnavailable) as error:
+        downloads.end_line()  # a download stopped partway: the error goes on a line of its own
+        raise CliError(str(error)) from error
+    downloads.end_line()
+    printer = _OcrPagePrinter(sys.stderr)
+
+    def reading(card: str) -> None:
+        where = f"the graphics card: {card}" if card else f"the CPU ({_plural(threads, 'thread')})"
+        print(f"Reading the pages on {where}.", flush=True)
+
+    try:
+        result = ocr.read_scan(
+            book_path,
+            pages,
+            root=root,
+            use_gpu=use_gpu,
+            threads=threads,
+            progress=printer.update,
+            on_reading=reading,
+        )
+    except KeyboardInterrupt:
+        printer.finish()
+        print("The pages read so far are saved. Run the same command again to continue.")
+        raise
+    except (OcrUnavailable, LlamaServerError, InvalidEbookError, OSError) as error:
+        printer.finish()
+        message = str(error)
+        if isinstance(error, LlamaServerError):
+            message = f"OCR failed: {message}\nThe pages read so far are saved."
+        raise CliError(message) from error
+    printer.finish()
+    if result.warning:
+        print(f"Note: {result.warning}")
+    if result.book is None or result.scanned is None:  # not stopped from here, but to be safe
+        raise CliError("reading the scanned pages stopped before the end")
+    print(f"Read {_plural(len(pages), 'scanned page')} in {_duration(result.seconds)}.")
+    if result.unread:
+        print(f"Note: {ocr.unread_warning(result.unread)} Some of the text may be missing there.")
+    return result.book, result.scanned
+
+
+class _OcrPagePrinter:
+    """Shows OCR progress on one updating line (or a line every tenth of the way in logs)."""
+
+    def __init__(self, stream: TextIO) -> None:
+        self._stream = stream
+        # Its own escape sequence gets past the filter that keeps the book's off the terminal.
+        self._control = (
+            stream.write_unfiltered if isinstance(stream, _TerminalText) else stream.write
+        )
+        self._interactive = stream.isatty()
+        self._shown = False
+        self._tenth = -1
+
+    def update(self, progress: ocr.Progress) -> None:
+        if progress.done >= progress.total:
+            return
+        line = (
+            f"Reading page {progress.done + 1:,} of {progress.total:,} · "
+            f"about {_duration(progress.seconds_left)} left"
+        )
+        if progress.unread:
+            line += f" · {_plural(len(progress.unread), 'page')} not read in full"
+        if self._interactive:
+            self._stream.write(f"\r{line}")
+            self._control("\033[K")  # clear the rest of the line
+            self._stream.flush()
+            self._shown = True
+        elif (tenth := 10 * progress.done // max(1, progress.total)) > self._tenth:
+            self._tenth = tenth
+            self._stream.write(line + "\n")
+            self._stream.flush()
+
+    def finish(self) -> None:
+        if self._shown:
+            self._stream.write("\n")
+            self._shown = False
 
 
 def _names(args: argparse.Namespace) -> int:
@@ -2088,6 +2288,10 @@ def _plural(count: int, word: str) -> str:
 
 def _megabytes(size: int) -> str:
     return f"{size / 1_000_000:,.0f} MB"
+
+
+def _gigabytes(size: int) -> str:
+    return f"{size / 1_000_000_000:,.1f} GB"
 
 
 def _duration(seconds: float) -> str:

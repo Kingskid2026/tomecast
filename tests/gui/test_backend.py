@@ -28,7 +28,7 @@ from PySide6.QtGui import QImage
 from pytestqt.qtbot import QtBot
 
 from tomecast import convert as convert_module
-from tomecast import listen_back, machine, packaging, pronunciations
+from tomecast import listen_back, machine, manifest, ocr, packaging, pronunciations
 from tomecast import voices as voices_module
 from tomecast.audio import wav_info, write_silence
 from tomecast.book import Book, Chapter
@@ -62,6 +62,7 @@ from tomecast.engines.audiocpp import (
     GpuUnavailable,
     split_speed,
 )
+from tomecast.engines.llamacpp import LlamaServerError
 from tomecast.gui import backend as backend_module
 from tomecast.gui import fixes as fixes_module
 from tomecast.gui import worker as worker_module
@@ -86,11 +87,13 @@ from tomecast.workdirs import work_folder
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # for epub_factory, pdf_factory
 from epub_factory import NavPoint, Page, build_epub, tiny_png
 from fake_engine import write_fake_server
+from fake_ocr import LOOP, FakeReader, no_real_ocr
 from fake_speech import FakeKokoroServer, FakeRecogniserServer, skipping, write_speech
 from format_factory import book_in_format
 from machine_factory import ON_BATTERY, PLUGGED_IN, pin_machine
 from pdf_factory import (
     PAGE_HEIGHT,
+    PAGE_WIDTH,
     SAMPLE_AUTHOR,
     SAMPLE_CHAPTERS,
     SAMPLE_TITLE,
@@ -5081,3 +5084,299 @@ def test_words_the_listen_back_check_kept_missing_never_roll_the_build_back(
     assert "didn't work on this computer" not in backend.errorMessage
     new_build = tmp_path / "data" / asset.path / asset.sha256[:12]
     assert build_in_use(asset, tmp_path / "data") == new_build  # kept, not rolled back
+
+
+# --- A scan (design 2A: the drop screen asks, then reads the pages) -------------------------
+
+SCANNED = [
+    "One dollar and eighty-seven cents. That was all. And sixty cents of it was in pennies.",
+    "Three times Della counted it. And the next day would be Christmas.",
+    "There was clearly nothing to do but flop down on the shabby little couch and howl.",
+]
+
+
+def _scan_pdf(folder: Path) -> Path:
+    page = PageBuilder().picture(0, 0, PAGE_WIDTH, PAGE_HEIGHT).page
+    return build_pdf(folder / "magi.pdf", [page, page, page], title="The Gift of the Magi")
+
+
+def _eight_threads(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A 16-thread machine with memory to spare, plugged in: the CPU reads with 8 threads, so
+    the time estimates are the same on every machine the tests run on."""
+    monkeypatch.setattr(machine, "cpu_count", lambda: 16)
+    pin_machine(monkeypatch, tmp_path / "machine")
+
+
+def _chapter_words(backend: Backend) -> list[str]:
+    book = backend._book
+    assert book is not None
+    return " ".join(p for chapter in book.chapters for p in chapter.paragraphs).split()
+
+
+def _asked(qtbot: QtBot, backend: Backend, path: Path) -> None:
+    backend.openBook(_url(path))
+    qtbot.waitUntil(lambda: backend.scanState == "question" or bool(backend.errorMessage))
+    assert backend.errorMessage == ""
+
+
+def _stops_on_cancel(backend: Backend, started: threading.Event) -> Callable[[int], None]:
+    """A read of page 2 that waits, as a real one takes a while, until Cancel (or closing the
+    window) stops the server, which fails it."""
+
+    def before(call: int) -> None:
+        if call != 1:
+            return
+        control = backend._scan_control
+        started.set()
+        deadline = time.monotonic() + 10
+        while control is not None and not control.cancelled and time.monotonic() < deadline:
+            time.sleep(0.01)
+        raise LlamaServerError("page 2: llama-server was stopped")
+
+    return before
+
+
+def test_a_scan_is_asked_about_on_the_drop_screen_before_anything_downloads(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _eight_threads(monkeypatch, tmp_path)
+    backend = make_backend()
+    _asked(qtbot, backend, _scan_pdf(tmp_path))
+
+    assert (backend.screen, backend.loading, backend.bookLoaded) == ("drop", False, False)
+    assert backend.scanTitle == "THIS PDF IS A SCAN"
+    assert backend.scanFacts == "MAGI.PDF · 3 PAGES · ABOUT 1 MIN HERE"
+    size = sum(asset.size for asset in (*manifest.OCR_ASSETS, manifest.LLAMACPP_CPU))
+    assert backend.scanModelLine == f"MINICPM-OCR · {size / 1e9:.1f} GB DOWNLOAD ONCE · APACHE 2.0"
+    assert not (tmp_path / "data" / "models").exists()  # nothing downloads before the answer
+
+    backend.dismissScan()  # Choose another book
+    assert (backend.scanState, backend.scanTitle) == ("", "")
+
+
+def test_read_the_pages_shows_the_grid_then_the_chapters_with_every_word(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    no_real_ocr(monkeypatch, FakeReader(SCANNED))
+    backend = make_backend()
+    _asked(qtbot, backend, _scan_pdf(tmp_path))
+    assert backend.scanModelLine == "MINICPM-OCR · APACHE 2.0"  # installed: nothing to download
+    seen: list[tuple[str, int, int]] = []
+    backend.scanTitleChanged.connect(
+        lambda: seen.append((backend.scanTitle, backend.scanDone, backend.scanCurrent))
+    )
+
+    backend.readScannedPages()
+    assert backend.scanState == "reading" and backend.scanPages == 3
+    assert backend.scanFile == "MAGI.PDF"
+    qtbot.waitUntil(lambda: backend.screen == "chapters", timeout=10_000)
+
+    assert [title for title, _, _ in seen] == [
+        "READING PAGE 1 OF 3",
+        "READING PAGE 2 OF 3",
+        "READING PAGE 3 OF 3",
+        "",  # done: the drop screen is back to normal for next time
+    ]
+    assert seen[1][1:] == (1, 1)  # one page read, the second being read
+    assert backend.scanState == "" and backend.errorMessage == ""
+    assert backend.bookTitle == "The Gift of the Magi"
+    assert _chapter_words(backend) == " ".join(SCANNED).split()
+
+
+def test_cancel_keeps_the_pages_read_and_reading_again_carries_on(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _eight_threads(monkeypatch, tmp_path)
+    backend = make_backend()
+    started = threading.Event()
+    first = FakeReader(SCANNED, before=_stops_on_cancel(backend, started))
+    no_real_ocr(monkeypatch, first)
+    path = _scan_pdf(tmp_path)
+    _asked(qtbot, backend, path)
+    backend.readScannedPages()
+    qtbot.waitUntil(started.is_set, timeout=10_000)
+    qtbot.waitUntil(lambda: backend.scanDone == 1)
+
+    backend.cancelScan()
+
+    # Straight back to the question, with the time for the two pages left.
+    assert backend.scanState == "question"
+    assert backend.scanTitle == "THIS PDF IS A SCAN"
+    assert backend.scanFacts == "MAGI.PDF · 3 PAGES · ABOUT 1 MIN HERE"
+    qtbot.waitUntil(lambda: ocr.cached_pages(tmp_path / "data", path, [0, 1, 2]) == 1)
+    assert backend.screen == "drop" and backend.errorMessage == ""
+
+    rest = FakeReader(SCANNED[1:])
+    no_real_ocr(monkeypatch, rest)
+    backend.readScannedPages()
+    assert backend.scanTitle == "READING PAGE 2 OF 3"
+    qtbot.waitUntil(lambda: backend.screen == "chapters", timeout=10_000)
+    assert rest.calls == 2  # page 1 came from the cache
+    assert _chapter_words(backend) == " ".join(SCANNED).split()
+
+
+def test_pages_read_only_in_part_are_named_on_chapters_and_on_done(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    no_real_ocr(monkeypatch, FakeReader([SCANNED[0], *[LOOP] * 4, SCANNED[2]]))
+    backend = make_backend(Engines())
+    _asked(qtbot, backend, _scan_pdf(tmp_path))
+    statuses: list[str] = []
+    backend.scanStatusChanged.connect(lambda: statuses.append(backend.scanStatus))
+    backend.readScannedPages()
+    qtbot.waitUntil(lambda: backend.screen == "chapters", timeout=10_000)
+
+    assert any(status.endswith("· 1 PAGE COULDN’T BE READ") for status in statuses)
+    assert backend.errorMessage == (
+        "Tomecast couldn't read all of the text on 1 of the 3 pages (page 2), so some of it may "
+        "be missing. Every other page is here."
+    )
+    words = _chapter_words(backend)
+    assert "pennies." in words and "howl." in words  # every other page, in full
+
+    backend.dismissError()
+    _convert(qtbot, backend)
+    assert backend.screen == "done"
+    assert "Scanned page 2 couldn't be read in full." in backend.warnings
+
+
+def test_a_failed_read_says_why_and_asks_again(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(call: int) -> None:
+        raise LlamaServerError("page 1: llama-server isn't running")
+
+    no_real_ocr(monkeypatch, FakeReader(SCANNED, before=fail))
+    backend = make_backend()
+    _asked(qtbot, backend, _scan_pdf(tmp_path))
+    backend.readScannedPages()
+    qtbot.waitUntil(lambda: bool(backend.errorMessage), timeout=10_000)
+
+    assert backend.errorMessage == (
+        "Page 1: llama-server isn't running. The pages read so far are saved."
+    )
+    assert backend.scanState == "question" and backend.screen == "drop"
+
+
+def test_an_ocr_download_that_cant_connect_says_to_read_the_pages_again(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    no_real_ocr(monkeypatch, FakeReader(SCANNED))
+
+    def refused(*args: object, **kwargs: object) -> None:
+        try:
+            raise urllib.error.URLError(ConnectionRefusedError(errno.ECONNREFUSED, "refused"))
+        except urllib.error.URLError as error:
+            raise DownloadError(
+                f"couldn't download https://downloads.invalid/ocr.gguf: {error}",
+                asset_name="MiniCPM-OCR 1.0 text reader (8-bit)",
+            ) from error
+
+    monkeypatch.setattr(ocr, "prepare_downloads", refused)
+    backend = make_backend()
+    _asked(qtbot, backend, _scan_pdf(tmp_path))
+    backend.readScannedPages()
+    qtbot.waitUntil(lambda: bool(backend.errorMessage), timeout=10_000)
+
+    _assert_plain(backend.errorMessage)
+    assert backend.errorMessage == (
+        "Tomecast couldn't download the MiniCPM-OCR 1.0 text reader (8-bit). Check the internet "
+        "connection, then press Read the pages again."
+    )
+    assert backend.scanState == "question" and backend.screen == "drop"
+
+
+def test_a_full_disk_while_reading_the_pages_is_one_plain_sentence(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def full(call: int) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    no_real_ocr(monkeypatch, FakeReader(SCANNED, before=full))
+    backend = make_backend()
+    _asked(qtbot, backend, _scan_pdf(tmp_path))
+    backend.readScannedPages()
+    qtbot.waitUntil(lambda: bool(backend.errorMessage), timeout=10_000)
+
+    assert backend.errorMessage == (
+        f"There isn't enough free space for Tomecast's data folder ({tmp_path / 'data'}). "
+        "Free some space, then press Read the pages again."
+    )
+    assert backend.scanState == "question" and backend.screen == "drop"
+
+
+def test_a_scan_read_before_opens_straight_to_its_chapters(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    no_real_ocr(monkeypatch, FakeReader(SCANNED))
+    path = _scan_pdf(tmp_path)
+    backend = make_backend()
+    _asked(qtbot, backend, path)
+    backend.readScannedPages()
+    qtbot.waitUntil(lambda: backend.screen == "chapters", timeout=10_000)
+    backend.convertAnother()
+
+    reader = FakeReader([])
+    no_real_ocr(monkeypatch, reader)
+    backend.openBook(_url(path))
+    qtbot.waitUntil(lambda: backend.screen == "chapters", timeout=10_000)
+    assert reader.calls == 0 and backend.scanState == ""
+    assert _chapter_words(backend) == " ".join(SCANNED).split()
+
+
+def test_a_text_pdf_s_picture_pages_are_named_over_the_chapters_and_on_done(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
+) -> None:
+    """A text PDF with a few pages that are only pictures opens as text, and the pages left
+    out are named in the banner over the chapters, and in Done's notes (pdf-PDF-24: never
+    left out silently)."""
+    picture = PageBuilder().picture(0, 0, PAGE_WIDTH, PAGE_HEIGHT).page
+    pages = [PageBuilder().paragraph([text]).page for text in SCANNED]
+    pages[1:1] = [picture]
+    path = build_pdf(tmp_path / "plates.pdf", [*pages, picture], title="Plates")
+    backend = make_backend()
+
+    _open_and_wait(qtbot, backend, path)
+
+    note = "Pages 2 and 5 are pictures with no text, so they weren't read. They may need OCR."
+    assert backend.errorMessage == note
+    assert backend.scanState == ""  # not asked about: it isn't a scan
+    assert _chapter_words(backend) == " ".join(SCANNED).split()
+    _convert(qtbot, backend)
+    assert backend.screen == "done", backend.errorMessage
+    assert note in backend.warnings
+
+
+def test_drops_are_ignored_while_the_pages_are_read(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = make_backend()
+    started = threading.Event()
+    no_real_ocr(monkeypatch, FakeReader(SCANNED, before=_stops_on_cancel(backend, started)))
+    _asked(qtbot, backend, _scan_pdf(tmp_path))
+    backend.readScannedPages()
+    qtbot.waitUntil(started.is_set, timeout=10_000)
+
+    backend.openBook(_url(_short_book(tmp_path)))
+    assert backend.loading is False and backend.scanState == "reading"
+    backend.cancelScan()
+
+
+def test_closing_the_window_stops_reading_the_pages(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = make_backend()
+    started = threading.Event()
+    no_real_ocr(monkeypatch, FakeReader(SCANNED, before=_stops_on_cancel(backend, started)))
+    _asked(qtbot, backend, _scan_pdf(tmp_path))
+    backend.readScannedPages()
+    qtbot.waitUntil(started.is_set, timeout=10_000)
+    control = backend._scan_control
+    assert control is not None
+
+    began = time.monotonic()
+    backend.shutdown()
+
+    assert control.cancelled
+    assert backend.worker_thread.isFinished()
+    assert time.monotonic() - began < 5
