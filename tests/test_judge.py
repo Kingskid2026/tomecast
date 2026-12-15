@@ -747,6 +747,16 @@ def test_a_page_number_needs_more_than_its_shape() -> None:
     assert [junk_signs(letters)[i] for i in (2, 4, 6)] == [None, None, None]
     assert junk_signs(["Hyacinthen:", "Plantdiepte:", "10", "c.M.;"])[2] is None
     assert junk_signs(["The bulbs are set at a depth of:", "10", "centimetres or so"])[1] is None
+    guns = [
+        "24",
+        "guns of the artillery of the Guards",
+        "30",
+        "guns of Campan\u2019s division, and",
+        "8",
+        "guns of Friant\u2019s and Dessaix\u2019s divisions",
+        "in all 62 guns.",
+    ]
+    assert [junk_signs(guns)[i] for i in (0, 2, 4)] == [None, None, None]
     # The heading of a contents list only counts over a list.
     assert junk_signs(["CONTENTS", "I wrote it all down."]) == (None, None)
     assert junk_signs(["List of Illustrations", "Text."]) == (None, None)
@@ -1005,11 +1015,12 @@ def test_a_chapter_start_that_would_make_cleanup_leave_out_text_is_taken_back() 
 
 
 def test_a_signature_made_a_heading_that_cleanup_would_leave_out_is_taken_back() -> None:
-    """Gulliver's Travels (Standard Ebooks): a start on the signature "Richard Sympson" or the
-    date "April 2, 1727" at the end of a preface would make it a heading with nothing under
-    it, which cleanup leaves out as front matter. The rules alone speak both, so the starts
-    are taken back. (A heading the book already had may go unspoken: it heads nothing.)"""
-    letter = tuple(f"Sentence {n} of the letter, {' '.join(['word'] * 9)}." for n in range(8))
+    """After Gulliver's Travels (Standard Ebooks): a start on the signature "Richard Sympson"
+    at the end of a short introduction would make it a heading with nothing under it, in the
+    book's opening run, where cleanup leaves an empty section out as front matter. The rules
+    alone speak it, so the start is taken back. (A heading the book already had may go
+    unspoken: it heads nothing.)"""
+    letter = tuple(f"Sentence {n} of the letter, {' '.join(['word'] * 9)}." for n in range(5))
     book = Book("Gulliver\u2019s Travels", (), "en", (
         Chapter("Introduction", ("The Publisher to the Reader",
                                  "[As given in the original edition.]", *letter,
@@ -1020,8 +1031,8 @@ def test_a_signature_made_a_heading_that_cleanup_would_leave_out_is_taken_back()
         Chapter("I", tuple(f"Story {n}, {' '.join(['word'] * 9)}." for n in range(30))),
     ))  # fmt: skip
     judged = judge_book(book, FakeModel([START_EVERYTHING] * 4))
-    assert [r.line for r in judged.edits[0].refused if r.reason == START_LOSES_TEXT] == [10]
-    assert [r.line for r in judged.edits[1].refused if r.reason == START_LOSES_TEXT] == [1, 10]
+    assert [r.line for r in judged.edits[0].refused if r.reason == START_LOSES_TEXT] == [7]
+    assert judged.edits[1].starts == (1, 7)  # here cleanup keeps both: they stay
     assert spoken_after_cleanup(book) - spoken_after_cleanup(judged.book) == Counter()
 
 
