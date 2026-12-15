@@ -181,6 +181,244 @@ def test_ranges_and_phone_numbers(written: str, spoken: str) -> None:
     assert say(written) == spoken
 
 
+# A denominator of 11 to 64 also makes a month/day date (5/12 is May 12th), so it was always
+# read as one: "Drill a 7/16 inch hole" was "Drill a July sixteenth inch hole" (TP-04).
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        (
+            "Drill a 7/16 inch hole; about 5/12 of the land was sold; only 1/16 of the votes.",
+            "Drill a seven sixteenths inch hole; about five twelfths of the land was sold; only "
+            "one sixteenth of the votes.",
+        ),
+        ("He owned 11/12 of the shares.", "He owned eleven twelfths of the shares."),
+        ("It was 2/11 of the total.", "It was two elevenths of the total."),
+        ("Use a 3/16 bit and a 5/32 bit.",
+         "Use a three sixteenths bit and a five thirty-seconds bit."),
+        ("a 7/16-inch hole", "a seven sixteenths-inch hole"),
+        ("7/16 in. thick", "seven sixteenths in. thick"),
+        ("cut 3/16 deep", "cut three sixteenths deep"),
+        ("Bits: 3/16, 5/16, 7/16.", "Bits: three sixteenths, five sixteenths, seven sixteenths."),
+        ("x = 5/13", "x = five thirteenths"),
+        ("1/100 of a second", "one one hundredth of a second"),
+        ("6 9/13 and 4 7/12 and 6 10/32", "six and nine thirteenths and four and seven twelfths "
+         "and six and ten thirty-seconds"),
+    ],
+)  # fmt: skip
+def test_bigger_denominators_are_fractions_where_the_context_says_so(
+    written: str, spoken: str
+) -> None:
+    assert say(written) == spoken
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        ("12/25", "December twenty-fifth"),
+        ("on 12/25", "on December twenty-fifth"),
+        ("5/12 was", "May twelfth was"),
+        ("on 3/16 we left", "on March sixteenth we left"),
+        ("Monday, 3/16", "Monday, March sixteenth"),
+        ("since 11/12", "since November twelfth"),
+        ("13/45", "thirteen slash forty-five"),
+        ("Exposure 1/125 at f/8.", "Exposure one slash one hundred twenty-five at f/8."),
+        ("a 1/125 chance", "a one slash one hundred twenty-five chance"),
+    ],
+)
+def test_without_that_context_a_bigger_denominator_reads_as_before(
+    written: str, spoken: str
+) -> None:
+    assert say(written) == spoken
+
+
+# Project Gutenberg writes 1½ as 1-1/2: it was "one-one half" (TP-06).
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        (
+            "Add 1-1/2 oz. of salt and boil for 4-1/2 hours.",
+            "Add one and a half oz. of salt and boil for four and a half hours.",
+        ),
+        ("7-1/2 to 11", "seven and a half to eleven"),
+        ("2-3/4 inches", "two and three quarters inches"),
+        ("1-1/4 hour", "one and one quarter hour"),
+        ("a 3-1/2-inch pipe", "a three and a half-inch pipe"),
+        ("4-7/16 inches", "four and seven sixteenths inches"),
+        ("pages 5-7", "pages five to seven"),
+        ("score 3-1", "score three-one"),
+    ],
+)
+def test_mixed_fractions_written_with_a_hyphen(written: str, spoken: str) -> None:
+    assert say(written) == spoken
+
+
+# A three-digit and a four-digit number joined by a hyphen were always a phone number, so a
+# range was read digit by digit: "five zero zero, one zero zero zero feet" (TP-05).
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        (
+            "The river is 500-1000 feet wide; the Viking age, 793-1066, was violent.",
+            "The river is five hundred to one thousand feet wide; the Viking age, seven hundred "
+            "ninety-three to one thousand sixty-six, was violent.",
+        ),
+        ("Between 300-1200 men were lost.",
+         "Between three hundred to one thousand two hundred men were lost."),
+        ("A range of 100-1000 pages.", "A range of one hundred to one thousand pages."),
+        ("From 999-1001 there was peace.",
+         "From nine hundred ninety-nine to one thousand one there was peace."),
+        ("A 200-1000 mm lens.", "A two hundred to one thousand mm lens."),
+        ("a call for 300-1200 volunteers", "a call for three hundred to one thousand two hundred "
+         "volunteers"),
+        ("the number of men, 500-1000,", "the number of men, five hundred to one thousand,"),
+    ],
+)  # fmt: skip
+def test_a_range_is_not_a_phone_number(written: str, spoken: str) -> None:
+    assert say(written) == spoken
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        ("Call 555-1234 now", "Call five five five, one two three four now"),
+        ("call me at 555-1234.", "call me at five five five, one two three four."),
+        ("Tel. 555-1234", "Tel. five five five, one two three four"),
+        ("Phone: 555-1234", "Phone: five five five, one two three four"),
+        ("his number was 555-1234", "his number was five five five, one two three four"),
+        ("dial 555-1234", "dial five five five, one two three four"),
+        ("Call 555-1234 or 555-5678.",
+         "Call five five five, one two three four or five five five, five six seven eight."),
+        ("(555) 123-4567 or 555-1234",
+         "five five five, one two three, four five six seven or five five five, one two three "
+         "four"),
+        ("It was 555-0123.", "It was five five five, zero one two three."),
+        ("Call (555) 123-4567.", "Call five five five, one two three, four five six seven."),
+    ],
+)  # fmt: skip
+def test_phone_numbers_are_still_read_digit_by_digit(written: str, spoken: str) -> None:
+    assert say(written) == spoken
+
+
+# TP-21: "10 000" was "ten zero zero zero", "2/3rds" "two/3rds" and "1,00,000"
+# "one,zero zero zero zero zero". (Its dotted and day-first dates belong to the date rules.)
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        ("The 10 000 men.", "The ten thousand men."),
+        ("The 10 000 men.", "The ten thousand men."),
+        ("The 10 000 men.", "The ten thousand men."),
+        ("The 10 000 men.", "The ten thousand men."),
+        ("about 1 250 000 people", "about one million two hundred fifty thousand people"),
+        ("10 000 men marched.", "ten thousand men marched."),
+        ("from 10 000 to 20 000", "from ten thousand to twenty thousand"),
+        ("10 000–20 000 men", "ten thousand to twenty thousand men"),
+        ("It fell to -10 000 metres.", "It fell to minus ten thousand metres."),
+        ("A population of 1,00,000.", "A population of one hundred thousand."),
+        ("12,34,567 rupees", "one million two hundred thirty-four thousand five hundred "
+         "sixty-seven rupees"),
+        ("Eat 2/3rds of it.", "Eat two thirds of it."),
+        ("1/4th of it", "one quarter of it"),
+        ("3/16ths of an inch", "three sixteenths of an inch"),
+        ("2 2/3rds cups", "two and two thirds cups"),
+    ],
+)  # fmt: skip
+def test_other_ways_of_writing_numbers(written: str, spoken: str) -> None:
+    assert say(written) == spoken
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        # A footnote mark and its note's number after a full stop are two numbers.
+        ("along the Roman roads. 89 891 The use",
+         "along the Roman roads. eighty-nine eight hundred ninety-one The use"),
+        ("5 100-yard dashes", "five one hundred-yard dashes"),
+        ("1,2,3", "one,two,three"),
+        ("100,000,000 people", "one hundred million people"),
+        # More groups than the trillions: a table of numbers, not one number.
+        ("Row: 101 202 303 404 505 606.", "Row: one hundred one two hundred two three hundred "
+         "three four hundred four five hundred five six hundred six."),
+    ],
+)  # fmt: skip
+def test_numbers_that_only_look_grouped_stay_apart(written: str, spoken: str) -> None:
+    assert say(written) == spoken
+
+
+# F2: characters eSpeak has no reading for, so the voice skipped them without a sound.
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        ("⅐", "one seventh"),
+        ("⅑", "one ninth"),
+        ("⅒", "one tenth"),
+        ("⅕", "one fifth"),
+        ("⅖", "two fifths"),
+        ("⅗", "three fifths"),
+        ("⅘", "four fifths"),
+        ("⅙", "one sixth"),
+        ("⅚", "five sixths"),
+        ("↉", "zero thirds"),
+        ("1⅕ cups", "one and one fifth cups"),
+        ("2 ⅚ miles", "two and five sixths miles"),
+        ("1,000½", "one thousand and a half"),
+        ("R2½", "R2 one half"),
+        ("4½d.", "four and a half d."),
+    ],
+)
+def test_every_vulgar_fraction_is_said(written: str, spoken: str) -> None:
+    assert say(written) == spoken
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        (
+            "Add ⅙ cup of sugar, 1⅕ cups of flour, then do step ① and step ⑵ twice.",
+            "Add one sixth cup of sugar, one and one fifth cups of flour, then do step one and "
+            "step two twice.",
+        ),
+        ("①②③", "one two three"),
+        ("⑳, ⒇ and ⒛", "twenty, twenty and twenty"),
+        ("❶ ➀ ➊ ➓ ⓫ ⓴ ⓵ ⓾ ⓿ ⓪ ㉑ ㊿", "one one one ten eleven twenty one ten zero zero "
+         "twenty-one fifty"),
+        ("steps ①-③", "steps one to three"),
+        ("step⑵", "step two"),
+    ],
+)  # fmt: skip
+def test_enclosed_numbers_are_said(written: str, spoken: str) -> None:
+    assert say(written) == spoken
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        ("It was 5℃, or 41℉.", "It was five degrees Celsius, or forty-one degrees Fahrenheit."),
+        ("It fell to -5 ℃.", "It fell to minus five degrees Celsius."),
+        ("He was 5′ 10″ tall.", "He was five feet ten inches tall."),
+        ("He was 5′10″ tall.", "He was five feet ten inches tall."),
+        ("a 1′ rule and a 1″ nail", "a one foot rule and a one inch nail"),
+        ("a 5/16″ bolt", "a five sixteenths inches bolt"),
+        ("at 40° 30′ 15″ N", "at forty° thirty minutes fifteen seconds N"),
+        ("at 51° 1′ N", "at fifty-one° one minute N"),
+        # A prime before a letter is an apostrophe, not feet.
+        ("the 5′s", "the five′s"),
+    ],
+)
+def test_degree_signs_and_primes_are_said(written: str, spoken: str) -> None:
+    assert say(written) == spoken
+
+
+_UNSPEAKABLE = "⅐⅑⅒⅕⅖⅗⅘⅙⅚↉①⑳⑴⒇⒈⒛❶➓⓫⓿℃℉"
+
+
+def test_no_unspeakable_number_character_reaches_the_voice() -> None:
+    for character in _UNSPEAKABLE:
+        written = f"Take 3{character} and {character} more."
+        prepared = TextPrep.for_language("en").body(written)
+        assert character not in prepared, (written, prepared)
+        assert not any(c.isdigit() for c in prepared), (written, prepared)
+
+
 # --- years, dates and times ---------------------------------------------------------------------
 
 
@@ -467,8 +705,26 @@ def test_every_word_around_a_date_is_said_once() -> None:
         ("He left. 5 men came on 21 May. " * 5_000),
         ("The War I fought in and Part I The Beginning; " * 2_000),
         ("See vol. iii. p. 45, Book ii. chap. iv. " * 2_000),
+        "Groups: " + " ".join("123" for _ in range(10_000)),
+        "Sizes: " + ", ".join(f"{n % 12 + 1}/{n % 50 + 13}" for n in range(10_000)),
+        "Ranges: " + " and ".join(f"{n % 900 + 100}-3456" for n in range(10_000)),
+        "Primes: " + ",".join(str(n % 30 + 1) for n in range(10_000)) + "\u2032",
+        "Lakhs: " + ",".join("11" for _ in range(10_000)) + ",111",
     ],
-    ids=["commas", "hyphens", "ands", "scores", "sentences", "pronoun I", "lowercase"],
+    ids=[
+        "commas",
+        "hyphens",
+        "ands",
+        "scores",
+        "sentences",
+        "pronoun I",
+        "lowercase",
+        "groups",
+        "fractions",
+        "ranges",
+        "primes",
+        "lakhs",
+    ],
 )
 def test_a_long_paragraph_is_prepared_in_time_that_grows_with_its_length(paragraph: str) -> None:
     started = time.perf_counter()
@@ -1101,6 +1357,13 @@ SAMPLE_PARAGRAPHS = [
     "The War I fought in was long, and the Book I wrote sold well; see Appendix C and Plate D.",
     "See vol. iii. p. 45, Book ii. chap. iv., and Act iii, Scene ii.",
     "Stave V: KING RICHARD III, Letter IV and Sonnet XVIII, and X-Rays by L. Frank Baum.",
+    # The repros of TP-04, TP-05, TP-06, TP-21 and F2.
+    "Drill a 7/16 inch hole; about 5/12 of the land was sold; only 1/16 of the votes.",
+    "The river is 500-1000 feet wide; the Viking age, 793-1066, was violent.",
+    "Add 1-1/2 oz. of salt and boil for 4-1/2 hours.",
+    "The 10 000 men ate 2/3rds of it; a population of 1,00,000.",
+    "Add ⅙ cup of sugar, 1⅕ cups of flour, then do step ① and step ⑵ twice.",
+    "He was 5′ 10″ tall at 40° 30′ 15″ N, where it was 5℃.",
 ]
 
 
@@ -1118,7 +1381,7 @@ def test_every_input_word_is_in_the_output_or_has_a_known_expansion(paragraph: s
     expansions = {
         "dr", "mr", "mrs", "ms", "st", "jr", "sr", "e", "g", "i", "etc", "vs", "approx", "fig",
         "p", "pp", "no", "nos", "ch", "a", "m", "d", "b", "c", "th", "nd", "rd", "s", "x",
-        "km", "ave", "et", "al", "cf", "vol", "chap",
+        "km", "ave", "et", "al", "cf", "vol", "chap", "rds",
     }  # fmt: skip
     prepared_words = set("".join(c if c.isalpha() else " " for c in say(paragraph)).lower().split())
     for word in "".join(c if c.isalpha() else " " for c in paragraph).split():

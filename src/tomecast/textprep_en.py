@@ -11,6 +11,7 @@ Other languages plug in by providing their own object with the same two methods
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Callable
 
 # --- Number words ---------------------------------------------------------------------------
@@ -127,7 +128,9 @@ def roman_value(numeral: str) -> int:
 
 _CLOSERS = "\"')]\u201d\u2019»"
 _OPENERS = "\"'([\u201c\u2018«"
-_NUMBER = r"\d{1,3}(?:,\d{3})+(?!\d)|\d+"
+# Grouped in thousands ("1,250,000"), the Indian way ("1,00,000" is a lakh: one hundred
+# thousand), or not at all.
+_NUMBER = r"\d{1,3}(?:,\d{3})+(?!\d)|\d{1,2}(?:,\d{2}){1,5},\d{3}(?!\d)|\d+"
 # A letter, a currency sign, a slash or "1." directly before a number means it isn't a
 # free-standing one (it is part of a word, a price, a fraction or a decimal).
 _NOT_AFTER = r"(?<![\w$£€¥/])(?<!\d\.)"
@@ -842,15 +845,78 @@ _ERA_AFTER = re.compile(r"\s*(?:B\.?C\.?E?|A\.?D\.?|C\.?E\.?|BCE|CE|AD|BC)\b")
 _NEXT_WORD = re.compile(r"\s+([^\W\d_]+)")
 _PHONE = re.compile(
     r"(?<![\w-])(?:\+?1[-. ])?(?:\(\d{3}\)\s?|\d{3}[-. ])\d{3}[-. ]\d{4}(?![\w-])"
-    r"|(?<![\w-])\d{3}-\d{4}(?![\w-])"
+    r"|(?<![\w-])(?P<local>\d{3}-\d{4})(?![\w-])"
 )
-_MIXED_FRACTION = re.compile(r"(?<![\w./])(?P<w>\d+)\s(?P<n>\d+)/(?P<d>\d+)(?![\w/]|\.\d)")
-_FRACTION = re.compile(r"(?<![\w./])(?P<n>\d+)/(?P<d>\d+)(?![\w/]|\.\d)")
+# 555-1234 is a phone number after a word like these ("Call 555-1234", "Tel. 555-1234", "his
+# number was 555-1234", "call me at 555-1234") or another phone number ("(555) 123-4567 or
+# 555-1234"); anywhere else it's a range: "500-1000 feet", "the Viking age, 793-1066".
+_PHONE_BEFORE = re.compile(
+    r"(?:\b(?i:call(?:ed|ing|s)?|dial(?:l?ed|l?ing|s)?|(?:tele)?phon(?:e[ds]?|ing)|tel|fax|"
+    r"ring|rang|cell|mobile|ext|extension|number)\b\.?"
+    r"|\(\d{3}\)\s?\d{3}-\d{4}|\d{3}[-. ]\d{3}[-. ]\d{4})"
+    r"(?:[\s:,#()]+(?:(?i:me|us|him|her|them|at|on|is|was|or|and|number|no)\b\.?|\d{3}-\d{4}))"
+    r"{0,3}[\s:,#()]*$"
+)
+# The space between a whole number and its fraction can be a hyphen, as Project Gutenberg
+# often writes them: "1-1/2 oz." is "one and a half".
+_MIXED_FRACTION = re.compile(
+    r"(?<![\w./])(?P<w>\d+)[\s-](?P<n>\d+)/(?P<d>\d+)(?P<suffix>(?:st|nd|rd|th)s?)?"
+    r"(?![\w/]|\.\d)"
+)
+_FRACTION = re.compile(
+    r"(?<![\w./])(?P<n>\d+)/(?P<d>\d+)(?P<suffix>(?:st|nd|rd|th)s?)?(?![\w/]|\.\d)"
+)
+# Denominators up to this are fractions wherever they are: "3/4", "5/8". Bigger ones, up to
+# _MAX_DENOMINATOR, also make dates (5/12 is May 12th too), so they need context
+# (_is_fraction_here); in a mixed number ("6 9/13") or with an ending ("2/3rds") they are
+# always fractions.
+_ALWAYS_A_FRACTION = 10
+_MAX_DENOMINATOR = 64
+# Inch and drill sizes: a 3/16 on its own is a fraction, not March 16th.
+_INCH_DENOMINATORS = frozenset({16, 32, 64})
+# Only before a unit or "of": "1/100 of a second". 1/125 (a shutter speed) stays as written.
+_DECIMAL_DENOMINATORS = frozenset({100, 1000})
+# After a/b, these make it a fraction: "7/16 inch", "a 7/16-inch hole", "5/12 of the land".
+_FRACTION_UNITS = frozenset(
+    (
+        "of inch inches foot feet ft yard yards yd yds mile miles league leagues rod rods pole "
+        "poles perch chain chains furlong furlongs fathom fathoms span spans hand hands mm cm "
+        "km millimetre millimetres millimeter millimeters centimetre centimetres centimeter "
+        "centimeters metre metres meter meters kilometre kilometres kilometer kilometers cup "
+        "cups cupful cupfuls teaspoon teaspoons teaspoonful teaspoonfuls tsp tablespoon "
+        "tablespoons tablespoonful tablespoonfuls tbsp spoonful spoonfuls pint pints quart "
+        "quarts gallon gallons gill gills bushel bushels peck pecks dram drams drachm drachms "
+        "ounce ounces oz lb lbs pound pounds ton tons tonne tonnes gram grams gramme grammes "
+        "kg grain grains scruple scruples cwt acre acres hectare hectares second seconds "
+        "minute minutes hour hours part parts share shares cent cents percent thick wide long "
+        "deep high broad diameter"
+    ).split()
+)
+# Before a/b, these make it a fraction ("about 5/12", "a 3/16 bit")...
+_FRACTION_BEFORE = frozenset(
+    (
+        "a an about nearly almost only just roughly approximately some over under than exactly "
+        "barely fully nigh around another times plus minus"
+    ).split()
+)
+# ...and these a date: "on 3/16", "Monday, 3/16".
+_DATE_BEFORE = frozenset(
+    (
+        "on dated date since until till til monday tuesday wednesday thursday friday saturday "
+        "sunday mon tue tues wed thu thur thurs fri sat sun"
+    ).split()
+)
+_UNIT_AFTER = re.compile(r"(?:\s+|-)(?P<word>[^\W\d_]+)(?P<dot>\.)?")
+_WORD_JUST_BEFORE = re.compile(r"(?<![^\W\d_])(?P<word>[^\W\d_]+)\.?,?\s+$")
+_OPERATOR_BEFORE = re.compile(r"[=+\u00d7\u00f7\u2212*]\s*$")  # = + times divide minus *
 _VULGAR = {
     "½": (1, 2), "⅓": (1, 3), "⅔": (2, 3), "¼": (1, 4), "¾": (3, 4),
-    "⅛": (1, 8), "⅜": (3, 8), "⅝": (5, 8), "⅞": (7, 8),
+    "⅕": (1, 5), "⅖": (2, 5), "⅗": (3, 5), "⅘": (4, 5), "⅙": (1, 6), "⅚": (5, 6),
+    "⅐": (1, 7), "⅛": (1, 8), "⅜": (3, 8), "⅝": (5, 8), "⅞": (7, 8), "⅑": (1, 9),
+    "⅒": (1, 10), "↉": (0, 3),
 }  # fmt: skip
-_VULGAR_FRACTION = re.compile(rf"(?:(?P<w>\d+)\s?)?(?P<f>[{''.join(_VULGAR)}])")
+_VULGAR_CHARACTERS = "".join(_VULGAR)
+_VULGAR_FRACTION = re.compile(rf"(?:(?<![\w.,/])(?P<w>{_NUMBER})\s?)?(?P<f>[{_VULGAR_CHARACTERS}])")
 _SLASHED = re.compile(r"(?<![\w/.$])(?P<a>\d+)/(?P<b>\d+)(?:/(?P<c>\d+))?(?![\w/]|\.\d)")
 _RANGE = re.compile(
     rf"{_NOT_AFTER}(?P<a>{_NUMBER})\s?[\u2013-]\s?(?P<b>{_NUMBER})(?![\w]|[.,]\d|-\d)"
@@ -945,18 +1011,52 @@ def _fraction_words(numerator: int, denominator: int) -> str:
     return f"{cardinal(numerator)} {ordinal(denominator)}{'' if numerator == 1 else 's'}"
 
 
+def _is_fraction_here(text: str, match: re.Match[str], denominator: int) -> bool:
+    """True if ``a/b``, whose denominator is too big to be a fraction everywhere, is one here
+    rather than a date: before a unit or "of" ("7/16 inch", "5/12 of the land"), after a word
+    like "about" or "a" ("a 3/16 bit"), or with an inch-size denominator and no word like "on"
+    before it ("3/16"). Otherwise "on 12/25" and "5/12 was" stay dates."""
+    after = _UNIT_AFTER.match(text, match.end())
+    if after is not None:
+        word = after["word"].lower()
+        if word in _FRACTION_UNITS or (word == "in" and after["dot"]):  # "7/16 in."
+            return True
+    if denominator > _MAX_DENOMINATOR:
+        return False
+    before = text[max(0, match.start() - 24) : match.start()]
+    found = _WORD_JUST_BEFORE.search(before)
+    previous = found["word"].lower() if found else ""
+    if previous in _DATE_BEFORE:
+        return False
+    if previous in _FRACTION_BEFORE or _OPERATOR_BEFORE.search(before):
+        return True
+    return denominator in _INCH_DENOMINATORS
+
+
+def _apart(text: str, start: int, end: int, spoken: str) -> str:
+    """``spoken`` as a word of its own where it replaces ``text[start:end]``: "R2½" is "R2 one
+    half", not "R2one half". A character before it that is replaced too ("½½", "①②") gets
+    its own space after."""
+    previous = text[start - 1] if start > 0 else ""
+    if previous.isalnum() and previous not in _VULGAR and previous not in _ENCLOSED:
+        spoken = " " + spoken
+    if end < len(text) and text[end].isalnum():
+        spoken += " "
+    return spoken
+
+
 def _fractions(text: str) -> str:
     def vulgar(match: re.Match[str]) -> str:
         numerator, denominator = _VULGAR[match["f"]]
         spoken = _fraction_words(numerator, denominator)
         if match["w"]:
             joined = "a half" if (numerator, denominator) == (1, 2) else spoken
-            return f"{spoken_number(match['w'])} and {joined}"
-        return spoken
+            spoken = f"{spoken_number(match['w'])} and {joined}"
+        return _apart(match.string, match.start(), match.end(), spoken)
 
     def mixed(match: re.Match[str]) -> str:
         numerator, denominator = int(match["n"]), int(match["d"])
-        if not (0 < numerator < denominator <= 10):
+        if not (0 < numerator < denominator <= _MAX_DENOMINATOR):
             return match.group(0)
         joined = (
             "a half"
@@ -967,9 +1067,16 @@ def _fractions(text: str) -> str:
 
     def simple(match: re.Match[str]) -> str:
         numerator, denominator = int(match["n"]), int(match["d"])
-        if not (0 < numerator < denominator <= 10):
+        if not 0 < numerator < denominator:
             return match.group(0)
-        return _fraction_words(numerator, denominator)
+        possible = denominator <= _MAX_DENOMINATOR or denominator in _DECIMAL_DENOMINATORS
+        if (
+            denominator <= _ALWAYS_A_FRACTION
+            or (possible and match["suffix"])  # "2/3rds", "1/16th"
+            or (possible and _is_fraction_here(match.string, match, denominator))
+        ):
+            return _fraction_words(numerator, denominator)
+        return match.group(0)
 
     text = _VULGAR_FRACTION.sub(vulgar, text)
     text = _MIXED_FRACTION.sub(mixed, text)
@@ -995,6 +1102,13 @@ def _slashed_numbers(text: str) -> str:
 
 def _phone_numbers(text: str) -> str:
     def replace(match: re.Match[str]) -> str:
+        local = match["local"]
+        if local is not None:
+            # A range never starts a number with 0; a phone number may: 555-0123.
+            leading_zero = "0" in (local[0], local[4])
+            before = match.string[max(0, match.start() - 40) : match.start()]
+            if not leading_zero and _PHONE_BEFORE.search(before) is None:
+                return local  # a range, for _ranges: "500-1000 feet"
         groups = re.findall(r"\d+", match.group(0))
         return ", ".join(digit_words(group) for group in groups)
 
@@ -1025,7 +1139,108 @@ def _numbers(text: str) -> str:
     return _PLAIN_NUMBER.sub(replace, text)
 
 
+# --- Numbers written in other ways ----------------------------------------------------------
+
+# Thousands grouped with spaces ("10 000"), ordinary, thin or no-break ones, up to the
+# trillions. A longer run of three-digit groups is a table of numbers, not one number.
+_GROUP_SPACES = "\u00a0\u2007\u2009\u202f"  # no-break, figure, thin and narrow no-break
+_SPACE_GROUPED = re.compile(
+    rf"(?<![\w.,/{_GROUP_SPACES}])(?<!\d[ {_GROUP_SPACES}])"
+    rf"\d{{1,3}}(?:[ {_GROUP_SPACES}]\d{{3}}){{1,4}}"
+    rf"(?![\w/]|-[^\W\d_]|[.,]\d|[ {_GROUP_SPACES}]\d)"
+)
+# What may come right before a number grouped with ordinary spaces: a word, a currency sign,
+# one of these, or nothing. In "...the Roman roads. 89 891 The use" (a footnote mark, then the
+# note's number), 89 891 isn't eighty-nine thousand.
+_BEFORE_SPACE_GROUPS = ",;:([\u2014\u2013$£€¥\"'\u201c\u2018-\u2212+~"
+
+
+def _grouped_numbers(text: str) -> str:
+    """Thousands grouped with spaces: "10 000" -> "10,000", which _numbers says."""
+
+    def replace(match: re.Match[str]) -> str:
+        number = match.group(0)
+        if " " in number:
+            index = match.start()
+            while index > 0 and match.string[index - 1].isspace():
+                index -= 1
+            previous = match.string[index - 1] if index > 0 else ""
+            if previous and not (previous.isalpha() or previous in _BEFORE_SPACE_GROUPS):
+                return number
+        return re.sub(rf"[ {_GROUP_SPACES}]", ",", number)
+
+    return _SPACE_GROUPED.sub(replace, text)
+
+
+_DEGREE_SIGNS = {"\u2103": "degrees Celsius", "\u2109": "degrees Fahrenheit"}  # ℃ ℉
+_DEGREE_SIGN = re.compile(f"[{''.join(_DEGREE_SIGNS)}]")
+# A prime (U+2032) or double prime (U+2033) after a number: feet and inches, or minutes and
+# seconds of arc after degrees. eSpeak says neither mark, so 5 feet 10 inches was "five ten".
+_PRIME = re.compile(
+    rf"(?<![\w.,/])(?P<n>\d+(?:[.,/]\d+)*[{_VULGAR_CHARACTERS}]?|[{_VULGAR_CHARACTERS}])"
+    r"\s?(?P<mark>[\u2032\u2033])"
+)
+# Right after a degree, or a degree and minutes, primes are an angle's.
+_ANGLE_BEFORE = re.compile(r"°\s*(?:\d+(?:\.\d+)?\s?['\u2032]\s*)?$")
+_PRIME_UNITS = {
+    ("\u2032", False): ("foot", "feet"),
+    ("\u2033", False): ("inch", "inches"),
+    ("\u2032", True): ("minute", "minutes"),
+    ("\u2033", True): ("second", "seconds"),
+}
+
+
+def _degrees_and_primes(text: str) -> str:
+    """Say the signs eSpeak skips: "5℃" -> "5 degrees Celsius", and a prime or double prime
+    after a number as feet and inches, or after degrees as minutes and seconds."""
+
+    def prime(match: re.Match[str]) -> str:
+        following = match.string[match.end() : match.end() + 1]
+        if match["mark"] == "\u2032" and following.isalpha():
+            return match.group(0)  # an apostrophe: "the 1860\u2032s"
+        before = match.string[max(0, match.start() - 16) : match.start()]
+        angle = _ANGLE_BEFORE.search(before) is not None
+        one, many = _PRIME_UNITS[match["mark"], angle]
+        spoken = f"{match['n']} {one if match['n'] == '1' else many}"
+        return _apart(match.string, match.start(), match.end(), spoken)
+
+    def degrees(match: re.Match[str]) -> str:
+        spoken = _DEGREE_SIGNS[match.group(0)]
+        return _apart(match.string, match.start(), match.end(), spoken)
+
+    text = _PRIME.sub(prime, text)
+    return _DEGREE_SIGN.sub(degrees, text)
+
+
+# Numbers in a circle or brackets, or with a full stop, as one character: ① ⑴ ⒈ ❶ ➀ ➊ ⓫ ⓵ ⓿
+# ㉑ ㊱. eSpeak says none of them. They become plain digits, which _ranges and _numbers say.
+_ENCLOSED_RANGES = (
+    (0x2460, 0x249B),  # ①-⑳, ⑴-⒇, ⒈-⒛
+    (0x24EA, 0x24FF),  # ⓪, ⓫-⓴, ⓵-⓾, ⓿
+    (0x2776, 0x2793),  # ❶-❿, ➀-➉, ➊-➓
+    (0x3251, 0x325F),  # ㉑-㉟
+    (0x32B1, 0x32BF),  # ㊱-㊿
+)
+_ENCLOSED = {
+    chr(code): str(int(unicodedata.numeric(chr(code))))
+    for first, last in _ENCLOSED_RANGES
+    for code in range(first, last + 1)
+}
+_ENCLOSED_NUMBER = re.compile(f"[{''.join(_ENCLOSED)}]")
+
+
+def _enclosed_numbers(text: str) -> str:
+    """Enclosed numbers as digits: "step ①" -> "step 1", "⑴⑵" -> "1 2"."""
+
+    def replace(match: re.Match[str]) -> str:
+        digits = _ENCLOSED[match.group(0)]
+        return _apart(match.string, match.start(), match.end(), digits)
+
+    return _ENCLOSED_NUMBER.sub(replace, text)
+
+
 _STEPS: tuple[Callable[[str], str], ...] = (
+    _grouped_numbers,
     _iso_dates,
     _dates,
     _times,
@@ -1035,6 +1250,7 @@ _STEPS: tuple[Callable[[str], str], ...] = (
     _streets_and_saints,
     _latin_and_references,
     _symbols,
+    _degrees_and_primes,
     _roman_numerals,
     _decades,
     _years,
@@ -1042,6 +1258,7 @@ _STEPS: tuple[Callable[[str], str], ...] = (
     _fractions,
     _slashed_numbers,
     _phone_numbers,
+    _enclosed_numbers,
     _ranges,
     _numbers,
 )
@@ -1060,11 +1277,11 @@ EXPANDED_ABBREVIATIONS = frozenset(
 
 # Lowercase letter-runs that the rules above legitimately turn into other words, so the
 # "no word is lost" check doesn't flag them: the abbreviations, the letters of ones like
-# "e.g.", "p.m." and "A.D.", and the endings of "1st" and "1990s".
+# "e.g.", "p.m." and "A.D.", and the endings of "1st", "1990s" and "2/3rds".
 CONSUMED_WORDS = EXPANDED_ABBREVIATIONS | frozenset(
     {
         "nd", "rd", "th", "e", "g", "i", "et", "al", "n", "b", "a", "k", "d", "m", "am", "pm",
-        "ad", "bc", "ce", "bce", "s",
+        "ad", "bc", "ce", "bce", "s", "nds", "rds", "ths",
     }
 )  # fmt: skip
 
