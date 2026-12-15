@@ -59,7 +59,9 @@ with it) change how it behaves:
                           ``[model, words, longer_than]``, that model leaving ``words`` out of
                           any text longer than ``longer_than`` characters
 
-Each voiced request is logged with the backend that voiced it.
+Each voiced request is logged with the backend that voiced it. A Kokoro request naming a voice
+Kokoro hasn't got fails with HTTP 500, as audio.cpp's does (audiocpp-v0.9.8-tc1 replies
+``unknown Kokoro voice id: UK_George``).
 
 SIGINT and SIGTERM are handled the way audio.cpp 0.9.4 handles them (its handler only sets a
 flag, app/server/main.cpp): each is logged as a ``signal`` event; while the model loads nothing
@@ -77,6 +79,8 @@ import sys
 import textwrap
 from collections.abc import Mapping
 from pathlib import Path
+
+from tomecast.engines import audiocpp
 
 # Copied from audio.cpp 0.9.4's own output on the maintainer's laptop, with 7.1 of the NVIDIA
 # card's 7.6 GiB in use by other programs (#49). Kokoro started, then answered every request
@@ -272,6 +276,8 @@ FAKE_SERVER = textwrap.dedent(
                 return self.fail("Kokoro phoneme string exceeds 510 symbols")
             if "EXPLODE" in text:
                 return self.fail("something broke")
+            if MODEL == "kokoro" and body.get("voice") not in KOKORO_VOICES:
+                return self.fail("unknown Kokoro voice id: " + str(body.get("voice")))
             oom_after = os.environ.get("FAKE_OOM_VULKAN_AFTER")
             if (
                 TARGETED
@@ -361,7 +367,7 @@ def write_fake_server(path: Path, env: Mapping[str, str] | None = None) -> Path:
     messages = (
         f"OOM_KOKORO_REPLY = {OOM_KOKORO_REPLY!r}\nOOM_KOKORO_LOG = {OOM_KOKORO_LOG!r}\n"
         f"OOM_MING_START = {OOM_MING_START!r}\nLOST_REPLY = {LOST_REPLY!r}\n"
-        f"LOST_GGML = {LOST_GGML!r}\n"
+        f"LOST_GGML = {LOST_GGML!r}\nKOKORO_VOICES = {frozenset(audiocpp.VOICES)!r}\n"
     )
     path.write_text(f"#!{sys.executable}\n{header}{messages}{FAKE_SERVER}")
     path.chmod(path.stat().st_mode | stat.S_IXUSR)

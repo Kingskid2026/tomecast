@@ -128,14 +128,18 @@ def measure(engine: Tunable) -> float:
     it voices. The warm-up sentence and a first pass through the sample aren't timed (see
     :data:`WARM_UP`); a second pass is. Takes about 7 s on a CPU and 2 to 3 s on a graphics
     card (longer the first time on a card). Uses the default voice at speed 1.0, and puts the
-    engine's own voice and speed back afterwards.
+    engine's own voice and speed back afterwards: the voice only if the engine is still using
+    the one the test gave it. If the engine changed voice itself partway (Kokoro took over from
+    the premium voice when the card failed), the new voice is its own, and the premium voice's
+    name would be no use to Kokoro.
 
     Raises:
         EngineError: if the engine fails, or made no audio.
     """
     voice, speed = engine.voice, engine.speed
     # Another voice's engine (Ming) measures with its own default voice.
-    engine.voice, engine.speed = getattr(engine, "default_voice", DEFAULT_VOICE), 1.0
+    testing = getattr(engine, "default_voice", DEFAULT_VOICE)
+    engine.voice, engine.speed = testing, 1.0
     try:
         with tempfile.TemporaryDirectory(prefix="tomecast-speed-") as folder:
             for index, text in enumerate((WARM_UP, *SAMPLE)):
@@ -150,7 +154,9 @@ def measure(engine: Tunable) -> float:
     except (OSError, wave.Error, EOFError) as error:
         raise EngineError(f"the speed test failed: {error}") from error
     finally:
-        engine.voice, engine.speed = voice, speed
+        if engine.voice == testing:  # else the engine changed voice itself (see above)
+            engine.voice = voice
+        engine.speed = speed
     if audio <= 0 or taken <= 0:
         raise EngineError("the speed test made no audio")
     return audio / taken
@@ -215,13 +221,15 @@ def engine_speed(
     it uses: the speed measured before, or measured now on it (``measuring`` is called first).
     ``None`` if the speed test failed (now, or recently); that never stops a conversion.
 
-    If the graphics card runs out of memory during the test and the engine carries on on the
-    CPU (:class:`~tomecast.engines.audiocpp.AutoKokoro`), the result is the CPU's speed: the
-    mixed measurement is thrown away, nothing is remembered for the card (another program
-    was using its memory; the card isn't broken), and the CPU's speed is the one known, or
-    measured now."""
+    If the engine changes what it runs on during the test, so its speed belongs under another
+    key, the mixed measurement is thrown away and nothing is remembered for what it ran on
+    first; the result is the speed of what it runs on now, known or measured now. That
+    happens when the graphics card runs out of memory and the engine carries on on the CPU
+    (:class:`~tomecast.engines.audiocpp.AutoKokoro`; another program was using the card's
+    memory, and the card isn't broken), and when the card fails under the premium voice and
+    Kokoro takes over (:class:`~tomecast.engines.ming.AutoMing`), on the card or the CPU."""
     announced = False
-    for _attempt in range(2):  # a second time only after moving to the CPU
+    for _attempt in range(2):  # a second time only after the engine has moved
         key = _key_of(engine)
         if (known := known_speed(root, key)) is not None:
             return known
@@ -230,14 +238,13 @@ def engine_speed(
         if measuring and not announced:
             measuring()
             announced = True
-        backend = engine.backend
         try:
             value = round(measure(engine), 2)  # as it's remembered, so every run shows the same
         except EngineError as error:
-            if engine.backend == backend and not isinstance(error, GpuOutOfMemory):
+            if _key_of(engine) == key and not isinstance(error, GpuOutOfMemory):
                 remember_failure(root, key, str(error))
             return None
-        if engine.backend == backend:
+        if _key_of(engine) == key:
             remember_speed(root, key, value)
             return value
     return None

@@ -16,6 +16,7 @@ import pytest
 from epub_factory import NavPoint, Page, build_epub
 from fake_engine import write_fake_server
 
+from tomecast import speed
 from tomecast.audio import wav_info
 from tomecast.book import Book
 from tomecast.chunking import Chunk
@@ -26,7 +27,7 @@ from tomecast.convert import (
     convert_book,
     plan_chunks,
 )
-from tomecast.engines import ming
+from tomecast.engines import audiocpp, ming
 from tomecast.engines.audiocpp import CPU_FALLBACK_NOTE, EngineError
 from tomecast.engines.ming import AutoMing, BookPosition, CardStopped, switch_note
 from tomecast.readers import read_book
@@ -217,6 +218,58 @@ def test_kokoro_takes_over_from_the_start_if_the_premium_voice_wont_run_on_the_c
         "The graphics card didn't work, so this book uses Kokoro's Heart (similar American "
         "voice) instead of the premium voice."
     )
+
+
+def test_kokoro_takes_over_during_the_speed_test(
+    tmp_path: Path, fake_server: Path, book: Book, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first premium run on a build, card and flow-step setting measures the speed first,
+    as the command line does. The card runs out of memory two requests into the test: Kokoro
+    takes over with its own voice (never the premium voice's name, which Kokoro's server
+    refuses), its speed is the one remembered, under its own key, nothing is filed under the
+    premium voice's, and the book is made, every piece once, by Kokoro."""
+    pieces = [c.text for c in _pieces(book)]
+    monkeypatch.setenv("FAKE_ONLY_MODEL", "ming")
+    monkeypatch.setenv("FAKE_OOM_VULKAN_AFTER", "2")
+    root = tmp_path / "data"
+    engine = _engine(tmp_path, fake_server, voice="US_James", speed=1.5)
+    position = BookPosition(_pieces_all(book))
+    engine.where = position.where
+
+    def progress(report: ConversionProgress) -> None:
+        position.update(report.chunks_done)
+
+    with engine:
+        premium_key = speed._key_of(engine)
+        assert premium_key.endswith("/ming/flow=5-uniform")
+        measured = speed.engine_speed(root, engine)
+        assert engine.switched_to == "am_michael"
+        # Kokoro's voice and the user's speed, as the takeover left them: the speed test put
+        # back only what it changed itself.
+        assert (engine.voice, engine.speed, engine.tempo) == ("am_michael", 1.5, 1.5)
+        kokoro_key = speed._key_of(engine)
+        convert_book(book, engine, tmp_path / "alice.m4b", workdir=tmp_path / "work",
+                     progress=progress)  # fmt: skip
+
+    # Kokoro's speed on the card, measured again after the takeover; nothing for the premium
+    # voice, whose speed the mixed test didn't show.
+    saved = json.loads((root / "speeds.json").read_text())["speeds"]
+    assert list(saved) == [kokoro_key]
+    assert kokoro_key.endswith("/vulkan/NVIDIA RTX PRO 1000 Blackwell Generation Laptop GPU")
+    assert saved[kokoro_key]["speedup"] == measured
+    # Every Kokoro request, the test's and the book's, named a Kokoro voice.
+    kokoro_voices = {e["body"]["voice"] for e in _events(tmp_path) if e["model"] == "kokoro"}  # type: ignore[index]
+    assert kokoro_voices == {audiocpp.DEFAULT_VOICE, "am_michael"}
+    book_voiced = _voiced(tmp_path)[-len(pieces) :]
+    assert book_voiced == [("kokoro", "vulkan", text) for text in pieces]  # each once, in order
+    book_bodies = [e["body"] for e in _events(tmp_path)][-len(pieces) :]
+    assert {(b["voice"], b["speed"]) for b in book_bodies} == {("am_michael", 1.0)}  # type: ignore[index]
+    # Nothing of the book was voiced before the takeover, and the note says so.
+    assert engine.warning == (
+        "The graphics card didn't work, so this book uses Kokoro's Michael (similar American "
+        "voice) instead of the premium voice."
+    )
+    assert engine.fell_back and engine.out_of_memory  # never blamed on the build
 
 
 @pytest.mark.parametrize(
