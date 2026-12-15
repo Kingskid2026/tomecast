@@ -32,18 +32,19 @@ the book from where the characters are:
    of columns they're read left to right, each top to bottom.
 5. **Lines → blocks:** lines are grouped into blocks (paragraphs) by size changes, wide gaps,
    indents, a flush line after a short one that ended a sentence (where paragraphs don't
-   start with an indent), and a flush line after a centred title. Text set narrower than the
-   column (beside a figure) isn't a run of one-line paragraphs. Small raised characters
-   ("Della¹", "Della[1]") are footnote markers and get wrapped in
-   :data:`~tomecast.book.MARKER_START` and :data:`~tomecast.book.MARKER_END`, unless they are
-   an exponent ("10⁶" reads "10^6"), the top of a stacked fraction ("8⁄9", with the fraction
-   slash, which text prep always reads as a fraction), or a label in round brackets
-   ("f⁽ᵏ⁾(x)" reads "f(k)(x)").
+   start with an indent), and a flush line after a centred title; a wrapped caption's lines
+   stay together. Text set narrower than the column (beside a figure) isn't a run of
+   one-line paragraphs. Small raised characters ("Della¹", "Della[1]") are footnote markers
+   and get wrapped in :data:`~tomecast.book.MARKER_START` and
+   :data:`~tomecast.book.MARKER_END`, unless they are an exponent ("10⁶" reads "10^6"), the
+   top of a stacked fraction ("8⁄9", with the fraction slash, which text prep always reads
+   as a fraction), or a label in round brackets ("f⁽ᵏ⁾(x)" reads "f(k)(x)").
 6. **Roles:** small text at the foot of a page is a footnote if it shows it: it starts with a
-   raised marker, or with a plain label ("1. ") that a raised marker in the page's text or a
-   rule drawn above it confirms. Text noticeably larger than the body, or a centred title in
-   body type, is a heading; rows of three or more aligned cells are a table, but never cells
-   of running text (the lines of columns that share their baselines).
+   raised marker, or with a plain label ("1. ", or "1The" as LibreOffice sets it) that a
+   raised marker in the page's text or a rule drawn above it confirms. Text noticeably
+   larger than the body, or a centred title in body type, is a heading; rows of three or
+   more aligned cells are a table, but never cells of running text (the lines of columns
+   that share their baselines).
 7. **Chapters** come from the PDF's bookmarks (its outline) when it has them. A "Contents"
    heading partway through a bookmarked section starts a section of its own, which ends
    after its last entry when other text follows on the same page, or at the first page
@@ -251,13 +252,20 @@ _FUNCTIONS = frozenset(
      "arcsin", "arccos", "arctan", "log", "ln", "exp")
 )  # fmt: skip
 _TRAILING_LETTERS = re.compile(r"[^\W\d_]+$")
-# A footnote's label: a raised marker, or a plain number or symbol ("1.", "12)", "*").
+# A footnote's label: a raised marker, or a plain number or symbol ("1.", "12)", "*"). A
+# number may also run straight into a capitalised word, as LibreOffice sets a note's own
+# label on the baseline with no space after it ("1The White Rabbit…", "1A recent…", "1I
+# have…", "1“The…").
 _RAISED_LABEL = re.compile(rf"^\s*{MARKER_START}([^{MARKER_END}]*){MARKER_END}")
-_PLAIN_LABEL = re.compile(r"^\s*(\d{1,3}|[*\u2020\u2021\u00a7\u00b6]+)[.)]?\s")
+_UPPER = "A-Z\u00c0-\u00d6\u00d8-\u00de"
+_LOWER = "a-z\u00df-\u00f6\u00f8-\u00ff"
+_PLAIN_LABEL = re.compile(
+    r"^\s*(\d{1,3}|[*\u2020\u2021\u00a7\u00b6]+)"
+    rf"(?:[.)]?\s|(?<=\d)(?=[\"'\u2018\u201c]?[{_UPPER}](?:[{_LOWER}]|\s)))"
+)
 # A block that starts with either label. The AI layout pass (readers/pdf_layout.py) uses it for
 # the footnotes its model finds: a note without a label carries on the one before it.
 _NOTE_START = re.compile(f"{_RAISED_LABEL.pattern}|{_PLAIN_LABEL.pattern}")
-_WORD = re.compile(r"[^\W\d_]{2}")
 _SENTENCE_END = re.compile(r"[.!?\u2026:][\"'\u201d\u2019)\]]*$")
 _LETTER_RUN = re.compile(r"[^\W\d_]+")  # a run of letters
 # A line of a contents page ends in a page number: "Down the Rabbit-Hole . . . . 1", "Preface xi".
@@ -275,6 +283,9 @@ _CHAPTER_NUMBER = re.compile(
 _LAST_NUMBER = re.compile(r"(\d+)\s*$")
 # "II" or "II." on its own: a section's number, or a page's.
 _SECTION_NUMBER = re.compile(rf"(?:{ROMAN_PATTERN})\.?")
+# Where a caption's sentence ends: a full stop, a question or exclamation mark (before any
+# closing quotes or brackets), or the "]" of "[Illustration]". Not a colon ("Figure 1:").
+_CAPTION_END = re.compile(r"(?:[.!?\u2026][\"'\u201d\u2019)\]]*|\])$")
 _MARKER_SPAN = re.compile(f"{MARKER_START}[^{MARKER_END}]*{MARKER_END}")
 _LINE_NUMBER = re.compile(r"^[1-9][0-9]{0,3}$")
 _WORD = re.compile(r"[^\W\d_]{2,}")  # a word, not a symbol, a number or a variable
@@ -1513,9 +1524,10 @@ def _margin(segments: list[_Segment]) -> tuple[list[_Segment], list[_Segment]]:
     Two kinds of thing are, and both are kept out of the lines they sit beside:
 
     * words or numbers in type smaller than the body's, wholly outside it (left of where
-      every line in body type starts, or right of where every one ends) and beside it (not
-      above or below it): sidenotes, and line numbers. Numbers are line numbers only if
-      they count up with the lines (see :func:`_counting_up`);
+      every line in body type starts, or right of where every one ends, or in the margin
+      and clear of the lines on its own baselines, though lines elsewhere on the page reach
+      further) and beside it (not above or below it): sidenotes, and line numbers. Numbers
+      are line numbers only if they count up with the lines (see :func:`_counting_up`);
     * line numbers printed every few lines beside verse, even where other lines on the page
       reach that far: see :func:`_line_numbers`.
 
@@ -1544,12 +1556,32 @@ def _margin(segments: list[_Segment]) -> tuple[list[_Segment], list[_Segment]]:
     right = max(segment.x1 for segment in body)
     top = max(segment.baseline for segment in body) + size
     bottom = min(segment.baseline for segment in body) - size
+
+    # Where all the page's text starts and ends: body type, and small type set wide too (a
+    # list of contents).
+    wide = [s for s in segments if s.x1 - s.x0 > 0.3 * (right - left)]
+    text_left = min([left, *(s.x0 for s in wide)])
+    text_right = max([right, *(s.x1 for s in wide)])
+
+    def outside(segment: _Segment) -> bool:
+        if segment.x1 <= left - 0.5 * size or segment.x0 >= right + 0.5 * size:
+            return True  # left of every line in body type, or right of every one
+        # Or in the margin, clear of the lines on its own baselines (or between them),
+        # though lines elsewhere reach further: a sidenote by prose may run past where
+        # indented verse higher up the page starts.
+        near = [s for s in body if abs(s.baseline - segment.baseline) < size]
+        start = min((s.x0 for s in near), default=left)
+        end = max((s.x1 for s in near), default=right)
+        return (segment.x0 < text_left - 0.5 * size and segment.x1 <= start - 0.5 * size) or (
+            segment.x1 > text_right + 0.5 * size and segment.x0 >= end + 0.5 * size
+        )
+
     beside = [
         segment for segment in segments
         if segment.size < 0.95 * size and segment.x1 - segment.x0 <= 0.3 * (right - left)
-        and (segment.x1 <= left - 0.5 * size or segment.x0 >= right + 0.5 * size)
         and bottom <= segment.baseline <= top
         and any(char.text.isalnum() for char in segment.chars)
+        and outside(segment)
     ]  # fmt: skip
     baselines = sorted(segment.baseline for segment in body)
     grouped = _group_lines(body)  # top to bottom
@@ -1568,7 +1600,7 @@ def _margin(segments: list[_Segment]) -> tuple[list[_Segment], list[_Segment]]:
     for run in _margin_runs(beside):
         text = _segment_text(run[0])
         if _LINE_NUMBER.match(text):
-            at_end, at = run[0].x0 >= right, row(run[0])
+            at_end, at = run[0].x1 > right, row(run[0])
             entry = _starts_entry(body_rows, at, body_rows[at][-1 if at_end else 0])
             numbers.append(_Number(at_end, at, int(text), run[0], entry))
         elif not text.isdigit() and not all(on_a_line(segment) for segment in run):
@@ -2195,6 +2227,7 @@ def _unit_blocks(lines: Sequence[_Line], page: int, unit: int) -> list[_PageBloc
         current.append(line)
     if current:
         blocks.append(_PageBlock(current, page, unit))
+    blocks = _join_captions(blocks, left, right, main_size)
     for number, block in enumerate(blocks):
         first = block.lines[0]
         flush = first.x0 <= left + 0.8 * first.size
@@ -2309,6 +2342,68 @@ def _narrower_lines(lines: Sequence[_Line], left: float, pitch: float) -> set[in
         run = [line] if deep else []
     finish()
     return narrow
+
+
+def _join_captions(
+    blocks: Sequence[_PageBlock], left: float, right: float, main_size: float
+) -> list[_PageBlock]:
+    """Put the lines of a wrapped caption back together: a centred caption's shorter second
+    line is indented from its first, so it starts a block of its own, and cleanup's captions
+    rule, which looks for the "Figure 1:" label, would leave out only the first line. A
+    block that carries a caption on (see :func:`_carries_caption`) joins it."""
+    result: list[_PageBlock] = []
+    for block in blocks:
+        if result and _carries_caption(result[-1], block, (left, right), main_size):
+            result[-1].lines.extend(block.lines)
+        else:
+            result.append(block)
+    return result
+
+
+def _carries_caption(
+    caption: _PageBlock, block: _PageBlock, edges: tuple[float, float], main_size: float
+) -> bool:
+    """Whether ``block`` carries on the caption block (``caption``) just above it, in a
+    column whose text runs between ``edges`` in ``main_size`` type: in the caption's type
+    size, right under it (a line apart, no more), and clear of the column's left edge (text
+    set flush there is the column's own). It must also be centred under the caption's last
+    line, itself clear of both edges, where the caption wrapped, or carry on its words (the
+    caption's last line ends in a hyphen, or the block starts in lowercase) in a caption set
+    smaller than the text. A line of text after a figure label run into it ("Fig. 33. this
+    decomposition…") is the column's, even in lowercase.
+
+    A caption wrapped where its last line is full: at least 0.7 of its widest line, which
+    reaches across half the column or more. A short caption ("Figure 1: The crocodile"), or
+    one that ends on its short last line, didn't wrap there, and one whose last line ends a
+    sentence (or "[Illustration]"'s "]") is finished: centred lines under either (verse, a
+    motto) are the page's own and are read. Only a caption that is still just its label
+    ("Fig. 12.") goes on under it either way. And the two together must still be a caption
+    to cleanup, or cleanup would read the caption too."""
+    left, right = edges
+    last, first = caption.lines[-1], block.lines[0]
+    size = last.size
+    label = len(caption.text.split()) <= 2
+    ended = _CAPTION_END.search(_MARKER_SPAN.sub("", last.text).rstrip()) is not None
+    if not (
+        is_caption(caption.text)
+        and is_caption(join_lines(line.text for line in (*caption.lines, *block.lines)))
+        and (not ended or label)
+        and all(abs(line.size - size) <= 0.1 * size for line in block.lines)
+        and 0 < last.baseline - first.baseline <= 1.6 * size
+        and all(line.x0 > left + 0.8 * line.size for line in block.lines)
+    ):
+        return False
+    widest = max(line.x1 - line.x0 for line in caption.lines)
+    wrapped = widest >= 0.5 * (right - left) and last.x1 - last.x0 >= 0.7 * widest
+    centred = (
+        (label or wrapped)
+        and last.x0 > left + 0.8 * size
+        and last.x1 < right - 0.8 * size
+        and abs((first.x0 + first.x1) - (last.x0 + last.x1)) <= 2 * size
+    )
+    broken = last.text.endswith(("-", "\u00ad", "\u2010"))
+    run_on = broken or _first_letter_is_lowercase(first.text)
+    return centred or (run_on and size < 0.95 * main_size)
 
 
 def _labelled(line: _Line) -> bool:

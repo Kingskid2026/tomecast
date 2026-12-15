@@ -3565,6 +3565,283 @@ def test_a_fraction_at_the_end_of_a_formula_is_not_line_numbers(tmp_path: Path) 
     assert "1" in " ".join(result.book.chapters[0].paragraphs).split()
 
 
+# --- Run-in note labels, wrapped captions and sidenotes --------------------------------------
+
+# Lewis Carroll, "Alice's Adventures in Wonderland" (1865), with a note of our own.
+RABBIT = (
+    "So she was considering in her own mind (as well as she could, for",
+    "the hot day made her feel very sleepy and stupid), whether the",
+    "pleasure of making a daisy-chain would be worth the trouble of",
+    "getting up and picking the daisies, when suddenly a White Rabbit^1^",
+    "with pink eyes ran close by her.",
+)
+WELL = (
+    "Either the well was very deep, or she fell very slowly, for she",
+    "had plenty of time as she went down to look about her and to",
+    "wonder what was going to happen next. First, she tried to look",
+    "down and make out what she was coming to, but it was too dark",
+    "to see anything; then she looked at the sides of the well, and",
+)
+SHELVES = "noticed that they were filled with cupboards and book-shelves."
+RUN_IN_NOTE = (
+    "1The White Rabbit is thought to be modelled on Henry Liddell, the Dean of",
+    "Christ Church.",
+)
+
+
+@pytest.mark.parametrize("evidence", ["marker", "rule", "none"])
+def test_a_note_label_run_into_its_first_word_is_a_note(tmp_path: Path, evidence: str) -> None:
+    """LibreOffice sets a footnote's own number on the baseline with no space after it
+    ("1The White Rabbit…"). With a raised "1" in the text or a rule over it, it's a note,
+    so it doesn't swallow the next page's words ("noticed that…"), which carry on the
+    paragraph the page break cut. With neither, it might be body text, and it's read."""
+    story = RABBIT if evidence == "marker" else tuple(map(plain, RABBIT))
+    first = PageBuilder()
+    first.paragraph(story).paragraph(WELL)
+    if evidence == "rule":
+        first.rule(MARGIN + 6 + 2 * 8.5 * 1.25)
+    first.footnotes(RUN_IN_NOTE).footer("4")
+    second = PageBuilder()
+    second.paragraph([SHELVES], indent=0).paragraph(MARGIN_PROSE).footer("5")
+    path = build_pdf(tmp_path / "run-in.pdf", [first.page, second.page])
+
+    book = read_pdf(path)
+    result = clean(book)
+    at_end = clean(book, CleanupOptions(footnotes="end"))
+
+    note = [b for c in book.raw for b in c.blocks if b.lines == RUN_IN_NOTE]
+    rabbit, well = " ".join(map(plain, RABBIT)), " ".join(WELL)
+    if evidence == "none":
+        assert [b.role for b in note] == [Role.BODY]
+        _assert_every_sentence(_spoken_text(result), [rabbit, well, *RUN_IN_NOTE, SHELVES])
+        return
+    assert [b.role for b in note] == [Role.FOOTNOTE]
+    paragraphs = (rabbit, f"{well} {SHELVES}", " ".join(MARGIN_PROSE))
+    assert result.book.chapters[0].paragraphs == paragraphs
+    # Left out, or read at the end of the chapter, the note goes without its label.
+    unlabelled = " ".join(RUN_IN_NOTE).removeprefix("1")
+    assert ("footnotes", unlabelled) in [(r.rule, r.text) for r in result.removed]
+    assert at_end.book.chapters[0].paragraphs == (*paragraphs, unlabelled)
+    as_printed = " ".join(line.replace("^", "") for line in story)  # the marker kept
+    _assert_nothing_lost(path, as_printed, well, *RUN_IN_NOTE, SHELVES, *MARGIN_PROSE)
+
+
+@pytest.mark.parametrize(
+    "note",
+    [
+        ("1A recent edition gives the White Rabbit a pair of white kid gloves and", "a fan."),
+        ("1I have kept the spelling of the first edition all through the", "chapter."),
+        ("1“The White Rabbit” is thought to be modelled on Henry Liddell.",),
+    ],
+    ids=["one-letter-word", "I", "quotation-mark"],
+)
+def test_a_run_in_label_before_a_one_letter_word_or_a_quote_is_a_note(
+    tmp_path: Path, note: tuple[str, ...]
+) -> None:
+    """A run-in label may come before a word of one capital letter ("1A recent…", "1I
+    have…") or an opening quotation mark ("1“The…"). With a raised "1" in the text, it's a
+    note, so the paragraph the page break cut carries on over the page."""
+    first = PageBuilder()
+    first.paragraph(RABBIT).paragraph(WELL).footnotes(note).footer("4")
+    second = PageBuilder()
+    second.paragraph([SHELVES], indent=0).paragraph(MARGIN_PROSE).footer("5")
+    path = build_pdf(tmp_path / "run-in.pdf", [first.page, second.page])
+
+    book = read_pdf(path)
+    result = clean(book)
+
+    assert [b.role for c in book.raw for b in c.blocks if b.lines == note] == [Role.FOOTNOTE]
+    rabbit, well = " ".join(map(plain, RABBIT)), " ".join(WELL)
+    assert result.book.chapters[0].paragraphs == (
+        rabbit, f"{well} {SHELVES}", " ".join(MARGIN_PROSE),
+    )  # fmt: skip
+    assert ("footnotes", " ".join(note).removeprefix("1")) in [
+        (r.rule, r.text) for r in result.removed
+    ]
+    as_printed = " ".join(line.replace("^", "") for line in RABBIT)
+    _assert_nothing_lost(path, as_printed, well, *note, SHELVES, *MARGIN_PROSE)
+
+
+def _centred(page: PageBuilder, text: str, *, size: float) -> None:
+    """A line centred in the page's column, in the typeset font (whose widths are known)."""
+    x = MARGIN + (page.width - typeset_width(text, size)) / 2
+    page.line(text, size=size, font="typeset", x=x)
+
+
+@pytest.mark.parametrize(
+    "caption",
+    [
+        ("Figure 1: Alice falls down the rabbit-hole, past the book-", "shelves."),
+        ("Figure 2: The Duchess, the baby, the cook and the", "Cheshire Cat in the kitchen."),
+        ("Figure 3: The Hatter, the March Hare and the", "Dormouse at a large table set out",
+         "under a tree."),
+    ],
+    ids=["hyphen", "centred", "three-lines"],
+)  # fmt: skip
+def test_a_wrapped_centred_caption_is_left_out_whole(
+    tmp_path: Path, caption: tuple[str, ...]
+) -> None:
+    """A centred caption that wraps puts a shorter line under a longer one, so each line
+    looks like a new paragraph. The captions rule finds the label ("Figure 1:") on the first
+    line only, so the lines under it must stay in its block, or they're read on their own."""
+    page = PageBuilder()
+    page.paragraph(WELL[:4]).gap(LEADING)
+    for text in caption:
+        _centred(page, text, size=9)
+    page.gap(LEADING).paragraph(MARGIN_PROSE)
+    path = build_pdf(tmp_path / "caption.pdf", [page.page])
+
+    book = read_pdf(path)
+    result = clean(book)
+
+    assert [b.lines for c in book.raw for b in c.blocks if b.lines[0] == caption[0]] == [caption]
+    assert result.book.chapters[0].paragraphs == (" ".join(WELL[:4]), " ".join(MARGIN_PROSE))
+    assert [r.rule for r in result.removed] == ["captions"]
+    _assert_nothing_lost(path, " ".join(WELL[:4]), join_lines(caption), *MARGIN_PROSE)
+
+
+def test_text_under_a_caption_set_flush_is_not_the_caption(tmp_path: Path) -> None:
+    """A figure can cut a paragraph in two. The words after it, set flush right under the
+    caption in the same type, carry on the paragraph, even in lowercase: they're read."""
+    page = PageBuilder()
+    page.paragraph(WELL)
+    _centred(page, "Figure 1: The rabbit-hole.", size=BODY_SIZE)
+    page.line(SHELVES)
+    path = build_pdf(tmp_path / "cut.pdf", [page.page])
+
+    result = clean(read_pdf(path))
+
+    assert result.book.chapters[0].paragraphs == (f"{' '.join(WELL)} {SHELVES}",)
+    assert [(r.rule, r.text) for r in result.removed] == [
+        ("captions", "Figure 1: The rabbit-hole.")
+    ]
+
+
+CROCODILE = (
+    "How doth the little crocodile",
+    "Improve his shining tail,",
+    "And pour the waters of the Nile",
+    "On every golden scale!",
+)  # Lewis Carroll, "Alice's Adventures in Wonderland" (1865)
+
+
+@pytest.mark.parametrize(
+    ("caption", "verse", "size"),
+    [
+        ("Figure 1: The crocodile.", CROCODILE, BODY_SIZE),
+        ("[Illustration]", CROCODILE, BODY_SIZE),
+        ("Figure 1: The crocodile", CROCODILE, BODY_SIZE),
+        ("Fig. 1 | The crocodile", CROCODILE, BODY_SIZE),
+        ("Plate IV: How doth", CROCODILE, BODY_SIZE),
+        ("Table 1: Measures", CROCODILE[:2], BODY_SIZE),
+        ("Figure 1: The crocodile", CROCODILE, 9),
+    ],
+    ids=["full-stop", "illustration", "no-stop", "bar", "plate", "table", "small"],
+)
+def test_centred_lines_under_a_caption_that_has_not_wrapped_are_read(
+    tmp_path: Path, caption: str, verse: tuple[str, ...], size: float
+) -> None:
+    """A caption that ends its sentence (or "[Illustration]") is finished, and so is a short
+    one that never reached across the column ("Figure 1: The crocodile"): it didn't wrap, so
+    centred verse set right under it, in the same type, is the page's own. Only the caption
+    is left out, and every line of the verse is read."""
+    page = PageBuilder()
+    page.paragraph(WELL[:4])
+    for text in (caption, *verse):
+        _centred(page, text, size=size)
+    page.gap(LEADING).paragraph(MARGIN_PROSE)
+    path = build_pdf(tmp_path / "verse.pdf", [page.page])
+
+    result = clean(read_pdf(path))
+
+    assert [(r.rule, r.text) for r in result.removed] == [("captions", caption)]
+    _assert_every_sentence(_spoken_text(result), [*WELL[:4], *verse, *MARGIN_PROSE])
+    _assert_nothing_lost(path, " ".join(WELL[:4]), caption, *verse, *MARGIN_PROSE)
+
+
+def test_centred_lines_under_a_wrapped_caption_that_ends_short_are_read(
+    tmp_path: Path,
+) -> None:
+    """A wrapped caption ends on its short last line ("Cheshire Cat in the kitchen"), even
+    without a full stop. Centred verse set right under that line is the page's own: only
+    the two lines of the caption are left out."""
+    caption = ("Figure 2: The Duchess, the baby, the cook and the", "Cheshire Cat in the kitchen")
+    page = PageBuilder()
+    page.paragraph(WELL[:4]).gap(LEADING)
+    for text in (*caption, *CROCODILE):
+        _centred(page, text, size=9)
+    page.gap(LEADING).paragraph(MARGIN_PROSE)
+    path = build_pdf(tmp_path / "verse.pdf", [page.page])
+
+    result = clean(read_pdf(path))
+
+    assert [(r.rule, r.text) for r in result.removed] == [("captions", " ".join(caption))]
+    _assert_every_sentence(_spoken_text(result), [*WELL[:4], *CROCODILE, *MARGIN_PROSE])
+    _assert_nothing_lost(path, " ".join(WELL[:4]), *caption, *CROCODILE, *MARGIN_PROSE)
+
+
+def test_a_centred_caption_under_its_label_is_left_out_with_it(tmp_path: Path) -> None:
+    """A figure's label on a line of its own ("Fig. 12.") isn't a finished caption: the
+    centred line under it is the caption's text, and both are left out together."""
+    caption = ("Fig. 12.", "The White Rabbit looks at his watch.")
+    page = PageBuilder()
+    page.paragraph(WELL[:4]).gap(LEADING)
+    for text in caption:
+        _centred(page, text, size=9)
+    page.gap(LEADING).paragraph(MARGIN_PROSE)
+    path = build_pdf(tmp_path / "label.pdf", [page.page])
+
+    result = clean(read_pdf(path))
+
+    assert result.book.chapters[0].paragraphs == (" ".join(WELL[:4]), " ".join(MARGIN_PROSE))
+    assert [(r.rule, r.text) for r in result.removed] == [("captions", " ".join(caption))]
+    _assert_nothing_lost(path, " ".join(WELL[:4]), *caption, *MARGIN_PROSE)
+
+
+@pytest.mark.parametrize(
+    ("note", "dropped"),
+    [
+        (("Della’s savings, the", "Christmas money."), True),
+        (("Della’s savings.",), False),
+    ],
+    ids=["two-lines", "one-line"],
+)
+def test_a_sidenote_is_judged_by_the_lines_beside_it(
+    tmp_path: Path, note: tuple[str, ...], dropped: bool
+) -> None:
+    """A sidenote in the left margin beside prose may reach past where indented verse higher
+    up the page starts: it's still beside the prose, not in the text. A note of two lines,
+    set closer than the text, is a note, and the prose stays one paragraph. A note of one
+    line on a line of the text can't be told from a speaker's name in the margin, so it's
+    read before that line, as a label: spoken out of place, but no speaker's name is lost.
+    The paragraph stays whole."""
+    page = PageBuilder()
+    for text in TYGER_LINES:
+        page.line(text, x=MARGIN + 30)
+    page.y -= LEADING
+    for number, text in enumerate(MARGIN_PROSE):
+        y = page.y
+        page.line(text, x=MARGIN + 60)
+        for row, part in enumerate(note if number == 0 else ()):
+            page.line(part, size=8, y=y - 9.6 * row, x=MARGIN - 30)
+    path = build_pdf(tmp_path / "sidenote.pdf", [page.page])
+
+    result = clean(read_pdf(path))
+    at_end = clean(read_pdf(path), CleanupOptions(footnotes="end"))
+
+    paragraphs = result.book.chapters[0].paragraphs
+    assert paragraphs[0] == " ".join(TYGER_LINES)
+    if dropped:
+        assert paragraphs[1:] == (" ".join(MARGIN_PROSE),)
+        assert [(r.rule, r.text) for r in result.removed] == [("footnotes", " ".join(note))]
+        assert at_end.book.chapters[0].paragraphs == (*paragraphs, " ".join(note))
+        _assert_nothing_lost(path, *TYGER_LINES, *MARGIN_PROSE, *note)  # notes come last
+    else:
+        assert paragraphs[1:] == (" ".join((*note, *MARGIN_PROSE)),)
+        assert result.removed == ()
+        _assert_nothing_lost(path, *TYGER_LINES, *note, *MARGIN_PROSE)
+
+
 # --- Ligatures ---------------------------------------------------------------------------------
 
 # A paragraph set with ligature glyphs (ﬀ ﬁ ﬂ ﬃ ﬄ), as a typeset book has them: inside words,
