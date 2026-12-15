@@ -51,6 +51,38 @@ _GUTENBERG_BY = re.compile(r",\s+by\s+(\S.*)$", re.IGNORECASE)  # "…, by Lewis
 _SITE_SUFFIX = re.compile(r"\s+[|\u2013\u2014-]\s+project\s+gutenberg$", re.IGNORECASE)
 _PARENTHESES = re.compile(r"\s*\([^()]*\)")
 _NAME_SUFFIXES = frozenset({"jr", "sr", "ii", "iii", "iv"})
+# Titles a library puts after the given names: "Doyle, Arthur Conan, Sir, 1859-1930",
+# "Augustine, Saint, Bishop of Hippo, 354-430".
+_NAME_TITLES = frozenset(
+    {
+        "sir",
+        "dame",
+        "lord",
+        "lady",
+        "baron",
+        "baroness",
+        "bart",
+        "viscount",
+        "viscountess",
+        "earl",
+        "count",
+        "countess",
+        "marquis",
+        "duke",
+        "duchess",
+        "prince",
+        "princess",
+        "king",
+        "queen",
+        "emperor",
+        "empress",
+        "saint",
+        "pope",
+        "cardinal",
+        "archbishop",
+        "bishop",
+    }
+)
 
 
 def read_html(path: Path) -> Book:
@@ -63,8 +95,9 @@ def read_html(path: Path) -> Book:
 
     The title is the page's Dublin Core or Open Graph title if it has one, else its
     ``<title>``, without Project Gutenberg's additions ("The Project Gutenberg eBook of …",
-    "… | Project Gutenberg"). Authors come from ``<meta>`` tags, with library-style names
-    ("Carroll, Lewis, 1832-1898") turned around ("Lewis Carroll").
+    "… | Project Gutenberg"). Authors come from ``<meta>`` tags (a semicolon separates
+    people), with library-style names ("Carroll, Lewis, 1832-1898") turned around ("Lewis
+    Carroll").
 
     Raises:
         InvalidEbookError: if the file is too large to read safely, can't be parsed completely,
@@ -143,12 +176,15 @@ def _authors(root: etree._Element) -> tuple[str, ...]:
     for meta in descendants(root, "meta"):
         name = (meta.get("name") or "").strip().lower()
         content = normalize_whitespace(meta.get("content") or "")
-        if name not in _AUTHOR_META_NAMES or not content:
+        if name not in _AUTHOR_META_NAMES:
             continue
-        if name in _LIBRARY_FORM_META_NAMES:
-            content = _display_name(content)
-        if content and content not in authors:
-            authors.append(content)
+        # A semicolon separates people ("Defoe, Daniel; Swift, Jonathan"), never parts of a name.
+        for person in content.split(";"):
+            person = person.strip()
+            if person and name in _LIBRARY_FORM_META_NAMES:
+                person = _display_name(person)
+            if person and person not in authors:
+                authors.append(person)
     return tuple(authors)
 
 
@@ -158,8 +194,12 @@ def _display_name(name: str) -> str:
     Fitzgerald". A name that isn't in that form ("Lewis Carroll") comes back as it was.
 
     The parts after the first comma are the given names, then dates (anything with a digit,
-    left out) and suffixes like "Jr." (kept). It's only turned around when it has dates or
-    the surname is one word, so a list like "Lewis Carroll, John Tenniel" is left alone.
+    left out), suffixes like "Jr." (kept) and titles like "Sir" or "Baron" (left out, as
+    "Tennyson, Alfred Tennyson, Baron" already names him in full). It's only turned around
+    when it has dates or the surname is one word, and when nothing else follows the given
+    names, so a list like "Lewis Carroll, John Tenniel" or "Smith, John, Jones, Mary" is left
+    alone rather than losing a person. Given names in lower case are an epithet read after
+    the name: "Teresa, of Avila" is "Teresa of Avila".
     """
     parts = [part.strip() for part in _PARENTHESES.sub("", name).split(",")]
     dated = any(any(character.isdigit() for character in part) for part in parts)
@@ -172,6 +212,13 @@ def _display_name(name: str) -> str:
     if not dated and " " in surname:
         return name
     suffixes = [part for part in rest if part.rstrip(".").lower() in _NAME_SUFFIXES]
+    titles = [part for part in rest if part.split()[0].rstrip(".").lower() in _NAME_TITLES]
+    if len(suffixes) + len(titles) < len(rest):
+        return name  # more than one person, or a part this can't place
+    if given[0].islower():
+        return " ".join([surname, given, *suffixes])
+    if given.split()[-1] == surname:
+        return " ".join([given, *suffixes])
     return " ".join([given, surname, *suffixes])
 
 

@@ -1087,6 +1087,17 @@ def test_project_gutenberg_additions_are_taken_off_the_title(
         ("Austen, Jane", "Jane Austen"),
         ("Lewis Carroll", "Lewis Carroll"),
         ("Lewis Carroll, John Tenniel", "Lewis Carroll, John Tenniel"),
+        # Titles after the given names are left out, and so is a surname given twice.
+        ("Doyle, Arthur Conan, Sir, 1859-1930", "Arthur Conan Doyle"),
+        ("Tennyson, Alfred Tennyson, Baron, 1809-1892", "Alfred Tennyson"),
+        ("Teresa, of Avila, Saint, 1515-1582", "Teresa of Avila"),
+        ("Augustine, Saint, Bishop of Hippo, 354-430", "Saint Augustine"),
+        # More than one person in one tag: nobody is dropped or run together.
+        ("Smith, John, Jones, Mary", "Smith, John, Jones, Mary"),
+        (
+            "Smith, John, 1800-1850, Jones, Mary, 1810-1870",
+            "Smith, John, 1800-1850, Jones, Mary, 1810-1870",
+        ),
     ],
 )
 def test_library_style_creators_are_turned_around(
@@ -1097,3 +1108,25 @@ def test_library_style_creators_are_turned_around(
     book = read_html(_write(tmp_path, _page("<h1>One</h1><p>Text.</p>", head=head)))
 
     assert book.authors == (author,)
+
+
+@pytest.mark.parametrize(
+    ("name", "creator", "authors"),
+    [
+        ("dc.creator", "Defoe, Daniel; Swift, Jonathan", ("Daniel Defoe", "Jonathan Swift")),
+        (
+            "dcterms.creator",
+            "Defoe, Daniel, 1661?-1731; Swift, Jonathan, 1667-1745",
+            ("Daniel Defoe", "Jonathan Swift"),
+        ),
+        ("author", "Lewis Carroll; John Tenniel", ("Lewis Carroll", "John Tenniel")),
+    ],
+)
+def test_people_in_one_creator_tag_are_each_kept(
+    tmp_path: Path, name: str, creator: str, authors: tuple[str, ...]
+) -> None:
+    head = f'<title>T</title><meta name="{name}" content="{creator}">'
+
+    book = read_html(_write(tmp_path, _page("<h1>One</h1><p>Text.</p>", head=head)))
+
+    assert book.authors == authors
