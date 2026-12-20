@@ -1628,7 +1628,8 @@ def _margin(segments: list[_Segment]) -> tuple[list[list[_Segment]], list[_Segme
     text) is still read whole after the paragraph it's beside, as a sidenote is, not line
     by line in among the lines beside it, unless every line of it is on a line of the text
     (labels: a speaker's name or a stage direction too wide for a sidenote, and the labels
-    near it), or it starts above the text or is wholly below it: then it's read with the
+    near it), or every line of it opens a bracket (stage directions, each its own), or it
+    starts above the text or is wholly below it: then it's read with the
     text, where it falls (see :func:`_kept_whole`). Such notes count toward the fifth of
     the page below only on their own: if they'd take the margin past it, they're a column
     of small type, read with the text, and the line numbers and sidenotes beside the text
@@ -1696,13 +1697,22 @@ def _margin(segments: list[_Segment]) -> tuple[list[list[_Segment]], list[_Segme
     )  # small type in the text's own space, looked at only if needed
     inside_baselines = [segment.baseline for segment in inside]
 
+    def labels_near(note: Sequence[_Segment]) -> bool:
+        """Whether a note is labels, each read with its line: every line of it is on a line
+        of the text, or every line of it opens a bracket, so each is a stage direction of
+        its own ("[Aside to Horatio." over "[Exit Polonius."), even one just off its
+        line's baseline, not a note whose lines run on."""
+        return all(on_a_line(segment) for segment in note) or all(
+            _segment_text(segment).lstrip().startswith("[") for segment in note
+        )
+
     def read_in_place(note: Sequence[_Segment]) -> bool:
-        """Whether a note that isn't a sidenote is read with the text, where it is: one
-        whose every line is on a line of the text, read with it as labels are (a speaker's
-        name too wide to be a sidenote, a long stage direction, and the labels near them),
-        or a note that may go on in small type inside the text's own space (a line of it
-        that reaches into the text), so it isn't read in two pieces."""
-        if all(on_a_line(segment) for segment in note):
+        """Whether a note that isn't a sidenote is read with the text, where it is: labels
+        (see ``labels_near``), read with the text as labels are (a speaker's name too wide
+        to be a sidenote, a long stage direction, and the labels near them), or a note that
+        may go on in small type inside the text's own space (a line of it that reaches into
+        the text), so it isn't read in two pieces."""
+        if labels_near(note):
             return True
         for segment in note:
             reach = 1.8 * size  # small type is smaller than the body's
@@ -1757,7 +1767,7 @@ def _margin(segments: list[_Segment]) -> tuple[list[list[_Segment]], list[_Segme
             numbers.append(_number(body_rows, at, at_end, run[0], beside_text))
         elif not text.isdigit() and not all(on_a_line(segment) for segment in run):
             notes.append(run)
-    line_numbers = _counting_up(numbers, left, right)
+    line_numbers = _counting_up(numbers, left, right, _rows_running_on(body_rows))
     kept = {id(segment) for segment in line_numbers}
     _number_notes([n.segment for n in numbers if id(n.segment) not in kept], [*notes, *wide])
     found = [[segment] for segment in line_numbers]
@@ -1912,7 +1922,9 @@ def _line_numbers(
     numbers = {id(candidate.segment) for candidate in candidates}
     lines = [segment for row in rows for segment in row if id(segment) not in numbers]
     found = (
-        _counting_up(candidates, min(s.x0 for s in lines), max(s.x1 for s in lines))
+        _counting_up(
+            candidates, min(s.x0 for s in lines), max(s.x1 for s in lines), _rows_running_on(rows)
+        )
         if lines
         else []
     )
@@ -1949,7 +1961,9 @@ def _number(
     )
 
 
-def _counting_up(candidates: Sequence[_Number], left: float, right: float) -> list[_Segment]:
+def _counting_up(
+    candidates: Sequence[_Number], left: float, right: float, running: Sequence[bool]
+) -> list[_Segment]:
     """The line numbers among ``candidates`` (top to bottom): two or more in a row on the
     same side, lined up, counting up down the page about as fast as the rows do (5, 10, 15
     every fifth row, or one on every row counting up by one). Numbers that skip rows count
@@ -1977,15 +1991,18 @@ def _counting_up(candidates: Sequence[_Number], left: float, right: float) -> li
     ("two cups of flour", "the loss of the trade;"), don't. Numbers of 1000 or more that skip rows
     must be three or more, each as many rows below the last as it counts up (1010, 1020,
     1030 every tenth line, as in a long poem): dates beside a history's paragraphs rarely
-    keep such strict time. Even then, if they're all 1000 or more and at least half the
-    lines beside them carry on a sentence, in lowercase, as running prose does, they're
-    years (1800, 1805 and 1810 every fifth line beside a history's text), not line
-    numbers. Beside verse, whose lines start with capitals, or with numbers under 1000 in
-    the run (995, 1000, 1005), they're line numbers. So real line numbers past 1000 beside
-    lines that mostly start in lowercase (a prose edition's, or a verse translation that
-    doesn't capitalise its lines) are read: spoken furniture rather than a history's years
-    lost. Numbers that are line numbers but miss these tests are read with their lines, as
-    they would be with no margins step at all.
+    keep such strict time. Even then, if they're all 1000 or more and any line of the text
+    from the first of them down to the last carries on a sentence, starting in lowercase
+    (``running``, one for each row), as running prose's lines do, they're years (1800, 1805
+    and 1810 every fifth line beside a history's text), not line numbers: years are often
+    set beside a paragraph's first line, or a line starting with a name, so the rows they're
+    on may all start with capitals, but the lines between them don't. Beside verse, whose
+    every line starts with a capital, or with numbers under 1000 in the run (995, 1000,
+    1005), they're line numbers. So real line numbers past 1000 beside text with a line
+    that starts in lowercase (a prose edition's, or a verse translation that doesn't
+    capitalise every line) are read: spoken furniture rather than a history's years lost.
+    Numbers that are line numbers but miss these tests are read with their lines, as they
+    would be with no margins step at all.
     """
     found: list[_Segment] = []
 
@@ -1995,15 +2012,15 @@ def _counting_up(candidates: Sequence[_Number], left: float, right: float) -> li
             return
         years = any(number.value >= YEAR_LIKE for number in run)
         if any(later.value - earlier.value == 1 for earlier, later in itertools.pairwise(run)):
-            running = sum(number.runs_on for number in run)
+            on = sum(number.runs_on for number in run)
             full = sum(number.reach >= left + FULL_LINE * (right - left) for number in run)
-            if years or len(run) < EVERY_LINE_RUN or 2 * min(running, full) <= len(run):
+            if years or len(run) < EVERY_LINE_RUN or 2 * min(on, full) <= len(run):
                 return
         elif years and (
             len(run) < EVERY_LINE_RUN
             or (
                 all(number.value >= YEAR_LIKE for number in run)
-                and 2 * sum(number.runs_on for number in run) >= len(run)
+                and any(running[row] for row in range(run[0].row, run[-1].row + 1))
             )
         ):
             return
@@ -2042,6 +2059,17 @@ def _counting_up(candidates: Sequence[_Number], left: float, right: float) -> li
             run = [number]
         finish(run)
     return found
+
+
+def _rows_running_on(rows: Sequence[Sequence[_Segment]]) -> list[bool]:
+    """For each of ``rows``, whether its text carries on a sentence: its first segment
+    that isn't only a number (a line number beside it) starts in lowercase."""
+    return [
+        _first_letter_is_lowercase(
+            next((t for s in row if not (t := _segment_text(s)).strip().isdigit()), "")
+        )
+        for row in rows
+    ]
 
 
 def _starts_entry(rows: Sequence[Sequence[_Segment]], index: int, text: _Segment) -> bool:

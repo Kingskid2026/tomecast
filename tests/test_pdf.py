@@ -3448,6 +3448,42 @@ def test_stage_directions_on_the_lines_of_verse_are_read_with_their_lines(
     )
 
 
+def test_a_stage_direction_off_its_line_beside_a_wide_one_on_its_line_is_read_with_it(
+    tmp_path: Path,
+) -> None:
+    """Two stage directions in small type set flush right beside verse: a wide one on its
+    line's baseline, and a narrow one a line below it but 4 pt above its own line's baseline.
+    They're near each other, so they're taken as one note too wide for a sidenote. The wide
+    one is a label, and the narrow one is a lone line beside it: both are read with their
+    lines, as they are with no margins step, not together after the speech."""
+    verse = (
+        "Words, words, words.", "What is the matter, my lord?", "Between who?",
+        "I mean, the matter that you read.", "Slanders, sir: for the satirical rogue",
+        "says here that old men have grey beards,", "that their faces are wrinkled,",
+        "their eyes purging thick amber", "and plum-tree gum, and that they have",
+        "a plentiful lack of wit,", "together with most weak hams.",
+        "All which, sir, though I most powerfully", "and potently believe, yet I hold it",
+        "not honesty to have it thus set down.",
+    )  # fmt: skip
+    directions = {2: ("[Aside to Horatio, laughing.", 0), 3: ("[Exit Polonius.", 4)}
+    page = PageBuilder()
+    for number, line in enumerate(verse):
+        y = page.y
+        page.line(line)
+        if number in directions:
+            text, lift = directions[number]
+            page.line(text, size=8, x=MARGIN + 240, y=y + lift)
+    path = build_pdf(tmp_path / "directions.pdf", [page.page])
+
+    result = clean(read_pdf(path))
+
+    assert result.removed == ()
+    assert " ".join(result.book.chapters[0].paragraphs) == " ".join(
+        f"{line} {directions[number][0]}" if number in directions else line
+        for number, line in enumerate(verse)
+    )
+
+
 @pytest.mark.parametrize(
     ("caption", "note"),
     [
@@ -3574,6 +3610,52 @@ def test_years_every_fifth_line_beside_running_prose_are_read(tmp_path: Path) ->
             page.line(years[number], size=8, y=y, x=MARGIN - 20)
     path = build_pdf(tmp_path / "years.pdf", [page.page])
     assert all(_first_letter_is_lowercase(lines[number]) for number in years)
+
+    result = clean(read_pdf(path))
+
+    assert result.removed == ()
+    assert " ".join(result.book.chapters[0].paragraphs) == " ".join(
+        f"{years[number]} {text}" if number in years else text for number, text in enumerate(lines)
+    )
+
+
+HISTORY_LINES = (
+    "The war with France went on for many years, and",  # 0
+    "the people of England grew tired of it. Taxes rose",
+    "and trade fell away. In the spring the French",
+    "Admiral sailed out of port to join the ships that",  # 3
+    "the King of Spain had gathered at Cadiz, and then",
+    "Nelson met them off Cape Trafalgar and broke their",  # 5
+    "line. He fell in the fight, but the fleet was",
+    "saved, and the French were never again so bold at",
+    "Sea. On land the French were stronger. Austria and",  # 8
+    "her friends were beaten at Austerlitz before the",
+    "Year was out, and the war spread on into Spain and",  # 10
+    "the lands beyond it. The king grew ill, and his son",
+    "ruled in his place while the people waited for a",
+    "Peace that came only after many more years of war,",  # 13
+    "when the last of the armies went home at last.",
+)  # rows 0, 3, 5, 8, 10 and 13 start with capitals
+
+
+@pytest.mark.parametrize("first", [0, 3])
+def test_years_beside_prose_lines_that_start_with_capitals_are_read(
+    tmp_path: Path, first: int
+) -> None:
+    """Years every fifth line beside a history's running prose, on lines that each start
+    with a capital (a new sentence, a name): the lines between them carry on sentences, in
+    lowercase, so it's prose, not verse, and the years are read with their lines. Judged
+    only by the lines the years were on, they were left out as line numbers."""
+    lines = HISTORY_LINES
+    years = {first: "1800", first + 5: "1805", first + 10: "1810"}
+    page = PageBuilder()
+    for number, text in enumerate(lines):
+        y = page.y
+        page.line(text, x=MARGIN + 40)
+        if number in years:
+            page.line(years[number], size=8, y=y, x=MARGIN - 20)
+    path = build_pdf(tmp_path / "history.pdf", [page.page])
+    assert not any(_first_letter_is_lowercase(lines[number]) for number in years)
 
     result = clean(read_pdf(path))
 
