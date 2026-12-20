@@ -399,14 +399,25 @@ def _note_as_read(note: str) -> tuple[tuple[str, ...], list[str]]:
         "3 \u00bd miles from the town.",
         "3\u00bd miles from the town.",
         "2 \u2153 of the first printing was lost.",
+        "3 1/2 miles from the town, on the old road.",  # a mixed number as plain text sets it
+        "12 1/2 miles from the town.",
+        "1 1/4 inches of rain fell that night.",
+        "3 1\u20442 miles from the town.",  # with a fraction slash
+        "50 % des hommes sont venus.",  # a percent sign set apart, as French sets it
+        "50\u00a0% des hommes sont venus.",  # with a no-break space
+        "100\u202f% des exemplaires.",  # with a narrow no-break space
+        "5 \u2030 of the copies were sent back.",
+        "40 \u00b0 of frost were measured that night.",
+        "12  000 men came home that summer.",  # thousands after two spaces
+        "12.\u202f000 men came home that summer.",  # after a "." and a narrow no-break space
     ],
 )
 def test_a_note_that_opens_with_a_number_keeps_all_its_digits(note: str) -> None:
     """A note's own label can be a number of up to three digits, but a number that goes on
     (more digits, ",000", ".5", "th", ":16", "%", a thousands group after a narrow or thin
-    space, a fraction) or starts a formula ("1 + cosh u") is the note's first word, not its
-    label. Every word of the note is read, every digit included. Cleanup sets every space as
-    a plain one."""
+    space, a fraction such as "½" or "1/2", a spaced "%" or "°") or starts a formula
+    ("1 + cosh u") is the note's first word, not its label. Every word of the note is read,
+    every digit included. Cleanup sets every space as a plain one."""
     spoken, logged = _note_as_read(note)
 
     read = " ".join(note.split())
@@ -449,13 +460,15 @@ def test_a_notes_own_label_is_all_of_it_that_goes(label: str, text: str) -> None
     [
         ("12 250 men came over the hill.", "12 250 men came over the hill."),
         ("3 \u00bd of the ships came back.", "3 \u00bd of the ships came back."),
+        ("3 1/2 of the ships came back.", "3 1/2 of the ships came back."),
+        ("12  250 men came over the hill.", "12 250 men came over the hill."),
         ("4. 100 men came over the hill.", "100 men came over the hill."),
         ("5) 250 men came over the hill.", "250 men came over the hill."),
     ],
 )
 def test_a_label_that_could_start_a_number_is_read(note: str, read: str) -> None:
     """A plain label before a three-digit number or a fraction can't be told from the first
-    digits of one number ("1 000", "3 ½"), so it is read with them: a doubtful label is
+    digits of one number ("1 000", "3 ½", "3 1/2"), so it is read with them: a doubtful label is
     spoken rather than real digits lost. A label with "." or ")" after it still goes."""
     spoken, _ = _note_as_read(note)
 
@@ -465,11 +478,14 @@ def test_a_label_that_could_start_a_number_is_read(note: str, read: str) -> None
 def test_a_note_in_an_html_book_that_opens_with_a_number_is_read_whole(tmp_path: Path) -> None:
     """The bug sweep's case, from a reader: notes that open with a year or a number of
     thousands lost their first digits ("1865 was" read "5 was", "1,000 men" read ",000 men",
-    and "1 000 men", set with a narrow no-break space, read "000 men")."""
+    and "1 000 men", set with a narrow no-break space, read "000 men"), and so did a mixed
+    number ("3 1/2 miles" read "1/2 miles") and a French percent ("50 % des" read "% des")."""
     notes = (
         "1865 was the year the war ended.",
         "1,000 men came home that summer.",
         "1\u202f000 men came home that summer.",
+        "3 1/2 miles from the town, on the old road.",
+        "50\u00a0% des hommes sont venus.",
     )
     path = tmp_path / "notes.html"
     path.write_text(
@@ -478,7 +494,9 @@ def test_a_note_in_an_html_book_that_opens_with_a_number_is_read_whole(tmp_path:
         "<a epub:type='noteref' href='#n1'>1</a>, and then it stopped.</p>"
         f"<aside epub:type='footnote' id='n1'><p>{notes[0]}</p></aside>"
         f"<p class='foot'>{notes[1]}</p>"
-        f"<aside epub:type='footnote' id='n2'><p>{notes[2]}</p></aside></body></html>",
+        f"<aside epub:type='footnote' id='n2'><p>{notes[2]}</p></aside>"
+        f"<aside epub:type='footnote' id='n3'><p>{notes[3]}</p></aside>"
+        f"<aside epub:type='footnote' id='n4'><p>{notes[4]}</p></aside></body></html>",
         encoding="utf-8",
     )
 
