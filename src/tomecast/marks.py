@@ -43,6 +43,25 @@ letter is written, in every language:
   of these letters out by code, and says nothing at all for those digits. Others are left as
   written: fullwidth punctuation ends a sentence in Chinese, numbers in circles are the English
   rules' job, "µ" is read "micro" and "ℹ" "information".
+* The letters of the Enclosed Alphanumeric Supplement (U+1F100 to U+1F1FF) become plain
+  capitals too: squared ("🄰"), negative circled ("🅐") and negative squared ("🅰", "🅿")
+  letters, and the squared, circled and raised abbreviations ("🅋" is "MV", "🄭" "CD"). A
+  variation selector after one (as in "🅿️") goes with it. eSpeak NG 1.52 counts these as
+  letters, so one joins the word it touches, and then it can crash: "पार्किंग🅿" makes the
+  Hindi voice abort ("stack smashing detected"), and "🅱서울α" every voice. Away from a word
+  they are read out by code ("letter 1F150"), or by an emoji name that rarely fits a book
+  ("🅰" is "A button, blood type"). The plain letter is set apart by a space from a letter or
+  digit of another script ("पार्किंग P"), so it never joins a word that eSpeak would spell
+  out. Next to Latin letters it stays joined ("🅷🅴🅻🅻🅾" is "HELLO"). In a fuzz of every voice
+  Tomecast ships, nothing crashed once they were written this way.
+
+eSpeak NG 1.52 also crashes (a segmentation fault) on a hyphen-minus between a sign and a
+word of another script where a clause starts: every voice on '"-नमस्ते', "(-पार्किंग)" or
+"①-पार्किंग", and the Hindi voice on "Hello. ★-かな" or "€-北京". A space after the hyphen
+avoids it and reads the same ('"- नमस्ते'). :func:`hyphens_spaced` adds one wherever a hyphen
+comes right after a sign (anything but a letter, a digit, a mark or a space, so a number in a
+circle counts) and right before a word with a character outside ASCII, up to the next space.
+Text prep runs it last, on the text that goes to the voice.
 
 :func:`folded` is for English text. eSpeak's English knows the accented letters of Latin-1
 and Latin Extended-A (é ü ñ ç å ø ł ő š...): it reads them in a word, and names them on their
@@ -146,6 +165,102 @@ def _compatibility_table() -> dict[int, str]:
 
 _COMPATIBLE = _compatibility_table()
 
+# The letters of the Enclosed Alphanumeric Supplement, as plain letters: those whose plain
+# form (NFKC) is letters ("🄰" is "A", "🅋" "MV", "🄭" "CD"), and the negative circled and
+# squared letters, which have none ("🅐", "🅰", "🅿", and "🆊", a crossed-out P).
+_ENCLOSED_BLOCK = (0x1F100, 0x1F1FF)
+_NEGATIVE_LETTER = re.compile(r"(?:CROSSED )?NEGATIVE (?:CIRCLED|SQUARED) LATIN CAPITAL LETTER (.)")
+_VARIATION_SELECTORS = "\ufe0e\ufe0f"  # text and emoji presentation: "🅿️" is "🅿" and U+FE0F
+
+
+def _enclosed_table() -> dict[str, str]:
+    table = {}
+    for code in range(_ENCLOSED_BLOCK[0], _ENCLOSED_BLOCK[1] + 1):
+        character = chr(code)
+        kind = unicodedata.decomposition(character).split(" ")[0]
+        plain = unicodedata.normalize("NFKC", character)
+        negative = _NEGATIVE_LETTER.fullmatch(unicodedata.name(character, ""))
+        if kind in ("<circle>", "<square>", "<super>") and plain.isalnum():
+            table[character] = plain
+        elif negative:
+            table[character] = negative[1]
+    return table
+
+
+ENCLOSED_LETTERS = _enclosed_table()
+_ENCLOSED = re.compile(f"[{''.join(ENCLOSED_LETTERS)}][{_VARIATION_SELECTORS}]?")
+
+
+def _latin(character: str) -> bool:
+    return character.isascii() or unicodedata.name(character, "").startswith("LATIN ")
+
+
+def _set_apart(character: str, *, before: bool) -> bool:
+    """True if an enclosed letter next to ``character`` needs a space between them: a letter
+    or digit of another script than Latin, or before it, the mark that ends such a word (the
+    "े" of "नमस्ते"). A mark after it is its own accent, and stays on it."""
+    if character in ENCLOSED_LETTERS or _latin(character):
+        return False
+    return character.isalnum() or (before and unicodedata.category(character).startswith("M"))
+
+
+def _plain_enclosed(text: str) -> str:
+    """``text`` with each enclosed letter as its plain letters (see :data:`ENCLOSED_LETTERS`),
+    set apart by a space from a letter or digit of another script: ``"पार्किंग🅿️"`` ->
+    ``"पार्किंग P"``, ``"🅷🅴🅻🅻🅾"`` -> ``"HELLO"``."""
+
+    def plain(match: re.Match[str]) -> str:
+        start, end = match.span()
+        before = " " if start > 0 and _set_apart(text[start - 1], before=True) else ""
+        after = " " if end < len(text) and _set_apart(text[end], before=False) else ""
+        return before + ENCLOSED_LETTERS[match.group()[0]] + after
+
+    return _ENCLOSED.sub(plain, text)
+
+
+# A run of text without a space (hyphens_spaced looks in each for a hyphen-minus).
+_UNSPACED = re.compile(r"\S+")
+
+
+def _sign(character: str) -> bool:
+    """True for anything but a letter, a digit, a mark or a space: punctuation, a symbol, or a
+    number that isn't a digit ("①", "⒈", "²"), which eSpeak crashes after just the same."""
+    return not (
+        character.isalpha()
+        or character.isdecimal()
+        or character.isspace()
+        or unicodedata.category(character).startswith("M")
+    )
+
+
+def hyphens_spaced(text: str) -> str:
+    """``text`` with a space after each hyphen-minus that comes right after a sign and right
+    before a word with a character outside ASCII, up to the next space: ``'"-नमस्ते'`` ->
+    ``'"- नमस्ते'``, ``"★-中"`` -> ``"★- 中"``, ``",-park-नमस्ते"`` -> ``",- park-नमस्ते"``.
+    eSpeak NG 1.52 crashes on those where a clause starts (see the module's docstring), and
+    reads the hyphen the same either way. Nothing else changes, and nothing is removed."""
+
+    def spaced(match: re.Match[str]) -> str:
+        word = match.group()
+        if "-" not in word or word.isascii():
+            return word
+        # The last character outside ASCII: only a hyphen before it starts such a word.
+        last = max(i for i, character in enumerate(word) if not character.isascii())
+        pieces = []
+        for index, character in enumerate(word):
+            pieces.append(character)
+            if (
+                character == "-"
+                and 0 < index < last
+                and word[index + 1] != "-"
+                and _sign(word[index - 1])
+            ):
+                pieces.append(" ")
+        return "".join(pieces)
+
+    return _UNSPACED.sub(spaced, text)
+
+
 # Where the accented letters that eSpeak NG's English reads out by code are (measured on their
 # own, and at the start, in the middle and at the end of a word): Latin Extended-B from Ơ (ǎ ǐ
 # ǒ ǔ ǚ ǫ ș ț ơ ư, by code on their own), Latin Extended Additional (ṛ ṣ ṇ ḥ ễ, by code
@@ -190,8 +305,9 @@ def normalised(text: str) -> str:
     """``text`` with its letters written the way eSpeak NG reads them, in any language: in NFC
     (a letter and its combining accent as one letter), without zero-width characters inside
     a word (``"la\\u200bzy"`` -> ``"lazy"``), and with compatibility letters plain
-    (``"ＡＢＣ"`` -> ``"ABC"``, ``"Ⅻ"`` -> ``"XII"``, ``"𝐀"`` -> ``"A"``). Every letter and
-    digit is kept: a compatibility letter becomes one or more letters or digits."""
+    (``"ＡＢＣ"`` -> ``"ABC"``, ``"Ⅻ"`` -> ``"XII"``, ``"𝐀"`` -> ``"A"``), enclosed letters too
+    (``"पार्किंग🅿"`` -> ``"पार्किंग P"``). Every letter and digit is kept: a compatibility or
+    enclosed letter becomes one or more letters or digits."""
     text = unicodedata.normalize("NFC", text)
 
     def joined(match: re.Match[str]) -> str:
@@ -200,8 +316,9 @@ def normalised(text: str) -> str:
         return "" if inside and _in_word(text[end]) else match.group()
 
     text = _ZERO_WIDTH.sub(joined, text)
-    # Again after the compatibility letters, which may now take an accent that follows them.
-    return unicodedata.normalize("NFC", text.translate(_COMPATIBLE))
+    # Again after the compatibility and enclosed letters, which may now take an accent that
+    # follows them.
+    return unicodedata.normalize("NFC", _plain_enclosed(text.translate(_COMPATIBLE)))
 
 
 def folded(text: str) -> str:

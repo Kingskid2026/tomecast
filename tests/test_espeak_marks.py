@@ -10,6 +10,8 @@ moves, these say whether the choices made from these measurements still hold.
 from __future__ import annotations
 
 import ctypes
+import subprocess
+import sys
 from collections.abc import Callable
 from functools import cache
 
@@ -114,3 +116,102 @@ def test_text_prep_spells_out_letters_that_espeak_reads_as_letters(
     assert phonemes(prep.body("We left at 3 p.m.")) == "wiː lˈɛft æt θɹˈiː pˈiː ˈɛm"
     assert phonemes(prep.body("in 476 A.D.")).endswith("ˈeɪ dˈiː")
     assert phonemes(prep.body("in 44 B.C.")).endswith("bˈiː sˈiː")
+
+
+# --- Text eSpeak NG 1.52 crashes on --------------------------------------------------------
+#
+# Each crasher is run in a child process of its own, since a crash ends the process: an abort
+# ("stack smashing detected") or a segmentation fault. The child leaves no core dump.
+
+_CHILD = """
+import ctypes, sys
+if sys.platform == "linux":
+    ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE 0: a crash leaves no core dump
+folder, voice, text = sys.argv[1:4]
+library = ctypes.CDLL(folder + "/libespeak-ng.so.1")
+library.espeak_Initialize.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+library.espeak_SetVoiceByName.argtypes = [ctypes.c_char_p]
+library.espeak_TextToPhonemes.restype = ctypes.c_char_p
+library.espeak_TextToPhonemes.argtypes = [
+    ctypes.POINTER(ctypes.c_void_p), ctypes.c_int, ctypes.c_int
+]
+assert library.espeak_Initialize(0x02, 0, folder.encode(), 0) > 0
+assert library.espeak_SetVoiceByName(voice.encode()) == 0, voice
+for mode in (0x02, 0x02 | ord("^") << 8):  # IPA, and with the tie Kokoro's G2P asks for
+    buffer = ctypes.create_string_buffer(text.encode())
+    pointer = ctypes.c_void_p(ctypes.addressof(buffer))
+    while pointer.value:
+        library.espeak_TextToPhonemes(ctypes.byref(pointer), 1, mode)
+print("read")
+"""
+
+# eSpeak's name for each voice language Tomecast ships, and the language text prep is given.
+_VOICES = {
+    "en-us": "en",
+    "en": "en-GB",  # British English: eSpeak's "en" voice
+    "hi": "hi",
+    "ja": "ja",
+    "cmn": "zh",
+    "es": "es",
+    "fr": "fr",
+    "it": "it",
+    "pt-br": "pt-BR",
+}
+
+# Each with a voice it crashed in, measured with eSpeak NG 1.52 on this text as written.
+_CRASHERS = [
+    ("यह पार्किंग🅿 है।", "hi"),
+    ("안녕🅿 친구", "hi"),
+    ("नमस्ते🅿️", "hi"),
+    ("🅿नमस्तेα", "hi"),
+    ("北京🅿P", "hi"),
+    ("🅱서울α", "en-us"),
+    ("🅰ලංකාα", "fr"),
+    ("🅾हिंदीα", "es"),
+    ('"-नमस्ते', "en-us"),
+    ("(-पार्किंग)", "cmn"),
+    ("★-पार्किंग है", "ja"),
+    ("Hello. ★-かな", "hi"),
+    ("He said. “-नमस्ते”", "pt-br"),
+    ("€-北京", "hi"),
+    ("x, ,-park-नमस्ते", "es"),
+    ("①-पार्किंग", "it"),
+    ("⑮-㈲", "hi"),
+]
+
+
+def _reads(folder: str, voice: str, text: str) -> bool:
+    """True if eSpeak reads ``text`` in ``voice`` to the end, in a child process."""
+    child = subprocess.run(
+        [sys.executable, "-c", _CHILD, folder, voice, text],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    return child.returncode == 0 and child.stdout.strip() == "read"
+
+
+@pytest.fixture
+def espeak_folder() -> str:
+    if _espeak() is None:
+        pytest.skip("Tomecast's eSpeak NG isn't installed (convert a book once to get it)")
+    return str(local_path(ESPEAK_NG, data_dir()) / "espeakng_loader")
+
+
+@pytest.mark.parametrize(("written", "voice"), _CRASHERS)
+def test_espeak_still_crashes_on_the_text_as_written(
+    espeak_folder: str, written: str, voice: str
+) -> None:
+    """If this fails, the pinned eSpeak no longer crashes here, and text prep's guard
+    (tomecast.marks: enclosed letters, hyphens_spaced) may no longer be needed."""
+    assert not _reads(espeak_folder, voice, written)
+
+
+@pytest.mark.parametrize("voice", list(_VOICES))
+@pytest.mark.parametrize(("written", "_crashed_in"), _CRASHERS)
+def test_no_voice_crashes_on_the_text_as_prepared(
+    espeak_folder: str, voice: str, written: str, _crashed_in: str
+) -> None:
+    prepared = TextPrep.for_language(_VOICES[voice]).body(written)
+    assert _reads(espeak_folder, voice, prepared), (voice, prepared)

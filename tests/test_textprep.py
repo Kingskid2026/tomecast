@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from tomecast import textprep
+from tomecast import marks, textprep
 from tomecast.book import Book, Chapter
 from tomecast.chunking import chunk_paragraphs, split_sentences
 from tomecast.cleanup import clean
@@ -3796,3 +3796,167 @@ def test_languages_without_rules_are_voiced_as_written() -> None:
     prep = TextPrep.for_language("fr", Pronunciations((Pronunciation("Paris", "pah-ree"),)))
     assert prep.body("Le Dr. Paris a 5 chats.") == "Le Dr. Pah-ree a 5 chats."
     assert prep.heading("Chapitre XII") == "Chapitre XII"
+
+
+# --- Text eSpeak NG 1.52 crashes on (tomecast.marks: enclosed letters, hyphens after a sign) ---
+
+# The voice languages Tomecast ships, as text prep sees a book's language.
+VOICE_LANGUAGES = ["en", "en-GB", "hi", "ja", "zh", "es", "fr", "it", "pt-BR"]
+
+# Each crashed eSpeak NG 1.52 (an abort or a segmentation fault) in at least one voice, measured
+# through its C library; tests/test_espeak_marks.py runs them again (-m integration).
+ESPEAK_CRASHERS = [
+    ("यह पार्किंग🅿 है।", "यह पार्किंग P है।"),  # the Hindi voice: "stack smashing detected"
+    ("안녕🅿 친구", "안녕 P 친구"),
+    ("नमस्ते🅿️", "नमस्ते P"),  # with the emoji variation selector, which goes with it
+    ("🅿नमस्तेα", "P नमस्तेα"),
+    ("北京🅿P", "北京 PP"),
+    ("🅱서울α", "B 서울α"),  # every voice
+    ("🅰ලංකාα", "A ලංකාα"),
+    ("🅾हिंदीα", "O हिंदीα"),
+    ('"-नमस्ते', '"- नमस्ते'),  # every voice: a segmentation fault
+    ("(-पार्किंग)", "(- पार्किंग)"),
+    ("★-पार्किंग है", "★- पार्किंग है"),
+    ("Hello. ★-かな", "Hello. ★- かな"),
+    ("He said. “-नमस्ते”", "He said. “- नमस्ते”"),
+    ("€-北京", "€- 北京"),
+    ("x, ,-park-नमस्ते", "x, ,- park-नमस्ते"),  # the word goes on past another hyphen
+]
+# A number in a circle is a sign to eSpeak too, but the English rules say it first.
+NUMBER_CRASHERS = [
+    ("①-पार्किंग", "①- पार्किंग", "one-पार्किंग"),
+    ("⑮-㈲", "⑮- ㈲", "fifteen-㈲"),
+]
+
+
+def _letters(text: str) -> str:
+    """The letters and digits of ``text``, in order, with nothing between them."""
+    return "".join(character for character in text if character.isalnum())
+
+
+@pytest.mark.parametrize("language", VOICE_LANGUAGES)
+@pytest.mark.parametrize(("written", "prepared"), ESPEAK_CRASHERS)
+def test_text_espeak_crashes_on_is_set_apart_in_every_language(
+    language: str, written: str, prepared: str
+) -> None:
+    """An enclosed letter becomes its plain letter, set apart from a word of another script,
+    and a hyphen after a sign gets a space before a word outside ASCII. No letter is lost."""
+    spoken = TextPrep.for_language(language).body(written)
+    assert spoken == prepared
+    # Every word is still there (with the enclosed letters as plain ones: "🅿P" is "PP")...
+    assert words_lost(marks.normalised(written), spoken) == []
+    # Every letter and digit is still there, in order: the enclosed ones as plain letters.
+    assert _letters(spoken) == _letters(written.translate(_PLAIN))
+
+
+_PLAIN = str.maketrans({"🅿": "P", "🅱": "B", "🅰": "A", "🅾": "O"})
+
+
+@pytest.mark.parametrize("language", VOICE_LANGUAGES)
+@pytest.mark.parametrize(("written", "prepared", "english"), NUMBER_CRASHERS)
+def test_a_hyphen_after_a_number_in_a_circle_is_set_apart_unless_english_says_it(
+    language: str, written: str, prepared: str, english: str
+) -> None:
+    spoken = TextPrep.for_language(language).body(written)
+    assert spoken == (english if language.startswith("en") else prepared)
+
+
+@pytest.mark.parametrize(
+    ("written", "plain"),
+    [
+        ("🅷🅴🅻🅻🅾 world", "HELLO world"),  # next to Latin letters, it joins them
+        ("Type 🅰 blood", "Type A blood"),
+        ("🄰🄱🄲", "ABC"),  # squared letters
+        ("🅐 and 🅩", "A and Z"),  # negative circled letters
+        ("🅋 or 🄭", "MV or CD"),  # squared and circled abbreviations
+        ("🆊", "P"),  # a crossed negative squared P
+        ("🅰\u0301", "Á"),  # an accent after one stays on it
+        ("🅿42", "P42"),
+        ("४🅿", "४ P"),  # a digit of another script is set apart too
+    ],
+)
+def test_enclosed_letters_become_plain_letters(written: str, plain: str) -> None:
+    assert TextPrep.for_language("hi").body(written) == plain
+
+
+def test_no_enclosed_letter_is_lost_and_each_is_set_apart_only_from_another_script() -> None:
+    """Every enclosed letter, between every kind of neighbour, keeps every letter and digit,
+    and gets a space only next to a letter, digit or word-final mark of another script."""
+    enclosed = marks.ENCLOSED_LETTERS
+    assert len(enclosed) == 26 * 3 + 1 + 14  # squared, negative circled and squared, crossed P
+    neighbours = ["", " ", "a", "é", "7", "क", "नमस्ते", "서울", "ලංකා", "北京", "α", "४", ".", "🅿"]
+    for character, plain in enclosed.items():
+        for before in neighbours:
+            for after in neighbours:
+                written = f"{before}{character}{after}"
+                spoken = TextPrep.for_language("hi").body(written)
+                assert _letters(spoken) == _letters(written.translate(_ALL_PLAIN)), written
+                assert words_lost(marks.normalised(written), spoken) == [], written
+                assert character not in spoken
+                foreign_before = before.endswith(("क", "ते", "울", "කා", "京", "α", "४"))
+                foreign_after = after.startswith(("क", "न", "서", "ල", "北", "α", "४"))
+                assert f"{plain} " in spoken or not foreign_after, written
+                assert f" {plain}" in spoken or not foreign_before, written
+
+
+_ALL_PLAIN = str.maketrans(marks.ENCLOSED_LETTERS)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "x-नमस्ते",  # a hyphen inside a word: no sign before it
+        "नमस्ते-नमस्ते",  # after a vowel sign
+        "1-पार्किंग",
+        "★-rated",  # ASCII only after it
+        '"-Hello',
+        "(-x)",
+        "★ -पार्किंग",  # already apart
+        "★–पार्किंग",  # an en dash: eSpeak doesn't crash on it
+        "U.S.-based",
+        '"-park\u00a0x',  # a no-break space ends the word
+        "",
+    ],
+)
+def test_other_hyphens_are_left_as_they_are(text: str) -> None:
+    assert marks.hyphens_spaced(text) == text
+
+
+def test_a_hyphen_after_a_sign_gets_a_space_and_nothing_is_lost() -> None:
+    signs = "\"'([{.,;:!?*#&+=<>/\\|_~^`@$%©®™°±×÷§¶•…†‡‰′″€£¥¢★→√∞≤✓😀①⒈⒜🄫🈪㈠«»“”‘’「」（、"
+    words = ["नमस्ते", "北京", "かな", "서울", "ලංකා", "Ωμέγα", "xपार्किंग", "Été", "㊉"]
+    for prefix in ["", "Hello. ", "He said "]:
+        for sign in signs:
+            for word in words:
+                written = f"{prefix}{sign}-{word}"
+                spoken = marks.hyphens_spaced(written)
+                assert spoken == f"{prefix}{sign}- {word}", written
+                assert spoken.replace(" ", "") == written.replace(" ", "")
+
+
+def test_a_book_with_text_espeak_crashes_on_is_planned_without_it() -> None:
+    """Through plan_chunks, as a conversion does: every chunk is crash-free and every letter of
+    the book is in a chunk (plan_chunks checks that too)."""
+    paragraphs = tuple(written for written, _ in ESPEAK_CRASHERS)
+    book = Book("Crashers", (), "hi", (Chapter("अध्याय 1", paragraphs),))
+    texts = [chunk.text for chapter in plan_chunks(book, 200) for chunk in chapter]
+    joined = " ".join(texts)
+    for character in "🅿🅱🅰🅾\ufe0f":
+        assert character not in joined
+    assert '"-न' not in joined and "(-प" not in joined and "★-प" not in joined
+    assert _letters(joined) == _letters(("अध्याय 1 " + " ".join(paragraphs)).translate(_PLAIN))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "x" * 200_000,  # one long run with no space and no hyphen
+        "★-x" * 70_000 + "न",  # hyphens after signs, and a letter outside ASCII at the very end
+        "🅿न" * 70_000,  # enclosed letters, each set apart
+    ],
+    ids=["no spaces", "hyphens", "enclosed letters"],
+)
+def test_long_runs_are_set_apart_in_linear_time(text: str) -> None:
+    started = time.perf_counter()
+    marks.hyphens_spaced(marks.normalised(text))
+    assert time.perf_counter() - started < 5  # linear: well under a second
