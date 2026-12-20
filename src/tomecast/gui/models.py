@@ -34,10 +34,14 @@ DEFAULT_SPEEDUP = 4.7
 METER_DOTS = 17
 
 # The "CHAPTER I. " in "CHAPTER I. Down the Rabbit-Hole": rows show titles only (see the mockups).
+# A number in words needs a separator after it: "Chapter Seven Seas" may be the whole title,
+# and showing it whole hides nothing.
 _CHAPTER_PREFIX = re.compile(
-    rf"^\s*(?:chapter|chap\.)\s+{NUMBER_PATTERN}"
-    # then ". ", ": ", " - ", "\u2014" or a space (a bare hyphen belongs to "Twenty-One")
-    r"(?:\s*[.:]\s*|\s*[\u2014\u2013]\s*|\s+-\s+|\s+)(?=\S)",
+    r"^\s*(?:chapter|chap\.)\s+"
+    # a number, then ". ", ": ", " - " or "\u2014" (a bare hyphen belongs to "Twenty-One")
+    rf"(?:{NUMBER_PATTERN}(?:\s*[.:]\s*|\s*[\u2014\u2013]\s*|\s+-\s+)"
+    # or digits or a Roman numeral, then a space: "Chapter 7 Seas", "CHAPTER VII Seas"
+    rf"|(?=(?:\d+|[ivxlcdm]+)\s){NUMBER_PATTERN}\s+)(?=\S)",
     re.IGNORECASE,
 )
 # The "IV. " in "IV. Pig and Pepper" and the "12. " in "12. Home".
