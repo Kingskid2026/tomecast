@@ -72,16 +72,22 @@ MAX_TAGS = 2_000_000  # all the tags in a book's markup, counted by their "<"
 
 # A picture (or other file) carried inside the markup as a base64 data: URI, as an HTML book
 # saved as one file has them (pandoc's --embed-resources, a browser's "save as one file"). Its
-# base64 isn't counted toward the limit on one file (see MarkupBudget.take). The media type is
-# kept short and has no ":", so a file full of "data:" can't make the search slow.
-_EMBEDDED_FILE = re.compile(rb"data:[\w.+/;=-]{0,128};base64,([A-Za-z0-9+/]+={0,2})", re.IGNORECASE)
-# Each "/" in that base64 counts as this many bytes of markup. Out of place (in a tag, not in a
-# quoted value), a "/" starts a new attribute, as a space does. Ordinary markup needs at least
-# two bytes for one (a space and a letter), and a "/" counts twice that, which leaves room for
-# the bytes around it that aren't counted. The densest such page under the limit took 530 MB to
-# read, and one of ordinary markup, with an attribute in every two bytes, 580 MB. A picture's
-# base64 has a "/" in about every 64 characters, so pictures count for a sixteenth of their size.
+# base64 isn't counted toward the limit on one file (see MarkupBudget.take). It may be wrapped
+# in lines (at 76 characters, as MIME and Python's base64.encodebytes write it), so whitespace
+# is part of it. The media type is kept short and has no ":", so a file full of "data:" can't
+# make the search slow.
+_EMBEDDED_FILE = re.compile(
+    rb"data:[\w.+/;=-]{0,128};base64,([A-Za-z0-9+/\s]+(?:=\s*){0,2})", re.IGNORECASE
+)
+# Each "/" or whitespace character in that base64 counts as this many bytes of markup. Out of
+# place (in a tag, not in a quoted value), either one starts a new attribute. Ordinary markup
+# needs at least two bytes for one (a space and a letter), and these count twice that, which
+# leaves room for the bytes around them that aren't counted. The densest such page under the
+# limit took 530 MB to read, and one of ordinary markup, with an attribute in every two bytes,
+# 580 MB. A picture's base64 has a "/" in about every 64 characters, and wrapped, a line break
+# in every 77, so pictures count for a sixteenth to an eighth of their size.
 _SLASH_BYTES = 4
+_WHITESPACE = b" \t\n\r\f\v"
 
 _EPUB_TYPE = "{http://www.idpf.org/2007/ops}type"
 
@@ -1435,7 +1441,8 @@ def _unparsed(name: str, error: etree._LogEntry) -> str:
     if error.type in _LIMIT_ERRORS and "depth" in error.message.lower():
         return f"{name} is nested too deeply to read safely"
     if error.type == etree.ErrorTypes.ERR_RESOURCE_LIMIT:
-        return f"{name} has a single block of text too long to read safely"
+        # The same limit stops a text and an attribute (a picture inside the page) over 10 MB.
+        return f"{name} has a picture or a single block of text too large to read safely"
     if error.type == etree.ErrorTypes.ERR_NO_MEMORY:
         return f"{name} is too large to read safely"
     detail = _PARSER_OPTION.sub("", error.message).strip().rstrip(".")
@@ -1706,24 +1713,27 @@ class MarkupBudget:
         self._tags = 0
         self._attributes = 0
 
-    def check_size(self, name: str, size: int) -> None:
-        """Refuse the markup file ``name`` of ``size`` bytes, before it's read, if it's too large
-        or would take the book past its limit. Every byte counts here, pictures included, since
-        they can't be told apart until the file is read."""
-        self._check_file(name, size)
+    def check_size(self, size: int) -> None:
+        """Refuse a markup file of ``size`` bytes, before it's read (from the size a zip
+        declares), if it would take the book past its limit.
+
+        Only the book's limit is checked here, since every byte counts toward it. The limit on
+        one file waits for :meth:`take`: pictures carried inside the markup don't count toward
+        it, and they can't be told apart until the file is read. (A zip's own limits bound
+        what's read until then.)"""
         self._check_book(size)
 
     def take(self, name: str, data: bytes) -> None:
-        """Count a markup file that's about to be parsed, refusing it as :meth:`check_size` does,
-        or if it takes the book past its limit on tags (or attributes).
+        """Count a markup file that's about to be parsed, refusing it if it's too large, or if
+        it takes the book past its limit on bytes, tags (or attributes).
 
         The base64 of a picture carried inside the markup (a data: URI) doesn't count toward
-        the limit on one file, wherever it is. It has no "<", space, quote or ">", so in a
-        quoted value, in text or anywhere else it's one value or text, with no tags. Only its
-        "/" can make more: out of place, in a tag, a "/" ends one attribute and starts another.
-        So each "/" counts as markup, twice as much as the smallest attribute (see
-        ``_SLASH_BYTES``), and the tree a page can make stays as bounded as one of ordinary
-        markup.
+        the limit on one file, wherever it is. It has no "<", quote or ">", so in a quoted
+        value, in text or anywhere else it's one value or text, with no tags. Only its "/" and
+        the whitespace it's wrapped with can make more: out of place, in a tag, each one ends
+        one attribute and starts another. So each counts as markup, twice as much as the
+        smallest attribute (see ``_SLASH_BYTES``), and the tree a page can make stays as
+        bounded as one of ordinary markup.
 
         Every byte counts toward the book's limit, base64 too. That limit bounds the text the
         reader keeps, and base64 in text (not in an attribute) is text that's kept. A book
@@ -1733,7 +1743,8 @@ class MarkupBudget:
         markup = len(data)
         for picture in _EMBEDDED_FILE.finditer(data):
             base64 = picture.group(1)
-            markup -= len(base64) - _SLASH_BYTES * base64.count(b"/")
+            breaks = base64.count(b"/") + len(base64) - len(base64.translate(None, _WHITESPACE))
+            markup -= len(base64) - _SLASH_BYTES * breaks
         self._check_file(name, markup)
         self._check_book(len(data))
         self._bytes += len(data)

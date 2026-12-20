@@ -897,6 +897,100 @@ def test_entities_in_any_xml_part_are_refused(tmp_path: Path) -> None:
         read_docx(path)
 
 
+@pytest.mark.parametrize(
+    "html",
+    [
+        b"<!DOCTYPE html>\n<body><p>Alpha rode out at dawn.</p></body>",
+        b"<!DOCTYPE html>\n<p>Alpha rode out at dawn.</p>",
+        b'<!DOCTYPE html><meta charset="utf-8"><p>Alpha rode out at dawn.</p>',
+        b'<!DOCTYPE html [<!ENTITY hero "out">]><body><p>Alpha rode &hero; at dawn.</p></body>',
+    ],
+    ids=["body", "paragraph", "meta", "entity"],
+)
+def test_imported_html_with_a_doctype_is_read(tmp_path: Path, html: bytes) -> None:
+    """Imported HTML isn't parsed as Word XML, and the markup reader expands its entities
+    itself, so its DOCTYPE isn't refused, though HTML5 leaves out the <html> tag."""
+    document = Document()
+    document.add_paragraph("Before.")
+    _import(document, "chunk1.htm", "text/html", html)
+    document.add_paragraph("After.")
+    path = tmp_path / "book.docx"
+    document.save(str(path))
+
+    assert paragraphs_of(read_docx(path)) == [["Before.", "Alpha rode out at dawn.", "After."]]
+
+
+def test_imported_plain_text_that_starts_with_a_doctype_is_read(tmp_path: Path) -> None:
+    """Imported plain text is read as text, never parsed as XML: a listing in a programming
+    book may start with an XML prolog and a DOCTYPE."""
+    listing = '<?xml version="1.0"?>\n<!DOCTYPE note [<!ENTITY who "Alice">]>\n<note>&who;</note>'
+    document = Document()
+    document.add_paragraph("Before.")
+    _import(document, "listing.txt", "text/plain", listing.encode())
+    document.add_paragraph("After.")
+    path = tmp_path / "book.docx"
+    document.save(str(path))
+
+    assert paragraphs_of(read_docx(path)) == [["Before.", *listing.split("\n"), "After."]]
+
+
+def test_entities_in_notes_whose_type_says_they_are_imported_html_are_refused(
+    tmp_path: Path,
+) -> None:
+    """Imported HTML isn't checked for entities, but the notes are parsed as Word XML whatever
+    their part's type says, so notes typed as HTML are checked when they're read."""
+    path = _book_with_notes(tmp_path)
+    _rewrite_part(
+        path,
+        "[Content_Types].xml",
+        lambda xml: re.sub(
+            rb'(PartName="/word/footnotes.xml" ContentType=")[^"]*"', rb'\1text/html"', xml
+        ),
+    )
+    _rewrite_part(
+        path,
+        "word/footnotes.xml",
+        lambda xml: (
+            b'<!DOCTYPE w:footnotes [<!ENTITY hero "Sir Galahad">]>'
+            + xml[xml.index(b"<w:footnotes") :].replace(
+                FOOTNOTE.encode(), b"The &hero; rode out at dawn."
+            )
+        ),
+    )
+
+    with pytest.raises(
+        InvalidEbookError,
+        match=r"^notes\.docx defines XML entities in word/footnotes\.xml, which Tomecast",
+    ):
+        read_docx(path)
+
+
+def test_a_part_typed_as_html_that_python_docx_parses_is_still_checked(tmp_path: Path) -> None:
+    """A part is left unchecked only if every type it's given is imported HTML or text.
+    python-docx takes the last of two, so styles typed as HTML and then as Word's styles are
+    parsed as XML, and are checked."""
+    path = build_docx(tmp_path / "book.docx", [("Normal", "Text.")])
+    _rewrite_part(
+        path,
+        "[Content_Types].xml",
+        lambda xml: xml.replace(
+            b"<Override ",
+            b'<Override PartName="/word/styles.xml" ContentType="text/html"/><Override ',
+            1,
+        ),
+    )
+    _rewrite_part(
+        path,
+        "word/styles.xml",
+        lambda xml: xml.replace(
+            b"<w:styles", b'<!DOCTYPE w:styles [<!ENTITY x "y">]>\n<w:styles', 1
+        ),
+    )
+
+    with pytest.raises(InvalidEbookError, match=r"defines XML entities in word/styles\.xml"):
+        read_docx(path)
+
+
 def test_a_picture_with_a_doctype_is_not_refused(tmp_path: Path) -> None:
     """An SVG picture often has a DOCTYPE. It's a picture, not text, so it isn't checked."""
     path = build_docx(tmp_path / "book.docx", [("Normal", "Text.")])

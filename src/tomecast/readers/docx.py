@@ -38,6 +38,7 @@ from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path, PurePosixPath
 
 from docx import Document
@@ -190,6 +191,9 @@ class _Checked:
     source: str | io.BytesIO  # the file's path, or a copy in memory without its damaged parts
     markup: MarkupBudget  # with every part that may hold text counted once
     counted: frozenset[str]  # those parts, by their names in the zip
+    # Those of them checked for entities: all but imported HTML and plain text (see
+    # _is_imported), which aren't parsed as Word XML.
+    entities_checked: frozenset[str]
 
 
 def _check_zip(path: Path) -> _Checked:
@@ -201,7 +205,9 @@ def _check_zip(path: Path) -> _Checked:
 
     - its parts that hold text have more markup in all than is safe (see :class:`MarkupBudget`);
     - an XML part declares a DOCTYPE, which can define XML entities. Word never writes one, and
-      python-docx doesn't expand entities, so it would silently lose the text after each one;
+      python-docx doesn't expand entities, so it would silently lose the text after each one.
+      Imported HTML and plain text (see :func:`_is_imported`) aren't checked: they aren't
+      parsed as Word XML, and the markup reader expands an HTML file's entities itself;
     - a part that holds text is damaged (it fails its checksum, say), which is named.
 
     A damaged picture (or other part that isn't text) doesn't stop the text being read: the
@@ -228,9 +234,10 @@ def _check_zip(path: Path) -> _Checked:
         )
         types = _content_types(archive, markup)
         text = {info.filename for info in members if _holds_text(info.filename, types)}
+        imported = {name for name in text if _is_imported(name, types)}
         for info in members:
             if info.filename in text:
-                markup.check_size(info.filename, info.file_size)
+                markup.check_size(info.file_size)
         damaged: list[str] = []
         for info in members:
             try:
@@ -244,9 +251,10 @@ def _check_zip(path: Path) -> _Checked:
                 damaged.append(info.filename)
                 continue
             markup.take(info.filename, data)
-            _refuse_entities(path.name, info.filename, data)
+            if info.filename not in imported:
+                _refuse_entities(path.name, info.filename, data)
     source = _without(path, damaged) if damaged else str(path)
-    return _Checked(source, markup, frozenset(text))
+    return _Checked(source, markup, frozenset(text), frozenset(text - imported))
 
 
 def _content_types(
@@ -263,7 +271,7 @@ def _content_types(
         info = archive.getinfo(_CONTENT_TYPES)
     except KeyError:
         return {}
-    markup.check_size(_CONTENT_TYPES, info.file_size)
+    markup.check_size(info.file_size)
     try:
         root = etree.fromstring(archive.read(info), xml_parser())
     except (*_ZIP_READ_ERRORS, etree.XMLSyntaxError):
@@ -300,6 +308,19 @@ def _holds_text(name: str, types: dict[str, frozenset[str]] | None) -> bool:
     if any(not kind.startswith(_MEDIA_TYPES) for kind in declared):
         return any(_is_text_type(kind) for kind in declared) or _has_text_suffix(name)
     return not declared and _has_text_suffix(name)
+
+
+def _is_imported(name: str, types: dict[str, frozenset[str]] | None) -> bool:
+    """Whether a part is a file imported whole into the document (``w:altChunk``) as HTML or
+    plain text, which python-docx doesn't parse: every type it's given says so.
+
+    Only the types count, not the end of its name, since python-docx parses a part by its type.
+    Relationships (``.rels``) are always parsed as XML, whatever their type.
+    """
+    if types is None or name.lower().endswith(".rels") or name == _CONTENT_TYPES:
+        return False
+    declared = types.get(name, frozenset())
+    return bool(declared) and declared <= _HTML_TYPES | _TEXT_TYPES
 
 
 def _is_text_type(content_type: str) -> bool:
@@ -342,8 +363,10 @@ def _declares_doctype(data: bytes) -> bool:
     """Whether an XML part declares a DOCTYPE before its root element.
 
     Only the start is parsed, a little at a time, since the parser builds a tree of all it's
-    given. A part that isn't XML is python-docx's to refuse, and imported HTML (an ``<html>``
-    root) is read by the markup reader, which handles entities itself.
+    given. A part that isn't XML is python-docx's to refuse. Imported HTML is read by the
+    markup reader, which expands entities itself, so a part with an ``<html>`` root isn't
+    refused, whatever its type (one typed as HTML isn't checked at all; see
+    :func:`_is_imported`).
     """
     parser = etree.XMLPullParser(
         events=("start",), resolve_entities=False, load_dtd=False, no_network=True
@@ -441,10 +464,10 @@ class _Reader:
     def __init__(self, document: DocumentObject, name: str, checked: _Checked) -> None:
         self._name = name
         self._markup = checked.markup
-        # The parts counted (and checked for entities) before python-docx opened the book, and
-        # those of them that nothing has parsed yet.
-        self._counted = checked.counted
+        # The parts counted before python-docx opened the book that nothing has parsed yet, and
+        # the parts checked for entities then.
         self._unparsed = set(checked.counted)
+        self._entities_checked = checked.entities_checked
         with _python_docx(name):
             body = document.element.body
             # The document's other parts (imported files, pictures), by relationship ID.
@@ -453,7 +476,10 @@ class _Reader:
             raise InvalidEbookError(f"{name} isn't a DOCX file: its document has no body")
         self.body: etree._Element = body
         self._style_names = _style_names(document, name)
-        self._notes = {kind: _notes(document, kind, name, self._blob) for kind in _NOTE_PARTS}
+        self._notes = {
+            kind: _notes(document, kind, name, partial(self._blob, xml=True))
+            for kind in _NOTE_PARTS
+        }
         self._labels: dict[tuple[str, str], str] = {}  # (kind, note ID) -> its number
         self._numbered: Counter[str] = Counter()
 
@@ -544,17 +570,19 @@ class _Reader:
             return ""
         return self._style_names.get(style.get(f"{{{_W}}}val") or "", "")
 
-    def _blob(self, part: Part) -> bytes:
+    def _blob(self, part: Part, *, xml: bool) -> bytes:
         """The bytes of a part this reader parses itself (notes, imported files), counted
-        toward the book's limits on markup (see :class:`MarkupBudget`).
+        toward the book's limits on markup (see :class:`MarkupBudget`). ``xml`` says it's
+        parsed as XML (notes), not as HTML or plain text (imported files).
 
         Every part that may hold text was counted once before python-docx opened the book. That
         counts this parse too, if it's the part's first and python-docx didn't parse it as
         well. Any other parse is counted again: a part python-docx parsed (an imported file
         that's the document itself, say), one used twice (an imported file a thousand
         ``w:altChunk`` point to would otherwise be read a thousand times for the count of one),
-        or one that wasn't counted (notes in a part whose type says it's a picture). A part that
-        wasn't counted wasn't checked for entities either, so it's checked here.
+        or one that wasn't counted (notes in a part whose type says it's a picture). A part
+        parsed as XML that wasn't checked for entities (it wasn't counted, or its type says
+        it's an imported file) is checked here. Imported HTML expands its own entities.
         """
         name = str(part.partname).lstrip("/")
         with _python_docx(self._name):
@@ -563,7 +591,7 @@ class _Reader:
             self._unparsed.discard(name)
         else:
             self._markup.take(name, blob)
-        if name not in self._counted:
+        if xml and name not in self._entities_checked:
             _refuse_entities(self._name, name, blob)
         return blob
 
@@ -578,13 +606,15 @@ class _Reader:
         kind = _imported_kind(part)
         source = f"{self._name} ({part.partname})"
         if kind == "html":
-            root = parse_document(self._blob(part), source)
+            root = parse_document(self._blob(part, xml=False), source)
             for block in DocumentWalker({}).walk(root):
                 if isinstance(block, _markup.Block):
                     level = block.heading_level
                     yield _Paragraph(f"heading {level}" if level else "", block.text)
         elif kind == "text":
-            for text in _plain_text_paragraphs(readable_text(decode_text(self._blob(part)))):
+            for text in _plain_text_paragraphs(
+                readable_text(decode_text(self._blob(part, xml=False)))
+            ):
                 yield _Paragraph("", text)
         else:
             raise InvalidEbookError(

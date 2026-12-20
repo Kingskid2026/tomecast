@@ -1,5 +1,7 @@
 """Tests for the EPUB reader. Every book here is built on the fly by ``epub_factory``."""
 
+import base64
+import random
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
@@ -1096,7 +1098,7 @@ def test_utf16_without_a_byte_order_mark_is_decoded(tmp_path: Path, encoding: st
         ),
         pytest.param(
             "<p>" + "word " * 2_100_000 + "</p>",
-            "has a single block of text too long to read safely",
+            "has a picture or a single block of text too large to read safely",
             id="10-mb-paragraph",
         ),
     ],
@@ -2012,6 +2014,29 @@ def test_pictures_dont_count_toward_the_limits_on_markup(
 
     assert book.cover == Cover(cover, "image/png")
     assert all_paragraphs(book) == ["Text."]
+
+
+def test_a_chapter_with_its_pictures_inside_it_is_read_completely(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A chapter may carry its pictures as data: URIs. They're bytes, not markup, so they don't
+    count toward the limit on one file, in an EPUB as in an HTML page: a 20 MB chapter of five
+    4 MB pictures and 45 words was refused before it was read, by the size the zip declared."""
+    monkeypatch.setattr(_markup, "MAX_DOCUMENT_BYTES", 50_000)
+    texts = [ALICE_1, ALICE_2, ALICE_3, ISHMAEL, "The end."]
+    body = ""
+    for seed, text in enumerate(texts):
+        picture = base64.b64encode(random.Random(seed).randbytes(60_000)).decode("ascii")
+        body += f'<p>{escape(text)}</p><img alt="" src="data:image/jpeg;base64,{picture}"/>'
+    path = build_epub(tmp_path / "book.epub", [Page("c1.xhtml", body)])
+    with zipfile.ZipFile(path) as archive:
+        assert archive.getinfo("OEBPS/c1.xhtml").file_size > 400_000
+
+    assert all_paragraphs(read_epub(path)) == texts
+
+    pages = [Page("c1.xhtml", body + f"<p>{'word ' * 10_000}</p>")]
+    with pytest.raises(InvalidEbookError, match=r"^OEBPS/c1\.xhtml is too large to read safely$"):
+        read_epub(build_epub(tmp_path / "more.epub", pages))
 
 
 def test_base64_in_text_counts_toward_the_limit_on_markup_in_all(

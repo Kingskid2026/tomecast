@@ -174,9 +174,12 @@ class _Archive:
     def read(self, name: str, *, markup: bool = True) -> bytes:
         """Read one file into memory, refusing files too large to read safely.
 
-        Markup is also held to the book's limits on markup, checked against the size the zip
-        declares before anything is decompressed, and again once it is. A picture
-        (``markup=False``) isn't.
+        Markup is also held to the book's limits on markup. The limit on the book's markup in
+        all is checked against the size the zip declares, before anything is decompressed. The
+        others, the limit on one file among them, are checked once it is, since pictures
+        carried inside the markup (base64 data: URIs) don't count toward that one (see
+        :meth:`~tomecast.readers._markup.MarkupBudget.take`). A picture (``markup=False``)
+        isn't held to them.
 
         Messages about the EPUB's insides follow "couldn't read book.epub:", as the window and
         the command line show them (see :func:`~tomecast.readers.errors.naming_the_book`).
@@ -188,7 +191,7 @@ class _Archive:
         if info.file_size > MAX_MEMBER_BYTES or self._bytes_read + info.file_size > MAX_TOTAL_BYTES:
             raise InvalidEbookError(f"{member} is too large to read safely (possible zip bomb)")
         if markup:
-            self._markup.check_size(member, info.file_size)
+            self._markup.check_size(info.file_size)
         try:
             with self._zip.open(info) as stream:
                 # zipfile stops at the declared size; the limit here is a second safety net.

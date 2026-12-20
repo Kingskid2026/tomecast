@@ -1041,6 +1041,50 @@ def test_a_page_s_pictures_let_no_more_markup_in(
         read_html(_write(tmp_path, _page(picture + "<p>" + "word " * 5_000 + "</p>")))
 
 
+def _wrapped_picture(size: int, seed: int) -> str:
+    """A picture as a data: URI whose base64 is wrapped at 76 characters, as MIME and Python's
+    base64.encodebytes write it."""
+    data = base64.encodebytes(random.Random(seed).randbytes(size)).decode("ascii")
+    return f"data:image/jpeg;base64,{data}"
+
+
+def test_a_page_with_wrapped_pictures_inside_it_is_read_completely(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Base64 wrapped in lines is a picture too: a 21 MB page of five 4 MB wrapped pictures
+    and 4,500 words was refused as too large, though its markup is small."""
+    monkeypatch.setattr(_markup, "MAX_DOCUMENT_BYTES", 150_000)
+    body: list[str] = []
+    expected: list[str] = []
+    for n in range(5):
+        texts = [f"{n}.{m}. {ALICE_1}" for m in range(10)]
+        body.extend(f"<p>{escape(text)}</p>" for text in texts)
+        body.append(f'<img alt="" src="{_wrapped_picture(100_000, n)}"/>')
+        expected.extend(texts)
+    path = _write(tmp_path, _page("<h1>Pictures</h1>" + "\n".join(body)))
+    assert path.stat().st_size > 600_000 > 150_000
+
+    book = read_html(path)
+
+    assert [text for chapter in paragraphs_of(book) for text in chapter] == expected
+
+
+def test_wrapped_base64_out_of_place_counts_as_markup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Out of place in a tag, whitespace in base64 starts an attribute, as a "/" does, so it
+    counts as markup too."""
+    monkeypatch.setattr(_markup, "MAX_DOCUMENT_BYTES", 20_000)
+    names = " ".join(f"a{n}" for n in range(6_000))
+    page = _page(f"<p data:image/png;base64,{names}>Text.</p>")
+    paragraph = _markup.parse_document(page.encode(), "book.html").find(".//p")
+    assert paragraph is not None
+    assert len(paragraph.attrib) > 6_000  # one after each space
+
+    with pytest.raises(InvalidEbookError, match=r"^book\.html is too large to read safely$"):
+        read_html(_write(tmp_path, page))
+
+
 def test_base64_out_of_place_counts_as_markup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1685,7 +1729,24 @@ def test_a_page_with_a_paragraph_too_long_to_read_completely_is_refused(tmp_path
     with pytest.raises(InvalidEbookError) as error:
         read_html(_write(tmp_path, page))
 
-    assert str(error.value) == "book.html has a single block of text too long to read safely"
+    assert str(error.value) == (
+        "book.html has a picture or a single block of text too large to read safely"
+    )
+
+
+def test_a_page_with_a_picture_too_large_to_read_completely_says_it_may_be_a_picture(
+    tmp_path: Path,
+) -> None:
+    """libxml2 stops at an attribute of about 10 MB with the same error as at a long text, so
+    a page with one large picture inside it isn't told it has too much text."""
+    page = _page(f'<p>Before the picture.</p><img src="{_picture(8_500_000, 1)}"/><p>After.</p>')
+
+    with pytest.raises(InvalidEbookError) as error:
+        read_html(_write(tmp_path, page))
+
+    assert str(error.value) == (
+        "book.html has a picture or a single block of text too large to read safely"
+    )
 
 
 def test_a_page_as_large_as_the_largest_gutenberg_books_is_read_completely(tmp_path: Path) -> None:
