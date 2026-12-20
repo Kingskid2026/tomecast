@@ -342,6 +342,7 @@ def run_pass(
     warning = None if why is None else llamacpp.on_the_cpu(why, ON_THE_CPU)
     card = ""
     card_failed: list[BaseException] = []  # the card's start-up error, if it didn't start
+    loaded = False  # a model started, on the card or the CPU
     stats = Stats()
     began = time.monotonic()
     try:
@@ -364,6 +365,7 @@ def run_pass(
                 model = _on_card(start, config, on_cpu, stack, stop, card_failed.append)
                 card = device.description if isinstance(model, _CardThenCpu) else ""
                 warning = None if card else CARD_FAILED_NOTE
+            loaded = True
             if on_running is not None:
                 on_running(Running(card, count, warning))
             try:
@@ -380,7 +382,7 @@ def run_pass(
         if not isinstance(error, LlamaError | OSError):
             reason = f"{type(error).__name__}: {reason}"  # one it didn't expect: say what it was
         where = ""
-        if card_failed and not card:  # the card didn't start, then the CPU didn't either
+        if card_failed and not loaded:  # the card didn't start, then the CPU didn't either
             where, warning = " on the graphics card or on the CPU", None
         note = f"The AI pass couldn't run{where} ({reason}), {RULES_ALONE}."
         return PassResult(book, None, note, card=card, warning=warning)

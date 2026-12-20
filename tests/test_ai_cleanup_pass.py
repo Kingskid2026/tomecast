@@ -662,6 +662,34 @@ def test_a_card_that_fails_at_the_start_then_a_cpu_that_fails_names_both(tmp_pat
     assert result.warning is None and result.book is BOOK
 
 
+@pytest.mark.usefixtures("on_card")
+def test_an_error_after_the_cpu_took_over_from_the_card_doesnt_blame_the_cpu_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The card fails at the start and the CPU starts fine, then the safety check fails: the
+    note quotes the check's error, the warning still says the card failed, and the book is
+    read by the rules alone."""
+    events: list[str] = []
+    server = FakeServer(DropAll(events=events), card_fails=LlamaError("out of device memory"))
+
+    def check_chapters(*args: object) -> None:
+        raise EditCheckError("words were lost outside the dropped lines")
+
+    monkeypatch.setattr(judge, "check_chapters", check_chapters)
+    result = cleanup_pass.run_pass(
+        BOOK, tmp_path, consent=lambda m, u: True, server=server, use_gpu=True
+    )
+    assert events[:2] == ["start card", "start cpu"] and events[-1] == "stop cpu"
+    assert "ask model" in events  # the CPU ran
+    assert result.note == (
+        "The AI pass couldn't run (EditCheckError: words were lost outside the dropped lines), "
+        "so the book is cleaned by the rules alone."
+    )
+    assert result.warning == CARD_FAILED_NOTE
+    assert result.book is BOOK and result.judged is None
+    assert spoken(result.book) == spoken(BOOK)
+
+
 def test_the_pass_s_own_servers_see_the_user_s_stop_as_they_start(
     files: Files, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
