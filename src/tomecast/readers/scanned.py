@@ -1372,8 +1372,8 @@ def _left_out_text(
         problem = f"printed lines the layout model left out of its boxes: {problem}"
     elif group.cut and text:
         problem = (
-            "a box the layout model drew cut its printed lines short, so their ends were "
-            "read apart from them and may be out of order"
+            "a box the layout model drew cut its printed lines short, so part of them was "
+            "read apart from the rest and may be out of order"
         )
     return text, problem
 
@@ -1814,7 +1814,7 @@ class ScannedText:
             raise OcrProblem(
                 f"Some pages couldn't be read cleanly ({which}): the OCR model kept repeating "
                 "itself or stopped early, or couldn't read printed lines the layout model left "
-                "out, or read the ends of lines its box cut short apart from them, so text may "
+                "out, or read part of the lines its box cut short apart from the rest, so text may "
                 "be missing or out of order there",
                 flagged,
             )

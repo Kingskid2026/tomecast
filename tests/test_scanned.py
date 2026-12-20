@@ -1307,8 +1307,8 @@ def test_a_left_out_heading_the_model_says_has_no_text_flags_its_page(tmp_path: 
 
 
 CUT_SHORT = (
-    "a box the layout model drew cut its printed lines short, so their ends were read apart "
-    "from them and may be out of order"
+    "a box the layout model drew cut its printed lines short, so part of them was read apart "
+    "from the rest and may be out of order"
 )
 
 
@@ -1518,6 +1518,24 @@ def test_a_word_a_box_clips_off_its_line_is_read_and_names_the_page(
     assert 0 < sum(line.marks for line in clipped) < UNBOXED_MARKS  # too few on its own
     assert [block.text for block in page.blocks] == [_TEN, "aboard."]  # every word kept
     assert page.blocks[1].label is Label.ORPHAN
+    assert page.problem == CUT_SHORT
+
+
+def test_a_drop_cap_left_out_of_its_paragraph_s_box_is_read_and_names_the_page(
+    tmp_path: Path,
+) -> None:
+    """A drop cap is one mark. Left out of its paragraph's box (as on the torture test's
+    page 7 on the RTX 3090 desktop), it was never read: the chapter started "or a minute",
+    and nothing was said. Now its letter is read and the page is named."""
+    builder = PageBuilder().ink_lines(10, y=500, x=90, marks=25)
+    builder.ink_lines(1, y=476, x=50, marks=1, size=30)  # a letter three lines tall
+    box = Region(Label.TEXT, 0.95, 86, 388, 300, 512)
+    document = pdfium.PdfDocument(build_pdf(tmp_path / "drop.pdf", [builder.page]))
+    try:
+        page = read_page(document, 0, FakeDetector([[box]]), FakeReader([_TEN, "F"]))
+    finally:
+        document.close()
+    assert sorted(block.text for block in page.blocks) == sorted([_TEN, "F"])
     assert page.problem == CUT_SHORT
 
 
