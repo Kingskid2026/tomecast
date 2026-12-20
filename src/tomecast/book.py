@@ -78,6 +78,11 @@ class Block:
     # paragraph of its own after the paragraph it starts beside, so cleanup joins a
     # paragraph that a page or column break split past it (see cleanup._join_fragments).
     sidenote: bool = False
+    # Text read where it was found but out of place in the text around it: the lines a PDF
+    # caption's block held past the caption's own (see readers/pdf._join_captions), which may
+    # be the caption's tail. Like a sidenote, it never joins anything and nothing joins it,
+    # so a paragraph a figure cut is joined past it.
+    out_of_place: bool = False
 
 
 @dataclass(frozen=True, slots=True)

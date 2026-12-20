@@ -4855,6 +4855,89 @@ def test_verse_set_flush_under_a_flush_caption_is_read_whole(
     _assert_nothing_lost(path, " ".join(WELL[:4]), join_lines(lines), *verse, *MARGIN_PROSE)
 
 
+# A flush caption that wraps like a paragraph, at no word that carries it on ("takes", "John").
+TENNIEL_CAPTION = (
+    "Figure 3: Alice, falling down the rabbit-hole, takes",
+    "a jar from one of the shelves, as drawn by John",
+    "Tenniel for the first edition in 1865.",
+)
+CUPBOARDS = (
+    "noticed that they were filled with cupboards and book-shelves;",
+    "here and there she saw maps and pictures hung upon pegs.",
+)
+
+
+@pytest.mark.parametrize("captions", [True, False], ids=["captions-out", "captions-read"])
+@pytest.mark.parametrize("size", [BODY_SIZE, 9.0], ids=["body-type", "small"])
+@pytest.mark.parametrize("where", ["top-of-page", "mid-page"])
+def test_a_caption_tail_is_read_after_the_paragraph_its_figure_cut(
+    tmp_path: Path, where: str, size: float, captions: bool
+) -> None:
+    """A figure cuts a sentence ("…the sides of the well, and" over "noticed that…"), as a
+    LaTeX float at the top of a page does to a paragraph run over from the page before. Its
+    caption, set flush like a paragraph, wraps at no word that shows it goes on, so the rest
+    of it is read on its own. It's out of place in the text: it doesn't carry on the cut
+    sentence, which is joined past it, and it's read after it. So is the caption itself
+    when captions are read. Joined to the cut sentence, the tail was read inside it ("…the
+    well, and a jar from one of the shelves…")."""
+    first = PageBuilder()
+    pages = [first.page]
+    if where == "top-of-page":
+        first.paragraph(MARGIN_PROSE).paragraph(WELL)
+        page = PageBuilder()
+        pages.append(page.page)
+    else:
+        page = first
+        page.paragraph(WELL)
+    page.picture(MARGIN, page.y - 100, page.width, 100).gap(120)
+    for text in TENNIEL_CAPTION:
+        page.line(text, size=size, font="typeset")
+    page.gap(LEADING).paragraph(CUPBOARDS, indent=0)
+    path = build_pdf(tmp_path / "cut.pdf", pages)
+
+    result = clean(read_pdf(path), CleanupOptions(captions=captions))
+
+    paragraphs = result.book.chapters[0].paragraphs
+    cut = f"{' '.join(WELL)} {' '.join(CUPBOARDS)}"
+    tail = join_lines(TENNIEL_CAPTION[1:])
+    after = (tail,) if captions else (TENNIEL_CAPTION[0], tail)
+    assert paragraphs[paragraphs.index(cut) :] == (cut, *after)
+    removed = [(r.rule, r.text) for r in result.removed]
+    assert removed == ([("captions", TENNIEL_CAPTION[0])] if captions else [])
+    _assert_nothing_lost(path, " ".join(WELL), *CUPBOARDS, *TENNIEL_CAPTION)
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ("[Illustration: The White Rabbit, late as ever, hurried down the long hall, while",
+         "Alice ran after him.]"),
+        ("[Illustration: The White Rabbit,", "late as ever, hurried down the long",
+         "hall, while Alice ran after him.]"),
+        ("[Illustration: The White Rabbit, late as ever, hurried down the hall, and",
+         "Alice ran after him.]"),
+    ],
+    ids=["two-lines", "three-lines", "ends-in-and"],
+)  # fmt: skip
+def test_a_bracketed_illustration_that_wraps_is_left_out_whole(
+    tmp_path: Path, lines: tuple[str, ...]
+) -> None:
+    """Cleanup takes a bracketed "[Illustration: …]" for a caption only with its closing
+    bracket, so a caption keeps every line up to it, wherever its lines end. Split after its
+    first line, the open "[Illustration: …" was no caption to cleanup, and was read."""
+    page = PageBuilder()
+    page.paragraph(WELL[:4]).gap(LEADING)
+    page.paragraph(lines, indent=0)
+    page.gap(LEADING).paragraph(MARGIN_PROSE)
+    path = build_pdf(tmp_path / "illustration.pdf", [page.page])
+
+    result = clean(read_pdf(path))
+
+    assert result.book.chapters[0].paragraphs == (" ".join(WELL[:4]), " ".join(MARGIN_PROSE))
+    assert [(r.rule, r.text) for r in result.removed] == [("captions", join_lines(lines))]
+    _assert_nothing_lost(path, " ".join(WELL[:4]), join_lines(lines), *MARGIN_PROSE)
+
+
 # Notes in small type in the left margin beside prose that's indented further than verse
 # higher up the page. Each reaches past where the verse starts.
 SIDE_NOTES = {

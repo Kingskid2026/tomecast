@@ -376,6 +376,56 @@ def test_a_paragraph_split_by_a_page_break_is_joined_past_its_sidenotes() -> Non
     assert at_end.book.chapters[0].paragraphs == (*text, note)
 
 
+@pytest.mark.parametrize("captions", [True, False], ids=["captions-out", "captions-read"])
+def test_a_paragraph_a_figure_cut_is_joined_past_its_caption(captions: bool) -> None:
+    """A PDF marks a caption, and the lines it leaves (maybe its tail), as out of place. A
+    paragraph a figure cut is joined past them, as past a sidenote, and they're read after
+    it, so the tail isn't read inside the cut sentence. Nothing joins them either."""
+    blocks = (
+        Block(("then she looked at the sides of the well, and",), page=0),
+        Block(("Figure 3: Alice, falling down the rabbit-hole, takes",), page=1, out_of_place=True),
+        Block(("a jar from one of the shelves.",), page=1, out_of_place=True),
+        Block(("noticed that they were filled with cupboards.",), page=1, continues=True),
+    )
+    book = Book("B", (), None, (), raw=(RawChapter("One", blocks),))
+
+    result = clean(book, CleanupOptions(captions=captions))
+
+    caption = () if captions else ("Figure 3: Alice, falling down the rabbit-hole, takes",)
+    assert result.book.chapters[0].paragraphs == (
+        "then she looked at the sides of the well, and noticed that they were filled with "
+        "cupboards.",
+        *caption,
+        "a jar from one of the shelves.",
+    )
+
+
+def test_a_cut_caption_tail_is_carried_on_where_the_paragraph_before_it_ended() -> None:
+    """A caption's tail read out of place may itself be cut ("…Some grasses can" over "be
+    hard to tell apart."). Where the paragraph before the figure ended a sentence, the
+    block that carries on joins the tail, not that paragraph. Where both are cut, the
+    paragraph before the figure wins, as it's the text's own."""
+    blocks = (
+        Block(("Maps are checked against aerial photographs.",), page=0),
+        Block(("Figure 2: Invasive annual grass in a",), page=0, out_of_place=True),
+        Block(("photograph of the range. Some grasses can",), page=0, out_of_place=True),
+        Block(("be hard to tell apart.",), page=0, continues=True),
+        Block(("then she looked at the sides of the well, and",), page=1),
+        Block(("Figure 3: Alice, falling, takes",), page=1, out_of_place=True),
+        Block(("a jar from one of the shelves, as drawn by",), page=1, out_of_place=True),
+        Block(("noticed that they were filled with cupboards.",), page=1, continues=True),
+    )
+    book = Book("B", (), None, (), raw=(RawChapter("One", blocks),))
+
+    assert clean(book).book.chapters[0].paragraphs == (
+        "Maps are checked against aerial photographs.",
+        "photograph of the range. Some grasses can be hard to tell apart.",
+        "then she looked at the sides of the well, and noticed that they were filled with "
+        "cupboards.",
+        "a jar from one of the shelves, as drawn by",
+    )
+
+
 def test_a_chapter_of_only_notes_goes_whole_with_them_and_keeps_its_name_otherwise() -> None:
     notes = RawChapter("Notes", (Block(("A note.",), role=Role.FOOTNOTE),))
     story = RawChapter("One", (Block(("The story.",)),))

@@ -285,6 +285,9 @@ _PLAIN_LABEL = re.compile(rf"{_LABEL}(?:{_SET_APART}|(?<=\d)(?={_RUN_IN_WORD}|{_
 # kept, rather than lose the number as a label.
 _NOTE_START = re.compile(f"{_RAISED_LABEL.pattern}|{_LABEL}{_SET_APART}")
 _SENTENCE_END = re.compile(r"[.!?\u2026:][\"'\u201d\u2019)\]]*$")
+# A caption's line that ends it: a full stop, "!", "?" or "…" (not a colon, which leads into
+# more), maybe in quotes or brackets.
+_CAPTION_ENDED = re.compile(r"[.!?\u2026][\"'\u201d\u2019)\]]*$")
 _LETTER_RUN = re.compile(r"[^\W\d_]+")  # a run of letters
 # A line of a contents page ends in a page number: "Down the Rabbit-Hole . . . . 1", "Preface xi".
 _CONTENTS_LINE = re.compile(r"[^\W\d_].*?(?:\.\s*\.|\s)\s*(?:\d{1,4}|[ivxlc]{1,6})\s*$", re.I)
@@ -526,8 +529,13 @@ def _lost_pages(pages: Sequence[_Page], blocks: Sequence[_PageBlock]) -> list[in
     lost: list[int] = []
     previous: _PageBlock | None = None
     for block in blocks:
-        if block.band is not None or block.role is not Role.BODY or block.sidenote:
-            continue  # a sidenote is read after its paragraph: it doesn't carry one on
+        if (
+            block.band is not None
+            or block.role is not Role.BODY
+            or block.sidenote
+            or block.out_of_place
+        ):
+            continue  # read apart from the paragraph around it: it doesn't carry one on
         if previous is not None and block.page > previous.page + 1:
             between = range(previous.page + 1, block.page)
             if (
@@ -1358,6 +1366,7 @@ class _PageBlock:
     section: bool = False  # a bare numeral that numbers a section (see _number_sections)
     centred: bool = False  # a short centred title over flush text (see _unit_blocks)
     sidenote: bool = False  # a note from the margin, read after its paragraph (see _margin)
+    out_of_place: bool = False  # lines a caption's block held past it (see _join_captions)
 
     @property
     def size(self) -> float:
@@ -2550,7 +2559,11 @@ def _unit_blocks(lines: Sequence[_Line], page: int, unit: int) -> list[_PageBloc
         first = block.lines[0]
         flush = first.x0 <= left + 0.8 * first.size
         lowercase = _first_letter_is_lowercase(_text_without_labels(first))
-        block.continues = flush and (lowercase or (number == 0 and not _labelled(first)))
+        block.continues = (
+            flush
+            and not block.out_of_place
+            and (lowercase or (number == 0 and not _labelled(first)))
+        )
         # A short centred title over flush text (in body type, with no space or indent to
         # set it apart) is a heading; not a caption ("Fig. 3."), a formula, or the end of a
         # centred paragraph (it would start in lowercase). The text under it is in its own
@@ -2675,7 +2688,19 @@ def _join_captions(
     and every line after it, are read, in the block they were in. So lines grouped with a
     caption, like verse set level or flush under it, or text set flush under it, aren't
     left out with it. A block that isn't a caption as a whole (over CAPTION_MAX_WORDS) is
-    read whole by cleanup, so it stays as it is."""
+    read whole by cleanup, so it stays as it is.
+
+    The caption starts with as few of its block's lines as cleanup takes for a caption on
+    their own: the first, or, for a bracketed "[Illustration: …]" that wraps, every line up
+    to the closing bracket (cleanup only takes a bracketed caption whole).
+
+    A caption is out of place in the text (``out_of_place``), and so are the lines it leaves
+    when they may be its tail: where it didn't end a sentence ("a jar from one of the
+    shelves…" under "Figure 3: Alice … takes"). They don't carry on the paragraph before
+    the figure, and a paragraph the figure cut ("…the sides of the well, and" over "noticed
+    that…") is joined past them, and they're read after it (the caption only if captions
+    are read). The lines under a caption that ended a sentence ("Fig. 26.") aren't its: they
+    may carry on the paragraph before it ("…In" over "each of the two triangles…")."""
     edges = (left, right)
     result: list[_PageBlock] = []
     queue = list(reversed(blocks))  # popped from the end: in reading order
@@ -2684,7 +2709,14 @@ def _join_captions(
         if not is_caption(block.text):
             result.append(block)
             continue
-        caption, rest, holder = block.lines[:1], block.lines[1:], block
+        # The caption's own lines must be a caption to cleanup, or it would read them: a
+        # bracketed "[Illustration: …" is one only with its closing "]".
+        start = next(
+            size
+            for size in range(1, len(block.lines) + 1)
+            if is_caption(join_lines(line.text for line in block.lines[:size]))
+        )
+        caption, rest, holder = block.lines[:start], block.lines[start:], block
         while True:
             while rest and _caption_goes_on(caption, rest[0], edges, main_size, grouped=True):
                 caption.append(rest.pop(0))
@@ -2696,9 +2728,13 @@ def _join_captions(
             queue.pop()
             caption.append(after.lines[0])
             rest, holder = after.lines[1:], after
-        result.append(replace(block, lines=caption))
+        # The caption is out of place in the text: a paragraph the figure cut is joined
+        # past it (see cleanup._join_fragments). So are the lines it leaves, if they may be
+        # its tail: it didn't end a sentence.
+        result.append(replace(block, lines=caption, out_of_place=True))
         if rest:
-            queue.append(replace(holder, lines=rest))  # read, as the block it was in
+            tail = _CAPTION_ENDED.search(_MARKER_SPAN.sub("", caption[-1].text).rstrip()) is None
+            queue.append(replace(holder, lines=rest, out_of_place=tail))  # read, as its block
     return result
 
 
@@ -3783,6 +3819,7 @@ def _block(block: _PageBlock) -> Block:
         furniture=block.furniture,
         document_index=block.document_index,
         sidenote=block.sidenote,
+        out_of_place=block.out_of_place,
     )
 
 

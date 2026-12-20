@@ -524,46 +524,80 @@ def _join_fragments(blocks: Sequence[Block]) -> list[Block]:
     halves (a PDF reads a sidenote after the paragraph it starts beside) are passed over:
     the paragraph is joined, and they're read after it. A sidenote never joins anything,
     and nothing joins one.
+
+    Text read out of place (``Block.out_of_place``: a PDF caption, and the lines under it
+    that may be its tail) is passed over the same way, and never joins anything. But where
+    the paragraph before it ended a sentence and it didn't ("…Some native grasses can" over
+    "be difficult to tell apart"), the block that carries on joins it instead: it's the one
+    that was cut.
     """
     result: list[Block] = []
-    at = -1  # where the last block in result that isn't a sidenote is
+    at = -1  # where the last block in result that isn't passed over is
     for block in blocks:
-        previous = result[at] if at >= 0 else None
-        if (
-            previous is not None
-            and block.continues
-            and not block.sidenote
-            and block.role is previous.role
-            and block.role in (Role.BODY, Role.FOOTNOTE)
-            and previous.band is None
-            and block.band is None
-            and carries_on(previous.lines, block.lines)
-        ):
-            result[at] = Block(
-                (*previous.lines, *block.lines),
-                previous.role,
-                previous.page,
+        joined = _joined_by(result, at, block)
+        if joined is not None:
+            before = result[joined]
+            result[joined] = Block(
+                (*before.lines, *block.lines),
+                before.role,
+                before.page,
                 None,
-                previous.continues,
+                before.continues,
+                out_of_place=before.out_of_place,
             )
         else:
-            if not block.sidenote:
+            if not (block.sidenote or block.out_of_place):
                 at = len(result)
             result.append(block)
     return result
+
+
+def _joined_by(result: Sequence[Block], at: int, block: Block) -> int | None:
+    """Where in ``result`` the block that ``block`` carries on is, or None if it carries on
+    none (see :func:`_join_fragments`). ``at`` is where the last block in ``result`` that
+    isn't passed over is (-1 for none)."""
+    if not block.continues or block.sidenote or block.out_of_place:
+        return None
+
+    def joins(before: Block) -> bool:
+        return (
+            block.role is before.role
+            and block.role in (Role.BODY, Role.FOOTNOTE)
+            and before.band is None
+            and block.band is None
+            and carries_on(before.lines, block.lines)
+        )
+
+    previous = result[at] if at >= 0 else None
+    aside = len(result) - 1 if result and result[-1].out_of_place else None
+    if previous is not None and joins(previous) and _unfinished(previous.lines):
+        return at
+    if aside is not None and joins(result[aside]) and _unfinished(result[aside].lines):
+        return aside
+    if previous is not None and joins(previous):
+        return at
+    return None
+
+
+def _unfinished(lines: Sequence[str]) -> bool:
+    """Whether the last of ``lines`` stops partway through a sentence: it ends in a hyphen
+    or a dash, or doesn't end a sentence."""
+    last = _plain(lines[-1]).rstrip() if lines else ""
+    if not last:
+        return False
+    return last.endswith((*_HYPHENS, _SOFT_HYPHEN, "\u2014", "\u2013")) or not (
+        _ENDS_SENTENCE.search(last)
+    )
 
 
 def carries_on(before: Sequence[str], after: Sequence[str]) -> bool:
     """Whether the lines ``after`` may carry on the text of the lines ``before``: its last
     line ends in a hyphen or a dash, or doesn't end a sentence, or ``after`` starts in
     lowercase."""
-    last = _plain(before[-1]).rstrip() if before else ""
     first = after[0].lstrip() if after else ""
-    if not last or not first:
+    if not first or not before or not _plain(before[-1]).strip():
         return False
-    if last.endswith((*_HYPHENS, _SOFT_HYPHEN, "\u2014", "\u2013")):
-        return True
-    return _starts_lowercase(first) or not _ENDS_SENTENCE.search(last)
+    return _unfinished(before) or _starts_lowercase(first)
 
 
 # --- Paragraph text: markers, links, captions -------------------------------------------------
