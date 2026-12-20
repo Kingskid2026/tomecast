@@ -419,8 +419,10 @@ class MingServer(KokoroServer):
         environment = super()._environment(private_dir)
         if self.switched_to is not None:
             return environment
-        environment.pop("AUDIOCPP_ESPEAK_LIBRARY", None)
-        environment.pop("AUDIOCPP_ESPEAK_DATA", None)
+        # Ming reads text itself: none of eSpeak's settings (its library, data, language tags).
+        espeak = [name for name in environment if name.startswith("AUDIOCPP_ESPEAK_")]
+        for name in espeak:
+            del environment[name]
         return {**environment, **flow_settings()}
 
 

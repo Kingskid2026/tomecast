@@ -40,15 +40,21 @@ from tomecast.downloads import AddOn, Asset
 AUDIOCPP_VERSION = "0.9.8"
 # Tomecast's own build of that release, published as a release of the Tomecast repo by
 # .github/workflows/engine-build.yml. A new build of the same source gets a new -tcN tag.
-AUDIOCPP_BUILD = f"audiocpp-v{AUDIOCPP_VERSION}-tc1"
+AUDIOCPP_BUILD = f"audiocpp-v{AUDIOCPP_VERSION}-tc2"
 # Whether that build reads Tomecast's Ming flow-step settings (AUDIOCPP_MING_FLOW_STEPS and
 # AUDIOCPP_MING_FLOW_SCHEDULE, our own patch to Ming's flow head; upstream always takes 10
-# steps). The 0.9.8 -tc1 build carries the patch. On Vulkan with the listen-back check
+# steps). The 0.9.8 -tc1 and -tc2 builds carry the patch. On Vulkan with the listen-back check
 # (2026-12-15), 5 uniform steps were 1.7x as fast as 10 on both graphics cards here, and lost
 # the same words. Set it to False for a build without the patch: Ming is told to take fewer
 # steps only when it's True, and the setting is part of the work folder's key and of Ming's
 # measured speed (see tomecast.engines.ming).
 AUDIOCPP_MING_FLOW_STEPS = True
+# Whether that build takes eSpeak's language tags out of Kokoro's phonemes when told to
+# (AUDIOCPP_ESPEAK_STRIP_LANGUAGE_TAGS, our own patch; audio.cpp 0.9.8 left tags like "(^k^o)"
+# in, and Kokoro spoke their letters). The 0.9.8 -tc2 build carries the patch. While it's True,
+# Kokoro's server is told to, and the voice check doesn't warn about Korean, Indic and Georgian
+# words, which eSpeak then reads as words (tomecast.language.garbles).
+AUDIOCPP_STRIPS_LANGUAGE_TAGS = True
 _ENGINE_DOWNLOADS = "https://github.com/Kingskid2026/tomecast/releases/download"
 
 
@@ -73,9 +79,9 @@ def _engine_build(
 AUDIOCPP_CPU = _engine_build(
     "cpu",
     "CPU",
-    sha256="fa69068a2d37808bd5d20d18a154e23c9e9b25342b508c727d9b7c44c1f2e06d",
-    size=32_805_942,
-    installed_size=80_883_712,  # measured 2026-12-15
+    sha256="96d669b05d5a186a945d2b1d1616c67fa05f8b33fd095afd86b2ad9d09422f00",
+    size=32_808_622,
+    installed_size=80_891_904,  # measured 2026-12-19
 )
 
 # The same audio.cpp, built with Vulkan. It also contains the CPU backend, so a machine that
@@ -85,9 +91,9 @@ AUDIOCPP_CPU = _engine_build(
 AUDIOCPP_VULKAN = _engine_build(
     "vulkan",
     "graphics card",
-    sha256="15b722d269f88f6cc57654eed17e7b780621f07a72c1333df419efecdc34512a",
-    size=50_002_017,
-    installed_size=138_850_304,  # measured 2026-12-15
+    sha256="29f052e2ee901bc7a4051c63f100b9e6018a3abd9959585808cde2e8e5f2ddbb",
+    size=50_002_332,
+    installed_size=138_866_688,  # measured 2026-12-19
 )
 
 ESPEAK_NG = Asset(

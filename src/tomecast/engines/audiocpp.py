@@ -71,6 +71,7 @@ from tomecast.machine import voice_threads
 # The pins live in tomecast.manifest; they're re-exported so callers can import them here.
 from tomecast.manifest import AUDIOCPP_BUILD as AUDIOCPP_BUILD
 from tomecast.manifest import AUDIOCPP_CPU as AUDIOCPP_CPU
+from tomecast.manifest import AUDIOCPP_STRIPS_LANGUAGE_TAGS
 from tomecast.manifest import AUDIOCPP_VERSION as AUDIOCPP_VERSION
 from tomecast.manifest import AUDIOCPP_VULKAN as AUDIOCPP_VULKAN
 from tomecast.manifest import ESPEAK_NG as ESPEAK_NG
@@ -1140,7 +1141,14 @@ class KokoroServer:
             # them; a fixed folder means they're reused instead of piling up in /tmp.
             "TMPDIR": str(cache),
             **(_NO_GRAPHICS_CARD if self.backend == "cpu" else {}),
+            **(_STRIP_LANGUAGE_TAGS if AUDIOCPP_STRIPS_LANGUAGE_TAGS else {}),
         }
+
+
+# eSpeak marks a word it reads in another language with tags ("(^k^o)" before a Korean word in
+# English), which audio.cpp 0.9.8 leaves in, so Kokoro says their letters. Our patch to the
+# engine build takes them out when this is set (manifest.AUDIOCPP_STRIPS_LANGUAGE_TAGS).
+_STRIP_LANGUAGE_TAGS = {"AUDIOCPP_ESPEAK_STRIP_LANGUAGE_TAGS": "1"}
 
 
 # On the CPU backend, the Vulkan build still starts Vulkan: the loader loads every graphics

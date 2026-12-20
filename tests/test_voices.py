@@ -91,9 +91,7 @@ def test_kokoros_other_languages_stay_with_the_chosen_voice_and_say_so(
     )
 
 
-@pytest.mark.parametrize(
-    ("language", "name"), [("zh", "Chinese"), ("hi", "Hindi"), ("ja", "Japanese")]
-)
+@pytest.mark.parametrize(("language", "name"), [("zh", "Chinese"), ("ja", "Japanese")])
 def test_a_language_in_another_script_says_the_voice_cant_read_it(language: str, name: str) -> None:
     route = voices.route("bf_emma", language, premium_ok=_never)
     assert route.voice == "bf_emma"
@@ -115,6 +113,20 @@ def test_a_language_in_another_script_says_the_voice_cant_read_it(language: str,
 )  # fmt: skip
 def test_a_voice_in_the_books_language_has_no_note(voice: str, language: str) -> None:
     assert voices.route(voice, language, premium_ok=_never) == voices.Route(voice, "en")
+
+
+def test_a_script_espeak_reads_as_words_is_read_with_the_voices_sounds() -> None:
+    """eSpeak reads a Hindi word as Hindi in an English voice, and an English word as English
+    in a Hindi voice, now that the engine build takes its language tags out."""
+    assert voices.route("bf_emma", "hi", premium_ok=_never).note == (
+        "This book's language is Hindi (hi), but the voice bf_emma reads British English, so it "
+        "will read the Hindi words with English sounds, and number and date rules are English "
+        "only."
+    )
+    assert voices.route("hf_alpha", "en", premium_ok=_never).note == (
+        "This book's language is English (en), but the voice hf_alpha reads Hindi, so it will "
+        "read the English words with Hindi sounds."
+    )
 
 
 def test_an_english_book_with_a_voice_for_another_language_says_so() -> None:

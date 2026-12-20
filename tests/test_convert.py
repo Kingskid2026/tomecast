@@ -14,6 +14,7 @@ import pytest
 from epub_factory import Page, build_epub
 from test_packaging import black_png, read_metadata
 
+from tomecast import language
 from tomecast.audio import write_silence
 from tomecast.book import Book, Chapter, Cover
 from tomecast.chunking import Boundary, normalize_whitespace, verify_coverage
@@ -1185,6 +1186,80 @@ def test_stretches_the_voice_cant_read_are_kept_with_a_warning() -> None:
     ]
     assert voiced in chunks[1].text  # kept: the warning is all
     assert "α" in chunks[2].text
+
+
+# Words eSpeak reads in their own language. The Korean is article 1 of the Constitution of the
+# Republic of Korea, which isn't under copyright.
+_KOREAN = (
+    "대한민국은 민주공화국이다. 대한민국의 주권은 국민에게 있고, 모든 권력은 국민으로부터 나온다."
+)
+_SAID_AS_WORDS = (
+    "He bowed and said 안녕하세요 to the old man.",
+    "The word नमस्ते, the Tamil வணக்கம் and the Georgian გამარჯობა all mean hello.",
+)
+
+
+def test_words_espeak_reads_in_their_own_language_are_kept_without_a_warning() -> None:
+    """eSpeak reads a Korean, Hindi or Tamil word in that language, and the engine build takes
+    its language tags out, so the word is said, with the voice's accent: no warning. A Greek
+    word in the same chapter still gets one. Every word is planned either way."""
+    book = _one_chapter("en", *_SAID_AS_WORDS, "And Homer: λόγος.", title="Hello")
+    warnings: list[str] = []
+
+    (chunks,) = plan_chunks(book, 200, voice="af_heart", warn=warnings.append)
+
+    verify_coverage(["Hello", *_SAID_AS_WORDS, "And Homer: λόγος."], chunks)
+    assert warnings == [
+        "Chapter 1, “Hello”, has Greek text that the voice af_heart can't read, so it will come "
+        "out as letter names or noise: “λόγος”."
+    ]
+
+
+def test_english_words_in_a_hindi_book_are_kept_without_a_warning() -> None:
+    paragraphs = ("मैंने कहा hello world, और Shakespeare पढ़ा।", "यह NASA की कहानी है।")
+    book = _one_chapter("hi", *paragraphs, title="पहला")
+    warnings: list[str] = []
+
+    (chunks,) = plan_chunks(book, 200, voice="hf_alpha", warn=warnings.append)
+
+    verify_coverage(["पहला", *paragraphs], chunks)
+    assert warnings == []
+
+
+@pytest.mark.parametrize("voice", ["af_heart", "bf_emma", "ff_siwis", "hf_alpha"])
+def test_a_book_mostly_in_a_script_espeak_reads_as_words_is_read_whole(voice: str) -> None:
+    """A Korean book with a Kokoro voice that reads through eSpeak isn't refused: each word is
+    read as Korean, with the voice's accent (routing's note says Kokoro doesn't speak Korean)."""
+    book = _one_chapter("ko", _KOREAN, title="제1장")
+    warnings: list[str] = []
+
+    (chunks,) = plan_chunks(book, 200, voice=voice, warn=warnings.append)
+
+    verify_coverage(["제1장", _KOREAN], chunks)
+    assert warnings == []
+
+
+@pytest.mark.parametrize("voice", ["UK_George", "zf_xiaobei"])
+def test_voices_that_dont_read_through_espeak_still_refuse_a_korean_book(voice: str) -> None:
+    """A premium voice reads text itself, and what it makes of Korean isn't measured; the
+    Chinese voices' own G2P knows only Chinese characters."""
+    with pytest.raises(UnreadableTextError, match="mostly Korean Hangul"):
+        plan_chunks(_one_chapter("ko", _KOREAN), 200, voice=voice)
+
+
+def test_without_the_engine_builds_tag_fix_the_old_warnings_come_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A build that leaves eSpeak's language tags in says their letters around each word."""
+    monkeypatch.setattr(language, "AUDIOCPP_STRIPS_LANGUAGE_TAGS", False)
+    warnings: list[str] = []
+    plan_chunks(_one_chapter("en", _SAID_AS_WORDS[0]), 200, voice="af_heart", warn=warnings.append)
+    assert warnings == [
+        "“Chapter One” has Korean Hangul that the voice af_heart can't read, so it will come out "
+        "as letter names or noise: “안녕하세요”."
+    ]
+    with pytest.raises(UnreadableTextError, match="mostly Korean Hangul"):
+        plan_chunks(_one_chapter("ko", _KOREAN), 200, voice="af_heart")
 
 
 def test_without_a_place_to_send_them_the_warnings_are_logged(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import re
 import unicodedata
 from collections.abc import Callable
 from functools import cache
@@ -14,9 +15,11 @@ from tomecast.engines import ming
 from tomecast.engines.audiocpp import VOICES
 from tomecast.language import (
     ScriptRun,
+    garbles,
     has_no_sound,
     normalize_language,
     reads,
+    reads_through_espeak,
     reads_writing_of,
     script_counts,
     script_of,
@@ -148,7 +151,11 @@ def test_which_scripts_each_languages_voices_read() -> None:
 def test_whether_a_voice_reads_another_languages_writing() -> None:
     assert reads_writing_of("en", "fr") and reads_writing_of("fr", "en")
     assert not reads_writing_of("en", "zh") and not reads_writing_of("zh", "fr")
-    assert not reads_writing_of("hi", "en") and reads_writing_of("ja", "zh")
+    assert reads_writing_of("ja", "zh") and not reads_writing_of("en", "ja")
+    # eSpeak reads Hindi words as Hindi in an English voice, and English ones as English in a
+    # Hindi voice, now that the engine build takes its language tags out.
+    assert reads_writing_of("en", "hi") and reads_writing_of("hi", "en")
+    assert reads_writing_of("fr", "hi") and not reads_writing_of("zh", "hi")
     assert reads_writing_of("en", "de") and reads_writing_of("en", "pl")  # not known here
     assert written_in("fr") == {"Latin"} and "Hiragana" in written_in("ja")
     assert written_in("pl") == frozenset()
@@ -198,6 +205,70 @@ def test_what_the_chinese_and_japanese_voices_cant_read_is_found() -> None:
     assert unreadable_runs("天\ufa0e地", "zh") == [ScriptRun("Rare Han", "\ufa0e")]
     assert unreadable_runs("こんにちは、世界。カタカナ。", "ja") == []
     assert unreadable_runs("東京でiPhoneを買った。", "ja") == [ScriptRun("Latin", "iPhone")]
+
+
+def test_only_the_kokoro_voices_but_chinese_read_through_espeak() -> None:
+    for voice in ("af_heart", "bm_george", "ef_dora", "ff_siwis", "hf_alpha", "if_sara",
+                  "pm_alex"):  # fmt: skip
+        assert reads_through_espeak(voice), voice
+    for voice in ("zf_xiaobei", "zm_yunxi", "UK_George", "US_Emma", "jf_alpha", "x"):
+        assert not reads_through_espeak(voice), voice
+
+
+@pytest.mark.parametrize(
+    ("text", "runs"),
+    [
+        # eSpeak reads these words in their own language, so they aren't garbled...
+        ("He said 안녕하세요 to me.", []),
+        ("Then नमस्ते to her, ধন্যবাদ, ਪੰਜਾਬੀ, ગુજરાતી.", []),
+        ("Then வணக்கம், ಕನ್ನಡ, മലയാളം, සිංහල and გამარჯობა.", []),
+        # ...but these come out letter by letter, or as letter names.
+        ("He quoted ἐπὶ οἴνοπα πόντον there.", [ScriptRun("Greek", "ἐπὶ οἴνοπα πόντον")]),
+        ("Slovo Москва.", [ScriptRun("Cyrillic", "Москва")]),
+        ("Then Երևան, and తెలుగు.", [ScriptRun("Armenian", "Երևան"),
+                                     ScriptRun("Telugu", "తెలుగు")]),
+        ("Then שלום or 你好 and สวัสดี.", [ScriptRun("Hebrew", "שלום"), ScriptRun("Han", "你好"),
+                                         ScriptRun("Thai", "สวัสดี")]),
+        # A Korean word between two Greek ones ends the stretch.
+        ("Both: λόγος 안녕 λόγος.", [ScriptRun("Greek", "λόγος"), ScriptRun("Greek", "λόγος")]),
+    ],
+)  # fmt: skip
+def test_what_an_espeak_voice_reads_in_another_language_isnt_a_stretch(
+    text: str, runs: list[ScriptRun]
+) -> None:
+    assert unreadable_runs(text, "en", espeak=True) == runs
+
+
+def test_the_hindi_voices_read_english_words_and_other_indic_scripts() -> None:
+    assert unreadable_runs("मैंने कहा hello world, Shakespeare, NASA.", "hi", espeak=True) == []
+    assert not garbles("hi", "Latin", espeak=True) and not garbles("hi", "Tamil", espeak=True)
+    # Without eSpeak (or unmeasured), Latin letters are still the Hindi voice's problem.
+    assert unreadable_runs("मैंने कहा hello.", "hi") == [ScriptRun("Latin", "hello")]
+    # The other voices don't read Latin letters as English: they're their own script.
+    assert not garbles("fr", "Latin", espeak=True) and garbles("fr", "Greek", espeak=True)
+
+
+def test_a_voice_that_doesnt_read_through_espeak_still_garbles_them() -> None:
+    """A premium voice reads text itself, and what it does with Korean isn't measured; the
+    Chinese voices' own G2P knows only Chinese characters."""
+    assert garbles("en", "Hangul", espeak=False) and garbles("zh", "Hangul", espeak=True)
+    assert unreadable_runs("He said 안녕하세요.", "en") == [ScriptRun("Hangul", "안녕하세요")]
+    assert unreadable_runs("他说안녕하세요。", "zh", espeak=True) == [
+        ScriptRun("Hangul", "안녕하세요")
+    ]
+
+
+def test_without_the_engine_builds_tag_fix_every_other_script_garbles(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An engine build that leaves eSpeak's language tags in says their letters, so the words
+    eSpeak reads in another language are garbled after all."""
+    monkeypatch.setattr(language, "AUDIOCPP_STRIPS_LANGUAGE_TAGS", False)
+    assert garbles("en", "Hangul", espeak=True) and garbles("hi", "Latin", espeak=True)
+    assert unreadable_runs("He said 안녕하세요.", "en", espeak=True) == [
+        ScriptRun("Hangul", "안녕하세요")
+    ]
+    assert not reads_writing_of("en", "hi") and not reads_writing_of("hi", "en")
 
 
 def test_a_language_without_voices_here_finds_nothing() -> None:
@@ -324,3 +395,66 @@ def test_the_silent_letters_are_what_espeak_says_nothing_for(code: str) -> None:
             f"{voice}: newly silent {sorted(hex(c) for c in measured - expected)[:40]}, "
             f"no longer silent {sorted(hex(c) for c in expected - measured)[:40]}"
         )
+
+
+# Real words in each script eSpeak reads in its own language (language._SAID_AS_WORDS), with
+# the eSpeak language it switches to; and words from the scripts left out of it, which some
+# voice still reads letter by letter.
+_SAID_AS = {
+    "Hangul": ("ko", ("안녕하세요", "대한민국은", "세종대왕", "한")),
+    "Devanagari": ("hi", ("नमस्ते", "हिन्दी", "क़िला", "श्री")),
+    "Bengali": ("bn", ("নমস্কার", "উৎসব", "রবীন্দ্রনাথ")),
+    "Gujarati": ("gu", ("ગુજરાતી", "સત્યાગ્રહ")),
+    "Gurmukhi": ("pa", ("ਪੰਜਾਬੀ", "ਵਾਹਿਗੁਰੂ")),
+    "Kannada": ("kn", ("ಕನ್ನಡ", "ಬೆಂಗಳೂರು")),
+    "Malayalam": ("ml", ("മലയാളം", "കേരളത്തിൽ")),
+    "Sinhala": ("si", ("සිංහල", "ශ්‍රී")),
+    "Tamil": ("ta", ("தமிழ்", "திருக்குறள்", "ஸ்ரீ")),
+    "Georgian": ("ka", ("გამარჯობა", "საქართველო", "ᲡᲐᲥᲐᲠᲗᲕᲔᲚᲝ")),
+}
+_LATIN_IN_HINDI = ("hello", "Shakespeare", "NASA", "iPhone", "Zürich", "x")
+_SPELLED_OUT = {"Armenian": "Երևան", "Telugu": "తెలుగు", "Greek": "Ἀθῆναι"}
+# A word of each voice's own language on either side, so eSpeak reads the sentence in it.
+_AROUND = {"en": ("one", "two"), "es": ("uno", "dos"), "fr": ("un", "deux"),
+           "hi": ("एक", "दो"), "it": ("uno", "due"), "pt": ("um", "dois")}  # fmt: skip
+_TAG = re.compile(r"\(([a-z-]+)\)")
+
+
+def _switches(voice: str, word: str, code: str) -> list[str]:
+    """The languages eSpeak switches to and back from for ``word``, in ``voice``."""
+    found = _espeak()
+    if found is None:
+        pytest.skip("eSpeak NG isn't installed (tomecast convert downloads it)")
+    library, phonemes = found
+    assert library.espeak_SetVoiceByName(voice.encode()) == 0
+    before, after = _AROUND[code]
+    return _TAG.findall(phonemes(f"{before} {word} {after}"))
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("code", sorted(_ESPEAK_VOICES))
+def test_the_scripts_said_as_words_are_what_espeak_reads_in_their_own_language(
+    code: str,
+) -> None:
+    """language.py's table, measured again: in each Kokoro language that goes through eSpeak
+    NG, a word in each of these scripts is read whole in its own language, so it switches
+    language once and back (the tags the engine build takes out), and not letter by letter.
+    If the eSpeak pin moves, this says whether the table still holds."""
+    for voice in _ESPEAK_VOICES[code]:
+        words = {s: said for s, said in _SAID_AS.items() if not reads(code, s)}
+        if code == "hi":
+            words["Latin"] = ("en", _LATIN_IN_HINDI)
+        for script, (into, examples) in words.items():
+            assert not garbles(code, script, espeak=True), (voice, script)
+            for word in examples:
+                switches = _switches(voice, word, code)
+                assert switches.count(into) == 1 and len(set(switches)) == 2, (voice, word)
+        for script in _SPELLED_OUT:
+            assert garbles(code, script, espeak=True)
+    # Each script left out is spelled out letter by letter in at least one voice.
+    for script, word in _SPELLED_OUT.items():
+        assert any(
+            len(_switches(voice, word, code)) != 2
+            for code, voices in _ESPEAK_VOICES.items()
+            for voice in voices
+        ), script

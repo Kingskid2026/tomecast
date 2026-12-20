@@ -10,6 +10,7 @@ import tarfile
 import textwrap
 import threading
 import time
+import urllib.request
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,7 +18,7 @@ from types import SimpleNamespace
 import pytest
 from fake_engine import write_fake_server
 
-from tomecast import downloads, hardware
+from tomecast import downloads, hardware, manifest
 from tomecast.audio import wav_info
 from tomecast.downloads import (
     UPDATE_FAILED_NOTE,
@@ -91,6 +92,24 @@ def test_passes_espeak_and_a_fixed_tmpdir_to_the_server(tmp_path: Path, fake_ser
     assert env["AUDIOCPP_ESPEAK_LIBRARY"].endswith("espeakng_loader/libespeak-ng.so.1")
     assert env["AUDIOCPP_ESPEAK_DATA"].endswith("espeak-ng-data")
     assert env["TMPDIR"] == str(tmp_path / "data" / "cache" / "audiocpp-tmp")
+
+
+def test_tells_the_engine_to_take_out_espeaks_language_tags(
+    tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """eSpeak marks a word it reads in another language with tags like "(^k^o)", which
+    audio.cpp 0.9.8 leaves in for Kokoro to say. The pinned build takes them out when told."""
+    assert manifest.AUDIOCPP_STRIPS_LANGUAGE_TAGS
+    assert manifest.AUDIOCPP_BUILD != "audiocpp-v0.9.8-tc1"  # the first build with the patch
+    with _server(tmp_path, fake_server):
+        pass
+    monkeypatch.setattr(audiocpp, "AUDIOCPP_STRIPS_LANGUAGE_TAGS", False)  # a build without it
+    with _server(tmp_path, fake_server):
+        pass
+    patched, unpatched = (event["env"] for event in _events(tmp_path) if event["event"] == "start")
+    assert isinstance(patched, dict) and isinstance(unpatched, dict)
+    assert patched["AUDIOCPP_ESPEAK_STRIP_LANGUAGE_TAGS"] == "1"
+    assert "AUDIOCPP_ESPEAK_STRIP_LANGUAGE_TAGS" not in unpatched
 
 
 def test_text_with_too_many_sounds_is_split_and_joined(tmp_path: Path, fake_server: Path) -> None:
@@ -1842,3 +1861,63 @@ def test_the_cpu_fallback_hides_the_card_too(
         assert engine.backend == "cpu"
     cpu_start = _starts(tmp_path)[-1]["env"]
     assert isinstance(cpu_start, dict) and cpu_start["GGML_VK_VISIBLE_DEVICES"] == ""
+
+
+# eSpeak switches language for these words, so its phonemes had tags in them: "(^e^n)" before
+# Shakespeare in French, "(^k^o)" before the Korean word, "(^e^n)" before the English words in
+# Hindi. Kokoro said them as sounds ("(kɔ)…(Anus)"). The book's own brackets are kept.
+# Each case has its number of words: each is still voiced, as one group of phonemes.
+_SWITCHES = [
+    ("ff_siwis", "Il a dit Shakespeare et Wordsworth.", 6),
+    ("af_heart", "He said 안녕하세요 to me, then नमस्ते to her.", 9),
+    ("hf_alpha", "मैंने कहा hello world.", 4),
+]
+
+
+@pytest.fixture(scope="module")
+def installed_root() -> Path:
+    """Tomecast's data folder, if the pinned CPU build, eSpeak and Kokoro are installed."""
+    root = downloads.data_dir()
+    needed = required_assets(use_gpu=False)
+    missing = [asset.name for asset in needed if not downloads.is_installed(asset, root)]
+    if missing:
+        pytest.skip(f"not installed in {root}: {', '.join(missing)}")
+    return root
+
+
+def _phonemes(engine: KokoroServer, text: str) -> str:
+    """The phonemes the running engine voices ``text`` from, as Kokoro gets them: the server's
+    word timings name each group of them."""
+    asked = {"text": text, "voice_id": engine.voice, "options": {"return_timestamps": "true"}}
+    body = {"model": "kokoro", "request": asked}
+    request = urllib.request.Request(
+        f"{engine._base_url}/v1/tasks/run",
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with audiocpp._LOCAL.open(request, timeout=120) as response:
+        result = json.loads(response.read())
+    return " ".join(str(group["word"]) for group in result["words"])
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(("voice", "text", "words"), _SWITCHES)
+def test_the_engine_says_no_letters_of_espeaks_language_tags(
+    installed_root: Path, voice: str, text: str, words: int
+) -> None:
+    """On audiocpp-v0.9.8-tc1 a switched word's group had the tags around it, "(kɔ)…(Anus)"
+    or "(en)…(fr)"; now it's the word alone, and no word is lost."""
+    with KokoroServer(installed_root, voice=voice, threads=2, backend="cpu") as engine:
+        groups = _phonemes(engine, text).split()
+    assert len(groups) == words, groups
+    assert all(group.strip(".,") for group in groups), groups
+    assert not any("(" in group or ")" in group for group in groups), groups
+
+
+@pytest.mark.integration
+def test_the_engine_keeps_the_books_own_brackets(installed_root: Path) -> None:
+    """The book's brackets and the words in them stay, a switched word's too: only eSpeak's
+    tags go. (The word timings show a bracket with the word after it, not before.)"""
+    with KokoroServer(installed_root, voice="ff_siwis", threads=2, backend="cpu") as engine:
+        groups = _phonemes(engine, "Il a dit (et) (Shakespeare) (oui).").split()
+    assert groups == ["il", "a", "dˈi", "ˈe)", "ʃˈAkspiə)", "wˈi)."]

@@ -16,15 +16,15 @@ read so far.
 **Scripts.** :func:`script_of` tells which script a letter is in, from its Unicode name
 ("GREEK SMALL LETTER ALPHA" is Greek). A voice reads only its own language's scripts
 (:func:`reads`): English, Spanish, French, Italian and Portuguese voices read Latin letters,
-the Hindi voices Devanagari, and the Chinese voices Chinese characters. Everything else comes
-out wrong. (Kokoro's Japanese voices, for kanji and kana, aren't offered:
-:data:`tomecast.engines.audiocpp.VOICES`.) The English voices go through eSpeak NG,
+the Hindi voices Devanagari, and the Chinese voices Chinese characters. Most other scripts
+come out wrong. (Kokoro's Japanese voices, for kanji and kana, aren't offered:
+:data:`tomecast.engines.audiocpp.VOICES`.) The other Kokoro voices go through eSpeak NG,
 which reads Greek, Cyrillic, Hebrew, Arabic, Chinese or Thai letter by letter ("lambda
-omicron gamma", "Chinese letter"), and switches language for Hangul, Indic, Georgian and
-Armenian words, whose switch tags audio.cpp's G2P doesn't remove, so the voice says "(ko)" and
-"(en-us)" around the word. The Chinese voices pass Latin letters to the model as raw
-sounds ("iPhone" becomes "ihone"), and the Chinese voices skip the rare Chinese characters
-outside Unicode's main CJK block (U+4E00 to U+9FFF).
+omicron gamma", "Chinese letter"). For Hangul and most Indic scripts, and for Latin
+letters in a Hindi voice, it reads each word in its own language instead (Korean, Hindi,
+English...), so the voice says it with its own accent (:func:`garbles`). The Chinese voices
+pass Latin letters to the model as raw sounds ("iPhone" becomes "ihone"), and skip the rare
+Chinese characters outside Unicode's main CJK block (U+4E00 to U+9FFF).
 :func:`script_counts` and :func:`unreadable_runs` find what a voice can't read.
 
 **Letters with no sound.** eSpeak NG 1.52 says nothing at all for some letters and digits:
@@ -44,6 +44,8 @@ import re
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass
+
+from tomecast.manifest import AUDIOCPP_STRIPS_LANGUAGE_TAGS
 
 # --- Language tags --------------------------------------------------------------------------
 
@@ -116,6 +118,9 @@ _VOICE_LANGUAGES = {
     "z": ("zh", "Mandarin Chinese"),
 }
 _KOKORO_VOICE = re.compile(r"[a-z][fm]_\w+")
+# The Kokoro voices that read through eSpeak NG (audio.cpp's g2p_multilingual.cpp): all but
+# the Chinese ones.
+_ESPEAK_VOICES = frozenset("abefhip")
 # A premium (Ming) voice's name starts with its accent: UK_George, US_Emma. It reads English:
 # Tomecast tells it to read only the languages it's been checked for
 # (tomecast.engines.ming.CHECKED_LANGUAGES, English so far), and a book in another language
@@ -133,6 +138,13 @@ def voice_language(voice: str) -> str | None:
     if _KOKORO_VOICE.fullmatch(voice) is None or voice[0] not in _VOICE_LANGUAGES:
         return None
     return _VOICE_LANGUAGES[voice[0]][0]
+
+
+def reads_through_espeak(voice: str) -> bool:
+    """Whether ``voice`` reads through eSpeak NG: the Kokoro voices for English, Spanish,
+    French, Hindi, Italian and Portuguese. Not the Chinese ones (their own G2P), nor a
+    premium voice (Ming reads text itself)."""
+    return _KOKORO_VOICE.fullmatch(voice) is not None and voice[0] in _ESPEAK_VOICES
 
 
 def voice_reads(voice: str) -> str:
@@ -169,9 +181,9 @@ RARE_HAN = "Rare Han"
 _RARE_HAN = ((0x3400, 0x4DBF), (0xF900, 0xFAFF), (0x20000, 0x3FFFF))
 _RARE_HAN_TABLE = " ".join(f"{first:04X}-{last:04X}" for first, last in _RARE_HAN)
 
-# What each language's voices read, and so how the language is written. Anything else they
-# read as letter names or noise. (No Japanese voice is offered, but a Japanese book's note
-# needs to know it isn't in Latin letters.)
+# What each language's voices read, and so how the language is written. They read most other
+# scripts as letter names or noise (but see _SAID_AS_WORDS). (No Japanese voice is offered, but
+# a Japanese book's note needs to know it isn't in Latin letters.)
 _READS = {
     "en": frozenset({LATIN}),
     "es": frozenset({LATIN}),
@@ -182,6 +194,26 @@ _READS = {
     "ja": frozenset({HAN, "Hiragana", "Katakana"}),
     "zh": frozenset({HAN}),
 }
+
+# Scripts eSpeak NG reads as words of their own language, in every language a Kokoro voice uses
+# it for: it switches to Korean for a Hangul word, Hindi for Devanagari, Tamil for Tamil, and
+# so on, so the voice says the word in that language, with its own accent. The Hindi voices'
+# eSpeak reads Latin letters as English the same way. eSpeak marks each switch with a tag
+# like "(^k^o)", which audio.cpp 0.9.8 left in, to be spoken as sounds; Tomecast's engine
+# build takes the tags out (.github/patches/audiocpp/0002-strip-language-tags.patch), while
+# manifest.AUDIOCPP_STRIPS_LANGUAGE_TAGS says the pinned build does. Measured with eSpeak NG
+# 1.52, word by word, in each Kokoro language's eSpeak voice (tests/test_language.py measures
+# it again, -m integration). Left out, because some of their words still come out letter by
+# letter: Armenian (a word with the ligature "և", which is also the word "and"), Telugu (every
+# letter, by name), and Greek and Cyrillic, which a few of the voices switch to (polytonic
+# Greek is spelled out).
+_SAID_AS_WORDS = frozenset({
+    "Hangul", "Devanagari", "Bengali", "Gujarati", "Gurmukhi", "Kannada", "Malayalam",
+    "Sinhala", "Tamil", "Georgian",
+})  # fmt: skip
+_ALSO_SAID_AS_WORDS = {"hi": frozenset({LATIN})}
+# The languages whose Kokoro voices read through eSpeak.
+_ESPEAK_LANGUAGES = frozenset({"en", "es", "fr", "it", "pt", "hi"})
 
 # Scripts in which one character is a word (or a syllable), so one on its own counts.
 _WORD_SCRIPTS = frozenset({HAN, RARE_HAN, "Hiragana", "Katakana", "Hangul"})
@@ -257,6 +289,23 @@ def reads(language: str | None, script: str) -> bool:
     return readable is None or script in readable
 
 
+def garbles(language: str | None, script: str, *, espeak: bool) -> bool:
+    """Whether a voice for ``language`` turns words in ``script`` into letter names or noise.
+
+    Not if it reads the script (:func:`reads`). Nor, for a voice that reads through eSpeak NG
+    (``espeak``, :func:`reads_through_espeak`), if eSpeak reads the script's words in their own
+    language: a Korean word in an English book, said with an English accent. That holds only
+    while the pinned engine build takes eSpeak's language tags out
+    (``manifest.AUDIOCPP_STRIPS_LANGUAGE_TAGS``). A premium voice doesn't read through eSpeak,
+    and what it does with other scripts isn't measured, so it counts as garbling them."""
+    if reads(language, script):
+        return False
+    if not (espeak and language in _ESPEAK_LANGUAGES and AUDIOCPP_STRIPS_LANGUAGE_TAGS):
+        return True
+    also = _ALSO_SAID_AS_WORDS.get(language or "", frozenset())
+    return script not in _SAID_AS_WORDS and script not in also
+
+
 def written_in(language: str) -> frozenset[str]:
     """The scripts ``language`` is written in, as far as this module knows: ``{"Latin"}`` for
     French, Chinese characters and kana for Japanese. Empty for a language it doesn't know."""
@@ -264,11 +313,14 @@ def written_in(language: str) -> frozenset[str]:
 
 
 def reads_writing_of(reader: str, language: str) -> bool:
-    """Whether a voice for ``reader`` reads the script ``language`` is written in: an English
-    voice reads French (with English sounds), but not Chinese or Hindi. ``True`` when either
-    language has no voices here, as far as this module can tell."""
+    """Whether a Kokoro voice for ``reader`` reads the script ``language`` is written in: an
+    English voice reads French (with English sounds) and Hindi (each word with Hindi's rules,
+    through eSpeak), but not Chinese. ``True`` when either language has no voices here, as
+    far as this module can tell."""
     readable, written = _READS.get(reader), _READS.get(language)
-    return readable is None or written is None or not readable.isdisjoint(written)
+    if readable is None or written is None:
+        return True
+    return any(not garbles(reader, script, espeak=True) for script in written)
 
 
 def script_text(script: str) -> str:
@@ -304,8 +356,9 @@ class ScriptRun:
     text: str
 
 
-def unreadable_runs(text: str, language: str) -> list[ScriptRun]:
-    """The stretches of ``text`` that a voice for ``language`` can't read.
+def unreadable_runs(text: str, language: str, *, espeak: bool = False) -> list[ScriptRun]:
+    """The stretches of ``text`` that a voice for ``language`` can't read: the ones it would
+    garble (:func:`garbles`; ``espeak`` says whether it reads through eSpeak NG).
 
     A stretch ends at a letter the voice reads; spaces, punctuation, digits and marks don't
     end it, so a quoted Greek phrase is one stretch. A lone letter keeps its name: "the beta
@@ -329,7 +382,7 @@ def unreadable_runs(text: str, language: str) -> list[ScriptRun]:
             elif start >= 0 and word:  # a mark is part of its word (vowel signs, accents)
                 end = index + 1
             continue
-        if reads(language, script):
+        if not garbles(language, script, espeak=espeak):
             close()
             start, scripts, longest, word = -1, Counter(), 0, 0
             continue
