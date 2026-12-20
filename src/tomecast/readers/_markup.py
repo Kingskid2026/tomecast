@@ -71,7 +71,9 @@ MAX_DOCUMENT_BYTES = 16 * 1024 * 1024  # one markup file: an EPUB's XHTML, or an
 # that are files of their own). It's no less than MAX_FILE_BYTES, so an HTML book of that size,
 # its pictures inside it, is read.
 MAX_BOOK_MARKUP_BYTES = 64 * 1024 * 1024
-MAX_TAGS = 2_000_000  # all the tags in a book's markup, counted by their "<"
+# All the tags in a book's markup, counted by their "<" (but a DOCX's end tags, see
+# MarkupBudget.take).
+MAX_TAGS = 2_000_000
 
 # A picture (or other file) carried inside the markup as a base64 data: URI, as an HTML book
 # saved as one file has them (pandoc's --embed-resources, a browser's "save as one file"). Its
@@ -1856,9 +1858,19 @@ class MarkupBudget:
         what's read until then.)"""
         self._check_book(size)
 
-    def take(self, name: str, data: bytes) -> None:
+    def take(self, name: str, data: bytes, *, end_tags: bool = True) -> None:
         """Count a markup file that's about to be parsed, refusing it if it's too large, or if
         it takes the book past its limit on bytes, tags (or attributes).
+
+        ``end_tags=False`` is for a file parsed only as XML (a DOCX's parts). It leaves end tags
+        ("</w:r>") out of the count. An end tag makes nothing in the tree, and Word's markup
+        has a lot of them (about a third of its tags), so a long book written in Word would be
+        refused for tags that cost no memory. Every other "<" still counts, since each starts
+        an element (or a comment or other node). A file of empty elements ("<w:p/>") counts
+        as before. An element written with an end tag can have text inside it as well as text
+        after it, so the tree may have three nodes for each "<" counted, where it has two at
+        most when every "<" counts. HTML always counts every "<", since an HTML parser may
+        make an element of an end tag that closes nothing.
 
         The base64 of a picture carried inside the markup (a data: URI) doesn't count toward
         the limit on one file, wherever it is. It has no "<", quote or ">", so in a quoted
@@ -1885,7 +1897,7 @@ class MarkupBudget:
         self._check_book(len(data), pictures)
         self._bytes += len(data)
         self._pictures += pictures
-        self._tags += data.count(b"<")
+        self._tags += data.count(b"<") - (0 if end_tags else data.count(b"</"))
         if self._max_attributes is not None:
             self._attributes += data.count(b"=")
         if self._tags > MAX_TAGS or (
