@@ -332,6 +332,26 @@ def test_a_box_is_split_on_an_empty_row_near_the_middle() -> None:
     assert split_box(_lines_image(1), (0, 0, 30, 13)) is None  # too small to split
 
 
+def test_a_box_is_never_split_through_a_printed_line() -> None:
+    # One tall line: tall enough to split, but every row near the middle is in the line, so a
+    # cut would go through its letters and the model could read the strips as other words.
+    one = _lines_image(1, height=30, gap=4)
+    assert one.height >= 24 and split_box(one, (0, 0, one.width, one.height)) is None
+    # A line with the dot of an i over a nearly empty row near the middle is still one line.
+    dotted = _image(
+        ["." * 30] * 4 + ["##" + "." * 28] * 4 + ["." * 30] * 3 + ["#" * 26 + "...."] * 20
+    )
+    assert split_box(dotted, (0, 0, dotted.width, dotted.height)) is None
+    # Two lines: cut in the white between them.
+    two = _lines_image(2, height=26, gap=4)
+    halves = split_box(two, (0, 0, two.width, two.height))
+    assert halves is not None
+    cut = halves[0][3]
+    assert 30 <= cut <= 34 and two.ink_rows((0, cut, two.width, cut + 1)) == [0]
+    # Each half is one line, so neither is split again.
+    assert [split_box(two, half) for half in halves] == [None, None]
+
+
 def test_header_and_footer_lines_are_stacked_into_one_picture() -> None:
     image = _lines_image(2, height=5, gap=4)
     crop = stack(image, [(0, 4, 20, 9), (5, 13, 11, 20)])
@@ -674,6 +694,30 @@ def test_a_half_that_loops_is_split_once_more() -> None:
     heights = [call[0].height for call in reader.calls[2:]]
     assert heights[1] + heights[2] == heights[0]
     assert heights[0] + heights[3] == image.height
+
+
+def test_a_one_line_half_that_loops_is_not_cut_through_its_letters() -> None:
+    # Two lines: the first (a refrain) loops however it's read. Its half is one line, so it
+    # isn't split again: strips cut through its letters could read as other words ("[Non-Text]"
+    # for the tops of the tall letters) and hide the loop. It keeps its loop cut back to one
+    # copy, the second line is read, and the box is flagged.
+    image = _lines_image(2, height=26, gap=4)
+    box = (0, 0, image.width, image.height)
+    sang = "Twinkle, twinkle, little bat! " + "ha, " * 40
+    line = "The Hatter was the first to break the silence that day."
+    reader = FakeReader([sang, sang, sang, line, "[Non-Text]", "Twinkle, twinkle"])
+    text, _, attempts, problem = read_block(reader, image, box, 2000)
+    assert attempts == 4 and len(reader.replies) == 2
+    assert text == f"{trim_loop(sang)}\n{line}" and "[Non-Text]" not in text
+    assert problem is not None and problem == loop_reason(sang, 2000)
+
+
+def test_a_one_line_box_that_loops_is_flagged_not_cut() -> None:
+    image = _lines_image(1, height=30, gap=4)
+    reader = FakeReader([LOOP, LOOP, "[Non-Text]", "and the"])
+    text, _, attempts, problem = read_block(reader, image, (0, 0, image.width, image.height), 500)
+    assert attempts == 2 and text == trim_loop(LOOP)
+    assert problem == "it kept repeating 'and the'"
 
 
 def test_a_box_that_loops_however_it_is_read_takes_at_most_eight_reads() -> None:
@@ -1098,6 +1142,33 @@ def test_a_paragraph_after_a_refrain_the_model_loops_on_is_spoken(tmp_path: Path
     spoken = _spoken(path, ScannedText({0: page}, accept_problems=True))
     assert _words(after + " " + HATTER) == _words(spoken)[-len(_words(after + " " + HATTER)) :]
     assert "Dormouse" in spoken
+
+
+def test_a_two_line_box_whose_refrain_loops_flags_its_page(tmp_path: Path) -> None:
+    """The model loops on the first of two printed lines however it's read. Its half is one
+    line, so it isn't cut through its letters into strips that read clean ("[Non-Text]" and
+    the line): the page is named, nothing made up is spoken, and the second line is."""
+    lines = [
+        "Twinkle, twinkle, little bat! How I wonder what you're at!",
+        "The Hatter was the first to break the silence that day.",
+    ]
+    path = build_pdf(tmp_path / "printed.pdf", [PageBuilder().paragraph(lines, indent=0).page])
+    box = Region(Label.TEXT, 0.9, 54, 594 - 14 * len(lines) - 4, 378, 594)
+    looped = lines[0] + " ha, ha," * 12
+    reader = FakeReader([looped, looped, looped, lines[1], "[Non-Text]", lines[0]])
+    document = pdfium.PdfDocument(path)
+    try:
+        page = read_page(document, 0, FakeDetector([[box]]), reader)
+    finally:
+        document.close()
+    assert page.blocks[0].lines == 2
+    assert page.blocks[0].attempts == len(reader.calls) == 4
+    assert page.problem is not None and page.problem.startswith("it kept repeating")
+    with pytest.raises(OcrProblem, match=r"\(page 1\)"):
+        ScannedText({0: page})
+    spoken = _spoken(path, ScannedText({0: page}, accept_problems=True))
+    assert "Non-Text" not in spoken
+    assert _words(lines[1]) == _words(spoken)[-len(_words(lines[1])) :]
 
 
 def test_a_stopped_job_resumes_from_the_cache(tmp_path: Path) -> None:

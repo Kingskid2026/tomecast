@@ -52,6 +52,7 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -686,14 +687,15 @@ def read_block(
     A read fails if the loop guard stopped it, or if it has fewer than ``least`` characters
     (:func:`fewest_chars`): the model stopped before the end of the box. 1. Greedy
     (temperature 0). 2. Again at :data:`RETRY_TEMPERATURE`. 3. The box split in two at its
-    emptiest row, each half greedy (:func:`_read_halves`): both halves are always read, so a
-    half that loops (a refrain the book really repeats) can't lose the other half's text. A
-    half that loops is split once more, and each quarter read greedy; a quarter that still
-    loops is cut back to one copy of what it repeats. Each half must hold its share of
-    ``least`` (by its printed lines), and the two together all of it. That's at most
-    :data:`MOST_READS` reads (2 whole, 2 halves, 4 quarters). If all three fail, the most text
-    read (a loop cut back to one copy, the halves joined in reading order) is kept and
-    ``problem`` says why.
+    emptiest row between two printed lines (:func:`split_box`), each half greedy
+    (:func:`_read_halves`): both halves are always read, so a half that loops (a refrain the
+    book really repeats) can't lose the other half's text. A half that loops is split once
+    more if it holds two lines or more, and each quarter read greedy; a quarter that still
+    loops, or a half of one line, is cut back to one copy of what it repeats. Each half must
+    hold its share of ``least`` (by its printed lines), and the two together all of it. That's
+    at most :data:`MOST_READS` reads (2 whole, 2 halves, 4 quarters). A box of one line isn't
+    split. If every stage fails, the most text read (a loop cut back to one copy, the halves
+    joined in reading order) is kept and ``problem`` says why.
     """
     seconds = 0.0
     attempts = 0
@@ -838,14 +840,27 @@ def split_box(
     image: PageImage, box: tuple[int, int, int, int]
 ) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int]] | None:
     """Split a box in two at its emptiest row between a third and two thirds of the way down,
-    so no printed line is cut. ``None`` if it's too small to split."""
+    so no printed line is cut. The cut must lie between two printed lines, as
+    :func:`printed_lines` finds them: a box of one line (the descenders or the dot of an i
+    under a nearly empty row are part of it) isn't split, since a cut through its letters
+    could be read as other words. ``None`` if it's too small to split, or has no row between
+    two lines in that part."""
     x0, y0, x1, y1 = image.clamp(box)
     rows = image.ink_rows((x0, y0, x1, y1))
     if len(rows) < 24:
         return None
+    lines, _ = _line_spans(rows)
+    between = {
+        row
+        for (_, end, _), (begin, _, _) in itertools.pairwise(lines)
+        for row in range(end, begin + 1)
+    }
     low, high = len(rows) // 3, 2 * len(rows) // 3
     middle = len(rows) // 2
-    cut = min(range(low, high), key=lambda row: (rows[row], abs(row - middle)))
+    rows_between = [row for row in range(low, high) if row in between]
+    if not rows_between:
+        return None
+    cut = min(rows_between, key=lambda row: (rows[row], abs(row - middle)))
     return (x0, y0, x1, y0 + cut), (x0, y0 + cut, x1, y1)
 
 
@@ -869,9 +884,23 @@ def printed_lines(image: PageImage, box: tuple[int, int, int, int]) -> Printed:
     lines with at least half the most ink), and at most one line.
     """
     rows = image.ink_rows(box)
+    lines, usual = _line_spans(rows)
+    if not lines:
+        return Printed(0, 0.0, 0.0)
+    line_ink = [sum(rows[begin:end]) for begin, end, _ in lines]
+    most = max(line_ink)
+    full_line = statistics.median(value for value in line_ink if 2 * value >= most)
+    full = sum(min(1.0, value / full_line) for value in line_ink)
+    return Printed(len(lines), float(usual), full)
+
+
+def _line_spans(rows: Sequence[int]) -> tuple[list[tuple[int, int, bool]], int]:
+    """The printed lines in ``rows`` (each row's ink), as :func:`printed_lines` finds them:
+    returns each line's (first row, row after the last, full height), and their usual height
+    in rows. No lines if there's no ink."""
     busiest = max(rows, default=0)
     if busiest == 0:
-        return Printed(0, 0.0, 0.0)
+        return [], 0
     floor = max(1, busiest // 20)
     runs: list[tuple[int, int, int]] = []  # (first row, row after the last, ink)
     start: int | None = None
@@ -896,11 +925,7 @@ def printed_lines(image: PageImage, box: tuple[int, int, int, int]) -> Printed:
             lines[-1] = (lines[-1][0], end, tall or lines[-1][2])
         else:
             lines.append((begin, end, tall))
-    line_ink = [sum(rows[begin:end]) for begin, end, _ in lines]
-    most = max(line_ink)
-    full_line = statistics.median(value for value in line_ink if 2 * value >= most)
-    full = sum(min(1.0, value / full_line) for value in line_ink)
-    return Printed(len(lines), float(usual), full)
+    return lines, usual
 
 
 # --- Text the layout model left out ----------------------------------------------------------
