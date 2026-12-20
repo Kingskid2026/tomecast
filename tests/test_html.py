@@ -580,6 +580,53 @@ def test_a_comment_that_never_ends_is_an_error_not_silently_lost(tmp_path: Path)
 
 
 @pytest.mark.parametrize(
+    "tail", ["", "-", "--", "--!", "\n--", "\r\n--", "---", "<!-", "<!--", "<!", "--\n", "a-"]
+)
+def test_a_cut_off_file_whose_comment_never_ends_is_an_error_whatever_its_last_characters(
+    tmp_path: Path, tail: str
+) -> None:
+    # At the end of the file the HTML parser leaves a "-", "--" or "--!" out of the comment, so
+    # the comment didn't match the rest of the file, and this was read as "Alice was" alone.
+    markup = "<html><body><p>Alice was <!-- beginning to get very tired.</p><p>Down the Rabbit"
+
+    with pytest.raises(InvalidEbookError, match=r"book\.html has a comment that never ends"):
+        read_html(_write(tmp_path, markup + tail))
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        pytest.param("<!--</body></html>\n", id="end-tags"),
+        pytest.param("<!--</body>\n</html>--", id="end-tags-and-dashes"),
+        pytest.param("<!-- <br/> </body></html>", id="a-bare-tag"),
+    ],
+)
+def test_a_comment_that_never_ends_with_only_bare_tags_in_it_loses_nothing(
+    tmp_path: Path, tail: str
+) -> None:
+    book = read_html(_write(tmp_path, "<html><body><p>Alice was here.</p>" + tail))
+
+    assert book.chapters[0].paragraphs == ("Alice was here.",)
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        pytest.param("<!-- end of chapter</body></html>", id="words"),
+        pytest.param('<!-- <img alt="The White Rabbit"/></body></html>', id="an-alt-text"),
+        pytest.param("<!--&nbsp;</body></html>", id="an-entity"),
+        pytest.param("<!--</body></html", id="a-broken-tag"),
+    ],
+)
+def test_a_comment_that_never_ends_with_anything_but_bare_tags_in_it_is_an_error(
+    tmp_path: Path, tail: str
+) -> None:
+    # Words in it may be the book's own, so a doubtful comment is refused, never dropped.
+    with pytest.raises(InvalidEbookError, match=r"book\.html has a comment that never ends"):
+        read_html(_write(tmp_path, "<html><body><p>Alice was here.</p>" + tail))
+
+
+@pytest.mark.parametrize(
     "markup",
     [
         pytest.param("<p>Alice <!-- a note --> was here.</p>", id="a-comment-that-ends"),

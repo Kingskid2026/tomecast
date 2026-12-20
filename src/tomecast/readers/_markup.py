@@ -1449,14 +1449,18 @@ def parse_document(data: bytes, name: str) -> etree._Element:
 
 
 def _comment_takes_the_rest(source: bytes) -> bool:
-    """Whether the HTML parser reads the rest of a file as a comment that never ends.
+    """Whether the HTML parser reads the rest of a file, words and all, as a comment that never
+    ends.
 
     HTML reads everything after a "<!--" with no "-->" as one comment, and the HTML parser
     does that without a word, so "Two <!--x> and more.</p><p>Three." loses "and more. Three."
     Such a "<!--" is the last in the file, with no "-->" after it, so a file without one isn't
     parsed again. One with one is parsed again with its comments kept, to see whether a comment
-    really holds the rest (a "<!--" in a script or an attribute is no comment). Nothing but
-    space in it, and nothing is lost.
+    really holds the rest (a "<!--" in a script or an attribute is no comment). At the end of
+    the file the parser leaves out a "-", "--" or "--!" (which could have started the comment's
+    end) from the comment, so the rest is compared without one too. A comment that holds
+    nothing but space and bare tags (like "</body></html>") loses nothing (see
+    :func:`_holds_text`).
     """
     last = source.rfind(b"<!--")
     if last < 0 or source.find(b"-->", last + len(b"<!--")) >= 0:
@@ -1469,10 +1473,27 @@ def _comment_takes_the_rest(source: bytes) -> bool:
     except etree.ParserError:
         return False
     rest = source.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    rests = [rest] + [
+        rest.removesuffix(end) for end in _UNENDED_COMMENT_TAILS if rest.endswith(end)
+    ]
     return any(
-        comment.text and not comment.text.isspace() and rest.endswith(comment.text)
+        comment.text and _holds_text(comment.text) and any(r.endswith(comment.text) for r in rests)
         for comment in root.iter(etree.Comment)
     )
+
+
+# What the HTML parser leaves out of a comment that never ends, at the end of the file: the
+# start of a "-->" or "--!>" it never got to.
+_UNENDED_COMMENT_TAILS = ("-", "--", "--!")
+# A tag with no attributes, like "</p>" or "<br/>", which holds no text.
+_BARE_TAG = re.compile(r"</?[A-Za-z][A-Za-z0-9:-]*\s*/?>")
+
+
+def _holds_text(markup: str) -> bool:
+    """Whether markup holds anything but space and bare tags: any text, entity, attribute (an
+    ``alt`` is read) or broken tag counts, so a doubtful case is taken to hold text."""
+    left = _BARE_TAG.sub("", markup)
+    return left != "" and not left.isspace()
 
 
 def _unparsed(name: str, error: etree._LogEntry) -> str:
