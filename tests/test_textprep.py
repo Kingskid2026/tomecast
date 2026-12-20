@@ -503,6 +503,10 @@ def test_a_power_is_said_in_words(written: str, spoken: str) -> None:
         ("As he wrote (in his diary)¹ the war", "As he wrote (in his diary)¹ the war"),
         ("(see above)² and [sic]³", "(see above)² and [sic]³"),
         ("10¹ and 10⁻¹", "ten¹ and ten to the power of minus one"),
+        # "^" after a full stop is a power only after a unit ("3 m.^2"): after "Mr." or
+        # "etc." it reads as before.
+        ("See etc.^2 and Mr.^2 here.", "See et cetera^two and Mister^two here."),
+        ("The U.S.^2 is big.", "The U.S.^two is big."),
     ],
 )  # fmt: skip
 def test_a_raised_number_that_may_be_a_note_reads_as_before(written: str, spoken: str) -> None:
@@ -2413,6 +2417,35 @@ def test_latin_and_references(written: str, spoken: str) -> None:
         ("the 1st 4 lbs, 21 st 4 lbs", "the first four pounds, twenty-one st four pounds"),
         ("He was 9 st", "He was nine st"),
         ("10 St. James's Square", "ten Saint James's Square"),
+        # "in", "mi" and "m" before a power are units: a PDF keeps "40 in²" as "40 in^2".
+        ("It was 40 in^2 or so.", "It was forty inches squared or so."),
+        ("3 mi^2 across and 3 mi. more", "three miles squared across and three miles more"),
+        ("It held 5 m^3 of water.", "It held five metres cubed of water."),
+        ("1 m^2 of it", "one metre squared of it"),
+        ("and 3 m.^2 more", "and three metres squared more"),
+        # ...but not without one: "3 mi", "5 m" (minutes or millions) and "5 m." stay.
+        ("3 mi across, 5 m later, 5 m.", "three mi across, five m later, five m."),
+        # "m" stuck to its number, or with a sign after its power, is a letter in algebra.
+        ("Solve 2m^2 + 3m + 1 = 0.", "Solve two m squared + three m + one = zero."),
+        ("Solve 2m² + 3m + 1 = 0.", "Solve two m squared + three m + one = zero."),
+        ("so 4m^2 - 1 is odd", "so four m squared - one is odd"),
+        ("where 9 m^2 = 81", "where nine m squared = eighty-one"),
+        ("It was 12 m^2, in all.", "It was twelve metres squared, in all."),
+        # A year after "in" and the like stays a year: the power was its footnote marker.
+        ("It ran in 1905 in^2 the morning.", "It ran in nineteen oh five in squared the morning."),
+        ("It was 1905 in^2 of tin.",
+         "It was one thousand nine hundred five inches squared of tin."),
+        ("about 40 in.^2, then", "about forty inches squared, then"),
+        # A sign before the amount makes "m" a letter too, so both powers read alike.
+        ("a 2 m^2 \u00d7 3 m^2 floor", "a two m squared \u00d7 three m squared floor"),
+        ("a 12 m^2 + 3 m^2 floor", "a twelve m squared + three m squared floor"),
+        ("a 10-12 m^2 room", "a ten to twelve metre squared room"),
+        # A clock time before a unit and its power reads as an amount, without a crash.
+        ("They met at 8.45 m^2 later.",
+         "They met at eight point four five metres squared later."),
+        ("at 8.45 in^2 of it", "at eight point four five inches squared of it"),
+        ("They met at 8.45 st 4 lbs later.",
+         "They met at eight point four five stone four pounds later."),
     ],
 )  # fmt: skip
 def test_units_after_a_number(written: str, spoken: str) -> None:
