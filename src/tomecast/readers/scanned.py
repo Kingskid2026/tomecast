@@ -39,13 +39,13 @@ A scanned PDF's pages are pictures. Tomecast reads them like this:
 7. **Joining.** :class:`ScannedText` hands the blocks to the PDF reader
    (``read_pdf(path, scanned=...)``) the way the layout pass hands over a text page, so
    headings, chapters, footnotes and words or paragraphs split across lines, columns and pages
-   are handled by the same rules as any PDF. A page number the layout model drew inside the
-   first or last paragraph becomes a header or footer line, as on a text page, if it carries
-   on the page numbers of the pages near it; any other number there (a citation, a section's
-   "II") is text. A heading the layout model drew where the running heads go is a header line
-   only if other pages have it as a header at that height (:class:`Furniture`): a story's
-   title, set lower on its opening page, is spoken. Every word the model returns ends up in
-   the book (tested).
+   are handled by the same rules as any PDF. A page number in digits the layout model drew
+   inside the first or last paragraph becomes a header or footer line, as on a text page, if
+   it carries on the page numbers of the pages near it; any other number there (a citation,
+   a section's "II", any roman numeral) is text. A heading the layout model drew where the
+   running heads go is a header line only if other pages have it as a header at that height
+   (:class:`Furniture`): a story's title, set lower on its opening page, is spoken. Every word
+   the model returns ends up in the book (tested).
 """
 
 from __future__ import annotations
@@ -1365,9 +1365,9 @@ class Furniture:
     ``lines`` maps a band and a line's words (:func:`head_key`: a number at either end, where
     a page number goes in a running head, aside) to where those lines are and what that
     number less the page's index is: (page, y0, y1, offset), the offset ``None`` without
-    one. ``numbers`` maps a page to the page numbers in its header and footer lines in
-    digits ("24", "[24]"), and ``roman`` to those in roman numerals ("xiv"): a page number
-    carries on numbers written the same way.
+    one. ``numbers`` maps a page to the page numbers in digits in its header and footer lines
+    ("24", "[24]"). A header or footer line that's a roman numeral ("IV", "xiv") is in
+    neither: it's no evidence (see :meth:`is_page_number`).
     ``seen`` maps a line's words to the pages that have them as a header or footer line or
     as a one-line heading, anywhere on the page (a story's title on its opening page).
     """
@@ -1376,13 +1376,12 @@ class Furniture:
         default_factory=dict
     )
     numbers: Mapping[int, tuple[int, ...]] = field(default_factory=dict)
-    roman: Mapping[int, tuple[int, ...]] = field(default_factory=dict)
     seen: Mapping[str, frozenset[int]] = field(default_factory=dict)
 
     @classmethod
     def of(cls, pages: Iterable[ScannedPage]) -> Furniture:
         lines: dict[tuple[Band, str], list[tuple[int, float, float, int | None]]] = {}
-        numbers: tuple[dict[int, list[int]], dict[int, list[int]]] = ({}, {})
+        numbers: dict[int, list[int]] = {}
         seen: dict[str, set[int]] = {}
         for page in pages:
             for block in page.blocks:
@@ -1395,48 +1394,46 @@ class Furniture:
                         seen.setdefault(key, set()).add(page.page)
                     continue
                 if (found := _page_value(text)) is not None:
-                    value, in_roman = found
-                    numbers[in_roman].setdefault(page.page, []).append(value)
+                    value, roman = found
+                    if not roman:
+                        numbers.setdefault(page.page, []).append(value)
                 elif key:
                     offset = None if number is None else number - page.page
                     where = (page.page, block.box[1], block.box[3], offset)
                     lines.setdefault((block.band, key), []).append(where)
                     seen.setdefault(key, set()).add(page.page)
-        digits, roman = ({page: tuple(found) for page, found in kind.items()} for kind in numbers)
         return cls(
             {where: tuple(spots) for where, spots in lines.items()},
-            digits,
-            roman,
+            {page: tuple(found) for page, found in numbers.items()},
             {key: frozenset(found) for key, found in seen.items()},
         )
 
     def is_page_number(self, page: int, text: str) -> bool:
-        """Whether ``text`` on ``page`` is that page's number: a number ("24", "[24]", "xiv")
-        that carries on the page numbers written the same way (digits or roman) on at least
+        """Whether ``text`` on ``page`` is that page's number: a number in digits ("24",
+        "[24]", "Page 24") that carries on the page numbers in digits on at least
         :data:`PAGE_NUMBER_PAGES` pages near it (within :data:`PAGE_NUMBER_REACH`): the
         printed number less the page's index is the same.
 
-        One page isn't enough: a section's numeral the layout model took for a page header
-        ("IV" over the fourth section, one section a page) would make every other section's
-        numeral near it fit. A section's "II" on a page whose neighbours are numbered in
-        digits isn't its page number, even on the book's second page, and nor is a roman
-        numeral on a page whose header or footer gives its number in digits. A roman numeral
-        on such a page is no evidence for the pages near it either. Two pages aren't enough
-        for a capital numeral at the top of a page ("IV"), as two section numerals can both
-        be mislabelled, so the callers don't ask then: the reader counts those as it does a
-        text layer's (see :func:`page_blocks`)."""
+        One page isn't enough: a section's number the layout model took for a page header
+        (one section a page) would make every other section's number near it fit. A roman
+        numeral ("IV", "xiv") never is one this way, wherever it is on the page. Sections
+        numbered one a page count up just as page numbers do, so section numerals the layout
+        model took for page headers or footers agree with each other and with the rest, and
+        nothing on the page tells them apart. A roman page number spoken is noise; a
+        section's number left out is a word lost. (A capital numeral the layout model marked
+        as an unsure page header at the top may still number a section, as a text layer's
+        does: see :func:`page_blocks`.)"""
         found = _page_value(text)
         if found is None:
             return False
         value, roman = found
-        if roman and self.numbers.get(page):
+        if roman:
             return False
-        table = self.roman if roman else self.numbers
         agree = {
             other
             for other in range(page - PAGE_NUMBER_REACH, page + PAGE_NUMBER_REACH + 1)
-            if other != page and not (roman and self.numbers.get(other))
-            for number in table.get(other, ())
+            if other != page
+            for number in self.numbers.get(other, ())
             if number - other == value - page
         }
         return len(agree) >= PAGE_NUMBER_PAGES
@@ -1520,11 +1517,11 @@ def page_blocks(
 
     ``furniture`` is what the book's other pages say (:class:`Furniture`; without it, only
     this page). A heading set no bigger than the text, alone on one line in the top or bottom
-    fifth of the page, is a running header or footer line only if it's that page's number or
-    the words of header or footer lines on other pages at the same height, after a page that
-    has them already (:meth:`Furniture.runs_at`; cleanup removes those). Otherwise it stays
-    a heading: a story's title its running heads repeat, on its opening page, is the
-    story's.
+    fifth of the page, is a running header or footer line only if it's that page's number in
+    digits or the words of header or footer lines on other pages at the same height, after a
+    page that has them already (:meth:`Furniture.runs_at`; cleanup removes those). Otherwise
+    it stays a heading: a story's title its running heads repeat, on its opening page, is the
+    story's, and a section's numeral ("VI") is the section's.
     """
     furniture = furniture or Furniture.of((page,))
     body = statistics.median(
@@ -1571,7 +1568,7 @@ def page_blocks(
                 # took for a page header: the reader makes it a heading if it counts on
                 # with the numerals around it, as it does for a text layer's, and a page
                 # number otherwise. Other pages' numerals are no evidence here: sections
-                # numbered one a page count like page numbers (see _heading_band).
+                # numbered one a page count like page numbers (Furniture.is_page_number).
                 built.section = True
             elif role is Role.FOOTNOTE:
                 built.continues = paragraph_index > 0 or not _NOTE_START.match(first)
@@ -1586,17 +1583,27 @@ def page_blocks(
 
 
 def _numerals_apart(blocks: Sequence[_PageBlock], column_starts: Set[int]) -> None:
-    """A section's number on a line of its own in the text ("II") is read on its own, as the
-    rules reader has it, not run into the text before or after it ("II The night was").
+    """A section's number on a line of its own in the text ("II") isn't run into the line
+    after it ("II The night was"), as the rules reader has it: the line after starts a new
+    paragraph, unless it starts in lowercase ("designating by K / L / the fraction").
 
-    Only where a section's number can be, and before a line that doesn't start in lowercase.
-    A numeral of two letters or more made of I, V and X ("II", "IV", "XIV") can be one
-    anywhere, before a line that starts with a capital letter. Any other numeral must be
-    first on the page or in its column (``column_starts``, the id() of each column's first
-    block), or come right after a heading or a line that ended a sentence: a line that's
-    only "I." or "L" in the middle of a sentence ("taller by a head than / I. / We went",
-    "designating by K / L / the fraction"), or a figure's two letters ("three times / CD. /
-    2. ABCD is"), even one the layout model boxed on its own, stays in it."""
+    Only where a section's number can be: right after a heading, first on the page or in its
+    column (``column_starts``, the id() of each column's first block), or after a line that
+    ended a sentence. A numeral of two letters or more made of I, V and X ("II", "XIV") can
+    be one anywhere, so one after verse with no full stop is read apart too. Any other line
+    that's only a numeral, in the middle of a sentence, is a formula's or a figure's letter
+    ("we may put L = / M / N", "three times / CD."), or the pronoun, and the line after it
+    stays in that sentence.
+
+    The numeral itself is cut from the text before it only where that's sure: right after a
+    heading, or after a line that ended a sentence ("The first part ends. / II"). Anywhere
+    else it stays in the sentence before it, which it often ends: "taller by a head than /
+    I.", "in the reign of Henry / VIII.", "under Louis / XIV". At the top of a page or
+    column, the text before it is on another page or in another column, so cleanup makes
+    that call: it joins the numeral on only if that text didn't end a sentence
+    (``carries_on``). So a section's number after verse with no full stop stays at the
+    verse's end ("and the sea II"): out of place, never lost. Nothing here drops a word: it
+    only says which lines start paragraphs."""
     flow: list[tuple[_PageBlock, bool]] = []  # the text, and whether a heading came before
     heading = False
     for block in blocks:
@@ -1611,38 +1618,23 @@ def _numerals_apart(blocks: Sequence[_PageBlock], column_starts: Set[int]) -> No
         text = block.lines[0].text.strip()
         if len(block.lines) != 1 or not _SECTION_NUMBER.fullmatch(text):
             continue
-        before = flow[number - 1][0] if number > 0 else None
         after = flow[number + 1][0] if number + 1 < len(flow) else None
-        starts = (
-            (
-                _SMALL_NUMERAL.fullmatch(text) is not None
-                and after is not None
-                and _opens(after.lines[0].text)
-            )
-            or after_heading
-            or id(block) in column_starts
-            or before is None
-            or not carries_on([line.text for line in before.lines], [text])
-        )
-        if not starts or (after is not None and _first_letter_is_lowercase(after.lines[0].text)):
-            continue
-        block.continues = False
-        if after is not None:
+        if after is not None and _first_letter_is_lowercase(after.lines[0].text):
+            continue  # the sentence goes on after it
+        before = flow[number - 1][0] if number > 0 else None
+        top = before is None or id(block) in column_starts
+        ended = before is not None and not carries_on([line.text for line in before.lines], [text])
+        if after_heading or (ended and not top):
+            block.continues = False
+        if after is not None and (
+            after_heading or top or ended or _SMALL_NUMERAL.fullmatch(text) is not None
+        ):
             after.continues = False
 
 
-# A section number that a figure's letters ("CD", "DC", "CM") or the pronoun ("I") seldom are.
+# A section's number that a formula's or a figure's letters ("M", "CD") or the pronoun ("I")
+# seldom are.
 _SMALL_NUMERAL = re.compile(r"[IVX]{2,}\.?")
-
-
-def _opens(text: str) -> bool:
-    """Whether ``text`` starts with a capital letter, after any quotes or brackets."""
-    for character in text:
-        if character.isalpha():
-            return character.isupper()
-        if not character.isspace() and character not in "\"'([\u2018\u201c":
-            return False
-    return False
 
 
 # A page number in square brackets run onto the first or last line: "[24] Della" or
@@ -1659,11 +1651,11 @@ def _split_page_numbers(
     text: a heading "IV" at the top of a page is a chapter number. A number in square
     brackets run onto the first or last line ("pres- [24]") is split off too.
 
-    Only the page's own number is split off: one that carries on the page numbers of the
-    pages near it (:meth:`Furniture.is_page_number`). Any other number there is text, and
-    stays: a citation ending a page ("in their paper [12]"), a reference list's label ("[12]
-    Smith, J."), or a section's number ("II"). A capital roman numeral at the top always
-    stays, as it may be a section's number (see :func:`_heading_band`)."""
+    Only the page's own number is split off: one in digits that carries on the page numbers
+    of the pages near it (:meth:`Furniture.is_page_number`). Any other number there is text,
+    and stays: a citation ending a page ("in their paper [12]"), a reference list's label
+    ("[12] Smith, J."), or a roman numeral, at the top or at the foot ("II", "xiv"), which
+    may be a section's number."""
     flow = [block for block in blocks if block.band is None]
     if not flow:
         return
@@ -1674,7 +1666,7 @@ def _split_page_numbers(
         number, rest = line.text, None
         if (run_on := _RUN_ON_FIRST.match(line.text)) is not None:
             number, rest = run_on.groups()
-        if not _SECTION_NUMBER.fullmatch(number) and furniture.is_page_number(page, number):
+        if furniture.is_page_number(page, number):
             header = _PageBlock([replace(line, text=number)], first.page, 0, Band.TOP)
             if rest is not None:
                 first.lines[0] = replace(line, text=rest)
@@ -1708,16 +1700,17 @@ def _heading_band(
     """The band a heading box is really a running header or footer line in, if it is one.
 
     It must be one line, set no bigger than the text, in the top or bottom fifth of the page
-    (as the rules reader's bands are), and then the page's own number, or the words of
-    header or footer lines the layout model marked on other pages, at the same height give
-    or take a line (:class:`Furniture`). The layout model sometimes calls a running head a
-    section header, but the ink is no fair test of size: a title in capitals has no
-    ascenders or descenders, so it measures about as tall as lowercase text set smaller. A
-    story's title on its opening page (the running heads that repeat it come after it), a
-    numbered heading that differs from them in its number, or a section's number ("II") that
-    isn't the page's, stays a heading. A capital roman numeral at the top ("IV") always
-    stays one: sections numbered one a page count up just as page numbers do, so other
-    pages' numerals can't tell them apart, and a page number read aloud loses no text."""
+    (as the rules reader's bands are), and then the page's own number in digits, or the
+    words of header or footer lines the layout model marked on other pages, at the same
+    height give or take a line (:class:`Furniture`). The layout model sometimes calls a
+    running head a section header, but the ink is no fair test of size: a title in capitals
+    has no ascenders or descenders, so it measures about as tall as lowercase text set
+    smaller. A story's title on its opening page (the running heads that repeat it come
+    after it), or a numbered heading that differs from them in its number, stays a heading.
+    A heading that's a roman numeral ("IV", "xiv") always stays one, at the top or at the
+    foot: sections numbered one a page count up just as page numbers do, so other pages'
+    numerals can't tell them apart (:meth:`Furniture.is_page_number`), and a page number
+    read aloud loses no text."""
     text = block.text.strip()
     if block.lines > 1 or ratio > 1.1 or "\n" in text:
         return None
@@ -1728,7 +1721,7 @@ def _heading_band(
         band = Band.BOTTOM
     else:
         return None
-    if band is Band.TOP and _SECTION_NUMBER.fullmatch(text):
+    if _SECTION_NUMBER.fullmatch(text):
         return None
     if _page_value(text) is not None:
         return band if furniture.is_page_number(page, text) else None
