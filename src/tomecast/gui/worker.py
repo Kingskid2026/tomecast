@@ -475,12 +475,28 @@ class _Meter:
         return None
 
 
+# How an error's first line leads in to the log lines after it (the engines', ffmpeg's).
+_LOG_LEAD_INS = ("Its log:", "Its last lines of output:")
+
+
 def _as_sentence(message: str, *, capitalize: bool = True) -> str:
     """Error messages from the engine start in lower case; the banner shows sentences.
 
     Messages that start with a file name keep it as it is (``capitalize=False``).
+
+    A message of more than one line (the engine's "... Its log:" and its last lines) shows
+    only its first line, as a sentence; the whole message goes to the log on stderr, so the
+    banner stays a sentence tall and its Dismiss button stays in the window.
     """
     message = message.strip()
+    first, newline, _ = message.partition("\n")
+    if newline:
+        _log.error("%s", message)
+        first = first.strip()
+        shown = first
+        for lead_in in _LOG_LEAD_INS:
+            shown = shown.removesuffix(lead_in).rstrip()
+        message = shown.removesuffix(":").rstrip() or first
     if capitalize and message and message[0].islower():
         message = message[0].upper() + message[1:]
     if message and message[-1] not in ".!?:)\n":

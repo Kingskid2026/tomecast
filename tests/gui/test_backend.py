@@ -54,7 +54,11 @@ from tomecast.engines.audiocpp import (
     KOKORO_Q8,
     OUT_OF_MEMORY_NOTE,
     RAN_OUT_OF_MEMORY_NOTE,
+    EngineCrashed,
     EngineError,
+    GpuDeviceLost,
+    GpuOutOfMemory,
+    GpuUnavailable,
     split_speed,
 )
 from tomecast.gui import backend as backend_module
@@ -73,6 +77,7 @@ from tomecast.hardware import GpuDevice, short_name
 from tomecast.manifest import MING_Q8, RECOGNISER
 from tomecast.names import Name
 from tomecast.readers import read_book
+from tomecast.readers.heron import LayoutUnavailable
 from tomecast.speed import Speeds
 from tomecast.textprep import TextPrep
 from tomecast.workdirs import work_folder
@@ -128,7 +133,7 @@ class Engines:
         self.blocked = threading.Event()
         self.release = threading.Event()
         self.fail_from: int | None = None  # synthesize fails from the Nth call on
-        self.start_error: str | None = None
+        self.start_error: str | EngineError | None = None  # a message, or the error itself
         self.gpu: str = "NVIDIA RTX PRO 1000 Blackwell Generation Laptop GPU"  # a use_gpu run
         self.gpu_warning: str | None = None  # set: a use_gpu run fell back to the CPU
         # set: a use_gpu run starts on the card and runs out of memory on the Nth synthesize
@@ -196,6 +201,8 @@ class FakeEngine:
         self.thread_id = threading.get_ident()
         if self._engines.before_start:
             self._engines.before_start()
+        if isinstance(self._engines.start_error, EngineError):
+            raise self._engines.start_error
         if self._engines.start_error:
             raise EngineError(self._engines.start_error)
         if self.use_gpu and self._engines.oom_at_start:
@@ -1297,7 +1304,11 @@ def test_cancelling_keeps_the_work_so_starting_again_resumes(
 
 @pytest.mark.parametrize("failure", ["start", "synthesize"])
 def test_engine_errors_show_in_the_banner(
-    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, failure: str
+    qtbot: QtBot,
+    make_backend: MakeBackend,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    failure: str,
 ) -> None:
     engines = Engines()
     if failure == "start":
@@ -1312,7 +1323,8 @@ def test_engine_errors_show_in_the_banner(
     assert backend.screen == "voice"
     assert backend.paused is False
     if failure == "start":
-        assert backend.errorMessage == "The voice engine stopped while starting:\nmodel missing."
+        assert backend.errorMessage == "The voice engine stopped while starting."
+        assert "model missing" in caplog.text  # the engine's log line, on stderr
     else:
         assert backend.errorMessage.startswith("No usable audio for c000-p0001-s002-k00")
         assert backend.errorMessage.endswith(
@@ -1497,6 +1509,199 @@ def test_failure_sentences_find_the_cause_and_the_folder(tmp_path: Path) -> None
     assert sentence(EngineError("the voice engine stopped"), book, data) == (
         "The voice engine stopped."
     )
+
+
+# The last 20 lines of an engine's log, as its errors end with them (audiocpp._tail).
+ENGINE_LOG = "\n".join(
+    f"ggml_vulkan: [{line:02}] request failed at 0x{line:012x}" for line in range(20)
+)
+
+
+def test_an_engine_crash_shows_one_sentence_and_logs_the_rest(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The engine's log used to fill the banner (1,281 px tall at 400x560, with Dismiss off
+    the window). The banner says what happened; the log goes to stderr, once."""
+    engines = Engines()
+    engines.start_error = EngineCrashed(f"the voice engine keeps crashing. Its log:\n{ENGINE_LOG}")
+    backend = make_backend(engines)
+    _open(qtbot, backend, _short_book(tmp_path))
+
+    _convert(qtbot, backend)
+
+    assert backend.screen == "voice"
+    _assert_plain(backend.errorMessage)
+    assert backend.errorMessage == "The voice engine keeps crashing."
+    logged = [r for r in caplog.records if r.name == worker_module.__name__]
+    assert [r.levelname for r in logged] == ["ERROR"]
+    for line in ENGINE_LOG.splitlines():  # every line of it, once
+        assert logged[0].getMessage().count(line) == 1
+
+
+def test_a_preview_crash_shows_one_sentence_and_logs_the_rest(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    player = shutil.which("true")
+    if player is None:
+        pytest.skip("needs the `true` command as a stand-in audio player")
+    engines = Engines()
+    engines.start_error = EngineCrashed(
+        f"the voice engine crashed and didn't recover. Its log:\n{ENGINE_LOG}"
+    )
+    backend = make_backend(engines, player=player)
+    _open(qtbot, backend, _short_book(tmp_path))
+    backend.goTo("voice")
+
+    backend.togglePreview()
+    qtbot.waitUntil(lambda: backend.errorMessage != "")
+
+    assert backend.errorMessage == (
+        "The preview failed: the voice engine crashed and didn't recover."
+    )
+    assert ENGINE_LOG in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("error", "banner"),
+    [
+        # audiocpp.py: a request that crashed it, again and again, or once with no recovery
+        (
+            EngineCrashed("the voice engine keeps crashing. Its log:"),
+            "The voice engine keeps crashing.",
+        ),
+        (
+            EngineCrashed("the voice engine crashed and didn't recover. Its log:"),
+            "The voice engine crashed and didn't recover.",
+        ),
+        # starting, and not starting in time
+        (
+            EngineCrashed("the voice engine stopped while starting:"),
+            "The voice engine stopped while starting.",
+        ),
+        (
+            EngineCrashed("the voice engine didn't start within 120s:"),
+            "The voice engine didn't start within 120s.",
+        ),
+        # the graphics card running out of memory, or lost, partway or at the start
+        (
+            GpuOutOfMemory(
+                "the graphics card ran out of memory and the voice engine stopped. Its log:"
+            ),
+            "The graphics card ran out of memory and the voice engine stopped.",
+        ),
+        (
+            GpuOutOfMemory("the graphics card ran out of memory while the voice engine started:"),
+            "The graphics card ran out of memory while the voice engine started.",
+        ),
+        (
+            GpuDeviceLost(
+                "the graphics card was lost (reset by its driver) and the voice engine "
+                "stopped. Its log:"
+            ),
+            "The graphics card was lost (reset by its driver) and the voice engine stopped.",
+        ),
+        (
+            GpuDeviceLost(
+                "the graphics card was lost and the voice engine didn't start within 120s:"
+            ),
+            "The graphics card was lost and the voice engine didn't start within 120s.",
+        ),
+        (
+            GpuUnavailable(
+                "the voice engine crashed and didn't start on the graphics card again: "
+                "the voice engine stopped while starting:"
+            ),
+            "The voice engine crashed and didn't start on the graphics card again: the voice "
+            "engine stopped while starting.",
+        ),
+        (
+            EngineError(
+                "the voice engine couldn't get a free network port on this computer after 5 tries:"
+            ),
+            "The voice engine couldn't get a free network port on this computer after 5 tries.",
+        ),
+        # recogniser.py: the listen-back check's speech recogniser
+        (
+            EngineError("the speech recogniser crashed and didn't recover. Its log:"),
+            "The speech recogniser crashed and didn't recover.",
+        ),
+    ],
+)
+def test_an_engine_error_with_its_log_is_one_plain_sentence(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, error: EngineError, banner: str
+) -> None:
+    error.args = (f"{error.args[0]}\n{ENGINE_LOG}",)  # as the engine raises it, log and all
+
+    sentence = worker_module.failure_sentence(error, tmp_path / "books", tmp_path / "data")
+
+    _assert_plain(sentence)
+    assert sentence == banner
+    assert caplog.text.count(ENGINE_LOG) == 1
+
+
+def test_ffmpegs_lines_after_a_preview_failure_go_to_the_log(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    error = packaging.PackagingError(
+        f"ffmpeg failed (exit code 1). Its last lines of output:\n{FFMPEG_DISK_FULL_LOG}"
+    )
+
+    sentence = worker_module._as_sentence(f"The preview failed: {error}")
+
+    assert sentence == "The preview failed: ffmpeg failed (exit code 1)."
+    assert FFMPEG_DISK_FULL_LOG in caplog.text
+
+
+def _refusal(book: Book, voice: str) -> Exception:
+    """The error plan_chunks refuses ``book`` with, for ``voice``."""
+    try:
+        plan_chunks(book, 200, voice=voice)
+    except convert_module.UnreadableTextError as error:
+        return error
+    raise AssertionError("the book wasn't refused")
+
+
+@pytest.mark.parametrize(
+    ("error", "banner"),
+    [
+        (EngineError("the voice engine stopped"), "The voice engine stopped."),
+        (
+            EngineError("the Kokoro voice engine needs glibc 2.43 or newer"),
+            "The Kokoro voice engine needs glibc 2.43 or newer.",
+        ),
+        # The layout extra's install command and the voice check's refusal stay whole.
+        (
+            LayoutUnavailable(
+                "The PDF layout add-on needs the 'layout' extra: uv tool install 'tomecast[layout]'"
+            ),
+            "The PDF layout add-on needs the 'layout' extra: uv tool install 'tomecast[layout]'.",
+        ),
+        (
+            _refusal(
+                Book(
+                    title="Test",
+                    authors=(),
+                    language="zh",
+                    chapters=(Chapter("學而第一", ("巧言令色，鮮矣仁！",)),),  # the Analects
+                ),
+                "af_heart",
+            ),
+            "This book (Chinese, zh) is mostly Chinese characters (Han), but the voice af_heart "
+            "reads American English, so it can't read the words: they'd come out as letter "
+            "names or noise. The Mandarin Chinese voices read it (see `tomecast voices`).",
+        ),
+        # Already a sentence, or ending with a colon: as before.
+        (EngineError("It stopped!"), "It stopped!"),
+        (EngineError("  the engine said:  "), "The engine said:"),
+    ],
+)
+def test_a_one_line_failure_is_unchanged_and_not_logged(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, error: Exception, banner: str
+) -> None:
+    sentence = worker_module.failure_sentence(error, tmp_path / "books", tmp_path / "data")
+
+    assert sentence == banner
+    assert caplog.records == []
 
 
 def test_text_the_voice_has_no_sound_for_is_refused_before_voicing(
