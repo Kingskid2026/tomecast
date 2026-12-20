@@ -229,7 +229,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="drop",
         help="leave footnotes out (drop, the default) or read them at the end of their chapter",
     )
-    _add_ons(convert)
+    _add_ons(convert, ai_cleanup=True)
 
     commands.add_parser("voices", help="list the available voices")
 
@@ -339,9 +339,10 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _add_ons(command: argparse.ArgumentParser) -> None:
-    """The optional AI add-ons a command that reads a book can use. Each is off by default
-    and downloads its model once, after asking."""
+def _add_ons(command: argparse.ArgumentParser, *, ai_cleanup: bool = False) -> None:
+    """The optional AI add-ons a command that reads a book can use (``ai_cleanup``: the AI
+    cleanup pass too, for ``convert``). Each is off by default and downloads its model once,
+    after asking."""
     group = command.add_argument_group(
         "AI add-ons",
         "Optional, and off by default. Each downloads its model once, after asking (--yes "
@@ -354,6 +355,15 @@ def _add_ons(command: argparse.ArgumentParser) -> None:
         f"footnotes (Docling Heron, {_megabytes(addon.size)}, {addon.licence}). The words "
         f"still come from the PDF. Needs the {addon.extra} extra: {addon.install_extra}",
     )  # fmt: skip
+    if ai_cleanup:
+        group.add_argument(
+            "--ai-cleanup",
+            action="store_true",
+            help="also have a small AI model on this computer leave out stray lines the rules "
+            "miss, like leftover headers and picture labels. It never changes a word. "
+            "Downloads LFM3-1.7B by Liquid AI once (1.07 GB; LFM Open License v1.0, free for "
+            "personal use and for companies under US$10M a year in revenue)",
+        )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -550,6 +560,8 @@ def _convert(args: argparse.Namespace) -> int:
         raise CliError(_os_problem(error, book_path, "open")) from error
     if args.language is not None:  # for the rules, routing, the voice check and the tags
         book = dataclasses.replace(book, language=args.language)
+    if args.ai_cleanup:
+        book = _ai_cleanup(book, root, assume_yes=args.yes)
     cleaned = clean(book, _cleanup_options(args))
     book = cleaned.book
     chapters = cleaned.kept
@@ -1576,6 +1588,67 @@ def _voice_text(engine: VoiceEngine, text: str, output: Path) -> None:
             engine.synthesize(piece, part)
             parts.append(part)
         concatenate_wavs(parts, output, gap_seconds=0.2)
+
+
+def _ai_cleanup(book: Book, root: Path, *, assume_yes: bool) -> Book:
+    """Run the AI cleanup pass (``--ai-cleanup``) and say what it did. It never stops the
+    conversion: if it can't run, the book is cleaned by the rules alone, with a note."""
+    from tomecast.ai import cleanup_pass  # only loaded when the pass is asked for
+
+    def consent(missing: Sequence[Asset], updates: bool) -> bool:
+        total = sum(asset.size for asset in missing)
+        print(
+            "The AI cleanup pass has an update to download:"
+            if updates
+            else "The AI cleanup pass needs to download these once:"
+        )
+        for asset in missing:
+            print(f"  • {asset.name} ({_megabytes(asset.size)})")
+        print(f"Total: {cleanup_pass.gigabytes(total)}, saved in {root}")
+        licence = cleanup_pass.LICENCE
+        print(f"Licence: {licence.name}. {licence.summary}")
+        print(f"Read it at {licence.url}")
+        if assume_yes:
+            return True
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            print("Note: run again with --yes to allow the download.")
+            return False
+        try:
+            answer = input("Download now? [y/N] ")
+        except EOFError:  # Ctrl-D: no
+            print()
+            answer = ""
+        return answer.strip().lower() in {"y", "yes"}
+
+    stream: TextIO = sys.stderr
+    printer = _DownloadPrinter()
+
+    def started() -> None:
+        printer.end_line()
+        print(f"Tidying up with AI ({cleanup_pass.MODEL_NAME}, on this computer)…")
+
+    def chapter_done(done: int, total: int) -> None:
+        if stream.isatty():
+            stream.write(f"\r  AI pass: chapter {done:,} of {total:,}")
+            if done >= total:
+                stream.write("\n")
+            stream.flush()
+
+    result = cleanup_pass.run_pass(
+        book,
+        root,
+        consent=consent,
+        on_download=printer,
+        progress=chapter_done,
+        on_start=started,
+    )
+    printer.end_line()  # a download that stopped partway: the note goes on a line of its own
+    if result.judged is not None:
+        left_out = result.judged.dropped
+        print(f"The AI pass left out {_plural(left_out, 'line')}.")
+    if result.note:
+        print(f"Note: {result.note}", file=sys.stderr)
+    return result.book
 
 
 def _cleanup_options(args: argparse.Namespace) -> CleanupOptions:

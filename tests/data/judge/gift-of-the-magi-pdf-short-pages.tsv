@@ -1,0 +1,47 @@
+# The Gift of the Magi, O. Henry (1905): tests/pdf_factory.py's sample book set on short pages (build_sample_book(short_pages=True)), read with Tomecast's PDF reader keeping every block (running headers, page numbers, the footnote and the caption), chapter titles as lines.
+# Columns: gold label (keep, drop, chapter_start, either), whether Tomecast's cleanup
+# rules already remove the line (rules) or not (-), the line. Labelled by hand.
+either	rules	The Gift of the Magi. O. Henry
+either	rules	First published in 1905. This edition is in the public domain.
+drop	rules	Contents
+drop	rules	I. One Dollar and Eighty-Seven Cents ........ 1 II. Mr. James Dillingham Young ........ 3 III. The Pier-Glass ........ 5
+drop	rules	THE GIFT OF THE MAGI
+chapter_start	-	I. One Dollar and Eighty-Seven Cents
+keep	-	One dollar and eighty-seven cents. That was all. And sixty cents of it was in pennies. Pennies saved one and two at a time by bulldozing the grocer and the vegetable man and the
+drop	rules	1
+drop	rules	THE GIFT OF THE MAGI
+keep	rules	butcher until one’s cheeks burned with the silent imputation of parsimony that such close dealing implied. Three times Della1 counted it. One dollar and eighty-seven cents. And the next day would be Christmas.
+keep	-	There was clearly nothing to do but flop down on the shabby little couch and howl. So Della did it. Which instigates the moral reflection that life is made up of sobs, sniffles, and
+either	rules	1 Della is Mrs. James Dillingham Young.
+drop	rules	2
+drop	rules	THE GIFT OF THE MAGI
+keep	-	smiles, with sniffles predominating.
+drop	rules	3
+drop	rules	THE GIFT OF THE MAGI
+drop	rules	Figure 1: The flat at $8 per week.
+drop	rules	4
+drop	rules	THE GIFT OF THE MAGI
+keep	-	While the mistress of the home is gradually subsiding from the first stage to the second, take a look at the home. A furnished flat at $8 per week. It did not exactly beggar description, but it certainly had that word on the lookout for the mendicancy squad.
+drop	rules	5
+drop	rules	THE GIFT OF THE MAGI
+chapter_start	-	II. Mr. James Dillingham Young
+keep	-	In the vestibule below was a letter-box into which no letter would go, and an electric button from which no mortal finger could coax a ring. Also appertaining thereunto was a card
+drop	rules	6
+drop	rules	THE GIFT OF THE MAGI
+keep	-	bearing the name “Mr. James Dillingham Young.”
+keep	-	The “Dillingham” had been flung to the breeze during a former period of prosperity when its possessor was being paid $30 per week. Now, when the income was shrunk to $20, the letters of “Dillingham” looked blurred, as though they were thinking seriously of contracting to a modest and unassuming D. But whenever Mr. James Dillingham Young came home and reached his flat
+drop	rules	7
+drop	rules	THE GIFT OF THE MAGI
+keep	-	above he was called “Jim” and greatly hugged by Mrs. James Dillingham Young, already introduced to you as Della. Which is all very good.
+drop	rules	8
+drop	rules	THE GIFT OF THE MAGI
+keep	-	Della finished her cry and attended to her cheeks with the powder rag. She stood by the window and looked out dully at a gray cat walking a gray fence in a gray backyard. Tomorrow would be Christmas Day, and she had only $1.87 with which to buy Jim a present. She had been saving every penny she could for months, with this result. Twenty dollars a week doesn’t go far. Expenses had been greater than she had calculated. They always are. Only $1.87 to buy a present for Jim. Her Jim. Many a happy hour she had spent planning for something nice for him. Something fine and rare and sterling—something just a little bit near to being worthy of the honor of being owned by Jim.
+drop	rules	9
+drop	rules	THE GIFT OF THE MAGI
+chapter_start	-	III. The Pier-Glass
+keep	-	There was a pier-glass between the windows of the room. Perhaps you have seen a pier-glass in an $8 flat. A very thin and very agile person may, by observing his reflection in a
+drop	rules	10
+drop	rules	THE GIFT OF THE MAGI
+keep	-	rapid sequence of longitudinal strips, obtain a fairly accurate conception of his looks. Della, being slender, had mastered the art.
+keep	-	Suddenly she whirled from the window and stood before the glass. Her eyes were shining brilliantly, but her face had lost its color within twenty seconds. Rapidly she pulled down her hair and let it fall to its full length.
+drop	rules	11

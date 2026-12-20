@@ -64,6 +64,30 @@ SCREENS = ("drop", "chapters", "voice", "names", "converting", "done")
 STAGES = ("downloading", "starting", "voicing", "packaging")
 METER_DOTS = 17
 NAME_METER_DOTS = 11
+# "Tidy up with AI" (mockups/0.3.0/ai-pass-A.html), as in tomecast.gui.backend.
+AI_NOTE_DOWNLOAD = (
+    "TIDY UP WITH AI LEAVES OUT STRAY LINES, LIKE LEFTOVER HEADERS · 1.07 GB DOWNLOAD ONCE"
+)
+AI_EXPLANATION = (
+    "The AI pass reads the book\u2019s short lines and leaves out the ones that aren\u2019t part "
+    "of it, like leftover headers and picture labels. It never changes a word. You can put "
+    "back anything it leaves out."
+)
+AI_MODEL_LINE = "LFM3-1.7B BY LIQUID AI · 1.07 GB, DOWNLOADED ONCE · RUNS ON THIS COMPUTER"
+AI_LICENCE_LINE = (
+    "LICENCE · LFM OPEN LICENSE V1.0 · FREE FOR PERSONAL USE, AND FOR COMPANIES UNDER "
+    "US$10M A YEAR IN REVENUE"
+)
+# The lines the mockup's pass left out, most first, with "THE END" put back (state 4).
+AI_DEMO_LEFT_OUT = (
+    ("[Illustration]", 25, "IN 11 CHAPTERS"),
+    ("Alice\u2019s Adventures in Wonderland", 6, "IN 6 CHAPTERS"),
+    ("Larger image", 3, "IN 3 CHAPTERS"),
+    ("Illustrated by John Tenniel", 1, "DOWN THE RABBIT-HOLE"),
+    ("Transcriber\u2019s note: obvious typos have been corrected.", 1, "ALICE\u2019S EVIDENCE"),
+    ("THE END", 1, "ALICE\u2019S EVIDENCE"),
+)
+
 # The fixes the mockup shows (Names-B-own-step.dc.html): two in Alice's list, one global.
 DEMO_FIXES = (
     {"word": "Gryphon", "say": "GRIFF-on", "scope": "book"},
@@ -294,6 +318,15 @@ class DemoBackend(QObject):
     audioLengthChanged = Signal()
     doneSummaryChanged = Signal()
     warningsChanged = Signal()
+    aiCleanupChanged = Signal()
+    aiStepChanged = Signal()
+    aiNoteChanged = Signal()
+    aiProgressLabelChanged = Signal()
+    aiChaptersDoneChanged = Signal()
+    aiChaptersTotalChanged = Signal()
+    aiLeftOutChanged = Signal()
+    aiLeftOutLabelChanged = Signal()
+    aiListShownChanged = Signal()
 
     def __init__(self, parent: QObject | None = None, *, data: dict[str, Any] | None = None):
         super().__init__(parent)
@@ -404,6 +437,15 @@ class DemoBackend(QObject):
             "audioLength": "2:47:00",
             "doneSummary": "OF AUDIO · 12 CHAPTERS · ABOUT 79 MB · MADE IN ABOUT 36 MIN",
             "warnings": [],
+            "aiCleanup": False,
+            "aiStep": "off",
+            "aiNote": AI_NOTE_DOWNLOAD,
+            "aiProgressLabel": "",
+            "aiChaptersDone": 0,
+            "aiChaptersTotal": 0,
+            "aiLeftOut": [],
+            "aiLeftOutLabel": "",
+            "aiListShown": True,
         }
         values["voiceLabel"] = self._label_for(values["voice"])
         values["selectionSummary"] = self._summary()
@@ -553,6 +595,36 @@ class DemoBackend(QObject):
         self._set("aiLayoutPagesDone", done)
         self._set("aiLayoutNote", LAYOUT_NOTES[state])
 
+    def set_ai_step(self, step: str) -> None:
+        """Show "Tidy up with AI" as in the mockup's state: "off", "consent", "working" (chapter
+        4 of 12, about 2 min left) or "done" (what it left out, one line put back)."""
+        self._set("aiCleanup", step != "off")
+        self._set("aiStep", step)
+        story = len([s for s in self._chapters.sections if not s.front_matter])
+        if step == "working":
+            self._set("aiChaptersTotal", story)
+            self._set("aiChaptersDone", 3)
+            self._set("aiProgressLabel", f"AI PASS · CHAPTER 4 OF {story} · ABOUT 2 MIN LEFT")
+        if step == "done":
+            rows = [
+                {
+                    "text": text,
+                    "count": f"{count}\u00d7",
+                    "lines": count,
+                    "where": where,
+                    "back": text == "THE END",
+                }
+                for text, count, where in AI_DEMO_LEFT_OUT
+            ]
+            self._set("aiLeftOut", rows)
+            self._set("aiLeftOutLabel", "LEFT OUT BY THE AI PASS · 37 LINES · 1 PUT BACK")
+
+    def show_ai_step(self, step: str) -> None:
+        """Show "Tidy up with AI" at ``step`` on an EPUB, as in the mockup (no "Skip page
+        numbers")."""
+        self.set_book_has_pages(False)
+        self.set_ai_step(step)
+
     def set_names(self, names: list[list[Any]]) -> None:
         """Pretend the name finder found these ``[word, count]`` pairs (none: no Names step)."""
         self._set("names", name_rows(names))
@@ -676,6 +748,46 @@ class DemoBackend(QObject):
         self._record("stopAiLayout")
         if self._get("aiLayoutBusy"):
             self.set_ai_layout("off")
+
+    # -- The AI pass ----------------------------------------------------------------------------
+
+    @Slot(bool)
+    def setAiCleanup(self, on: bool) -> None:
+        self._record("setAiCleanup", on)
+        self.set_ai_step("consent" if on else "off")
+
+    @Slot()
+    def acceptAiDownload(self) -> None:
+        self._record("acceptAiDownload")
+        self.set_ai_step("working")
+
+    @Slot()
+    def openAiLicence(self) -> None:
+        self._record("openAiLicence")
+
+    @Slot()
+    def stopAiCleanup(self) -> None:
+        self._record("stopAiCleanup")
+        self.set_ai_step("off")
+
+    @Slot(int)
+    def restoreAiLine(self, row: int) -> None:
+        self._record("restoreAiLine", row)
+        rows = [dict(r) for r in self._get("aiLeftOut")]
+        rows[row]["back"] = True
+        self._set("aiLeftOut", rows)
+
+    @Slot(int)
+    def leaveOutAiLine(self, row: int) -> None:
+        self._record("leaveOutAiLine", row)
+        rows = [dict(r) for r in self._get("aiLeftOut")]
+        rows[row]["back"] = False
+        self._set("aiLeftOut", rows)
+
+    @Slot(bool)
+    def setAiListShown(self, on: bool) -> None:
+        self._record("setAiListShown", on)
+        self._set("aiListShown", on)
 
     # -- Voice ----------------------------------------------------------------------------------
 
@@ -901,6 +1013,26 @@ class DemoBackend(QObject):
     audioLength = Property(str, lambda self: self._get("audioLength"), notify=audioLengthChanged)
     doneSummary = Property(str, lambda self: self._get("doneSummary"), notify=doneSummaryChanged)
     warnings = Property(list, lambda self: self._get("warnings"), notify=warningsChanged)
+    aiCleanup = Property(bool, lambda self: self._get("aiCleanup"), notify=aiCleanupChanged)
+    aiStep = Property(str, lambda self: self._get("aiStep"), notify=aiStepChanged)
+    aiNote = Property(str, lambda self: self._get("aiNote"), notify=aiNoteChanged)
+    aiProgressLabel = Property(
+        str, lambda self: self._get("aiProgressLabel"), notify=aiProgressLabelChanged
+    )
+    aiChaptersDone = Property(
+        int, lambda self: self._get("aiChaptersDone"), notify=aiChaptersDoneChanged
+    )
+    aiChaptersTotal = Property(
+        int, lambda self: self._get("aiChaptersTotal"), notify=aiChaptersTotalChanged
+    )
+    aiLeftOut = Property(list, lambda self: self._get("aiLeftOut"), notify=aiLeftOutChanged)
+    aiLeftOutLabel = Property(
+        str, lambda self: self._get("aiLeftOutLabel"), notify=aiLeftOutLabelChanged
+    )
+    aiListShown = Property(bool, lambda self: self._get("aiListShown"), notify=aiListShownChanged)
+    aiExplanation = Property(str, lambda self: AI_EXPLANATION, constant=True)
+    aiModelLine = Property(str, lambda self: AI_MODEL_LINE, constant=True)
+    aiLicenceLine = Property(str, lambda self: AI_LICENCE_LINE, constant=True)
 
 
 # -- registration -------------------------------------------------------------------------------

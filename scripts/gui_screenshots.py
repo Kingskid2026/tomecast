@@ -2,7 +2,7 @@
 
     uv run python scripts/gui_screenshots.py [--out local/screenshots] [--cover IMAGE]
                                              [--width 1200 520] [--height 780]
-                                             [--screens chapters ...]
+                                             [--screens chapters ...] [--ai-pass]
 
 Uses the demo backend in ``tests/gui/demo_backend.py`` (Alice in Wonderland's real numbers),
 the bundled fonts, the real ``DotGrid`` and the ``dots`` image provider when they exist, and
@@ -10,7 +10,9 @@ stand-ins when they don't. Each screen is drawn at each width (default 1200 and 
 from 400 up) at its own height (the taller of the mockup's height and what the content needs) to
 ``<out>/<screen>-<theme>-<width>.png``, or at a fixed height with ``--height`` (what a window of
 that size shows, from the top). Some screens are also drawn in other states (``VARIANTS``):
-``<out>/<screen>-<variant>-<theme>-<width>.png``.
+``<out>/<screen>-<variant>-<theme>-<width>.png``. ``--ai-pass`` draws only the chapters screen,
+once for each step of "Tidy up with AI" (mockups/0.3.0/ai-pass-A.html: the switch, its consent,
+the pass at work, and what it left out), to ``<out>/chapters-ai-<step>-<theme>-<width>.png``.
 Any QML warning or error fails the run, after every screen has been tried.
 """
 
@@ -53,6 +55,7 @@ DEMO_BACKEND = ROOT / "tests" / "gui" / "demo_backend.py"
 DEFAULT_COVER = ROOT / "local" / "mockups" / "assets" / "alice-cover-src.png"
 DEFAULT_OUT = ROOT / "local" / "screenshots"
 SCREENS = ("drop", "chapters", "voice", "names", "converting", "done")
+AI_STEPS = ("off", "consent", "working", "done")
 THEMES = ("dark", "light")
 WIDTHS = (1200, 520)
 # Other states of a screen worth a picture: (variant, demo backend method, its argument).
@@ -168,12 +171,19 @@ def render(
     width: int,
     screens: tuple[str, ...] = SCREENS,
     fixed_height: int | None = None,
+    *,
+    ai_pass: bool = False,
 ) -> list[Path]:
     show = getattr(backend, "show")  # noqa: B009  (the demo module is loaded dynamically)
     written: list[Path] = []
-    shots = [
-        (screen, variant) for screen in screens for variant in (None, *VARIANTS.get(screen, ()))
-    ]
+    shots: list[tuple[str, tuple[str, str, str] | None]] = (
+        # "Tidy up with AI" in each of its steps (design 1A), on an EPUB as in the mockup.
+        [("chapters", (f"ai-{step}", "show_ai_step", step)) for step in AI_STEPS]
+        if ai_pass
+        else [
+            (screen, variant) for screen in screens for variant in (None, *VARIANTS.get(screen, ()))
+        ]
+    )
     for theme in THEMES:
         for screen, variant in shots:
             backend.reset()  # type: ignore[attr-defined]
@@ -243,6 +253,9 @@ def main(argv: list[str] | None = None) -> int:
         help="which screens to draw (default: all)",
     )
     parser.add_argument(
+        "--ai-pass", action="store_true", help="only the chapters screen, in each AI pass step"
+    )
+    parser.add_argument(
         "--scale",
         default="1",
         help="screen scale to render at, e.g. 1.6 (default 1); file names end in @<scale>x",
@@ -288,8 +301,9 @@ def main(argv: list[str] | None = None) -> int:
     written: list[Path] = []
     for width in args.width:
         written += render(
-            app, window, backend, args.out, problems, width, tuple(args.screens), args.height
-        )
+            app, window, backend, args.out, problems, width, tuple(args.screens), args.height,
+            ai_pass=args.ai_pass,
+        )  # fmt: skip
     window.close()
     return report(problems, written)
 

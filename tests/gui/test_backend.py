@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import array
+import contextlib
 import dataclasses
 import errno
 import hashlib
+import http.client
 import io
 import json
 import math
@@ -18,7 +20,7 @@ import threading
 import time
 import urllib.error
 import wave
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -28,8 +30,13 @@ from PySide6.QtGui import QImage
 from pytestqt.qtbot import QtBot
 
 from tomecast import convert as convert_module
+from tomecast import downloads as downloads_module
 from tomecast import listen_back, machine, packaging, pronunciations
 from tomecast import voices as voices_module
+from tomecast.ai import cleanup_pass, llama
+from tomecast.ai.cleanup_pass import ServerFactory
+from tomecast.ai.judge import EditCheckError, JudgedBook, Message, Reply
+from tomecast.ai.llama import LlamaError
 from tomecast.audio import wav_info, write_silence
 from tomecast.book import Book, Chapter
 from tomecast.cleanup import CleanupOptions, CleanupResult, Matter, clean, is_numbered_chapter
@@ -65,7 +72,14 @@ from tomecast.engines.audiocpp import (
 from tomecast.gui import backend as backend_module
 from tomecast.gui import fixes as fixes_module
 from tomecast.gui import worker as worker_module
-from tomecast.gui.backend import STOPPED_MESSAGE, Backend, safe_file_name, unique_output
+from tomecast.gui.backend import (
+    AI_NOTE,
+    AI_NOTE_DOWNLOAD,
+    STOPPED_MESSAGE,
+    Backend,
+    safe_file_name,
+    unique_output,
+)
 from tomecast.gui.models import (
     DEFAULT_SPEEDUP,
     ChapterModel,
@@ -75,7 +89,7 @@ from tomecast.gui.models import (
 )
 from tomecast.gui.worker import BookRead, SelfCheckFor, TimedControl, preview_file
 from tomecast.hardware import GpuDevice, short_name
-from tomecast.manifest import MING_Q8, RECOGNISER
+from tomecast.manifest import AI_CLEANUP_ASSETS, MING_Q8, RECOGNISER
 from tomecast.names import Name
 from tomecast.readers import read_book
 from tomecast.readers.heron import LayoutUnavailable
@@ -327,6 +341,7 @@ def make_backend(
         speeds: Speeds = NO_SPEEDS,  # what the start-up speed test finds
         engine_check: SelfCheckFor | None = None,
         probed: list[bool] | None = None,  # records each speed probe's "look at the card"
+        ai_server: ServerFactory | None = None,  # starts the AI pass's model
     ) -> Backend:
         def probe(root: Path, card: bool, cancelled: object, devices: object) -> Speeds:
             if probed is not None:
@@ -347,6 +362,7 @@ def make_backend(
             player=player,
             settings=QSettings(str(tmp_path / "settings.ini"), QSettings.Format.IniFormat),
             system_check=system_check,
+            ai_server=ai_server,
         )
         made.append(backend)
         return backend
@@ -5081,3 +5097,510 @@ def test_words_the_listen_back_check_kept_missing_never_roll_the_build_back(
     assert "didn't work on this computer" not in backend.errorMessage
     new_build = tmp_path / "data" / asset.path / asset.sha256[:12]
     assert build_in_use(asset, tmp_path / "data") == new_build  # kept, not rolled back
+
+
+# --- Tidy up with AI (the AI cleanup pass) ---------------------------------------------------
+
+AI_JUNK = "[Blank Page]"  # the rules keep it; the AI pass may leave it out (a sign of junk)
+AI_CHAPTERS = ("Start", "Middle", "End")
+
+
+def _book_with_stray_lines(folder: Path, name: str = "stray.epub") -> Path:
+    """Three chapters, each with a stray line between its paragraphs."""
+    pages = [
+        Page(f"c{n}.xhtml", f"<p>{_words(150, word)}</p><p>{AI_JUNK}</p>"
+                            f"<p>{_words(30, 'Then')}</p>")
+        for n, word in enumerate(AI_CHAPTERS, 1)
+    ]  # fmt: skip
+    toc = [NavPoint(f"Chapter {n}. The {word}", f"c{n}.xhtml")
+           for n, word in enumerate(AI_CHAPTERS, 1)]  # fmt: skip
+    return build_epub(folder / name, pages, toc=toc, title="Stray Lines")
+
+
+class AiModel:
+    """The AI pass's model and its server, faked (a :data:`ServerFactory`). It labels every
+    line it's asked about "drop" (the guards decide), records the threads it ran on, and can
+    wait to be released or fail to start."""
+
+    def __init__(self, *, block: bool = False, fail_to_start: Exception | None = None) -> None:
+        self.block = block
+        self.fail_to_start = fail_to_start
+        self.asking = threading.Event()  # set by the first question
+        self.release = threading.Event()
+        self.threads: set[int] = set()
+        self.started = 0
+        self.stopped = 0
+
+    def __call__(
+        self, executable: Path, model: Path, threads: int
+    ) -> contextlib.AbstractContextManager[AiModel]:
+        return self._running()
+
+    @contextlib.contextmanager
+    def _running(self) -> Iterator[AiModel]:
+        self.started += 1
+        if self.fail_to_start is not None:
+            raise self.fail_to_start
+        try:
+            yield self
+        finally:
+            self.stopped += 1
+
+    def generate_json(
+        self, messages: Sequence[Message], schema: Mapping[str, object], max_tokens: int,
+        timeout: float,
+    ) -> Reply:  # fmt: skip
+        self.threads.add(threading.get_ident())
+        self.asking.set()
+        if self.block:
+            self.release.wait(10)
+        keys = schema["properties"]
+        assert isinstance(keys, dict)
+        return Reply(json.dumps(dict.fromkeys(keys, "drop")))
+
+
+class AiFiles:
+    """The AI pass's files, faked: the download step asks for consent as prepare() does, and
+    once the user agrees they count as installed."""
+
+    def __init__(self) -> None:
+        self.installed = False
+        self.asked: list[list[str]] = []  # the names of what each consent question listed
+
+
+@pytest.fixture
+def ai_files(monkeypatch: pytest.MonkeyPatch) -> AiFiles:
+    return fake_ai_files(monkeypatch)
+
+
+def fake_ai_files(monkeypatch: pytest.MonkeyPatch) -> AiFiles:
+    """Fake the AI pass's files (see :class:`AiFiles`)."""
+    files = AiFiles()
+
+    def prepare(
+        assets: Sequence[Asset],
+        root: Path,
+        *,
+        consent: Callable[[Sequence[Asset], bool], bool],
+        **kwargs: object,
+    ) -> downloads_module.Prepared:
+        if not files.installed:
+            files.asked.append([asset.name for asset in assets])
+            if not consent(assets, False):
+                raise downloads_module.DownloadDeclined("nothing was downloaded")
+            files.installed = True
+        return downloads_module.Prepared()
+
+    real_needs_download = downloads_module.needs_download
+
+    def needs_download(asset: Asset, root: Path, **kwargs: bool) -> bool:
+        if asset in AI_CLEANUP_ASSETS:
+            return not files.installed
+        return real_needs_download(asset, root, **kwargs)
+
+    monkeypatch.setattr(downloads_module, "prepare", prepare)
+    monkeypatch.setattr(backend_module, "needs_download", needs_download)
+    monkeypatch.setattr(cleanup_pass, "voice_threads", lambda: 2)
+    return files
+
+
+def _tidy_up(qtbot: QtBot, backend: Backend) -> None:
+    """Tick "Tidy up with AI", say yes to the download, and wait for the pass."""
+    backend.setAiCleanup(True)
+    if backend.aiStep == "consent":
+        backend.acceptAiDownload()
+    assert backend.aiStep == "working"
+    qtbot.waitUntil(lambda: backend.aiStep != "working")
+
+
+def test_tidy_up_with_ai_asks_first_then_leaves_out_stray_lines_on_the_worker(
+    qtbot: QtBot, make_backend: MakeBackend, ai_files: AiFiles, tmp_path: Path
+) -> None:
+    model = AiModel()
+    backend = make_backend(ai_server=model)
+    _open(qtbot, backend, _book_with_stray_lines(tmp_path))
+    before = _speakable_texts(backend)
+    assert before.count(AI_JUNK) == 3  # the rules alone keep it
+    assert (backend.aiCleanup, backend.aiStep, backend.aiNote) == (False, "off", AI_NOTE_DOWNLOAD)
+
+    backend.setAiCleanup(True)
+    assert (backend.aiCleanup, backend.aiStep) == (True, "consent")
+    assert ai_files.asked == [] and model.started == 0  # nothing happens before the yes
+
+    backend.acceptAiDownload()
+    assert backend.aiStep == "working"
+    assert backend.aiProgressLabel == "AI PASS · DOWNLOADING ONCE · 0% OF 1.07 GB"
+    qtbot.waitUntil(lambda: backend.aiStep != "working")
+
+    assert backend.aiStep == "done" and backend.errorMessage == ""
+    assert ai_files.asked == [[asset.name for asset in AI_CLEANUP_ASSETS]]
+    assert model.threads and threading.get_ident() not in model.threads  # off the GUI thread
+    assert (model.started, model.stopped) == (1, 1)
+    assert backend.aiNote == AI_NOTE  # downloaded now, so the note doesn't offer it again
+    assert backend.aiChaptersDone == backend.aiChaptersTotal == 3
+    assert backend.aiLeftOut == [
+        {"text": AI_JUNK, "count": "3×", "lines": 3, "where": "IN 3 CHAPTERS", "back": False}
+    ]
+    assert backend.aiLeftOutLabel == "LEFT OUT BY THE AI PASS · 3 LINES"
+    # Only the stray lines are gone: every other line is still spoken, unchanged.
+    assert _speakable_texts(backend) == [text for text in before if text != AI_JUNK]
+
+
+def test_the_book_is_voiced_without_what_the_ai_pass_left_out(
+    qtbot: QtBot, make_backend: MakeBackend, ai_files: AiFiles, tmp_path: Path
+) -> None:
+    engines = Engines()
+    backend = make_backend(engines, ai_server=AiModel())
+    _open(qtbot, backend, _book_with_stray_lines(tmp_path))
+    _tidy_up(qtbot, backend)
+    _convert(qtbot, backend)
+    assert backend.screen == "done", backend.errorMessage
+    assert engines.texts == _speakable_texts(backend)
+    assert "Blank Page" not in " ".join(engines.texts)
+
+
+def test_restore_puts_lines_back_and_leave_out_takes_them_out_again(
+    qtbot: QtBot, make_backend: MakeBackend, ai_files: AiFiles, tmp_path: Path
+) -> None:
+    backend = make_backend(ai_server=AiModel())
+    _open(qtbot, backend, _book_with_stray_lines(tmp_path))
+    rules_alone = _speakable_texts(backend)
+    _tidy_up(qtbot, backend)
+    tidied = _speakable_texts(backend)
+
+    backend.restoreAiLine(0)
+    assert backend.aiLeftOut[0]["back"] is True
+    assert backend.aiLeftOutLabel == "LEFT OUT BY THE AI PASS · 3 LINES · 3 PUT BACK"
+    qtbot.waitUntil(lambda: _speakable_texts(backend) == rules_alone)  # made on the worker
+
+    backend.leaveOutAiLine(0)
+    assert backend.aiLeftOut[0]["back"] is False
+    assert backend.aiLeftOutLabel == "LEFT OUT BY THE AI PASS · 3 LINES"
+    qtbot.waitUntil(lambda: _speakable_texts(backend) == tidied)
+
+    backend.restoreAiLine(7)  # no such row
+    backend.setAiListShown(False)
+    assert backend.aiListShown is False and backend.aiLeftOut[0]["back"] is False
+
+
+def test_unticking_uses_the_rules_alone_and_ticking_again_reuses_the_pass(
+    qtbot: QtBot, make_backend: MakeBackend, ai_files: AiFiles, tmp_path: Path
+) -> None:
+    model = AiModel()
+    backend = make_backend(ai_server=model)
+    _open(qtbot, backend, _book_with_stray_lines(tmp_path))
+    rules_alone = _speakable_texts(backend)
+    _tidy_up(qtbot, backend)
+    tidied = _speakable_texts(backend)
+
+    backend.setAiCleanup(False)
+    assert (backend.aiCleanup, backend.aiStep) == (False, "off")
+    assert _speakable_texts(backend) == rules_alone
+    backend.setAiCleanup(True)
+    assert backend.aiStep == "done" and model.started == 1  # not run again
+    assert _speakable_texts(backend) == tidied
+
+
+def test_not_now_and_going_on_without_a_yes_leave_the_ai_pass_off(
+    qtbot: QtBot, make_backend: MakeBackend, ai_files: AiFiles, tmp_path: Path
+) -> None:
+    model = AiModel()
+    backend = make_backend(ai_server=model)
+    _open(qtbot, backend, _book_with_stray_lines(tmp_path))
+    backend.setAiCleanup(True)
+    backend.setAiCleanup(False)  # Not now
+    assert (backend.aiCleanup, backend.aiStep) == (False, "off")
+
+    backend.setAiCleanup(True)
+    backend.goTo("voice")  # Choose a voice without answering counts as Not now
+    assert backend.screen == "voice"
+    assert (backend.aiCleanup, backend.aiStep) == (False, "off")
+    assert ai_files.asked == [] and model.started == 0
+
+
+def test_with_its_files_here_the_ai_pass_starts_at_the_first_tick(
+    qtbot: QtBot, make_backend: MakeBackend, ai_files: AiFiles, tmp_path: Path
+) -> None:
+    ai_files.installed = True
+    backend = make_backend(ai_server=AiModel())
+    _open(qtbot, backend, _book_with_stray_lines(tmp_path))
+    assert backend.aiNote == AI_NOTE  # no download to mention
+    backend.setAiCleanup(True)
+    assert backend.aiStep == "working"
+    assert backend.aiProgressLabel == "AI PASS · CHAPTER 1 OF 3"
+    qtbot.waitUntil(lambda: backend.aiStep != "working")
+    assert backend.aiStep == "done" and ai_files.asked == []
+
+
+def test_stop_unticks_the_switch_and_throws_the_pass_away(
+    qtbot: QtBot, make_backend: MakeBackend, ai_files: AiFiles, tmp_path: Path
+) -> None:
+    model = AiModel(block=True)
+    backend = make_backend(ai_server=model)
+    _open(qtbot, backend, _book_with_stray_lines(tmp_path))
+    rules_alone = _speakable_texts(backend)
+    backend.setAiCleanup(True)
+    backend.acceptAiDownload()
+    qtbot.waitUntil(model.asking.is_set)
+
+    backend.goTo("voice")
+    assert backend.screen == "chapters"  # Choose a voice waits for the pass
+
+    backend.stopAiCleanup()
+    assert (backend.aiCleanup, backend.aiStep) == (False, "off")
+    model.release.set()
+    qtbot.waitUntil(lambda: model.stopped == 1)
+    qtbot.wait(100)  # the worker's (stopped) result arrives, and is dropped
+    assert (backend.aiCleanup, backend.aiStep, backend.aiLeftOut) == (False, "off", [])
+    assert backend.errorMessage == ""
+    assert _speakable_texts(backend) == rules_alone
+    backend.goTo("voice")
+    assert backend.screen == "voice"
+
+
+def test_a_pass_that_cant_run_cleans_by_the_rules_alone_and_says_so(
+    qtbot: QtBot, make_backend: MakeBackend, ai_files: AiFiles, tmp_path: Path
+) -> None:
+    failure = LlamaError("llama-server stopped while starting:\nerror: out of memory")
+    backend = make_backend(ai_server=AiModel(fail_to_start=failure))
+    _open(qtbot, backend, _book_with_stray_lines(tmp_path))
+    rules_alone = _speakable_texts(backend)
+    _tidy_up(qtbot, backend)
+    assert (backend.aiCleanup, backend.aiStep) == (False, "off")
+    assert "rules alone" in backend.errorMessage and "\n" not in backend.errorMessage
+    assert _speakable_texts(backend) == rules_alone
+    backend.goTo("voice")
+    assert backend.screen == "voice"  # the book is converted all the same
+
+
+def test_a_new_book_starts_with_the_ai_pass_off(
+    qtbot: QtBot, make_backend: MakeBackend, ai_files: AiFiles, tmp_path: Path
+) -> None:
+    backend = make_backend(ai_server=AiModel())
+    _open(qtbot, backend, _book_with_stray_lines(tmp_path))
+    _tidy_up(qtbot, backend)
+    assert backend.aiLeftOut
+    backend.openBook(_url(_short_book(tmp_path)))
+    qtbot.waitUntil(lambda: backend.bookTitle == "Short Book")
+    assert (backend.aiCleanup, backend.aiStep) == (False, "off")
+    assert (backend.aiLeftOut, backend.aiLeftOutLabel) == ([], "")
+
+
+def test_closing_the_window_stops_the_ai_passs_server_at_once(
+    qtbot: QtBot,
+    make_backend: MakeBackend,
+    ai_files: AiFiles,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = AiModel(block=True)
+    stopped: list[bool] = []
+
+    def stop_all_servers() -> None:  # as the real one: a request waiting on it ends at once
+        stopped.append(True)
+        model.release.set()
+
+    monkeypatch.setattr(llama, "stop_all_servers", stop_all_servers)
+    backend = make_backend(ai_server=model)
+    _open(qtbot, backend, _book_with_stray_lines(tmp_path))
+    backend.setAiCleanup(True)
+    backend.acceptAiDownload()
+    qtbot.waitUntil(model.asking.is_set)
+
+    started = time.monotonic()
+    backend.shutdown()
+    assert stopped == [True]
+    assert backend.worker_thread.isFinished()
+    assert model.stopped == 1
+    assert time.monotonic() - started < 5
+
+
+def test_closing_the_window_stops_an_ai_server_that_started_meanwhile(
+    qtbot: QtBot,
+    make_backend: MakeBackend,
+    ai_files: AiFiles,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A server that started just after the window stopped them all (between the pass
+    looking at its Stop and the server being known as running) is stopped when the worker
+    hasn't ended in time, as a voice engine that started meanwhile is."""
+    monkeypatch.setattr(backend_module, "SHUTDOWN_WAIT_MS", 200)
+    model = AiModel(block=True)
+    stopped: list[bool] = []
+
+    def stop_all_servers() -> None:  # the first stop came before the server was known
+        stopped.append(True)
+        if len(stopped) > 1:
+            model.release.set()
+
+    monkeypatch.setattr(llama, "stop_all_servers", stop_all_servers)
+    backend = make_backend(ai_server=model)
+    _open(qtbot, backend, _book_with_stray_lines(tmp_path))
+    backend.setAiCleanup(True)
+    backend.acceptAiDownload()
+    qtbot.waitUntil(model.asking.is_set)
+
+    backend.shutdown()
+    assert stopped == [True, True]
+    assert backend.worker_thread.wait(10_000)
+    assert model.stopped == 1
+
+
+class BrokenAiModel(AiModel):
+    """A model whose connection breaks partway through its first reply, raising an error the
+    runner doesn't turn into its own (the review's probe)."""
+
+    def generate_json(
+        self, messages: Sequence[Message], schema: Mapping[str, object], max_tokens: int,
+        timeout: float,
+    ) -> Reply:  # fmt: skip
+        raise http.client.IncompleteRead(b"")
+
+
+def test_a_model_that_breaks_unexpectedly_turns_the_ai_pass_off_and_says_so(
+    qtbot: QtBot, make_backend: MakeBackend, ai_files: AiFiles, tmp_path: Path
+) -> None:
+    """The review's finding: an error the pass didn't expect left the window on "working",
+    with Choose a voice greyed out and Convert refused, until the user found Stop."""
+    model = BrokenAiModel()
+    backend = make_backend(ai_server=model)
+    _open(qtbot, backend, _book_with_stray_lines(tmp_path))
+    rules_alone = _speakable_texts(backend)
+    _tidy_up(qtbot, backend)
+    assert (backend.aiCleanup, backend.aiStep) == (False, "off")
+    assert "IncompleteRead" in backend.errorMessage and "rules alone" in backend.errorMessage
+    assert (model.started, model.stopped) == (1, 1)
+    assert _speakable_texts(backend) == rules_alone
+    backend.goTo("voice")
+    assert backend.screen == "voice"
+
+
+def test_an_error_the_worker_doesnt_expect_turns_the_ai_pass_off_and_says_so(
+    qtbot: QtBot,
+    make_backend: MakeBackend,
+    ai_files: AiFiles,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even an error that gets past the pass (the worker reports it as failed) turns the
+    switch off and lets the book go on with the rules alone."""
+
+    def run_pass(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("a bug in the pass")
+
+    monkeypatch.setattr(cleanup_pass, "run_pass", run_pass)
+    backend = make_backend(ai_server=AiModel())
+    _open(qtbot, backend, _book_with_stray_lines(tmp_path))
+    rules_alone = _speakable_texts(backend)
+    _tidy_up(qtbot, backend)
+    assert (backend.aiCleanup, backend.aiStep) == (False, "off")
+    assert backend.errorMessage == (
+        "Something went wrong: a bug in the pass. The AI pass is off, so the book is cleaned "
+        "by the rules alone."
+    )
+    assert _speakable_texts(backend) == rules_alone
+    backend.goTo("voice")
+    assert backend.screen == "voice"
+
+
+def test_choose_a_voice_and_convert_wait_for_lines_being_put_back(
+    qtbot: QtBot,
+    make_backend: MakeBackend,
+    ai_files: AiFiles,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The review's finding: Convert didn't wait for a Restore that was still being made on
+    the worker, so the audiobook left out lines the list said were put back."""
+    engines = Engines()
+    backend = make_backend(engines, ai_server=AiModel())
+    _open(qtbot, backend, _book_with_stray_lines(tmp_path))
+    rules_alone = _speakable_texts(backend)
+    _tidy_up(qtbot, backend)
+    release = threading.Event()
+    restore = JudgedBook.restore
+
+    def slow_restore(self: JudgedBook, places: frozenset[tuple[int, int]]) -> JudgedBook:
+        release.wait(10)  # a big book on a slow computer
+        return restore(self, places)
+
+    monkeypatch.setattr(JudgedBook, "restore", slow_restore)
+    backend.restoreAiLine(0)
+    assert backend.aiLeftOutLabel == "LEFT OUT BY THE AI PASS · 3 LINES · 3 PUT BACK"
+    backend.goTo("voice")
+    assert backend.screen == "chapters"  # waits for the book to be made again
+    backend.startConversion()
+    assert backend.screen == "chapters"  # and so does Convert
+
+    release.set()
+    qtbot.waitUntil(lambda: backend.screen == "voice")  # then it goes on by itself
+    assert _speakable_texts(backend) == rules_alone
+    backend.startConversion()
+    assert backend.screen == "converting"
+    qtbot.waitUntil(lambda: backend.screen != "converting", timeout=CONVERSION_TIMEOUT)
+    assert backend.screen == "done", backend.errorMessage
+    assert engines.texts == rules_alone
+    assert " ".join(engines.texts).count(AI_JUNK) == 3  # every line put back is spoken
+
+
+def test_a_restore_that_fails_leaves_the_book_and_the_list_as_they_were(
+    qtbot: QtBot,
+    make_backend: MakeBackend,
+    ai_files: AiFiles,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = make_backend(ai_server=AiModel())
+    _open(qtbot, backend, _book_with_stray_lines(tmp_path))
+    _tidy_up(qtbot, backend)
+    tidied = _speakable_texts(backend)
+
+    def broken_restore(self: JudgedBook, places: frozenset[tuple[int, int]]) -> JudgedBook:
+        raise EditCheckError("kept line 3 changed")
+
+    monkeypatch.setattr(JudgedBook, "restore", broken_restore)
+    backend.restoreAiLine(0)
+    backend.goTo("voice")  # waits, and doesn't go on once it fails
+    qtbot.waitUntil(lambda: backend.errorMessage != "")
+    assert backend.errorMessage == (
+        "Something went wrong: kept line 3 changed. The lines left out are as they were."
+    )
+    assert backend.aiLeftOut[0]["back"] is False
+    assert backend.aiLeftOutLabel == "LEFT OUT BY THE AI PASS · 3 LINES"
+    assert backend.screen == "chapters"
+    assert _speakable_texts(backend) == tidied
+    backend.goTo("voice")
+    assert backend.screen == "voice"
+
+
+def test_back_to_the_drop_screen_stops_the_ai_pass(
+    qtbot: QtBot,
+    make_backend: MakeBackend,
+    ai_files: AiFiles,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Back closes the book (as "Convert another" does): a pass that's running stops, with
+    its server, and the switch goes off."""
+    model = AiModel(block=True)
+    stopped: list[bool] = []
+
+    def stop_all_servers() -> None:  # as the real one: a request waiting on it ends at once
+        stopped.append(True)
+        model.release.set()
+
+    monkeypatch.setattr(llama, "stop_all_servers", stop_all_servers)
+    backend = make_backend(ai_server=model)
+    _open(qtbot, backend, _book_with_stray_lines(tmp_path))
+    backend.setAiCleanup(True)
+    backend.acceptAiDownload()
+    qtbot.waitUntil(model.asking.is_set)
+
+    backend.goTo("drop")
+    assert backend.screen == "drop"
+    assert (backend.aiCleanup, backend.aiStep, backend.aiProgressLabel) == (False, "off", "")
+    assert stopped == [True]
+    qtbot.waitUntil(lambda: model.stopped == 1)
+    qtbot.wait(100)  # the worker's (stopped) result arrives, and is dropped
+    assert (backend.aiCleanup, backend.aiStep, backend.errorMessage) == (False, "off", "")

@@ -372,6 +372,12 @@ def _find_furniture(raw: Sequence[RawChapter]) -> set[tuple[int, int]]:
     }
 
 
+def find_furniture(raw: Sequence[RawChapter]) -> frozenset[tuple[int, int]]:
+    """The blocks of a book's layout that cleanup removes as page numbers and running headers
+    and footers (when that rule is on), as (chapter, block) indices into ``raw``."""
+    return frozenset(_find_furniture(raw))
+
+
 # --- Joining lines and blocks ---------------------------------------------------------------
 
 _HYPHENS = ("-", "\u2010")

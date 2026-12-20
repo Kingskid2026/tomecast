@@ -6,12 +6,20 @@ import re
 
 from tomecast import manifest
 from tomecast.downloads import Asset
-from tomecast.manifest import ASSETS, HERON_LAYOUT, LLAMACPP_ASSETS, LLAMACPP_BUILD, RECOGNISER
+from tomecast.manifest import (
+    AI_CLEANUP_ASSETS,
+    ASSETS,
+    HERON_LAYOUT,
+    LLAMACPP_ASSETS,
+    LLAMACPP_BUILD,
+    RECOGNISER,
+)
 
 _GITHUB_RELEASES = "https://github.com/Kingskid2026/tomecast/releases/download/"
 
-# Pinned, but listed in neither ASSETS nor LLAMACPP_ASSETS on purpose: the AI layout pass's
-# model, which `tomecast doctor` doesn't know about yet (see its comment in manifest.py).
+# Pinned, but listed in none of ASSETS, LLAMACPP_ASSETS and AI_CLEANUP_ASSETS on purpose: the
+# AI layout pass's model, which `tomecast doctor` doesn't know about yet (see its comment in
+# manifest.py).
 _PINNED_ELSEWHERE = (HERON_LAYOUT,)
 
 
@@ -34,7 +42,7 @@ def test_every_pin_is_well_formed() -> None:
 def test_every_pin_is_listed_somewhere() -> None:
     # A pin dropped from ASSETS (say, by a merge that keeps the wrong side) disappears from
     # `tomecast doctor` without any other test noticing.
-    listed = set(ASSETS) | set(LLAMACPP_ASSETS) | set(_PINNED_ELSEWHERE)
+    listed = set(ASSETS) | set(LLAMACPP_ASSETS) | set(AI_CLEANUP_ASSETS) | set(_PINNED_ELSEWHERE)
     missing = [asset.name for asset in _every_pin() if asset not in listed]
     assert not missing
     # The listen-back check's recogniser is one `tomecast doctor` lists.
