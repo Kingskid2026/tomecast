@@ -62,16 +62,22 @@ def opens(reader: BlockReader) -> ocr.ReaderFactory:
     return lambda: contextlib.nullcontext(reader)
 
 
-def no_real_ocr(monkeypatch: pytest.MonkeyPatch, reader: BlockReader, card: str = "") -> None:
+def no_real_ocr(
+    monkeypatch: pytest.MonkeyPatch,
+    reader: BlockReader,
+    card: str = "",
+    warning: str | None = None,
+) -> None:
     """Read scans with ``reader`` and :class:`FakeDetector`, with nothing to download.
-    ``card`` is the graphics card the stand-in says it runs on ("" for the CPU). The fake
+    ``card`` is the graphics card the stand-in says it runs on ("" for the CPU), ``warning``
+    why it isn't on the card that was wanted. The fake
     detector stands in for Heron, so the ``layout`` extra isn't needed (CI's Python 3.15 has
     no ONNX Runtime)."""
 
     @contextlib.contextmanager
     def llama_reader(*args: Any, started: Any = None, **kwargs: Any) -> Iterator[BlockReader]:
         if started is not None:
-            started.card = card
+            started.card, started.warning = card, warning
         yield reader
 
     monkeypatch.setattr(ocr, "layout_extra_missing", lambda: None)

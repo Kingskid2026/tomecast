@@ -265,6 +265,17 @@ class ScanControl:
             server.abort()
 
 
+@dataclass(frozen=True, slots=True)
+class Reading:
+    """Where the pages are read, said once the model is loaded: ``card`` is the card's
+    description (``""`` for the CPU), ``warning`` why the card isn't used when it was wanted,
+    and ``seconds`` about how long the pages left take there."""
+
+    card: str
+    warning: str | None
+    seconds: float
+
+
 # Opens a block reader for the job and closes it after (a running llama-server, or a fake).
 ReaderFactory = Callable[[], AbstractContextManager[BlockReader]]
 
@@ -275,7 +286,9 @@ class _Started:
     warning: str | None = None
 
 
-CARD_FAILED_NOTE = "The graphics card didn't work for reading the pages, so Tomecast used the CPU."
+CARD_FAILED_NOTE = (
+    "The graphics card didn't work for reading the pages, so Tomecast reads them on the CPU."
+)
 
 
 @contextlib.contextmanager
@@ -296,7 +309,8 @@ def llama_reader(
     """
     from tomecast.llama_ocr import LlamaOcrReader, minicpm_ocr
 
-    where = llamacpp.placement(root, use_gpu)
+    cancelled = (lambda: control.cancelled) if control is not None else None
+    where = llamacpp.placement(root, use_gpu, cancelled)
     if where is None:
         raise OcrUnavailable("Reading scanned PDFs needs llama.cpp, which isn't installed yet")
     config = minicpm_ocr(root, where.executable, threads=threads, device=where.device)
@@ -319,6 +333,8 @@ def llama_reader(
         else:
             if started is not None and where.device is not None:
                 started.card = where.description
+            elif started is not None:
+                started.warning = where.reason  # the card was wanted: why it isn't used
         yield LlamaOcrReader(server)
     finally:
         if control is not None:
@@ -354,14 +370,15 @@ def read_scan(
     threads: int = 4,
     progress: Callable[[Progress], None] | None = None,
     control: ScanControl | None = None,
-    on_reading: Callable[[str], None] | None = None,
+    on_reading: Callable[[Reading], None] | None = None,
     detector: Detector | None = None,
     reader: ReaderFactory | None = None,
 ) -> ScanResult:
     """Read ``pages`` (0-based) of the PDF at ``path`` with OCR, then the whole book with
     them. ``progress`` is called once before the first page (with what the cache had) and
-    after each page; ``on_reading`` once the model is loaded, with the card's description
-    (``""`` for the CPU). ``control`` can stop it (see :class:`ScanControl`).
+    after each page; ``on_reading`` once the model is loaded, with where it reads
+    (:class:`Reading`: when the card was wanted and isn't used, why, and the time on the
+    CPU). ``control`` can stop it (see :class:`ScanControl`).
 
     ``detector`` and ``reader`` stand in for Heron and the llama-server reader (tests).
 
@@ -411,8 +428,11 @@ def read_scan(
 
         try:
             with opened as block_reader:
+                if started.warning is not None:  # the card was wanted, and the CPU reads
+                    timer.per_page = seconds_per_page(threads=threads, gpu=False)
                 if on_reading is not None:
-                    on_reading(started.card)
+                    left = timer.seconds(len(wanted) - len(already))
+                    on_reading(Reading(started.card, started.warning, left))
                 ocr_pages(
                     path,
                     wanted,
