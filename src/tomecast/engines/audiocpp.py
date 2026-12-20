@@ -1313,10 +1313,10 @@ def self_check(
     would use another card, or the CPU, and a book made on the CPU because there's "no usable
     card" would prove builds the card was never tried with. So have new builds that don't
     answer at all (they crash or hang listing the cards) while the builds in use do: a run
-    lists the cards first, so it would never use the card. Either way, the new build is asked
-    once more on the retry before it counts. If no build answers, or the card runs out of
-    memory (other programs are using it), there's no verdict. Otherwise each build's cards
-    are listed once per check, retries included.
+    lists the cards first, so it would wait for them (up to 120 s) and couldn't pick the best
+    card. Either way, the new build is asked once more on the retry before it counts. If no
+    build answers, or the card runs out of memory (other programs are using it), there's no
+    verdict. Otherwise each build's cards are listed once per check, retries included.
     """
     engine_slot = engine_asset(use_gpu).slot
 
@@ -1348,9 +1348,9 @@ def self_check(
                 if old_devices is not None:
                     # The build in use answered and this one didn't (it crashed or hung
                     # listing them, twice): that's this build failing, not the card. Every
-                    # run lists the cards first, so it would never use the card even if it
-                    # voices on it. Recorded, so it isn't asked again (up to 120 s) before
-                    # every book until the failure expires.
+                    # run lists the cards first, so it would wait for them (up to 120 s) and
+                    # couldn't pick the best card, even if it voices on the card. Recorded,
+                    # so it isn't asked again before every book until the failure expires.
                     doubtful.add(new_engine)
                     return (
                         "it couldn't list the graphics cards (it crashed or hung), and the "
