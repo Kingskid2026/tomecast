@@ -165,6 +165,23 @@ class FakeReader:
         return ReadResult(text, 2.0, stopped=guard(text))
 
 
+class LatexReader(FakeReader):
+    """A :class:`FakeReader` whose replies go through plain_text, as LlamaOcrReader's do:
+    markup it can't turn into words is the read's ``problem``."""
+
+    def read(
+        self,
+        crop: Crop,
+        *,
+        max_tokens: int,
+        temperature: float,
+        guard: Callable[[str], str | None],
+    ) -> ReadResult:
+        result = super().read(crop, max_tokens=max_tokens, temperature=temperature, guard=guard)
+        plain = plain_text(result.text)
+        return replace(result, text=plain.text, problem=plain.problem)
+
+
 class FakeDetector:
     """Hands out each page's boxes in turn (or raises, for a page given as an exception)."""
 
@@ -730,6 +747,58 @@ def test_a_block_that_keeps_looping_keeps_its_text_and_flags_a_problem() -> None
     assert read_block(small, _lines_image(1), (0, 0, 30, 13), 500)[2:] == (
         2,
         "it kept repeating 'and the'",
+    )
+
+
+# The eighth review of #160: a greedy read with markup left over was read again, warmer and
+# then in halves, and the halves' text kept with no flag, though it was worse: Dickson's
+# synthetic division came back with minus nine as "-9", said "to nine", the divisor and the label
+# moved, and a rule read as a fraction bar. A read with a doubt is kept and named instead.
+_GREEDY_TABLE = (
+    "(14) \\(\\begin{array}{ccccc}1 & -9 & 24 \\\\ \\Wobbly 0 & -3 & 18\\end{array}\\) "
+    "\\(\\begin{array}{c}3 \\\\ (\\text{divisor})\\end{array}\\)"
+)
+_HALVES_TABLE = ["1 -9 24 3", "(14) (\u22121 6)/(0 \u22123 18) (divisor)"]
+
+
+def test_a_read_with_markup_left_is_kept_and_flagged_not_read_again() -> None:
+    image = _lines_image(4, height=6, gap=4)
+    box = (0, 0, image.width, image.height)
+    reader = LatexReader([_GREEDY_TABLE, _GREEDY_TABLE, *_HALVES_TABLE])
+    text, seconds, attempts, problem = read_block(reader, image, box, 500)
+    assert (seconds, attempts) == (2.0, 1) and len(reader.replies) == 3  # read once
+    assert text == plain_text(_GREEDY_TABLE).text
+    numbers = re.findall(r"[\u2212-]?\d+", text)
+    assert numbers == ["14", "1", "\u22129", "24", "0", "\u22123", "18", "3"]  # signs and order
+    assert problem == "it wrote formula markup that couldn't be turned into words (\\Wobbly)"
+    # On a page, the page is flagged: loud, not silent.
+    page = ScannedPage(0, (_block(text, problem=problem),))
+    with pytest.raises(OcrProblem, match="formula markup"):
+        ScannedText({0: page})
+
+
+def test_a_doubt_after_a_loop_or_in_a_half_is_named() -> None:
+    image = _lines_image(4, height=6, gap=4)
+    box = (0, 0, image.width, image.height)
+    # The greedy read loops; the warmer one runs to its end with markup left: kept, named.
+    reader = LatexReader([LOOP, "So \\(\\Wobble\\) Della did it."])
+    text, _, attempts, problem = read_block(reader, image, box, 500)
+    assert (text, attempts) == ("So Wobble Della did it.", 2)
+    assert problem is not None and "\\Wobble" in problem
+    # Both whole reads loop; a half with markup left is kept, and the box named.
+    reader = LatexReader([LOOP, LOOP, "One dollar \\(\\Wobble\\) and", "eighty-seven cents."])
+    text, _, attempts, problem = read_block(reader, image, box, 500)
+    assert (text, attempts) == ("One dollar Wobble and\neighty-seven cents.", 4)
+    assert problem is not None and "\\Wobble" in problem
+
+
+def test_header_and_footer_lines_with_markup_left_are_read_on_their_own() -> None:
+    image = _lines_image(3)
+    boxes = [(0, 3, 30, 10), (0, 21, 30, 28)]
+    assert read_together(LatexReader(["THE \\(\\Wobble\\) MAGI\n[16]"]), image, boxes) is None
+    assert read_together(LatexReader(["THE \\(\\gamma\\) MAGI\n[16]"]), image, boxes) == (
+        ["THE γ MAGI", "[16]"],
+        2.0,
     )
 
 
@@ -2182,12 +2251,25 @@ def test_a_cached_page_with_latex_in_it_is_spoken_without_it(tmp_path: Path) -> 
         "So Della did it.",
     ]
     assert loaded.seconds == 3.0
+    # Markup that can't be turned into words: the rest is plain text, and the block flagged,
+    # as a fresh read is (not read again, which could come back worse).
     _put_as_an_older_build(tmp_path / "cache", ScannedPage(5, (_block("by \\(\\Wobble\\) here"),)))
-    assert cache.get(5) is None  # read again
-    # A formula that never closes: what follows can't be told for math or prose. Read again.
+    flagged = cache.get(5)
+    assert flagged is not None and [block.text for block in flagged.blocks] == ["by Wobble here"]
+    assert (
+        flagged.problem == "it wrote formula markup that couldn't be turned into words (\\Wobble)"
+    )
+    # A formula that never closes: what follows can't be told for math or prose. Flagged.
     unclosed = "We have \\(x + 1 and then it's the well-known case of O'Brien's men."
     _put_as_an_older_build(tmp_path / "cache", ScannedPage(6, (_block(unclosed),)))
-    assert cache.get(6) is None
+    loaded = cache.get(6)
+    assert loaded is not None and loaded.problem is not None and "(\\()" in loaded.problem
+    assert loaded.blocks[0].text == unclosed.replace("\\(", "")
+    # A problem the block had already is kept.
+    looped = ScannedPage(7, (_block("by \\(\\Wobble\\) here", problem="it kept repeating"),))
+    _put_as_an_older_build(tmp_path / "cache", looped)
+    again = cache.get(7)
+    assert again is not None and again.problem == "it kept repeating"
 
 
 def _put_as_an_older_build(folder: Path, page: ScannedPage) -> None:
@@ -2927,6 +3009,37 @@ def test_a_note_the_model_raised_is_found_as_in_its_reply_and_its_marker_is_spok
         assert ("Logic" in spoken or "Appendix" in spoken) == (options is not None)
     spoken = _spoken(path, ScannedText({0: page}), CleanupOptions(footnotes="end"))
     assert said in spoken and spoken.split("\n")[-1] == at_the_end
+
+
+@pytest.mark.parametrize(
+    ("body", "foot"),
+    [
+        (
+            "The optimum \\(x^{*}\\) is where the curve turns, and the firm stops there.",
+            "* Every firm in the market sets its price the same way.",
+        ),
+        (
+            "The price \\(p^*\\) is where the curve turns, and the firm stops there.",
+            "\u2217 Every firm in the market sets its price the same way.",
+        ),
+        (
+            "The product \\(x \\star y\\) and the word\\(\\star\\) are both here.",
+            "* Every firm in the market sets its price the same way.",
+        ),
+    ],
+)
+def test_a_starred_variable_proves_no_note(tmp_path: Path, body: str, foot: str) -> None:
+    """A star a formula writes is kept a space apart from the letter before it, so the note
+    finder doesn't take it for a note's marker run into a word, as it didn't take the
+    raw "\\(x^{*}\\)" for one. The box at the page's foot is read as text, as before
+    (the eighth review of #160: it was left out with no warning)."""
+    for read in (lambda reply: reply, lambda reply: plain_text(reply).text):
+        page = _noted_page(0, (read(body), *_TEXT), (read(foot), *_NOTE))
+        assert page_blocks(page, PAGE_HEIGHT)[-1].role is Role.BODY
+    path = build_pdf(tmp_path / "starred.pdf", [_scan()])
+    spoken = _spoken(path, ScannedText({0: page}))
+    assert "Every firm in the market sets its price the same way." in spoken
+    assert "the firm stops there." in spoken or "are both here." in spoken
 
 
 @pytest.mark.parametrize(

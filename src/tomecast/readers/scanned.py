@@ -219,7 +219,8 @@ class OcrUnavailable(RuntimeError):
 
 class OcrProblem(InvalidEbookError):
     """Some pages couldn't be read cleanly (the model kept repeating itself on them, or
-    stopped before the end of a box, or a layout box cut its lines short)."""
+    stopped before the end of a box, or a layout box cut its lines short, or it wrote formula
+    markup that couldn't be turned into words)."""
 
     def __init__(self, message: str, pages: Sequence[int]) -> None:
         super().__init__(message)
@@ -630,6 +631,10 @@ class ReadResult:
     stopped: str | None = None  # why it was cut short (a loop, the token limit), if it was
     prompt_tokens: int = 0
     generated_tokens: int = 0
+    # Why the text may be garbled though the read ran to its end (formula markup the reader
+    # couldn't turn into words). Reading again wouldn't settle it, and could come back worse
+    # with nothing to show it, so the text is kept and its page named.
+    problem: str | None = None
 
 
 class BlockReader(Protocol):
@@ -759,7 +764,7 @@ class BlockText:
     line_height: float = 0.0
     seconds: float = 0.0
     attempts: int = 1
-    problem: str | None = None  # why the text may be incomplete
+    problem: str | None = None  # why the text may be incomplete or garbled
 
 
 def read_block(
@@ -787,7 +792,11 @@ def read_block(
     split. Where :func:`_split` has to cut through the ink (a skewed, noisy or faint
     paragraph, or a few lines with no gap near the middle), ``problem`` names it even if the
     halves read cleanly. If every stage fails, the most text read (a loop cut back to one
-    copy, the halves joined in reading order) is kept and ``problem`` says why.
+    copy, the halves joined in reading order) is kept and ``problem`` says why. A read that
+    ran to its end with a doubt its reader names (:attr:`ReadResult.problem`: formula markup
+    it couldn't turn into words) isn't a failed read: it's kept, never read again (a second
+    read can lose a sign or put numbers out of order with nothing to show it), and
+    ``problem`` names the doubt.
     """
     seconds = 0.0
     attempts = 0
@@ -818,12 +827,15 @@ def read_block(
     for temperature in (0.0, RETRY_TEMPERATURE):
         result = attempt(pixels, temperature, limit)
         if accept(result.text, result.stopped):
-            return result.text.strip(), seconds, attempts, None
+            # A read that ran to its end is kept, even with a doubt the reader names
+            # (``problem``): that's flagged, not read again.
+            return result.text.strip(), seconds, attempts, result.problem
     split = _split(image, pixels)
     if split is not None:
         parts = _read_halves(lambda box: attempt(box, 0.0, limit), image, split, least, splits=1)
         if parts.loop is None and parts.short is None:
-            return parts.text, seconds, attempts, parts.cut  # read in full, unless cut
+            # Read in full, unless cut or a half has a doubt.
+            return parts.text, seconds, attempts, parts.cut or parts.doubt
         failed.append((parts.text, parts.loop or parts.short or ""))
     text, problem = max(failed, key=lambda item: len(item[0]))
     return text, seconds, attempts, problem
@@ -848,6 +860,7 @@ class _Parts(NamedTuple):
     loop: str | None  # the first loop, in reading order
     short: str | None  # a part (or the whole) has fewer characters than its share
     cut: str | None  # a part was cut through printed lines (:data:`CUT_THROUGH_LINES`)
+    doubt: str | None = None  # a part read in full has a doubt (:attr:`ReadResult.problem`)
 
 
 def _read_halves(
@@ -871,12 +884,14 @@ def _read_halves(
     loops: list[str] = []
     shorts: list[str] = []
     cut = CUT_THROUGH_LINES if split.through else None
+    doubt: str | None = None
     for half, share in zip(split.halves, _shares(image, split.halves), strict=True):
         part_least = math.ceil(least * share)
         result = read(half)
         if result.stopped is None:
             text = result.text.strip()
             shorts += [reason] if (reason := short_reason(text, part_least)) else []
+            doubt = doubt or result.problem
         else:
             text = trim_loop(result.text)
             loops.append(result.stopped)
@@ -889,10 +904,11 @@ def _read_halves(
                     loops += [parts.loop] if parts.loop is not None else []
                     shorts += [parts.short] if parts.short is not None else []
                     cut = cut or parts.cut
+                    doubt = doubt or parts.doubt
         texts.append(text)
     joined = "\n".join(text for text in texts if text)
     short = short_reason(joined, least) or (shorts[0] if shorts else None)
-    return _Parts(joined, loops[0] if loops else None, short, cut)
+    return _Parts(joined, loops[0] if loops else None, short, cut, doubt)
 
 
 def _shares(image: PageImage, boxes: Sequence[tuple[int, int, int, int]]) -> list[float]:
@@ -926,8 +942,8 @@ def read_together(
     )
     text = without_no_text_mark(result.text)
     lines = [line.strip() for line in text.splitlines() if line.strip()]
-    if result.stopped is not None or len(lines) != len(boxes):
-        return None
+    if result.stopped is not None or result.problem is not None or len(lines) != len(boxes):
+        return None  # a doubt goes on the box it's in: each is read on its own
     if any(len(line) < fewest for line, fewest in zip(lines, least, strict=False)):
         return None
     return lines, result.seconds
@@ -1722,8 +1738,8 @@ class OcrCache:
     pass's output only looks like. A page saved without the mark, by a build that left the
     model's LaTeX in, goes through :func:`~tomecast.ocr_latex.plain_text` as it's loaded, so
     it's spoken without it, even if that build had the same pipeline version (two changes
-    merged with the same number). One with markup that can't be turned into words is read
-    again.
+    merged with the same number). A block with markup that can't be turned into words keeps
+    the rest as plain text and is flagged, as a fresh read of it would be.
     """
 
     def __init__(self, folder: Path, key: str) -> None:
@@ -1764,15 +1780,17 @@ class OcrCache:
 _PLAIN_TEXT = "plain_text"
 
 
-def _without_markup(page: ScannedPage) -> ScannedPage | None:
-    """``page`` with any LaTeX left in its text turned into plain text, or ``None`` if some
-    couldn't be (then it's read again, and flagged if the model writes it again)."""
+def _without_markup(page: ScannedPage) -> ScannedPage:
+    """``page`` with any LaTeX left in its text turned into plain text. A block with markup
+    that couldn't be turned into words keeps the rest as plain text and is flagged
+    (:attr:`~tomecast.ocr_latex.PlainText.problem`), as the reader flags such a read now:
+    reading it again could come back worse, with nothing to show it."""
     blocks = []
     for block in page.blocks:
         plain = plain_text(block.text)
-        if plain.unresolved:
-            return None
-        blocks.append(block if plain.text == block.text else replace(block, text=plain.text))
+        if plain.text != block.text or plain.unresolved:
+            block = replace(block, text=plain.text, problem=block.problem or plain.problem)
+        blocks.append(block)
     return replace(page, blocks=tuple(blocks))
 
 
@@ -1920,8 +1938,9 @@ class ScannedText:
             raise OcrProblem(
                 f"Some pages couldn't be read cleanly ({which}): the OCR model kept repeating "
                 "itself or stopped early, or couldn't read printed lines the layout model left "
-                "out, or read part of the lines its box cut short apart from the rest, so text may "
-                "be missing or out of order there",
+                "out, or read part of the lines its box cut short apart from the rest, or wrote "
+                "formula markup that couldn't be turned into words, so text may be missing, out "
+                "of order or garbled there",
                 flagged,
             )
 

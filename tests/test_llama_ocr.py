@@ -293,18 +293,21 @@ def test_text_prep_says_the_plain_text_without_markup() -> None:
     assert sums == "(one)  one + one = two;"
 
 
-def test_the_reader_returns_plain_text_and_stops_on_markup_it_cannot_read(
+def test_the_reader_returns_plain_text_and_names_markup_it_cannot_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Markup it can't turn into words is the read's problem, not a failed read: the text is
+    kept and the page flagged, never read again (see test_scanned's
+    test_a_read_with_markup_left_is_kept_and_flagged_not_read_again)."""
     pieces = json.dumps(["at 9.30", "\\(\\frac{1}", "{2}\\)."])
     with _reader(tmp_path, monkeypatch, FAKE_PIECES=pieces) as server:
         result = LlamaOcrReader(server).read(CROP, max_tokens=64, temperature=0.0, guard=_never)
-    assert (result.text, result.stopped) == ("at 9.30½.", None)
+    assert (result.text, result.stopped, result.problem) == ("at 9.30½.", None, None)
     pieces = json.dumps(["by \\(\\Wobble\\) here"])
     with _reader(tmp_path, monkeypatch, FAKE_PIECES=pieces) as server:
         result = LlamaOcrReader(server).read(CROP, max_tokens=64, temperature=0.0, guard=_never)
-    assert result.text == "by Wobble here"
-    assert result.stopped == "it wrote formula markup that couldn't be turned into words (\\Wobble)"
+    assert (result.text, result.stopped) == ("by Wobble here", None)
+    assert result.problem == "it wrote formula markup that couldn't be turned into words (\\Wobble)"
 
 
 # What the review of the first version found, each against the eSpeak Tomecast ships
@@ -656,14 +659,17 @@ def test_math_fonts_roots_relations_and_units_read_as_meant(reply: str, plain: s
     test_plain_text_is_already_plain(reply)
 
 
-def test_a_formula_that_never_closes_is_read_again(
+def test_a_formula_that_never_closes_is_kept_and_named(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pieces = json.dumps(["We have \\(x + 1 and ", "then it's the well-known case."])
     with _reader(tmp_path, monkeypatch, FAKE_PIECES=pieces) as server:
         result = LlamaOcrReader(server).read(CROP, max_tokens=64, temperature=0.0, guard=_never)
-    assert result.text == "We have x + 1 and then it's the well-known case."
-    assert result.stopped == "it wrote formula markup that couldn't be turned into words (\\()"
+    assert (result.text, result.stopped) == (
+        "We have x + 1 and then it's the well-known case.",
+        None,
+    )
+    assert result.problem == "it wrote formula markup that couldn't be turned into words (\\()"
 
 
 # The fifth review. eSpeak says nothing for "^", and text prep reads a power only as "^" and a
@@ -702,7 +708,7 @@ FIFTH_REVIEW = [
     # Not powers: they keep their text.
     ("sur l'École Polytechnique, 3 \\( ^{me} \\) Cahier", "sur l'École Polytechnique, 3 me Cahier"),
     ("\\(f^{(n)}(x)\\)", "f(n)(x)"),
-    ("\\(z^{*}\\) and \\(x^{+}\\)", "z∗ and x+"),
+    ("\\(z^{*}\\) and \\(x^{+}\\)", "z ∗ and x+"),  # a space: no note's marker (EIGHTH_REVIEW)
     ("the \\(n^{th}\\) term", "the nth term"),
     ("Paris\\(^{a}\\) is", "Paris a is"),
     # Nothing to raise, after a unit, a product of two letters or a word: the number.
@@ -778,7 +784,7 @@ SIXTH_REVIEW = [
     ("In 1859\\(^{2}\\) Darwin published", "In 1859 2 Darwin published"),
     ("1000\\(^{2}\\) and 1859\\(^{0}\\)", "1000 2 and 1859 0"),
     ("where x\\(^{2}\\) is", "where x2 is"),
-    ("a speed of 3 m s\\(^{-1}\\) here", "a speed of 3 m s\u22121 here"),
+    ("a speed of 3 m s\\(^{-1}\\) here", "a speed of 3 m s \u22121 here"),  # EIGHTH_REVIEW
     ("(a+b)\\(^{2}\\) and the side AB\\(^{2}\\)", "(a+b) 2 and the side AB 2"),
     ("the area πr\\(^{2}\\) and cos\\(^{2}\\) x", "the area πr 2 and cos 2 x"),
     ("5 kg\\( ^{2} \\)", "5 kg 2"),
@@ -1025,6 +1031,71 @@ def test_text_prep_says_each_raised_number_as_the_number_it_is() -> None:
             "So two one = two and the powers ten zero, ten one.",
         ),
         ("Page 12 of\\(^{3}\\) the book.", "Page twelve of three the book."),
+    ):
+        book = clean(Book("B", (), "en", (Chapter("One", (_read(reply).text,)),))).book
+        assert rules.body(book.chapters[0].paragraphs[0]) == said
+
+
+# The eighth review. A table's rule ("\\hline") and "\\geqq" weren't known, so the read was
+# taken for a failed one and read again in halves, which came back worse than the first read
+# with no flag (Dickson's synthetic division: minus nine said "to nine", the divisor moved to the
+# first row). A table written without its column layout lost its first cell's first digit. A
+# raised star run into a letter counted as a note's marker, so a box at the page's
+# foot that starts with a star was left out. A raised negative number after a lone letter
+# ran into it and read as a subtraction ("x minus one").
+DICKSON = (
+    "(14) \\(\\begin{array}{ccccc}1 & -9 & 24 & -23 & 15 \\\\ -1 & 6 & -6 & 5 & \\\\ "
+    "\\hline 0 & -3 & 18 & -18 & \\end{array}\\) \\(\\begin{array}{c}3 \\\\ "
+    "(\\text{divisor})\\end{array}\\)"
+)
+EIGHTH_REVIEW = [
+    (
+        DICKSON,
+        "(14) 1 \u22129 24 \u221223 15 \u22121 6 \u22126 5 0 \u22123 18 \u221218 3 (divisor)",
+    ),
+    ("if \\(\\rho^n \\geqq P/(1 - p)\\)", "if ρ to the power of n ≥ P/(1 \u2212 p)"),
+    ("\\(a \\leqq b\\)", "a ≤ b"),
+    (
+        "\\(\\begin{tabular}{|c|c|} \\toprule 1 & 2 \\\\ \\cline{1-2} 3 & 4 \\end{tabular}\\)",
+        "1 2 3 4",
+    ),
+    ("\\(\\begin{array} 12 & 13 \\end{array}\\)", "12 13"),
+    ("\\(\\begin{array}\n12 & 13 \\end{array}\\)", "12 13"),
+    ("\\(\\begin{array}[t]{cc}12 & 13\\end{array}\\)", "12 13"),
+    ("\\(\\begin{tabular*}{5cm}{cc}12 & 13\\end{tabular*}\\)", "12 13"),
+    ("The optimum \\(x^{*}\\) is", "The optimum x ∗ is"),
+    ("\\(p^*\\) and \\(x \\star y\\) and \\(z^{\\ast}\\)", "p ∗ and x ∗ y and z ∗"),
+    ("word\\(\\star\\) and word\\star here", "word ∗ and word ∗ here"),
+    ("the value x\\(^{-1}\\) and y\\(^{-2}\\).", "the value x \u22121 and y \u22122."),
+    ("where x\\(^{2}\\) is", "where x2 is"),  # an unsigned number stays joined
+]
+
+
+@pytest.mark.parametrize(("reply", "plain"), EIGHTH_REVIEW)
+def test_tables_relations_and_stars_are_read_with_every_digit_and_sign(
+    reply: str, plain: str
+) -> None:
+    assert _read(reply) == PlainText(plain)
+    test_plain_text_is_already_plain(reply)
+
+
+def test_a_table_keeps_every_number_and_sign_in_order() -> None:
+    """Dickson's synthetic division as MiniCPM-OCR wrote it: every number with its sign, in
+    the order printed, and nothing left to flag."""
+    plain = plain_text(DICKSON)
+    assert not plain.unresolved and plain.problem is None
+    numbers = re.findall(r"[\u2212-]?\d+", plain.text)
+    assert numbers == [
+        "14", "1", "\u22129", "24", "\u221223", "15", "\u22121", "6", "\u22126", "5",
+        "0", "\u22123", "18", "\u221218", "3",
+    ]  # fmt: skip
+
+
+def test_a_star_a_formula_writes_is_said() -> None:
+    rules = EnglishRules()
+    for reply, said in (
+        ("The optimum \\(x^{*}\\) is where", "The optimum x ∗ is where"),
+        ("the value x\\(^{-1}\\) here", "the value x minus one here"),
     ):
         book = clean(Book("B", (), "en", (Chapter("One", (_read(reply).text,)),))).book
         assert rules.body(book.chapters[0].paragraphs[0]) == said

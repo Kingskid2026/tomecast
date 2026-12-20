@@ -12,9 +12,8 @@ token limit, which on a CPU can take minutes.
 
 :func:`~tomecast.ocr_latex.plain_text` turns the LaTeX the model sometimes writes for
 fractions, accents and formulas ("9.30\\(\\frac{1}{2}\\)") into plain text ("9.30½") before a
-reply is returned, so the voice never reads markup out. Markup it can't turn into words makes
-the read count as failed, like a loop, so the block is read again and its page flagged if
-every read has it.
+reply is returned, so the voice never reads markup out. Markup it can't turn into words is
+the read's ``problem``: the text is kept as read, and its page flagged.
 
 :func:`minicpm_ocr` gives the pinned model files (:mod:`tomecast.manifest`), and refuses
 cleanly if they or the server program aren't installed.
@@ -132,15 +131,14 @@ class LlamaOcrReader:
         if stopped is None and reply.finish == "length":
             stopped = "it reached the token limit"
         plain = plain_text(reply.text)
-        if stopped is None and plain.unresolved:
-            # Read again like a loop: a warmer read may write it plainly, and if none does,
-            # the page is named as read only in part.
-            markup = ", ".join(plain.unresolved[:3])
-            stopped = f"it wrote formula markup that couldn't be turned into words ({markup})"
         return ReadResult(
             text=plain.text,
             seconds=reply.seconds,
             stopped=stopped,
+            # Markup it couldn't turn into words: the read is kept and its page named, not
+            # read again. A warmer read or the box's halves can lose a sign or put numbers out
+            # of order, and nothing would show it.
+            problem=plain.problem,
             prompt_tokens=reply.prompt_tokens,
             generated_tokens=reply.generated_tokens,
         )

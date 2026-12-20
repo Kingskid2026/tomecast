@@ -84,6 +84,8 @@ _SYMBOLS: dict[str, str] = {
     "geq": "≥",
     "ge": "≥",
     "geqslant": "≥",
+    "geqq": "≥",
+    "leqq": "≤",
     "neq": "≠",
     "ne": "≠",
     "approx": "≈",
@@ -318,7 +320,7 @@ _DROPPED = frozenset(
     (
         "left right middle big Big bigg Bigg bigl bigr Bigl Bigr biggl biggr Biggl Biggr "
         "displaystyle textstyle scriptstyle scriptscriptstyle limits nolimits nonumber notag rm "
-        "bf it sf tt cal mathstrut strut centering noindent"
+        "bf it sf tt cal mathstrut strut centering noindent hline toprule midrule bottomrule"
     ).split()
 )
 _SIZED = frozenset(
@@ -340,6 +342,7 @@ _LAYOUT = {
     "rule": 2,
     "setlength": 2,
     "addtolength": 2,
+    "cline": 1,  # a rule under some of a table's columns ("\cline{2-3}")
 }
 _LAYOUT_KEEPS_NEXT = frozenset(("textcolor", "colorbox"))
 # Spacing commands that are never words, so even outside a formula they're a space: the model
@@ -426,6 +429,12 @@ _BARE_NUMBER_END = re.compile(r"(?<![\w.,^])\d+(?:[.,]\d+)*$")
 # wasn't read this way, before the reader writes it as plain text (raised_as_text). Any other
 # is written as plain text before plain_text returns: the note finder never took one for a
 # marker, and nor does it now.
+# A star a formula writes ("x^{*}", "\star", "\ast") is kept a space apart from a letter, a
+# number, a stop or a bracket before it: "x ∗", said "x asterisk". Run in ("x∗"), the scanned
+# reader's note finder would take it for a note's marker, and leave out a box at the page's
+# foot that starts with a star, which it read as text before.
+_STUCK_TO = re.compile(r"[\w.,;:!?'\"\u2018\u2019\u201c\u201d)\]}\u2032]")
+_STUCK_STAR = re.compile(rf"(?<={_STUCK_TO.pattern})∗")
 _LONE_START = "\ue002"
 _LONE_END = "\ue003"
 _LONE = re.compile(f"{_LONE_START}([^{_LONE_START}{_LONE_END}]*){_LONE_END}")
@@ -476,6 +485,16 @@ class PlainText:
     text: str
     unresolved: tuple[str, ...] = ()
 
+    @property
+    def problem(self) -> str | None:
+        """Why the text may be garbled, if markup was left (names up to three), else ``None``.
+        The text is kept as it is, and the page named: reading the box again can come back
+        worse (numbers out of order, a sign lost) with nothing to show it."""
+        if not self.unresolved:
+            return None
+        markup = ", ".join(self.unresolved[:3])
+        return f"it wrote formula markup that couldn't be turned into words ({markup})"
+
 
 def plain_text(reply: str) -> PlainText:
     """``reply`` with the LaTeX MiniCPM-OCR wrote turned into plain text.
@@ -520,8 +539,9 @@ def plain_text(reply: str) -> PlainText:
     cut off, or a model that forgot to close it): that one goes, the text after it is read as
     written, so prose keeps its apostrophes and hyphens, and a backslash and a name after it
     are taken for markup, not a path. Markup nested too deep to read (hundreds of braces) is
-    returned as written, with ``unresolved`` naming it. Whatever is in ``unresolved``, the
-    read counts as failed (read again, and flagged if that keeps happening).
+    returned as written, with ``unresolved`` naming it. Whatever is in ``unresolved``, the text
+    is kept as it is and its page flagged (``problem``): it's not read again, since a second
+    read can lose a sign or put numbers out of order with nothing to show it.
     """
     if "\\" not in reply and "$" not in reply:
         return PlainText(reply)
@@ -556,9 +576,11 @@ def _written(text: str, brackets: re.Pattern[str]) -> str:
         number = first.isdigit() or (first in "\u2212-" and raised[1:2].isdigit())
         lead = ""
         if (first.isalnum() or number) and before[-1:] and not before[-1:].isspace():
-            # A letter on its own ("x", "(a"), not a word's last ("Mill's", "kg").
+            # A letter on its own ("x", "(a"), not a word's last ("Mill's", "kg"), stays joined
+            # to a number, never to a signed one: "x−1" would be said "x minus one".
             alone = not before[:-1].strip() or before[:-1] in _OPENERS
-            if before[-1:] not in _OPENERS and not (number and before[-1:].isalpha() and alone):
+            joined = first.isdigit() and before[-1:].isalpha() and alone
+            if before[-1:] not in _OPENERS and not joined:
                 lead = " "
         trail = ""
         if after[:1].isalnum() or (last.isdigit() and after[:1] in ".,:/" and after[1:].isdigit()):
@@ -620,6 +642,10 @@ def _formula(
         return _GONE, _NO_EDGES
     if (lone := _LONE.fullmatch(converted)) is not None:  # "asserted\(^{1}\)": for the note finder
         converted = f"{MARKER_START}{lone.group(1)}{MARKER_END}"
+    else:
+        converted = _STUCK_STAR.sub(" ∗", converted)
+        if converted.startswith("∗") and _STUCK_TO.fullmatch(before):
+            converted = " " + converted
     return converted, (words[:1].isspace(), words[-1:].isspace())
 
 
@@ -993,6 +1019,8 @@ class _Markup:
         if self.math and name in ("cdot", "circ", "prime"):
             return self.in_formula(name, start)
         result = self.known(name)
+        if result == "∗" and start and _STUCK_TO.fullmatch(self.source[start - 1]):
+            return " ∗"  # "word\star": not a note's marker run in (_STUCK_STAR)
         if result is not None:
             return result
         if name.isalpha() and self.peek() == "{":  # \foo{bar}: its arguments' text
@@ -1021,6 +1049,23 @@ class _Markup:
         # A dot between two digits with no space ("2\\cdot5") stays the raised dot as printed:
         # an old book's decimal point or a product, and nothing tells which.
         return "·" if before.isdigit() and self.peek().isdigit() else _SYMBOLS["cdot"]
+
+    def table_layout(self, environment: str) -> None:
+        """Skip what comes after ``\begin{array}`` or ``\begin{tabular}`` before the table's
+        first cell: a placement ("[t]"), a width ("tabular*"), and the column layout
+        ("{cc}"). Each only if it's there, in its brackets: a table written without a layout
+        keeps its first cell ("\begin{array} 12 & 13" is "12 13", not "2 13")."""
+        while self.peek().isspace():
+            self.at += 1
+        if self.peek() == "[":
+            self.optional()
+        braces = 2 if environment == "tabular*" else 1  # its width, then the layout
+        for _ in range(braces):
+            while self.peek().isspace():
+                self.at += 1
+            if self.peek() != "{":
+                return
+            self.argument()
 
     def known(self, name: str) -> str | None:
         """A command it knows, as text, or ``None``. In plain text, a command that takes an
@@ -1121,7 +1166,7 @@ class _Markup:
         if name in ("begin", "end"):
             environment = self.argument() or ""
             if name == "begin" and environment.rstrip("*") in ("array", "tabular"):
-                self.argument()  # the column layout ("{cc}")
+                self.table_layout(environment)
             return " "
         if name == "label":
             self.argument()

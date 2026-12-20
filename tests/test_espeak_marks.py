@@ -424,6 +424,30 @@ def test_a_raised_number_in_prose_is_never_said_as_a_power_it_is_not(
     assert "pˈaʊɚ" not in spoken and "skwˈɛɹd" not in spoken
 
 
+# The eighth review: a table's rule and "\\geqq" were unknown, and the halves read in their
+# place said "minus nine" as "to nine". Every number of Dickson's table is said with its sign,
+# a star after a letter is said, and a raised negative number after a letter with its sign.
+@pytest.mark.parametrize(
+    ("reply", "said"),
+    [
+        (
+            "(14) \\(\\begin{array}{ccccc}1 & -9 & 24 & -23 & 15 \\\\ -1 & 6 & -6 & 5 & "
+            "\\\\ \\hline 0 & -3 & 18 & -18 & \\end{array}\\) \\(\\begin{array}{c}3 "
+            "\\\\ (\\text{divisor})\\end{array}\\)",
+            "fˈɔːɹtiːn wˈʌn mˈaɪnəs nˈaɪn twˈɛntifˈɔːɹ mˈaɪnəs twˈɛntiθɹˈiː fˈɪftiːn mˈaɪnəs "
+            "wˈʌn sˈɪks mˈaɪnəs sˈɪks fˈaɪv zˈiəɹoʊ mˈaɪnəs θɹˈiː ˈeɪtiːn mˈaɪnəs ˈeɪtiːn θɹˈiː",
+        ),
+        ("if \\(\\rho \\geqq P\\)", "ɡɹˈeɪɾɚɹ ɔːɹ ˈiːkwəl tə pˈiː"),
+        ("The optimum \\(x^{*}\\) is", "ˈɛks ˈæstɚɹˌɪsk ɪz"),
+        ("the value x\\(^{-1}\\) here", "ˈɛks mˈaɪnəs wˈʌn hˈɪɹ"),
+    ],
+)
+def test_tables_relations_and_stars_are_said_with_every_sign(
+    phonemes: Callable[[str], str], reply: str, said: str
+) -> None:
+    assert said in phonemes(_spoken(reply))
+
+
 def test_a_minus_in_a_formula_is_said_each_time(phonemes: Callable[[str], str]) -> None:
     said = phonemes(
         TextPrep.for_language("en").body(plain_text("\\(y^{3}+12y^{2}-32y-256=0\\)").text)
