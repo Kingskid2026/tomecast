@@ -1483,7 +1483,7 @@ def _read_page(
     drawn = (height, width) if rotation in (90, 270) else (width, height)
     ocr = scanned.page_blocks(index, width, height) if scanned is not None else None
     if ocr is not None:  # read by OCR, from the page as it's shown
-        for block in ocr:  # each a line the model wrote, never judged by its words alone
+        for block in ocr:  # never left out as a caption or a table (see Block.scanned)
             block.scanned = True
         return _Page(
             index=index,
