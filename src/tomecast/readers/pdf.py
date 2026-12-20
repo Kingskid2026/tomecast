@@ -1621,13 +1621,15 @@ def _margin(segments: list[_Segment]) -> tuple[list[list[_Segment]], list[_Segme
     only changes where its words are read, never whether they are.
 
     A sidenote is judged as a whole, all its lines together: each must be beside the text
-    and narrow (no wider than three tenths of the text), or the whole note stays in the
-    text, read with the lines it sits beside, as if it weren't in the margin. A note's lines
-    may be set flush left, flush right or centred (see :func:`_margin_runs`); whatever else
-    in the margin is near a note that stays in the text stays in it too (see
-    :func:`_near_in_margin`), so no note is read half in the text and half after it. A
-    number on a line of its own over a note (a year) that isn't a line number is the note's
-    first line.
+    and narrow (no wider than three tenths of the text). A note's lines may be set flush
+    left, flush right or centred (see :func:`_margin_runs`); whatever else in the margin is
+    near a note that isn't a sidenote goes with it (see :func:`_near_in_margin`), so no
+    note is split. A note that isn't a sidenote (a line too wide, or it runs on below the
+    text) is still read whole after the paragraph it's beside, as a sidenote is, not line
+    by line in among the lines beside it, unless it's one line on a line of the text, or
+    it's wholly above or below the text: then it's read with the text, where it falls (see
+    :func:`_kept_whole`). A number on a line of its own over a note (a year) that isn't a
+    line number is the note's first line.
 
     Words in the margin set on the baselines of the text's lines are labels, not sidenotes:
     a speaker's name hanging before a speech (in small capitals made by shrinking the type),
@@ -1673,16 +1675,54 @@ def _margin(segments: list[_Segment]) -> tuple[list[list[_Segment]], list[_Segme
         )
     }  # fmt: skip
     in_text.update(_near_in_margin(runs, in_text, left))
-    runs = [run for run in runs if id(run) not in in_text]
-    beside = [segment for run in runs for segment in run]
     baselines = sorted(segment.baseline for segment in body)
-    grouped = _group_lines(body)  # top to bottom
-    body_lines = [line.baseline for line in grouped]
-    body_rows = [line.segments for line in grouped]
 
     def on_a_line(segment: _Segment) -> bool:
         at = bisect.bisect_left(baselines, segment.baseline - LABEL_BASELINE_EMS * size)
         return at < len(baselines) and baselines[at] <= segment.baseline + LABEL_BASELINE_EMS * size
+
+    picked = {id(segment) for segment in outside}
+    inside = (
+        sorted(
+            (s for s in segments if s.size < 0.95 * size and id(s) not in picked),
+            key=lambda segment: segment.baseline,
+        )
+        if in_text
+        else []
+    )  # small type in the text's own space, looked at only if needed
+    inside_baselines = [segment.baseline for segment in inside]
+
+    def read_in_place(note: Sequence[_Segment]) -> bool:
+        """Whether a note that isn't a sidenote is read with the text, where it is: one
+        line on a line of the text, read with it as a label is, or a note that may go on in
+        small type inside the text's own space (a line of it that reaches into the text),
+        so it isn't read in two pieces."""
+        if len(_group_lines(note)) == 1 and all(on_a_line(segment) for segment in note):
+            return True
+        for segment in note:
+            reach = 1.8 * size  # small type is smaller than the body's
+            low = bisect.bisect_left(inside_baselines, segment.baseline - reach)
+            high = bisect.bisect_right(inside_baselines, segment.baseline + reach)
+            if any(
+                _lined_up(other, segment)
+                and abs(other.baseline - segment.baseline) <= 1.8 * max(other.size, segment.size)
+                for other in inside[low:high]
+            ):
+                return True
+        return False
+
+    # What isn't a sidenote but is beside the text is still kept whole, as a paragraph of its
+    # own, not read line by line in among the lines beside it (see _kept_whole).
+    wide = [
+        note
+        for note in _kept_whole([run for run in runs if id(run) in in_text], left, bottom, top)
+        if not read_in_place(note)
+    ]
+    runs = [run for run in runs if id(run) not in in_text]
+    beside = [segment for run in runs for segment in run]
+    grouped = _group_lines(body)  # top to bottom
+    body_lines = [line.baseline for line in grouped]
+    body_rows = [line.segments for line in grouped]
 
     by_height = sorted((baseline, n) for n, baseline in enumerate(body_lines))
     heights = [baseline for baseline, _ in by_height]
@@ -1714,9 +1754,9 @@ def _margin(segments: list[_Segment]) -> tuple[list[list[_Segment]], list[_Segme
             notes.append(run)
     line_numbers = _counting_up(numbers, left, right)
     kept = {id(segment) for segment in line_numbers}
-    _number_notes([n.segment for n in numbers if id(n.segment) not in kept], notes)
+    _number_notes([n.segment for n in numbers if id(n.segment) not in kept], [*notes, *wide])
     found = [[segment] for segment in line_numbers]
-    margin_runs = [*notes, *found]
+    margin_runs = [*notes, *wide, *found]
     margin = {id(segment) for run in margin_runs for segment in run}
     if sum(len(s.chars) for s in segments if id(s) in margin) > 0.2 * sum(
         len(s.chars) for s in segments
@@ -1737,6 +1777,44 @@ def _margin(segments: list[_Segment]) -> tuple[list[list[_Segment]], list[_Segme
             if id(segment) not in margin
         ],
     )
+
+
+def _kept_whole(
+    runs: Sequence[Sequence[_Segment]], left: float, bottom: float, top: float
+) -> list[list[_Segment]]:
+    """The notes in the margin that aren't sidenotes (see :func:`_margin`) but may still be
+    kept apart from the lines beside them, each whole: a note with a line too wide for a
+    sidenote (a Tufte-style note), or one that runs on below the text. ``runs`` are those
+    notes' runs. Numbers alone are left as they are (line numbers, dates). The others on
+    the same side of the text (``left`` is where it starts) a line or less apart, one above
+    the other, are one note, as :func:`_near_in_margin` takes them; each note's lines go
+    top to bottom. Only notes with a line beside the text (between ``bottom`` and ``top``)
+    are given: one wholly above or below the text is read where it falls, as before.
+
+    Kept apart, a note is read as a paragraph of its own after the paragraph it's beside,
+    like a sidenote (see :func:`_place_sidenotes`), so it and the text aren't read a line
+    of one, then a line of the other."""
+    words = [run for run in runs if not _segment_text(run[0]).isdigit()]
+    notes: list[list[_Segment]] = []
+    for side in (True, False):
+        here = sorted(
+            (run for run in words if (run[0].x1 <= left) is side),
+            key=lambda run: -max(segment.baseline for segment in run),
+        )
+        note: list[_Segment] = []
+        lowest = 0.0
+        for run in [*here, None]:
+            if run is not None and note:
+                reach = 1.8 * max(segment.size for segment in (*note, *run))
+                if max(segment.baseline for segment in run) >= lowest - reach:
+                    note.extend(run)
+                    lowest = min(lowest, *(segment.baseline for segment in run))
+                    continue
+            if note:
+                notes.append(sorted(note, key=lambda s: (-s.baseline, s.x0)))
+            if run is not None:
+                note, lowest = list(run), min(segment.baseline for segment in run)
+    return [note for note in notes if any(bottom <= s.baseline <= top for s in note)]
 
 
 def _number_notes(numbers: Sequence[_Segment], notes: list[list[_Segment]]) -> None:
@@ -1885,8 +1963,12 @@ def _counting_up(candidates: Sequence[_Number], left: float, right: float) -> li
     ("two cups of flour", "the loss of the trade;"), don't. Numbers of 1000 or more that skip rows
     must be three or more, each as many rows below the last as it counts up (1010, 1020,
     1030 every tenth line, as in a long poem): dates beside a history's paragraphs rarely
-    keep such strict time. Numbers that are line numbers but miss these tests are read
-    with their lines, as they would be with no margins step at all.
+    keep such strict time. Even then, if they're all 1000 or more and at least half the
+    lines beside them carry on a sentence, in lowercase, as running prose does, they're
+    years (1800, 1805 and 1810 every fifth line beside a history's text), not line
+    numbers. Beside verse, whose lines start with capitals, or with numbers under 1000 in
+    the run (995, 1000, 1005), they're line numbers. Numbers that are line numbers but miss
+    these tests are read with their lines, as they would be with no margins step at all.
     """
     found: list[_Segment] = []
 
@@ -1900,7 +1982,13 @@ def _counting_up(candidates: Sequence[_Number], left: float, right: float) -> li
             full = sum(number.reach >= left + FULL_LINE * (right - left) for number in run)
             if years or len(run) < EVERY_LINE_RUN or 2 * min(running, full) <= len(run):
                 return
-        elif years and len(run) < EVERY_LINE_RUN:
+        elif years and (
+            len(run) < EVERY_LINE_RUN
+            or (
+                all(number.value >= YEAR_LIKE for number in run)
+                and 2 * sum(number.runs_on for number in run) >= len(run)
+            )
+        ):
             return
         found.extend(number.segment for number in run)
 
