@@ -4455,7 +4455,8 @@ ALICE = (
     "peeped into the book her sister was reading, but it had no",
     "pictures or conversations in it.",
 )  # Lewis Carroll, "Alice's Adventures in Wonderland" (1865)
-INITIAL_WIDTHS = {"I": 0.333, "O": 0.722, "A": 0.722}  # in Times, in ems
+# The widths of capitals in Times, in ems.
+INITIAL_WIDTHS = {"I": 0.333, "O": 0.722, "A": 0.722, "S": 0.556, "T": 0.611, "W": 0.944}
 
 
 @pytest.mark.parametrize(
@@ -4529,22 +4530,28 @@ NEXT_PARAGRAPH = (
 @pytest.mark.parametrize(
     ("lines", "lines_beside", "size", "space", "after", "expected"),
     [
-        (CRUSOE_SHORT, 2, 30.0, 0.0, NEXT_PARAGRAPH, "I " + " ".join(CRUSOE_SHORT)),
-        (CRUSOE_SHORT, 2, 30.0, 0.0, (), "I " + " ".join(CRUSOE_SHORT)),
-        (CRUSOE, 2, 30.0, 0.0, (), "I " + " ".join(CRUSOE)),
-        (CRUSOE, 2, 30.0, 2.75, (), "I " + " ".join(CRUSOE)),
-        (CRUSOE, 2, 26.0, 0.0, (), "I " + " ".join(CRUSOE)),
-        (CRUSOE, 3, 44.0, 0.0, (), "I " + " ".join(CRUSOE)),
-        (TWO_CITIES, 2, 30.0, 0.0, (), "I" + " ".join(TWO_CITIES)),
+        (CRUSOE, 2, 30.0, 0.0, (), ("I " + " ".join(CRUSOE),)),
+        (CRUSOE, 2, 30.0, 2.75, (), ("I " + " ".join(CRUSOE),)),
+        (CRUSOE, 2, 26.0, 0.0, (), ("I " + " ".join(CRUSOE),)),
+        (CRUSOE, 3, 44.0, 0.0, (), ("I " + " ".join(CRUSOE),)),
+        (TWO_CITIES, 2, 30.0, 0.0, (), ("I" + " ".join(TWO_CITIES),)),
+        # The paragraph ends beside the cap, and the next one starts back at the margin.
+        (
+            CRUSOE_SHORT,
+            2,
+            30.0,
+            0.0,
+            NEXT_PARAGRAPH,
+            ("I " + " ".join(CRUSOE_SHORT), " ".join(NEXT_PARAGRAPH)),
+        ),
     ],
     ids=[
-        "two-lines-then-a-paragraph",
-        "two-lines",
         "four-lines",
         "four-lines-a-space-on",
         "four-lines-smaller-cap",
         "three-lines-beside",
         "it-was",
+        "two-lines-then-a-paragraph-set-flush",
     ],
 )
 def test_a_narrow_drop_cap_in_a_wide_box_joins_its_paragraph(
@@ -4554,11 +4561,12 @@ def test_a_narrow_drop_cap_in_a_wide_box_joins_its_paragraph(
     size: float,
     space: float,
     after: tuple[str, ...],
-    expected: str,
+    expected: tuple[str, ...],
 ) -> None:
     """A narrow initial ("I") set in a box made for a wide one ("O") leaves the lines beside
-    it starting more than 1 em from it. It's still joined to the first line, not read in the
-    middle of the second ("…of a good I family") with the first word losing its initial."""
+    it starting more than 1 em from it. When the text goes on under it, back at its left
+    edge, it's joined to the first line, not read in the middle of the second ("…of a good
+    I family") with the first word losing its initial."""
     page = PageBuilder()
     top = page.y
     page.line("I", size=size, y=top - (lines_beside - 1) * LEADING, x=MARGIN)
@@ -4566,13 +4574,13 @@ def test_a_narrow_drop_cap_in_a_wide_box_joins_its_paragraph(
         indent = INITIAL_WIDTHS["O"] * size + 2.0 if number < lines_beside else 0.0
         page.line(text, y=top - number * LEADING, x=MARGIN + indent + (space if number == 0 else 0))
     page.y = top - len(lines) * LEADING
-    for number, text in enumerate(after):
-        page.line(text, x=MARGIN + (12.0 if number == 0 else 0.0))
+    for text in after:
+        page.line(text, x=MARGIN)
     path = build_pdf(tmp_path / "narrow-cap.pdf", [page.page])
 
     paragraphs = read_pdf(path).chapters[0].paragraphs
 
-    assert paragraphs == ((expected, " ".join(after)) if after else (expected,))
+    assert paragraphs == expected
     # No text lost: every letter on the page is read once, in order.
     assert "".join("".join(paragraphs).split()) == "".join("".join(("I", *lines, *after)).split())
 
@@ -4585,55 +4593,39 @@ NEXT_PARAGRAPHS = (
 
 
 @pytest.mark.parametrize(
-    ("size", "lines_beside", "indent", "quote", "quote_size", "space"),
+    ("after", "indent", "quote"),
     [
-        # A new paragraph below, its first line indented 1 to 3 ems: past the point where
-        # the lines below were once taken to carry on the block (edge - 0.5 em).
-        *((26.0, 2, indent, False, 11.0, 0.0) for indent in (12.0, 16.5, 18.0, 20.8, 24.0)),
-        *((30.0, 2, indent, False, 11.0, 0.0) for indent in (18.0, 20.0, 22.0, 23.7, 30.0, 36.0)),
-        *((44.0, 3, indent, False, 11.0, 0.0) for indent in (22.0, 33.0, 33.8, 40.0)),
-        # An indented quote below: indented past the block, short of it, set a little
-        # smaller, or with space above it.
-        (30.0, 2, 33.0, True, 11.0, 0.0),
-        (30.0, 2, 18.0, True, 11.0, 0.0),
-        (30.0, 2, 23.7, True, 10.0, 0.0),
-        (30.0, 2, 23.7, True, 11.0, 6.0),
-        (44.0, 3, 33.8, True, 11.0, 7.0),
+        ((), 0.0, False),
+        (NEXT_PARAGRAPHS, 18.0, False),
+        (NEXT_PARAGRAPHS, 23.7, False),
+        (NEXT_PARAGRAPHS, 33.0, True),
     ],
+    ids=["nothing", "a-paragraph", "a-paragraph-lined-up", "a-quote"],
 )
-def test_a_narrow_drop_cap_joins_its_paragraph_whatever_is_indented_below_it(
-    tmp_path: Path,
-    size: float,
-    lines_beside: int,
-    indent: float,
-    quote: bool,
-    quote_size: float,
-    space: float,
+def test_a_narrow_drop_cap_whose_paragraph_ends_beside_it_is_read_as_before(
+    tmp_path: Path, after: tuple[str, ...], indent: float, quote: bool
 ) -> None:
-    """A narrow drop cap ("I") in a box made for a wide one, beside a short paragraph, is
-    joined to it whatever follows: a paragraph whose first line is indented 1 to 3 ems (as
-    far as the lines beside the cap, or further), or an indented quote. Only a block whose
-    lines carry on under the cap, lined up a line apart, is a margin label's; the next
-    paragraph's second line goes back to the margin. Read as a label, the cap would land
-    in the middle of the second line ("…of a good I family")."""
-    lines = CRUSOE[:lines_beside]
+    """A narrow drop cap ("I") in a box made for a wide one, beside a paragraph that ends
+    beside it, is set as a big label raised on its item's line is, under a line set where
+    the item is (see test_a_raised_label_stays_below_a_line_set_where_its_item_is): nothing
+    on the page tells the two apart. So it's read where it stands, as before: at the start
+    of its own line. The order is wrong, but no letter is lost, and labels stay in order."""
+    size = 30.0
     page = PageBuilder()
     top = page.y
-    page.line("I", size=size, y=top - (lines_beside - 1) * LEADING, x=MARGIN)
-    for number, text in enumerate(lines):
+    page.line("I", size=size, y=top - LEADING, x=MARGIN)
+    for number, text in enumerate(CRUSOE_SHORT):
         page.line(text, y=top - number * LEADING, x=MARGIN + INITIAL_WIDTHS["O"] * size + 2.0)
-    page.y = top - lines_beside * LEADING - space
-    for number, text in enumerate(NEXT_PARAGRAPHS):
-        at = indent if quote or number == 0 else 0.0
-        page.line(text, x=MARGIN + at, size=quote_size if quote else None)
-    path = build_pdf(tmp_path / "narrow-cap-then-indent.pdf", [page.page])
+    page.y = top - len(CRUSOE_SHORT) * LEADING
+    for number, text in enumerate(after):
+        page.line(text, x=MARGIN + (indent if quote or number == 0 else 0.0))
+    path = build_pdf(tmp_path / "narrow-cap-short.pdf", [page.page])
 
     paragraphs = read_pdf(path).chapters[0].paragraphs
 
-    assert paragraphs[0] == "I " + " ".join(lines)
-    # No text lost: every letter on the page is read once, in order.
-    assert "".join("".join(paragraphs).split()) == "".join(
-        "".join(("I", *lines, *NEXT_PARAGRAPHS)).split()
+    assert paragraphs[0] == f"{CRUSOE_SHORT[0]} I {CRUSOE_SHORT[1]}"
+    assert sorted("".join(paragraphs).replace(" ", "")) == sorted(
+        "".join(("I", *CRUSOE_SHORT, *after)).replace(" ", "")
     )
 
 
@@ -4666,77 +4658,25 @@ def test_a_big_label_beside_a_paragraph_that_carries_on_below_is_not_joined(
     assert sorted(" ".join(paragraphs).split()) == sorted((label, *" ".join(lines).split()))
 
 
-HANGING_LIST = (
-    "1. My father was a foreigner of Bremen,",
-    "who settled first at Hull.",
-    "2. He got a good estate by merchandise.",
-)  # Daniel Defoe, "Robinson Crusoe" (1719)
-DAFFODILS = (
-    "I wandered lonely as a cloud",
-    "That floats on high o'er vales and hills,",
-    "When all at once I saw a crowd,",
-)  # William Wordsworth (1807)
-
-
-@pytest.mark.parametrize(
-    ("below", "second_x", "second_size"),
-    [
-        (HANGING_LIST, 9.4, 11.0),  # a list with a hanging indent
-        (DAFFODILS, 12.0, 11.0),  # verse, every other line indented
-        (DAFFODILS, 30.0, 11.0),  # verse, indented a long way
-        (HANGING_LIST, -4.0, 11.0),  # a little short of the block, not back at the margin
-        (HANGING_LIST, 0.0, 9.0),  # lined up, but in smaller type
-    ],
-    ids=["hanging-list", "verse", "verse-far", "short-of-the-block", "smaller-type"],
-)
-def test_a_narrow_drop_cap_joins_its_paragraph_when_the_second_line_below_moves(
-    tmp_path: Path, below: tuple[str, ...], second_x: float, second_size: float
-) -> None:
-    """A narrow drop cap ("I") in a box made for a wide one is a label only when the block
-    beside it carries on below, lined up: the next line and the one after it start where the
-    block does, in the same size. Under a list with a hanging indent, verse with alternating
-    indents, or a second line set short of the block or smaller, it's the drop cap's
-    paragraph. Read as a label, the cap would land in the middle of the second line ("…of a
-    good I family") and the first word would lose its initial."""
-    size, lines = 30.0, CRUSOE_SHORT
-    edge = MARGIN + INITIAL_WIDTHS["O"] * size + 2.0
-    page = PageBuilder()
-    top = page.y
-    page.line("I", size=size, y=top - LEADING, x=MARGIN)
-    for number, text in enumerate(lines):
-        page.line(text, y=top - number * LEADING, x=edge)
-    page.y = top - len(lines) * LEADING
-    for number, text in enumerate(below):
-        second = number % 2 == 1
-        page.line(
-            text,
-            x=edge + (second_x if second else 0.0),
-            size=second_size if second else None,
-        )
-    path = build_pdf(tmp_path / "narrow-cap-then-moves.pdf", [page.page])
-
-    paragraphs = read_pdf(path).chapters[0].paragraphs
-
-    assert paragraphs[0].startswith("I " + " ".join(lines))
-    # No text lost: every letter on the page is read once, in order.
-    assert "".join("".join(paragraphs).split()) == "".join("".join(("I", *lines, *below)).split())
-
-
 @pytest.mark.parametrize(
     ("label", "first_line"),
     [
         ("Q", "What is the name of the city where you were born?"),
         ("J", "It was York, where my father settled."),
-        ("II", "Mr Kreutznaer was my father's name."),
+        ("Q", "I was born in the year 1632, in the city of York, of a"),
+        ("II", CRUSOE_SHORT[0]),
+        ("I.", CRUSOE_SHORT[0]),
     ],
 )
-def test_a_big_label_is_not_fused_with_a_capitalized_word(
+def test_a_big_label_beside_text_that_goes_on_under_it_isnt_a_drop_cap(
     tmp_path: Path, label: str, first_line: str
 ) -> None:
-    """A big letter in the margin beside a short paragraph, set more than 1 em from it, is
-    taken for a drop cap when the paragraph's next line goes back to the margin. The rest of
-    a drop cap's word never starts with a capital followed by lowercase, so a word like that
-    keeps a space before it: "Q What is…", not "QWhat is…". No letter is lost."""
+    """A big label in the margin beside a paragraph whose next line goes back to the margin,
+    set more than 1 em from it, is set as a narrow drop cap in a wide box is. It isn't one
+    when the first word starts a sentence (a capital followed by lowercase, "What" or "It",
+    or "I" on its own), since the rest of a drop cap's word goes on in lowercase or
+    capitals, or when it isn't a single letter ("II", "I."). So it's read where it stands,
+    as before, never fused with the word ("QWhat", "QI", "IIWAS"). No letter is lost."""
     size = 30.0
     page = PageBuilder()
     top = page.y
@@ -4745,20 +4685,20 @@ def test_a_big_label_is_not_fused_with_a_capitalized_word(
     for number, text in enumerate(lines):
         page.line(text, y=top - number * LEADING, x=MARGIN + 38.0)
     page.y = top - len(lines) * LEADING
-    for number, text in enumerate(NEXT_PARAGRAPH):
-        page.line(text, x=MARGIN + (12.0 if number == 0 else 0.0))
-    path = build_pdf(tmp_path / "label-then-capital.pdf", [page.page])
+    for text in NEXT_PARAGRAPH:
+        page.line(text, x=MARGIN)
+    path = build_pdf(tmp_path / "label-then-under.pdf", [page.page])
 
     paragraphs = read_pdf(path).chapters[0].paragraphs
     words = " ".join(paragraphs).split()
 
-    assert label + first_line.split()[0] not in words
+    assert paragraphs[0].startswith(f"{first_line} {label} {lines[1]}")
     assert sorted(words) == sorted((label, *" ".join((*lines, *NEXT_PARAGRAPH)).split()))
 
 
 def _narrow_cap_page(below: int, x: float = 54.0) -> list[_Segment]:
     """A narrow drop cap beside two lines set more than 1 em from it, and ``below`` short
-    segments on the line just below, starting at ``x`` (the margin, by default)."""
+    segments on the line just below, starting at ``x`` (the cap's left edge, by default)."""
     return [
         _cell("I", 54.0, 486.0, 30.0),
         _cell("WASborn", 90.0, 500.0, 11.0),
@@ -4768,10 +4708,11 @@ def _narrow_cap_page(below: int, x: float = 54.0) -> list[_Segment]:
 
 
 def test_telling_a_narrow_drop_cap_from_a_label_stays_within_the_budget() -> None:
-    """Telling a narrow drop cap from a margin label looks at the lines just below it, at
-    most DROP_CAP_LOOKS segments, and charges only what it looks at to the page's budget.
-    A line with more segments than that leaves the initial where it stands, as before: a
-    crowded page once copied every segment below each cap before cutting the list short."""
+    """Telling a narrow drop cap from a label looks at the line just below the lines beside
+    it, the line above them and the top line's own baseline, at most DROP_CAP_LOOKS
+    segments, and charges only what it looks at to the page's budget. A line with more
+    segments than that leaves the initial where it stands, as before: a crowded page once
+    copied every segment below each cap before cutting the list short."""
     joined = _join_drop_caps(_narrow_cap_page(3))
     assert "".join(char.text for char in joined[0].chars) == "IWASborn"
     crowded = _narrow_cap_page(DROP_CAP_LOOKS + 1)
@@ -4785,15 +4726,17 @@ def test_telling_a_narrow_drop_cap_from_a_label_stays_within_the_budget() -> Non
         False,
         DROP_CAP_LOOKS,
     )
-    small = _narrow_cap_page(3, x=90.0)
-    few = sorted(small[1:], key=lambda s: s.baseline)
-    looked = _set_beside(
-        cap, lines, few, [s.baseline for s in few], {}, DROP_CAP_LOOKS,
-        functools.partial(_by_baseline, small),
-    )  # fmt: skip
-    # The top line's own baseline (1), the line above it (none), three segments a line
-    # below: lined up, then nothing, so a label, as before.
-    assert looked == (False, 4)
+    # Three segments a line below. At the lines' indent, the text doesn't go on under the
+    # cap, and nothing else is looked at. At the cap's left edge, it does: then the line
+    # above (nothing) and the top line's own baseline (itself) are looked at too.
+    for x, expected in ((90.0, (False, 3)), (54.0, (True, 4))):
+        small = _narrow_cap_page(3, x=x)
+        few = sorted(small[1:], key=lambda s: s.baseline)
+        looked = _set_beside(
+            cap, small[1:3], few, [s.baseline for s in few], {}, DROP_CAP_LOOKS,
+            functools.partial(_by_baseline, small),
+        )  # fmt: skip
+        assert looked == expected
 
 
 @pytest.mark.parametrize(("label", "gap"), [("A", 35.0), ("I", 23.6), ("A", 60.0), ("IV", 50.0)])
@@ -4899,6 +4842,84 @@ def test_a_raised_label_doesnt_reach_up_to_the_line_above(
     assert text.startswith(intro)
 
 
+LEAD_IN = "The chapters of this book are these."
+
+
+@pytest.mark.parametrize("size", [24.0, 30.0])
+@pytest.mark.parametrize("hang", [26.0, 30.0, 34.0])
+@pytest.mark.parametrize("labels", [("J",), ("I", "J")])
+@pytest.mark.parametrize("after", ["nothing", "a-paragraph", "a-paragraph-set-flush"])
+@pytest.mark.parametrize("labels_last", [False, True], ids=["in-order", "labels-last"])
+def test_a_raised_label_stays_below_a_line_set_where_its_item_is(
+    tmp_path: Path,
+    size: float,
+    hang: float,
+    labels: tuple[str, ...],
+    after: str,
+    labels_last: bool,
+) -> None:
+    """A line with no label, set where the items are, above a big label raised on its item's
+    line, the text hanging more than 1 em from the label. The two lines are within the
+    label's height, so they once passed for a narrow drop cap's paragraph, and the label was
+    read a line early ("J The chapters of this book are these. The wreck…"). The label stays
+    on its own line whatever follows: nothing, a new paragraph, or one set flush at the
+    margin, and whether the labels are drawn in reading order or after the text."""
+    page = PageBuilder()
+    y = page.y
+    page.line(LEAD_IN, y=y, x=MARGIN + hang)
+    expected = [LEAD_IN]
+    marks: list[tuple[str, float]] = []
+    for label, text in zip(labels, (VOYAGE, WRECK)[-len(labels) :], strict=True):
+        y -= LEADING
+        marks.append((label, y))
+        if not labels_last:
+            page.line(label, size=size, y=y, x=MARGIN)
+        page.line(text, y=y, x=MARGIN + hang)
+        expected += [label, text]
+    page.y = y - LEADING
+    if after != "nothing":
+        for number, text in enumerate(NEXT_PARAGRAPH):
+            indent = 18.0 if after == "a-paragraph" and number == 0 else 0.0
+            page.line(text, x=MARGIN + indent)
+        expected += NEXT_PARAGRAPH
+    if labels_last:  # as some PDF makers draw text set in another style
+        for label, at in marks:
+            page.line(label, size=size, y=at, x=MARGIN)
+
+    text = _reads_in_order(tmp_path, page, expected)
+
+    assert text.startswith(LEAD_IN)
+
+
+@pytest.mark.parametrize(
+    ("initial", "first_line"),
+    [
+        ("A", "Lice was beginning to get very tired of sitting by her sister"),
+        ("T", "He best of times, it was the worst of times, it was"),
+        ("W", "Hen I was young I lived in the city of York, of a good"),
+        ("S", "He was born in the year 1632, in the city of York, of a"),
+    ],
+)
+def test_a_drop_cap_close_to_its_lines_joins_a_capitalized_rest_as_before(
+    tmp_path: Path, initial: str, first_line: str
+) -> None:
+    """An OCR text layer of a drop cap's small capitals may give the rest of the word in
+    title case ("Lice", "He"). With the lines within 1 em of the cap, it's joined as the page
+    draws it ("ALice", "THe"), as before: a space there would split the word ("A Lice").
+    Only lines set clear of a narrow cap are looked at for a sentence starting beside it."""
+    size = 30.0
+    page = PageBuilder()
+    top = page.y
+    page.line(initial, size=size, y=top - LEADING, x=MARGIN)
+    lines = (first_line, CRUSOE[1], CRUSOE[2])
+    for number, text in enumerate(lines):
+        indent = INITIAL_WIDTHS[initial] * size + 2.0 if number < 2 else 0.0
+        page.line(text, y=top - number * LEADING, x=MARGIN + indent)
+    path = build_pdf(tmp_path / "close-cap.pdf", [page.page])
+
+    assert read_pdf(path).chapters[0].paragraphs == (initial + " ".join(lines),)
+
+
 def _set(text: str, x: float, size: float) -> list[_Char]:
     """``text`` as characters half an em wide, from ``x``, a space before each word."""
     width = 0.5 * size
@@ -4924,14 +4945,6 @@ def _set(text: str, x: float, size: float) -> list[_Char]:
         ("\u201cI", "WAS born", "", True),  # an opening quote isn't a letter
         ("AL", "ICE was", "", False),  # only a single letter can be a word of its own
         ("I", "\u2019LL go", "", False),  # the line doesn't start with a word
-        ("Q", "What is", "", True),  # a label: a drop cap's word never goes on "What"
-        ("A", "Christmas carol", "", True),
-        ("II", "Mr Smith", "", True),
-        ("I", "Ndia", "", True),  # "India" isn't in the list: a space, but no letter lost
-        ("I", "Ndia", "to India", False),  # the page names India
-        ("O", "Nce upon", "", False),  # "nce" isn't a word, "once" is: a drop cap
-        ("B", "And then", "", True),  # "And" is a word: a label, though "band" is one too
-        ("M", "cDonald", "", False),
     ],
 )
 def test_the_words_decide_whether_an_initial_stands_alone(
