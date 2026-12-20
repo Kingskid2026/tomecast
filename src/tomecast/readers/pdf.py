@@ -1246,12 +1246,16 @@ def _join_drop_caps(segments: Sequence[_Segment]) -> list[_Segment]:
             ):  # fmt: skip
                 near = segment.x0 <= cap.x1 + segment.size
                 (beside if near else clear).append((original, segment))
-        if clear:
+        if clear and looks > 0:
             # A narrow cap in a box sized for a wide one ("I" where "O" would fit) leaves its
             # lines starting more than 1 em on. They're taken only as a block of their own.
             lines = [*beside, *clear]
-            looks -= high - low  # the lines just below are looked at too, no more of them
-            if _set_beside(cap, [segment for _, segment in lines], box, pool, baselines, now):
+            limit = min(looks, DROP_CAP_LOOKS)  # the lines below it may look at
+            block, looked = _set_beside(
+                cap, [segment for _, segment in lines], box, pool, baselines, now, limit
+            )
+            looks -= looked
+            if block:
                 beside = lines
         if not beside:
             continue
@@ -1294,38 +1298,68 @@ def _set_beside(
     pool: Sequence[_Segment],
     baselines: Sequence[float],
     now: Mapping[int, _Segment | None],
-) -> bool:
-    """Whether lines that start more than 1 em right of a big initial are set beside it.
+    limit: int,
+) -> tuple[bool, int]:
+    """Whether lines that start more than 1 em right of a big initial are set beside it, and
+    how many segments were looked at to tell (at most ``limit``).
 
     A narrow drop cap ("I") in a box made for a wide one leaves the lines beside it starting
     up to a cap's em from its left edge. They're taken for its paragraph only as a block of
     their own: two lines or more within its height (so not a raised initial), lined up (the
-    first may start a space further on), and not carrying on below it at the same indent.
-    A big letter in the margin beside a paragraph has the paragraph's lines carry on
-    under it, so it's read where it is, as before.
+    first may start a space further on), and not carrying on below it.
+
+    A big letter in the margin beside a paragraph has the paragraph's lines carry on under
+    it: the next line, a line down, starts where the lines beside it do (within 0.2 em), in
+    the same size, and so does the one after it. Then it's a label, read where it stands, as
+    before. Anything else is the drop cap's paragraph: its next line back at the margin, or
+    a new paragraph or a quote with an indent of its own, a space above it or smaller type.
+    A new paragraph whose first line happens to start where the block does is told by its
+    second line, back at the margin. When it can't be told (no line after the one that
+    lines up, a quote set like the block, too many segments to look at), the initial is read
+    where it stands, as before.
     """
     ordered = sorted(lines, key=lambda segment: -segment.baseline)
     size = max(segment.size for segment in ordered)
     steps = [a.baseline - b.baseline for a, b in itertools.pairwise(ordered)]
     if len(ordered) < 2 or min(steps) < 0.5 * size:
-        return False  # one line (a raised initial), or two segments on one line
+        return False, 0  # one line (a raised initial), or two segments on one line
     edge = min(segment.x0 for segment in ordered[1:])
     if max(segment.x0 for segment in ordered[1:]) - edge > 0.2 * size or not (
         -0.2 * size <= ordered[0].x0 - edge <= 0.75 * size
     ):
-        return False
-    step, last = max(steps), ordered[-1].baseline
-    low = bisect.bisect_left(baselines, last - 1.5 * step)
-    high = bisect.bisect_right(baselines, last - 0.5 * step)
-    for original in pool[low:high][:DROP_CAP_LOOKS]:
-        segment = now.get(id(original), original)
+        return False, 0
+    step, baseline, looked = max(steps), ordered[-1].baseline, 0
+    starts: list[_Segment | None] = []  # where the next line below starts, then the one after
+    while len(starts) < 2:
+        low = bisect.bisect_left(baselines, baseline - 1.25 * step)
+        high = bisect.bisect_right(baselines, baseline - 0.75 * step)
+        if high - low > limit - looked:
+            return False, limit  # too many to look at: read the initial where it stands
+        looked += high - low
+        first: _Segment | None = None  # the line's first segment under the cap's box
+        for original in pool[low:high]:
+            segment = now.get(id(original), original)
+            if (
+                segment is not None
+                and DROP_CAP_RATIO * segment.size <= cap.size
+                and cap.x0 - segment.size <= segment.x0 <= box + segment.size
+                and (first is None or segment.x0 < first.x0)
+            ):
+                first = segment
+        starts.append(first)
         if (
-            segment is not None
-            and cap.x0 - segment.size <= segment.x0 <= box + segment.size
-            and segment.x0 >= edge - 0.5 * segment.size
+            first is None
+            or abs(first.x0 - edge) > 0.2 * first.size
+            or abs(first.size - size) > 0.05 * size
         ):
-            return False  # the block carries on below the cap: a label in the margin
-    return True
+            break  # not the block's next line: a quote's type is often smaller
+        baseline = first.baseline
+    if len(starts) < 2:
+        return True, looked  # nothing below, or a line that isn't the block's
+    after = starts[1]
+    if after is not None and after.x0 < edge - 0.5 * after.size:
+        return True, looked  # a new paragraph lined up with the block: its next line isn't
+    return False, looked  # the block carries on below the cap: a label in the margin
 
 
 @functools.cache

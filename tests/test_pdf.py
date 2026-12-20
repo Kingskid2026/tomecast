@@ -67,6 +67,7 @@ from tomecast.readers.pdf import (
     _page_list,
     _PageBlock,
     _Segment,
+    _set_beside,
     _without_gutenberg_boilerplate,
     read_pdf,
 )
@@ -4572,6 +4573,129 @@ def test_a_narrow_drop_cap_in_a_wide_box_joins_its_paragraph(
     assert paragraphs == ((expected, " ".join(after)) if after else (expected,))
     # No text lost: every letter on the page is read once, in order.
     assert "".join("".join(paragraphs).split()) == "".join("".join(("I", *lines, *after)).split())
+
+
+NEXT_PARAGRAPHS = (
+    "My father was a foreigner of Bremen, who settled first at Hull.",
+    "He got a good estate by merchandise, and leaving off his trade,",
+    "lived afterwards at York, from whence he had married my mother.",
+)  # Daniel Defoe, "Robinson Crusoe" (1719)
+
+
+@pytest.mark.parametrize(
+    ("size", "lines_beside", "indent", "quote", "quote_size", "space"),
+    [
+        # A new paragraph below, its first line indented 1 to 3 ems: past the point where
+        # the lines below were once taken to carry on the block (edge - 0.5 em).
+        *((26.0, 2, indent, False, 11.0, 0.0) for indent in (12.0, 16.5, 18.0, 20.8, 24.0)),
+        *((30.0, 2, indent, False, 11.0, 0.0) for indent in (18.0, 20.0, 22.0, 23.7, 30.0, 36.0)),
+        *((44.0, 3, indent, False, 11.0, 0.0) for indent in (22.0, 33.0, 33.8, 40.0)),
+        # An indented quote below: indented past the block, short of it, set a little
+        # smaller, or with space above it.
+        (30.0, 2, 33.0, True, 11.0, 0.0),
+        (30.0, 2, 18.0, True, 11.0, 0.0),
+        (30.0, 2, 23.7, True, 10.0, 0.0),
+        (30.0, 2, 23.7, True, 11.0, 6.0),
+        (44.0, 3, 33.8, True, 11.0, 7.0),
+    ],
+)
+def test_a_narrow_drop_cap_joins_its_paragraph_whatever_is_indented_below_it(
+    tmp_path: Path,
+    size: float,
+    lines_beside: int,
+    indent: float,
+    quote: bool,
+    quote_size: float,
+    space: float,
+) -> None:
+    """A narrow drop cap ("I") in a box made for a wide one, beside a short paragraph, is
+    joined to it whatever follows: a paragraph whose first line is indented 1 to 3 ems (as
+    far as the lines beside the cap, or further), or an indented quote. Only a block whose
+    lines carry on under the cap, lined up a line apart, is a margin label's; the next
+    paragraph's second line goes back to the margin. Read as a label, the cap would land
+    in the middle of the second line ("…of a good I family")."""
+    lines = CRUSOE[:lines_beside]
+    page = PageBuilder()
+    top = page.y
+    page.line("I", size=size, y=top - (lines_beside - 1) * LEADING, x=MARGIN)
+    for number, text in enumerate(lines):
+        page.line(text, y=top - number * LEADING, x=MARGIN + INITIAL_WIDTHS["O"] * size + 2.0)
+    page.y = top - lines_beside * LEADING - space
+    for number, text in enumerate(NEXT_PARAGRAPHS):
+        at = indent if quote or number == 0 else 0.0
+        page.line(text, x=MARGIN + at, size=quote_size if quote else None)
+    path = build_pdf(tmp_path / "narrow-cap-then-indent.pdf", [page.page])
+
+    paragraphs = read_pdf(path).chapters[0].paragraphs
+
+    assert paragraphs[0] == "I " + " ".join(lines)
+    # No text lost: every letter on the page is read once, in order.
+    assert "".join("".join(paragraphs).split()) == "".join(
+        "".join(("I", *lines, *NEXT_PARAGRAPHS)).split()
+    )
+
+
+@pytest.mark.parametrize(
+    ("label", "gap", "below"),
+    [
+        ("A", 35.0, 2),
+        ("I", 23.6, 2),
+        ("I", 23.6, 1),  # one line under it, then the page ends: can't tell, read as before
+        ("IV", 50.0, 3),
+    ],
+)
+def test_a_big_label_beside_a_paragraph_that_carries_on_below_is_not_joined(
+    tmp_path: Path, label: str, gap: float, below: int
+) -> None:
+    """A big letter in the margin beside a paragraph that carries on under it, lined up, a
+    line apart, is a label: it isn't joined to the paragraph's first word. That holds when
+    a paragraph lined up the same way follows, and when the page ends a line below."""
+    page = PageBuilder()
+    top = page.y
+    page.line(label, size=30.0, y=top - LEADING, x=MARGIN)
+    lines = CRUSOE[: 2 + below]
+    for number, text in enumerate(lines):
+        page.line(text, y=top - number * LEADING, x=MARGIN + gap)
+    path = build_pdf(tmp_path / "margin-label-then-more.pdf", [page.page])
+
+    paragraphs = read_pdf(path).chapters[0].paragraphs
+
+    assert paragraphs[0].startswith(CRUSOE[0])
+    assert sorted(" ".join(paragraphs).split()) == sorted((label, *" ".join(lines).split()))
+
+
+def _narrow_cap_page(below: int, x: float = 54.0) -> list[_Segment]:
+    """A narrow drop cap beside two lines set more than 1 em from it, and ``below`` short
+    segments on the line just below, starting at ``x`` (the margin, by default)."""
+    return [
+        _cell("I", 54.0, 486.0, 30.0),
+        _cell("WASborn", 90.0, 500.0, 11.0),
+        _cell("family", 90.0, 486.0, 11.0),
+        *(_cell("ab", x + 0.001 * n, 472.0, 11.0) for n in range(below)),
+    ]
+
+
+def test_telling_a_narrow_drop_cap_from_a_label_stays_within_the_budget() -> None:
+    """Telling a narrow drop cap from a margin label looks at the lines just below it, at
+    most DROP_CAP_LOOKS segments, and charges only what it looks at to the page's budget.
+    A line with more segments than that leaves the initial where it stands, as before: a
+    crowded page once copied every segment below each cap before cutting the list short."""
+    joined = _join_drop_caps(_narrow_cap_page(3))
+    assert "".join(char.text for char in joined[0].chars) == "IWASborn"
+    crowded = _narrow_cap_page(DROP_CAP_LOOKS + 1)
+    assert [char.text for char in _join_drop_caps(crowded)[0].chars] == ["I"]
+
+    page = _narrow_cap_page(20_000, x=90.0)
+    cap, lines, pool = page[0], page[1:3], sorted(page[1:], key=lambda s: s.baseline)
+    baselines = [segment.baseline for segment in pool]
+    box = cap.x0 + cap.size
+    assert _set_beside(cap, lines, box, pool, baselines, {}, DROP_CAP_LOOKS) == (
+        False,
+        DROP_CAP_LOOKS,
+    )
+    few = sorted(_narrow_cap_page(3, x=90.0)[1:], key=lambda s: s.baseline)
+    looked = _set_beside(cap, lines, box, few, [s.baseline for s in few], {}, DROP_CAP_LOOKS)
+    assert looked == (False, 3)  # lined up a line below, then nothing: a label, as before
 
 
 @pytest.mark.parametrize(("label", "gap"), [("A", 35.0), ("I", 23.6), ("A", 60.0), ("IV", 50.0)])
