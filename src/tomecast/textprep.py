@@ -24,12 +24,14 @@ and mathematical letters and digits, Roman numeral signs...) made plain. English
 the letters eSpeak's English reads out by code ("ṛ", "ễ", "ǎ", polytonic Greek) folded to
 their base letters, after the pronunciation fixes, so a list can still say how "Kṛṣṇa" sounds
 (:func:`tomecast.marks.folded`). Enclosed letters ("🅰", "🅿", "🄰") become plain capitals
-there too, set apart from a word of another script, since eSpeak NG 1.52 can crash on one
-joined to a word ("पार्किंग🅿").
+there too, set apart from any word next to them, since eSpeak NG 1.52 can crash on one
+joined to a word ("पार्किंग🅿"), and a joined word changes ("Park 🅿️here" -> "Park P here").
 
-Last of all, a hyphen-minus between a sign and a word with a character outside ASCII gets a
-space after it (:func:`tomecast.marks.hyphens_spaced`): '"-नमस्ते' becomes '"- नमस्ते'.
-eSpeak NG 1.52 crashes on the first where a clause starts, and reads both the same.
+Last of all, a hyphen-minus that eSpeak doesn't join to the character before it (a sign, a
+no-break space, a variation selector...) gets a space after it when a character of another
+script follows in the same word (:func:`tomecast.marks.hyphens_spaced`): '"-नमस्ते' becomes
+'"- नमस्ते'. eSpeak NG 1.52 crashes on the first, and reads both the same. English with
+nothing but Latin letters and punctuation after the hyphen stays as written ("“U.S.-led”").
 
 Language comes from the book (or ``--language``), however it writes it: "en-GB", "eng" and
 "English" are all English (:func:`tomecast.language.normalize_language`). English has rules

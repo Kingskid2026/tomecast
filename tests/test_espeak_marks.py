@@ -177,6 +177,21 @@ _CRASHERS = [
     ("x, ,-park-नमस्ते", "es"),
     ("①-पार्किंग", "it"),
     ("⑮-㈲", "hi"),
+    # Between the sign and the hyphen, characters eSpeak doesn't take for a space.
+    ("★️-नमस्ते", "en-us"),
+    ("#\u20e3-नमस्ते", "fr"),
+    ("★\u200b-नमस्ते", "en-us"),
+    ('वह बोला, "\u00a0-नमस्ते"', "en-us"),
+    ("«\u202f-かな", "hi"),
+    ("Hello. \u2007-北京", "hi"),
+    # Before the hyphen, a character eSpeak doesn't join to it; after it, a Latin letter it
+    # doesn't know.
+    ("x\u0301-नमस्ते", "ja"),
+    ("\u0483-नमस्ते", "en-us"),
+    ('"¹-नमस्ते', "en-us"),
+    ("१-नमस्ते", "en-us"),
+    ("٠-नमस्ते", "en-us"),
+    ("★-Ḁḁ", "hi"),
 ]
 
 
@@ -215,3 +230,28 @@ def test_no_voice_crashes_on_the_text_as_prepared(
 ) -> None:
     prepared = TextPrep.for_language(_VOICES[voice]).body(written)
     assert _reads(espeak_folder, voice, prepared), (voice, prepared)
+
+
+def test_english_hyphens_after_a_full_stop_still_read_as_written(
+    phonemes: Callable[[str], str],
+) -> None:
+    """A space after these hyphens would make eSpeak read the dots ("U dot S dot led")."""
+    prep = TextPrep.for_language("en")
+    assert phonemes("They called it the “U.S.- led” war.").count("dˈɑːt") == 2
+    for text in (
+        "They called it the “U.S.-led” war.",
+        "a U.S.-backed—some say U.S.-led—coup",
+        "at the a.m.-shift’s end",
+        "it was “U.S.-made.”",
+    ):
+        assert "dˈɑːt" not in phonemes(prep.body(text)), text
+
+
+def test_a_word_next_to_an_enclosed_letter_is_still_read(
+    phonemes: Callable[[str], str],
+) -> None:
+    """Joined to the plain letter, "here" was lost: "Park Phere" is read "park feer"."""
+    prep = TextPrep.for_language("en")
+    assert phonemes(prep.body("Park 🅿️here")) == "pˈɑːɹk pˈiː hˈɪɹ"
+    assert phonemes(prep.body("🅿️Parking only")) == "pˈiː pˈɑːɹkɪŋ ˈoʊnli"
+    assert phonemes(prep.body("🅷️🅴️🅻️🅻️🅾️ world")) == "həlˈoʊ wˈɜːld"
