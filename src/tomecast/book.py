@@ -43,10 +43,12 @@ class Role(StrEnum):
 
 
 class Band(StrEnum):
-    """Where on its page a block sits, when it's apart from the text: a header or a footer."""
+    """Where on its page a block sits, when it's apart from the text: a header, a footer, or
+    a line number in the margin beside the text."""
 
     TOP = "top"
     BOTTOM = "bottom"
+    MARGIN = "margin"
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,7 +63,7 @@ class Block:
     lines: tuple[str, ...]
     role: Role = Role.BODY
     page: int | None = None  # the page it's on (0-based), for formats with pages
-    band: Band | None = None  # set when it's on its own at the top or bottom of the page
+    band: Band | None = None  # set when it's on its own at the top, bottom or side of the page
     # The block starts flush at the top of a column (or in lowercase), so it may carry on a
     # paragraph from the previous column or page.
     continues: bool = False
@@ -72,6 +74,10 @@ class Block:
     # "document index"), so cleanup can tell a contents section by it, not only by its lines'
     # page numbers. The block is still read unless that section is left out.
     document_index: bool = False
+    # A note printed in the margin beside the text (a sidenote), not at the foot of the page.
+    # It has no label of its own, so cleanup never takes a number it opens with ("300 men
+    # were") for one.
+    sidenote: bool = False
 
 
 @dataclass(frozen=True, slots=True)

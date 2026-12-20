@@ -342,6 +342,52 @@ def test_footnotes_can_be_read_at_chapter_end_or_kept_in_place() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "note",
+    ["1905 was a hard winter.", "1.5 miles from the flat.", "1,000 men were out of work."],
+)
+def test_a_note_that_opens_with_a_number_keeps_it_whole(note: str) -> None:
+    """A note's own label ("1", "12.") is left off it, but a note that opens with a year,
+    a decimal or a number with a thousands comma isn't labelled by part of it: read at
+    the chapter's end, it's read whole, not as "5 was a hard winter"."""
+    blocks = (Block(("Della counted it.",), page=0), Block((note,), role=Role.FOOTNOTE, page=0))
+    book = Book("B", (), None, (), raw=(RawChapter("One", blocks),))
+
+    at_end = clean(book, CleanupOptions(footnotes="end"))
+    dropped = clean(book)
+
+    assert at_end.book.chapters[0].paragraphs == ("Della counted it.", note)
+    assert [(r.rule, r.text) for r in dropped.removed] == [("footnotes", note)]
+
+
+@pytest.mark.parametrize(
+    "note", ["300 men were out of work that winter.", "8 dollars a week was the rent.", "12 May."]
+)
+def test_a_sidenote_that_opens_with_a_small_number_keeps_it(note: str) -> None:
+    """A sidenote from a PDF's margin has no label of its own, so a number under 1000 it
+    opens with is part of its text, not a label: read at the chapter's end, or logged when
+    dropped, it's whole. A footnote's own label beside it is still left off."""
+    blocks = (
+        Block(("Della counted it.",), page=0),
+        Block((note,), role=Role.FOOTNOTE, page=0, sidenote=True),
+        Block(("3 The wife of James Dillingham Young.",), role=Role.FOOTNOTE, page=0),
+    )
+    book = Book("B", (), None, (), raw=(RawChapter("One", blocks),))
+
+    at_end = clean(book, CleanupOptions(footnotes="end"))
+    dropped = clean(book)
+
+    assert at_end.book.chapters[0].paragraphs == (
+        "Della counted it.",
+        note,
+        "The wife of James Dillingham Young.",
+    )
+    assert [(r.rule, r.text) for r in dropped.removed] == [
+        ("footnotes", note),
+        ("footnotes", "The wife of James Dillingham Young."),
+    ]
+
+
 def test_a_chapter_of_only_notes_goes_whole_with_them_and_keeps_its_name_otherwise() -> None:
     notes = RawChapter("Notes", (Block(("A note.",), role=Role.FOOTNOTE),))
     story = RawChapter("One", (Block(("The story.",)),))
