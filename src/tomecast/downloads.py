@@ -349,6 +349,23 @@ def is_installed(asset: Asset, root: Path) -> bool:
     return installed_sha256(asset, root) == asset.sha256
 
 
+def file_state(asset: Asset, root: Path) -> Literal["installed", "missing", "damaged"]:
+    """Whether the pinned file of ``asset`` is ``"installed"``, ``"missing"``, or there but
+    ``"damaged"``: the wrong size, or a SHA-256 that isn't the pinned one (changed on disk, or
+    cut short). A damaged file is downloaded again, like a missing one, the next time it's
+    needed. Hashes the file as :func:`is_installed` does. An archive is ``"installed"`` or
+    ``"missing"`` only: a build folder that isn't whole has no marker and doesn't count."""
+    if is_installed(asset, root):
+        return "installed"
+    if asset.archive:
+        return "missing"
+    try:
+        there = (root / asset.path).is_file()
+    except OSError:
+        there = False
+    return "damaged" if there else "missing"
+
+
 def is_usable(asset: Asset, root: Path) -> bool:
     """True if some version of ``asset`` can be used now: the pinned file, or any build of
     an archive (an older one while an update waits or after one failed its check)."""
