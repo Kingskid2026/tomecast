@@ -17,10 +17,10 @@ from tomecast.book import Book
 from tomecast.downloads import IsCancelled
 from tomecast.readers.docx import read_docx
 from tomecast.readers.epub import read_epub
-from tomecast.readers.errors import InvalidEbookError, naming_the_book
+from tomecast.readers.errors import InvalidEbookError, ScannedPdfError, naming_the_book
 from tomecast.readers.fb2 import read_fb2
 from tomecast.readers.html import read_html
-from tomecast.readers.pdf import read_pdf
+from tomecast.readers.pdf import ScannedPages, read_pdf
 from tomecast.readers.txt import read_txt
 
 
@@ -63,12 +63,18 @@ _FB2_ROOT = re.compile(
 )
 
 
-def read_book(path: Path, *, cancelled: IsCancelled | None = None) -> Book:
+def read_book(
+    path: Path, *, scanned: ScannedPages | None = None, cancelled: IsCancelled | None = None
+) -> Book:
     """Read a book in any supported format.
 
     The format is found from the file's contents where that's cheap (a zip holding an EPUB or
     a DOCX, an FB2 file's root element), so a book with the wrong file extension still opens.
     Otherwise the extension decides.
+
+    ``scanned`` holds a PDF's pages as the OCR add-on read them (:mod:`tomecast.ocr`), which
+    are used instead of their text layer (other formats ignore it). Without them a scan raises
+    :class:`~tomecast.readers.errors.ScannedPdfError`, which lists its pages.
 
     ``cancelled`` stops a PDF's read before its next page (see :func:`read_pdf`). A PDF can
     have thousands of pages; the other formats are read quickly and ignore it.
@@ -82,8 +88,8 @@ def read_book(path: Path, *, cancelled: IsCancelled | None = None) -> Book:
     format_ = _format(path)
     if format_ is None:
         raise InvalidEbookError(_unsupported_message(path))
-    if cancelled is not None and format_.name == "PDF":
-        return read_pdf(path, cancelled=cancelled)
+    if format_.name == "PDF" and (scanned is not None or cancelled is not None):
+        return read_pdf(path, scanned=scanned, cancelled=cancelled)
     return format_.read(path)
 
 
@@ -140,6 +146,7 @@ __all__ = [
     "SUFFIXES",
     "Format",
     "InvalidEbookError",
+    "ScannedPdfError",
     "format_of",
     "naming_the_book",
     "read_book",

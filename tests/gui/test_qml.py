@@ -18,11 +18,13 @@ from pathlib import Path
 
 import demo_backend
 import pytest
+import shiboken6
 from demo_backend import SCREENS, DemoBackend
 from PySide6.QtCore import (
     Q_ARG,
     QMessageLogContext,
     QMetaObject,
+    QObject,
     QPointF,
     Qt,
     QtMsgType,
@@ -699,6 +701,8 @@ def test_backend_property_list_matches_the_contract(backend: DemoBackend) -> Non
         "names", "nameFixes", "fixes", "bookListName", "playingName", "tryPlaying",
         "aiCleanup", "aiStep", "aiNote", "aiProgressLabel", "aiChaptersDone", "aiChaptersTotal",
         "aiLeftOut", "aiLeftOutLabel", "aiListShown",
+        "scanState", "scanTitle", "scanFacts", "scanModelLine", "scanStatus", "scanPages",
+        "scanDone", "scanCurrent", "scanUnread", "scanFile",
     }  # fmt: skip
     meta = backend.metaObject()
     names = {meta.property(i).name() for i in range(meta.propertyCount())}
@@ -721,6 +725,7 @@ def test_backend_property_list_matches_the_contract(backend: DemoBackend) -> Non
         "setNameFix", "removeFix", "toggleFixScope", "playName", "playText",
         "setAiCleanup", "acceptAiDownload", "openAiLicence", "stopAiCleanup", "restoreAiLine",
         "leaveOutAiLine", "setAiListShown",
+        "readScannedPages", "cancelScan", "dismissScan",
     }  # fmt: skip
     methods = {bytes(meta.method(i).name().data()).decode() for i in range(meta.methodCount())}
     assert slots <= methods
@@ -1748,4 +1753,109 @@ def test_a_long_left_out_list_shows_its_first_lines(app_window: Window, messages
     app_window.click("aiShowAll")
     assert app_window.find("aiLeftOutRow11") is not None
     assert app_window.text("aiShowAll") == "Show fewer"
+    assert_clean(messages)
+
+
+# --- A scan on the drop screen (design 2A) -------------------------------------------------------
+
+
+def test_a_scan_is_asked_about_in_place_on_the_drop_screen(
+    app_window: Window, messages: Messages
+) -> None:
+    app_window.show("drop")
+    app_window.backend.set_scan("question")
+    app_window.settle()
+    assert app_window.text("dropTitle") == "THIS PDF IS A SCAN"
+    assert app_window.text("dropText") == (
+        "Its pages are pictures, with no text in them. Tomecast can read them with an OCR "
+        "model, right on this computer. Then you choose chapters as usual."
+    )
+    assert app_window.text("scanFacts") == "ALICE-1866.PDF · 192 PAGES · ABOUT 40 MIN HERE"
+    assert app_window.text("scanModelLine") == "MINICPM-OCR · 1.9 GB DOWNLOAD ONCE · APACHE 2.0"
+    assert app_window.text("readPagesButton") == "Read the pages"
+    assert app_window.get("readPagesButton").property("variant") == "strong"
+    assert app_window.text("chooseAnotherButton") == "Choose another book"
+    for hidden in ("chooseBookButton", "formatsLabel", "scanPageGrid", "cancelScanButton"):
+        assert not app_window.get(hidden).isVisible(), hidden
+    assert app_window.text("noBookLabel") == "NO BOOK YET"
+
+    app_window.click("readPagesButton")
+    assert ("readScannedPages", ()) in app_window.backend.calls
+    assert_clean(messages)
+
+
+def test_the_pages_are_read_under_a_page_grid_with_cancel(
+    app_window: Window, messages: Messages
+) -> None:
+    app_window.show("drop")
+    app_window.backend.set_scan("reading")
+    app_window.settle()
+    assert app_window.text("dropTitle") == "READING PAGE 37 OF 192"
+    assert app_window.text("scanStatus") == "ABOUT 32 MIN LEFT · 1 PAGE COULDN’T BE READ"
+    assert app_window.text("dropText") == (
+        "Pages are saved as they’re read. If you stop, it carries on from here next time."
+    )
+    assert app_window.text("noBookLabel") == "ALICE-1866.PDF"
+    grid = app_window.get("scanPageGrid")
+    assert grid.property("count") == 192
+    assert (grid.property("dotSize"), grid.property("dotSpacing")) == (5, 3)
+    assert grid.width() <= 420
+    dots = [i for i in descendants(grid) if _qml_type(i).startswith("QQuickRectangle")]
+    colours = [item.property("color") for item in dots if item.width() == 5]
+    assert len(colours) == 192
+    text, accent, wait = QColor("#F2F2F2"), QColor("#7C8CFF"), QColor("#2A2A2E")
+    assert colours[0] == colours[35] == text  # read
+    assert colours[11] == wait  # read, but not in full: it stays dim
+    assert colours[36] == accent  # being read
+    assert colours[37] == colours[191] == wait
+    for hidden in ("readPagesButton", "chooseBookButton", "scanFacts"):
+        assert not app_window.get(hidden).isVisible(), hidden
+
+    app_window.click("cancelScanButton")
+    assert ("cancelScan", ()) in app_window.backend.calls
+    assert app_window.text("dropTitle") == "THIS PDF IS A SCAN"
+    assert_clean(messages)
+
+
+def test_before_page_one_the_title_shows_the_download(
+    app_window: Window, messages: Messages
+) -> None:
+    app_window.show("drop")
+    app_window.backend.set_scan("downloading")
+    app_window.settle()
+    assert app_window.text("dropTitle") == "DOWNLOADING THE OCR MODEL ONCE · 45% OF 1.9 GB"
+    grid = app_window.get("scanPageGrid")
+    dots = [i for i in descendants(grid) if _qml_type(i).startswith("QQuickRectangle")]
+    assert {item.property("color").name() for item in dots if item.width() == 5} == {"#2a2a2e"}
+    assert_clean(messages)
+
+
+def test_choose_another_book_goes_back_and_opens_the_file_dialog(
+    app_window: Window, messages: Messages
+) -> None:
+    app_window.show("drop")
+    app_window.backend.set_scan("question")
+    app_window.settle()
+    app_window.click("chooseAnotherButton")
+    assert ("dismissScan", ()) in app_window.backend.calls
+    assert ("chooseBookFolder", ()) in app_window.backend.calls  # the dialog opens there
+    assert app_window.text("dropTitle") == "DROP A BOOK HERE"
+    for dialog in app_window.get("dropScreen").findChildren(QObject, "bookFileDialog"):
+        if shiboken6.isValid(dialog):
+            QMetaObject.invokeMethod(dialog, "close")
+    app_window.settle()
+    assert_clean(messages)
+
+
+@pytest.mark.parametrize("width", [1200, 400])
+@pytest.mark.parametrize("state", ["question", "reading"])
+def test_the_scan_states_reflow_without_overflow(
+    app_window: Window, messages: Messages, state: str, width: int
+) -> None:
+    app_window.window.resize(width, 780)
+    page = app_window.show("drop")
+    app_window.backend.set_scan(state)
+    app_window.settle()
+    assert page.property("contentWidth") == width
+    assert sticks_out(page, width) == []
     assert_clean(messages)

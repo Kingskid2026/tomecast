@@ -9,18 +9,18 @@ from tomecast.downloads import Asset
 from tomecast.manifest import (
     AI_CLEANUP_ASSETS,
     ASSETS,
-    HERON_LAYOUT,
     LLAMACPP_ASSETS,
     LLAMACPP_BUILD,
+    OCR_ASSETS,
     RECOGNISER,
 )
 
 _GITHUB_RELEASES = "https://github.com/Kingskid2026/tomecast/releases/download/"
 
 # Pinned, but listed in none of ASSETS, LLAMACPP_ASSETS and AI_CLEANUP_ASSETS on purpose: the
-# AI layout pass's model, which `tomecast doctor` doesn't know about yet (see its comment in
-# manifest.py).
-_PINNED_ELSEWHERE = (HERON_LAYOUT,)
+# AI layout pass's model and the OCR add-on's (OCR_ASSETS, which holds both), which `tomecast
+# doctor` doesn't know about yet (see their comments in manifest.py).
+_PINNED_ELSEWHERE = OCR_ASSETS
 
 
 def _every_pin() -> list[Asset]:

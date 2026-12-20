@@ -78,6 +78,12 @@ class Block:
     # paragraph of its own after the paragraph it starts beside, so cleanup joins a
     # paragraph that a page or column break split past it (see cleanup._join_fragments).
     sidenote: bool = False
+    # Read by OCR from a page picture (the OCR add-on), not from a text layer. Cleanup never
+    # leaves one out as a caption or a table: a layout model's label is no proof of either,
+    # and each line the model wrote is a block of its own, so a block may be one line from
+    # the middle of a paragraph that starts like a caption ("…is shown in / Fig. 3. It
+    # consists").
+    scanned: bool = False
     # Text read where it was found but out of place in the text around it: the lines a PDF
     # caption's block held past the caption's own (see readers/pdf._join_captions), which may
     # be the caption's tail. Like a sidenote, it never joins anything and nothing joins it,
@@ -107,6 +113,10 @@ class Book:
     ``warnings`` are sentences for people about text the reader couldn't read, such as a
     damaged page, so nothing is left out without a word. They end up in the conversion's
     warnings.
+
+    ``picture_pages`` are the pages (0-based) of a PDF that are pictures with no text the
+    reader could read, left out of a book that isn't a scan (a picture cover isn't counted).
+    They may be scanned pages of text: the OCR add-on (:mod:`tomecast.ocr`) can read them.
     """
 
     title: str
@@ -116,6 +126,7 @@ class Book:
     cover: Cover | None = None
     raw: tuple[RawChapter, ...] = ()
     warnings: tuple[str, ...] = ()
+    picture_pages: tuple[int, ...] = ()
 
     @property
     def has_pages(self) -> bool:

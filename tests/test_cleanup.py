@@ -968,6 +968,37 @@ def test_captions_are_removed_from_any_book() -> None:
     assert kept.book.chapters[0].paragraphs == ("[Illustration: Della]", "Della cried.")
 
 
+def test_a_block_read_by_ocr_is_never_left_out_as_a_caption_or_a_table() -> None:
+    """A block read by OCR (``Block.scanned``) is never left out as a table or a caption,
+    whatever its role or its words: a layout model's label is no proof of either, and each
+    block there is one line the model wrote, which may be the middle of a sentence. The
+    same blocks from a text layer are left out, as before."""
+    lines = (
+        ("distance x,", "velocity v = ˙x,"),  # a list of equations called a table
+        ("Fig. 22. So, draw the line at this slope.",),  # a line called a caption
+        ("Fig. 3. It consists of a lever and a weight,",),  # a line that starts like one
+    )
+    roles = (Role.TABLE, Role.CAPTION, Role.BODY)
+    for scanned in (True, False):
+        blocks = tuple(
+            Block(text, role, page=0, scanned=scanned)
+            for text, role in zip(lines, roles, strict=True)
+        )
+        result = clean(Book("B", (), None, (), raw=(RawChapter("One", blocks),)))
+        spoken = result.book.chapters[0].paragraphs if result.book.chapters else ()
+        removed = [(r.rule, r.text) for r in result.removed]
+        if scanned:
+            assert spoken == (*lines[0], *lines[1], *lines[2])  # a table's rows apart
+            assert removed == []
+        else:
+            assert spoken == ()
+            assert removed == [
+                ("tables", "distance x, / velocity v = ˙x,"),
+                ("captions", lines[1][0]),
+                ("captions", lines[2][0]),
+            ]
+
+
 def test_a_book_with_nothing_to_clean_is_unchanged() -> None:
     book = _book(
         ("Chapter 1", ("It began , as stories do .", "* * *", "It ended")),

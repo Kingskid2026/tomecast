@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, Literal, Protocol
 
 from PySide6.QtCore import QObject, QThread, Signal, Slot
 
-from tomecast import layout_pass, listen_back, voices
+from tomecast import layout_pass, listen_back, ocr, voices
 from tomecast.audio import concatenate_wavs, wav_info
 from tomecast.book import Book
 from tomecast.chunking import Chunk, CoverageError, chunk_paragraphs
@@ -75,6 +75,7 @@ from tomecast.engines.audiocpp import (
     EngineError,
     too_slow_on_the_cpu,
 )
+from tomecast.engines.llamacpp import LlamaServerError
 from tomecast.gui.fixes import FixLists, ListFile
 from tomecast.hardware import GpuDevice, list_devices, pick_device
 from tomecast.names import Name, find_book_names
@@ -85,9 +86,11 @@ from tomecast.pronunciations import (
     global_list_path,
     load_for_book,
 )
-from tomecast.readers import InvalidEbookError, naming_the_book, read_book
+from tomecast.readers import InvalidEbookError, ScannedPdfError, naming_the_book, read_book
 from tomecast.readers.heron import DEFAULT_THREADS as LAYOUT_THREADS
 from tomecast.readers.heron import LayoutUnavailable
+from tomecast.readers.pdf import NEEDS_OCR
+from tomecast.readers.scanned import OcrUnavailable, ScannedText
 from tomecast.speed import Speeds, probe
 from tomecast.spoken_check import UncheckableTextError, not_the_builds_fault
 from tomecast.textprep import TextPrep
@@ -241,6 +244,25 @@ class ReadJob:
     # Set by Back to the drop screen and by opening another book: a PDF's read stops before
     # its next page, and nothing is sent back. Closing the window stops it too.
     stop: threading.Event = field(default_factory=threading.Event)
+    # Where OCR would read a scan's pages, for the time the question gives: on the graphics
+    # card (if it's there and switched on), or the CPU with this many threads.
+    use_gpu: bool = False
+    threads: int = 4
+
+
+@dataclass(frozen=True, slots=True)
+class OcrJob:
+    """Read a scan's pages with the OCR add-on, then the book (Read the pages was pressed:
+    that's the consent to download it). ``control`` stops it (Cancel)."""
+
+    job: int
+    offer: ocr.Offer
+    control: ocr.ScanControl
+    use_gpu: bool = False
+    threads: int = 4
+    # The window's switches when Read the pages was pressed: the book is cleaned with them
+    # once it's read, as a ReadJob's is.
+    options: CleanupOptions = field(default_factory=CleanupOptions)
 
 
 @dataclass(frozen=True, slots=True)
@@ -271,6 +293,7 @@ class LayoutJob:
     path: Path
     stop: threading.Event  # set by Stop (or by opening another book): stops before the next page
     threads: int = LAYOUT_THREADS
+    scanned: ScannedText | None = None  # the pages OCR read, for a book read with it
 
 
 @dataclass(frozen=True, slots=True)
@@ -312,7 +335,7 @@ class AiRestoreJob:
     places: frozenset[tuple[int, int]]
 
 
-Job = ReadJob | ScanJob | PreviewJob | LayoutJob | ConvertJob | AiCleanupJob | AiRestoreJob
+Job = ReadJob | ScanJob | PreviewJob | LayoutJob | ConvertJob | OcrJob | AiCleanupJob | AiRestoreJob
 
 
 # --- Results (worker → window) ---------------------------------------------------------------
@@ -328,6 +351,11 @@ class BookRead:
     fixes: FixLists | None = None  # handed over to the window, which owns it from then on
     cleaned: CleanupResult | None = None  # ``book`` cleaned with ``cleaned_with``
     cleaned_with: CleanupOptions | None = None
+    # For the banner over the chapters: scanned pages the OCR model couldn't read in full, the
+    # card that didn't work for it, or a PDF's pages that are pictures, left out ("" for
+    # nothing to say).
+    notice: str = ""
+    scanned: ScannedText | None = None  # the pages OCR read, if it read any
 
 
 @dataclass(frozen=True, slots=True)
@@ -560,6 +588,10 @@ def megabytes(size: int) -> str:
     return "<1 MB" if size < 1_000_000 else f"{size / 1_000_000:,.0f} MB"
 
 
+def gigabytes(size: int) -> str:
+    return megabytes(size) if size < 1_000_000_000 else f"{size / 1_000_000_000:,.1f} GB"
+
+
 class ConversionWorker(QObject):
     """Runs jobs one at a time on its thread and reports through signals (all queued)."""
 
@@ -589,6 +621,9 @@ class ConversionWorker(QObject):
     # job, the PassResult, or None if it was stopped while downloading or installing
     aiFinished = Signal(int, object)
     aiRestored = Signal(int, object)  # job, the JudgedBook made again
+    # The book is a scan: what reading its pages with OCR takes here.
+    scanFound = Signal(int, object)  # job, ocr.Offer
+    scanProgress = Signal(int, object)  # job, ocr.Progress
 
     def __init__(
         self,
@@ -644,6 +679,8 @@ class ConversionWorker(QObject):
                 self._ai_cleanup(job)
             elif isinstance(job, AiRestoreJob):
                 self.aiRestored.emit(job.job, job.judged.restore(job.places))
+            elif isinstance(job, OcrJob):
+                self._ocr(job)
             else:
                 self._convert(job)
         except Exception as error:  # the worker must outlive any bug in a job
@@ -736,6 +773,10 @@ class ConversionWorker(QObject):
 
         try:
             book = read_book(job.path, cancelled=cancelled)
+        except ScannedPdfError as error:
+            if not cancelled():  # the window no longer waits for this book
+                self._offer_ocr(job, error)
+            return
         except InvalidEbookError as error:
             self.failed.emit(job.job, _unreadable_book(str(error), job.path.name))
             return
@@ -744,17 +785,137 @@ class ConversionWorker(QObject):
         except OSError as error:
             self.failed.emit(job.job, f"Couldn't open {job.path.name}: {error.strerror or error}.")
             return
-        # The book cleaned with the window's switches, which the chapter list shows, and the
-        # names in it (as `tomecast names` lists them, without leaving out the ones that have
-        # a fix, since the Names screen shows and edits those), worked out here once, so the
-        # window doesn't clean the book again. The two lists are read here too, so the window
-        # never waits on the disk.
-        cleaned = clean(book, job.options)
+        # A PDF's pages that are pictures, left out, are named in the banner over the
+        # chapters too (and in Done's notes, as the book's warnings).
+        notice = " ".join(warning for warning in book.warnings if warning.endswith(NEEDS_OCR))
+        self.bookRead.emit(job.job, self._book_read(book, job.path, job.options, notice))
+
+    def _book_read(
+        self,
+        book: Book,
+        path: Path,
+        options: CleanupOptions,
+        notice: str = "",
+        scanned: ScannedText | None = None,
+    ) -> BookRead:
+        """The book cleaned with the window's switches (``options``), which the chapter list
+        shows, and the names in it (as `tomecast names` lists them, without leaving out the
+        ones that have a fix, since the Names screen shows and edits those), worked out here
+        once, so the window doesn't clean the book again. The two lists are read here too, so
+        the window never waits on the disk. Used for a book read as usual and for a scan's
+        pages read with OCR."""
+        cleaned = clean(book, options)
         names = tuple(find_book_names(book, cleaned=cleaned))
         fixes = FixLists(
-            ListFile.read(book_list_path(job.path)), ListFile.read(global_list_path(self._root))
+            ListFile.read(book_list_path(path)), ListFile.read(global_list_path(self._root))
         )
-        self.bookRead.emit(job.job, BookRead(book, names, fixes, cleaned, job.options))
+        return BookRead(book, names, fixes, cleaned, options, notice, scanned)
+
+    # --- Reading a scan's pages (the OCR add-on) -------------------------------------------
+
+    def _offer_ocr(self, job: ReadJob, scan: ScannedPdfError) -> None:
+        """Say what reading the scan takes here (the window asks before anything else)."""
+        try:
+            offer = ocr.make_offer(
+                job.path,
+                scan.pages,
+                scan.page_count,
+                root=self._root,
+                use_gpu=job.use_gpu,
+                threads=job.threads,
+            )
+        except OSError as error:
+            self.failed.emit(job.job, f"Couldn't open {job.path.name}: {error.strerror or error}.")
+            return
+        self.scanFound.emit(job.job, offer)
+
+    def _ocr(self, job: OcrJob) -> None:
+        """Download the add-on if it's missing, read the pages (each saved as it's read), then
+        the book. Cancel (or closing the window) stops it at once; the pages read are kept."""
+        self._close_preview_engine()  # one model in memory at a time
+        offer = job.offer
+
+        def cancelled() -> bool:
+            return job.control.cancelled or self._stopping.is_set()
+
+        try:
+            ocr.prepare(
+                self._root,
+                job.use_gpu,
+                consent=lambda missing, updates: True,  # Read the pages was the consent
+                on_download=self._ocr_download_reporter(job, cancelled),
+                cancelled=cancelled,
+            )
+            result = ocr.read_scan(
+                offer.path,
+                offer.pages,
+                root=self._root,
+                use_gpu=job.use_gpu,
+                threads=job.threads,
+                progress=lambda step: self.scanProgress.emit(job.job, step),
+                control=job.control,
+            )
+        except Cancelled:
+            self.cancelled.emit(job.job)
+            return
+        except (OcrUnavailable, LlamaServerError, DownloadError, InvalidEbookError) as error:
+            if cancelled():  # the server was stopped by Cancel, or by closing the window
+                self.cancelled.emit(job.job)
+                return
+            message = failure_sentence(error, offer.path.parent, self._root, again=READ_AGAIN)
+            if isinstance(error, LlamaServerError):
+                message += " The pages read so far are saved."
+            self.failed.emit(job.job, message)
+            return
+        except OSError as error:
+            if _disk_full(error) is not None:
+                message = failure_sentence(error, offer.path.parent, self._root, again=READ_AGAIN)
+            else:
+                message = f"Couldn't read the pages: {error.strerror or error}."
+            self.failed.emit(job.job, message)
+            return
+        if result.book is None:
+            self.cancelled.emit(job.job)
+            return
+        notes = []
+        if result.unread:
+            notes.append(ocr.unread_banner(result.unread, offer.page_count))
+        if result.warning:
+            notes.append(result.warning)
+        read = self._book_read(
+            result.book, offer.path, job.options, " ".join(notes), result.scanned
+        )
+        self.bookRead.emit(job.job, read)
+
+    def _ocr_download_reporter(
+        self, job: OcrJob, cancelled: IsCancelled
+    ) -> Callable[[Asset, int, int], ProgressCallback]:
+        """Shows the add-on's download as one: "DOWNLOADING THE OCR MODEL ONCE · 45% OF
+        1.9 GB" (the title, before page 1)."""
+        total = max(1, ocr.download_size(self._root, job.use_gpu))
+        finished = 0  # bytes of the files downloaded already
+        current = 0
+        shown = -1
+
+        def on_download(asset: Asset, number: int, count: int) -> ProgressCallback:
+            nonlocal finished, current
+            finished += current
+            current = asset.size
+
+            def show(done: int, size: int) -> None:
+                nonlocal shown
+                if cancelled():
+                    raise Cancelled  # stops the download; nothing half-done is kept
+                percent = min(100, 100 * (finished + done) // total)
+                if percent != shown:
+                    shown = percent
+                    label = f"DOWNLOADING THE OCR MODEL ONCE · {percent}% OF {gigabytes(total)}"
+                    self.downloadProgress.emit(job.job, label)
+
+            show(0, asset.size)
+            return show
+
+        return on_download
 
     # --- The AI layout pass (PDFs) -------------------------------------------------------
 
@@ -798,7 +959,10 @@ class ConversionWorker(QObject):
                 on_page=on_page,
                 cancelled=cancelled,
                 make_layout=self._make_layout,
+                scanned=job.scanned,
             )
+            if job.scanned is not None:  # the pages OCR read only in part are named again
+                result = replace(result, book=ocr.with_scan_warnings(result.book, job.scanned))
         except Cancelled:
             return  # the window has already put the switch back
         except (LayoutUnavailable, DownloadError) as error:
@@ -1277,6 +1441,7 @@ _DATA_FOLDER = "Tomecast's data folder"
 # How to try again, at the end of the advice.
 START_AGAIN = "press Start again"
 LAYOUT_AGAIN = "turn on Read complex layouts with AI again"
+READ_AGAIN = "press Read the pages again"  # reading a scan's pages with OCR
 
 
 def failure_sentence(
@@ -1290,7 +1455,8 @@ def failure_sentence(
     lines, say) goes to the log on stderr instead. Anything else is the error's own message
     as a sentence. ``book_folder`` is where the audiobook is written, ``data_folder`` is
     Tomecast's own (the work folders and downloads). ``again`` is how to try again (the AI
-    layout pass's download is tried again from its switch, not with Start).
+    layout pass's download is tried again from its switch, not with Start; a scan's pages
+    with Read the pages).
     """
     sentence = _plain_failure(error, book_folder, data_folder, again)
     if sentence is None:

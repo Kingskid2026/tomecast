@@ -73,8 +73,10 @@ a stamp up every page's margin, or a figure's labels) are named in ``Book.warnin
 So is a page that lost its text (nothing on it, with a paragraph running on across it),
 which is what a damaged content stream looks like.
 
-Encrypted and damaged PDFs raise :class:`InvalidEbookError`, and so do scans (pages that are
-pictures with no text layer), which need OCR, and PDFs whose pages are mostly set sideways.
+Encrypted and damaged PDFs raise :class:`InvalidEbookError`, and so do PDFs whose pages are
+mostly set sideways. Scans (pages that are pictures with no text layer) raise
+:class:`~tomecast.readers.errors.ScannedPdfError`, unless their pages come already read by the
+OCR add-on (``read_pdf(path, scanned=...)``, see :mod:`tomecast.readers.scanned`).
 """
 
 from __future__ import annotations
@@ -120,7 +122,7 @@ from tomecast.cleanup import (
 )
 from tomecast.downloads import Cancelled, IsCancelled
 from tomecast.readers._markup import GUTENBERG_END, GUTENBERG_START, _repeats
-from tomecast.readers.errors import InvalidEbookError
+from tomecast.readers.errors import InvalidEbookError, ScannedPdfError
 from tomecast.textprep_en import ROMAN_PATTERN, roman_value
 
 # Lines and gaps are measured in ems (multiples of the font size).
@@ -144,6 +146,7 @@ STAMP_LINES = 4  # a stamp on a scanned page ("Generated on ... / Public Domain"
 STAMP_WORDS = 3  # and has this many words, so a page number or "Fig. 3." alone isn't one,
 STAMP_SIZE = 8.0  # in small print, no bigger than this (points), unlike a picture book's lines
 _FEW_PAGES = 5  # a warning names this many pages (or runs of pages), then says how many more
+NEEDS_OCR = "may need OCR."  # how the warnings about picture pages end
 SCAN_SHARE = 0.5  # a PDF is a scan if more than this share of its pages are text-less pictures
 SIDEWAYS_SHARE = 0.5  # refuse a PDF if more of its pages with text are mostly sideways
 SIDEWAYS_NOTE_SHARE = 0.1  # name a page's own sideways text if it's this much of its letters
@@ -352,21 +355,39 @@ class PageLayout(Protocol):
     ) -> list[_PageBlock] | None: ...
 
 
+class ScannedPages(Protocol):
+    """Pages already read by OCR (:class:`tomecast.readers.scanned.ScannedText`). It returns a
+    page's blocks in reading order, or None for a page it doesn't have, which is then read
+    from its text layer as usual. Line sizes are relative to the body text (1.0)."""
+
+    def page_blocks(self, index: int, width: float, height: float) -> list[_PageBlock] | None: ...
+
+
 def read_pdf(
-    path: Path, layout: PageLayout | None = None, *, cancelled: IsCancelled | None = None
+    path: Path,
+    layout: PageLayout | None = None,
+    scanned: ScannedPages | None = None,
+    *,
+    cancelled: IsCancelled | None = None,
 ) -> Book:
     """Read a PDF book into a :class:`~tomecast.book.Book`.
 
     ``layout`` is the optional AI pass for page layout. Without it (the default) every page
-    is read by the rules in this module.
+    is read by the rules in this module. ``scanned`` holds pages read by the OCR add-on
+    (:mod:`tomecast.readers.scanned`): those pages are taken from it instead of their text
+    layer, so a scan, or the scanned pages of a mixed PDF, are read like any other page.
 
     ``cancelled`` is asked before each page is read. Once it says True (the window's Back,
     another book or closing the window), the read stops there and no book is returned.
 
     Raises:
-        InvalidEbookError: if the file isn't a PDF or is damaged, needs a password, is a
-            scan with no text layer, has no readable text, or has more pages or text than
-            Tomecast reads (``MAX_PAGES``, ``MAX_CHARS``).
+        ScannedPdfError: if it's a scan with no text layer, or whose only text is a stamp
+            (see :func:`_stamp`; the message says OCR comes with an add-on), or, with
+            ``scanned``, if any page that is a picture with no text (but a picture cover) isn't
+            in it (a stopped OCR job's pages, say): such a page is never skipped silently.
+        InvalidEbookError: if the file isn't a PDF or is damaged, needs a password, has no
+            readable text, or has more pages or text than Tomecast reads (``MAX_PAGES``,
+            ``MAX_CHARS``).
         OSError: if the file itself can't be opened.
         Cancelled: (:class:`~tomecast.downloads.Cancelled`) if ``cancelled`` said so.
     """
@@ -377,7 +398,7 @@ def read_pdf(
     except pdfium.PdfiumError as error:
         raise InvalidEbookError(_open_error(path, error)) from error
     try:
-        return _read_document(document, path, layout, cancelled=cancelled)
+        return _read_document(document, path, layout, scanned, cancelled=cancelled)
     finally:
         document.close()
 
@@ -395,6 +416,7 @@ def _read_document(
     document: Any,
     path: Path,
     layout: PageLayout | None = None,
+    scanned: ScannedPages | None = None,
     *,
     cancelled: IsCancelled | None = None,
 ) -> Book:
@@ -414,7 +436,7 @@ def _read_document(
         except pdfium.PdfiumError as error:
             raise InvalidEbookError(f"page {index + 1} of {path.name} can't be read") from error
         try:
-            pages.append(_read_page(page, index, layout))
+            pages.append(_read_page(page, index, layout, scanned))
         finally:
             page.close()
         read += pages[-1].chars + pages[-1].sideways
@@ -433,12 +455,24 @@ def _read_document(
     # Stamped pages count toward a scan only when the stamps are most of the text, as in a
     # scan with a cover sheet: a running head on an illustrated book's plates is a sliver.
     pictures_only = sorted(blank + stamped) if stamps > text else blank
+    cover = _cover(document, pages)  # a picture on the first page, which isn't a page to read
+    # With OCR'd pages, every picture page with no text at all (but the cover) must be among
+    # them: one left out would be skipped. (A page with only sideways text isn't a scan.)
+    missed = [i for i in blank if pages[i].sideways == 0 and (i or cover is None)]
+    if scanned is not None and missed:
+        raise ScannedPdfError(
+            f"{path.name} has scanned pages that weren't read with OCR ({_some_pages(missed)})",
+            missed,
+            len(pages),
+        )
     if (text == 0 and pictures_only) or (
         len(pictures_only) >= 2 and len(pictures_only) > SCAN_SHARE * len(pages)
     ):
-        raise InvalidEbookError(
+        raise ScannedPdfError(
             f"{path.name} is a scan: its pages are pictures, with no text layer to read. "
-            "Reading scanned PDFs (OCR) comes with an add-on"
+            "Reading scanned PDFs (OCR) comes with an add-on",
+            pictures_only,
+            len(pages),
         )
     # One sideways page (a table turned to fit) is left out and named; only a PDF that is
     # mostly sideways is refused.
@@ -450,33 +484,28 @@ def _read_document(
         raise InvalidEbookError(f"{path.name} has no readable text")
 
     body_size = _body_size(pages)
+    for page in pages:
+        if page.scanned:  # OCR'd lines come sized relative to the body text
+            for block in page.blocks:
+                for line in block.lines:
+                    line.size *= body_size
     blocks = _classify(pages, body_size)
     bookmarked = _bookmark_starts(document, pages, blocks)
     contents = _contents_pages(blocks, len(pages))
     chapter_starts = {start.block for start in bookmarked}
     _number_sections(blocks, body_size, chapter_starts, contents, len(pages))
     warnings: list[str] = []
-    cover = _cover(document, pages)
     # Picture pages that aren't a scan are left out, but never silently: they're named,
-    # except the first page when it's the cover. Stamped pages get a line of their own, as
-    # their few lines are read (unless cleanup takes them for running heads), and so do pages
-    # whose lines may be a stamp and are all the PDF's text, the cover too (a one-page scan).
-    unread = [index for index in blank if index or cover is None]
-    if unread:
-        what = (
-            "is a picture with no text, so it wasn't read. It may need OCR."
-            if len(unread) == 1
-            else "are pictures with no text, so they weren't read. They may need OCR."
-        )
-        warnings.append(f"{_some_pages(unread).capitalize()} {what}")
-    unread = [index for index in stamped if index or cover is None] + lone
-    if unread:
-        what = (
-            "is a picture with only a few lines of text at the edge. It may need OCR."
-            if len(unread) == 1
-            else "are pictures with only a few lines of text at the edge. They may need OCR."
-        )
-        warnings.append(f"{_some_pages(unread).capitalize()} {what}")
+    # except the first page when it's the cover, and the OCR add-on can read them. Stamped
+    # pages get a line of their own, as their few lines are read (unless cleanup takes them
+    # for running heads), and so do pages whose lines may be a stamp and are all the PDF's
+    # text, the cover too (a one-page scan).
+    unread_blank = [index for index in blank if index or cover is None]
+    if unread_blank:
+        warnings.append(picture_pages_warning(unread_blank))
+    unread_stamped = [index for index in stamped if index or cover is None] + lone
+    if unread_stamped:
+        warnings.append(picture_pages_warning(unread_stamped, stamped=True))
     private_pages = [page.index for page in pages if page.mostly_private]
     if private_pages:
         warnings.append(
@@ -508,12 +537,32 @@ def _read_document(
         cover=cover,
         raw=raw,
         warnings=tuple(warnings),
+        # The pages named above: the OCR add-on can read them.
+        picture_pages=tuple(sorted(unread_blank + unread_stamped)),
     )
     # The chapters as found: every block of text, with only the layout repaired.
     as_found = clean(book, CleanupOptions.keep_everything()).book.chapters
     if not as_found:
         raise InvalidEbookError(f"{path.name} has no readable text")
-    return Book(book.title, book.authors, None, as_found, book.cover, raw, book.warnings)
+    return replace(book, chapters=as_found, raw=raw)
+
+
+def picture_pages_warning(indices: Sequence[int], *, stamped: bool = False) -> str:
+    """The book's warning for picture pages (0-based) that weren't read: "Pages 2 and 4 are
+    pictures with no text, so they weren't read. They may need OCR.", or for ``stamped``
+    pages, "... pictures with only a few lines of text at the edge. ..." (their few lines
+    are read). It ends in :data:`NEEDS_OCR`, which is how the window finds it."""
+    one = len(indices) == 1
+    if stamped:
+        what = "is a picture" if one else "are pictures"
+        what += " with only a few lines of text at the edge."
+    else:
+        what = (
+            "is a picture with no text, so it wasn't read."
+            if one
+            else "are pictures with no text, so they weren't read."
+        )
+    return f"{_some_pages(indices).capitalize()} {what} {'It' if one else 'They'} {NEEDS_OCR}"
 
 
 def _lost_pages(pages: Sequence[_Page], blocks: Sequence[_PageBlock]) -> list[int]:
@@ -602,10 +651,15 @@ def _picture_pages(pages: Sequence[_Page]) -> tuple[list[int], list[int], list[i
     page of text is: pictures cover more than half of each. First the pages with no text at
     all, then the pages whose only text is a stamp that other such pages have too (see
     :func:`_stamp`), then the pages whose text has a stamp's shape but is on no other page,
-    found only when such lines are all the PDF's text (empty otherwise)."""
+    found only when such lines are all the PDF's text (empty otherwise). Pages read by OCR
+    are none of these: they're read."""
     stamps = {page.index: stamp for page in pages if (stamp := _stamp(page)) is not None}
     repeats = Counter(stamps.values())
-    blank = [page.index for page in pages if page.picture_share > 0.5 and page.chars == 0]
+    blank = [
+        page.index
+        for page in pages
+        if page.picture_share > 0.5 and page.chars == 0 and not page.scanned
+    ]
     stamped = [index for index, stamp in stamps.items() if repeats[stamp] > 1]
     # Last, the pages whose lines have a stamp's shape but are on no other page, when such
     # lines are all the text the PDF has: a scan of one page, say, or a picture book captioned
@@ -628,9 +682,10 @@ def _stamp(page: _Page) -> str | None:
     "#" (see :func:`_stamp_text`), so a stamp is the same on every page, but it has words as
     well: a page number, or a caption like "Fig. 3.", isn't a stamp. Only the same text on two
     or more picture pages counts as a stamp: a picture book's captions, or a plate's, differ
-    from page to page, and are read.
+    from page to page, and are read. A page read by OCR has no stamp: its text is what the
+    OCR model read.
     """
-    if not page.chars or page.picture_share <= 0.5:
+    if not page.chars or page.picture_share <= 0.5 or page.scanned:
         return None
     lines = [line for block in page.blocks for line in block.lines]
     edge = BAND_SHARE * page.height
@@ -1366,6 +1421,7 @@ class _PageBlock:
     section: bool = False  # a bare numeral that numbers a section (see _number_sections)
     centred: bool = False  # a short centred title over flush text (see _unit_blocks)
     sidenote: bool = False  # a note from the margin, read after its paragraph (see _margin)
+    scanned: bool = False  # a line read by OCR (``ScannedPages``), see Block.scanned
     out_of_place: bool = False  # lines a caption's block held past it (see _join_captions)
 
     @property
@@ -1401,6 +1457,7 @@ class _Page:
     rotation: int = 0  # it's read turned this many degrees clockwise (see _reading_turn)
     letters: int = 0  # the letters read
     sideways_text: str = ""  # the text set sideways, left out, with its words apart
+    scanned: bool = False  # read by OCR (``ScannedPages``), not from a text layer
 
     def shown(self, x: float, y: float) -> tuple[float, float]:
         """Where a point on the page as drawn is on the page as it's read (see :func:`_shown`)."""
@@ -1418,10 +1475,32 @@ class _Rule:
     y: float
 
 
-def _read_page(page: Any, index: int, layout: PageLayout | None = None) -> _Page:
+def _read_page(
+    page: Any, index: int, layout: PageLayout | None = None, scanned: ScannedPages | None = None
+) -> _Page:
     width, height = (float(value) for value in page.get_size())  # as shown: turned
     rotation = int(page.get_rotation()) % 360
     drawn = (height, width) if rotation in (90, 270) else (width, height)
+    ocr = scanned.page_blocks(index, width, height) if scanned is not None else None
+    if ocr is not None:  # read by OCR, from the page as it's shown
+        for block in ocr:  # never left out as a caption or a table (see Block.scanned)
+            block.scanned = True
+        return _Page(
+            index=index,
+            width=width,
+            height=height,
+            blocks=ocr,
+            chars=sum(len(line.text) for block in ocr for line in block.lines),
+            sideways=0,
+            # Pictures' bounds are given as the page is drawn, before it's turned.
+            picture_share=_picture_share(page, *drawn),
+            sizes=Counter(),
+            labelled=True,
+            objects=int(pdfium_c.FPDFPage_CountObjects(page)),
+            rotation=rotation,
+            letters=sum(c.isalpha() for block in ocr for line in block.lines for c in line.text),
+            scanned=True,
+        )
     textpage = page.get_textpage()
     private: list[str] = []
     turned: list[str] = []
@@ -3987,6 +4066,7 @@ def _block(block: _PageBlock) -> Block:
         furniture=block.furniture,
         document_index=block.document_index,
         sidenote=block.sidenote,
+        scanned=block.scanned,
         out_of_place=block.out_of_place,
     )
 

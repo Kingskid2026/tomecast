@@ -210,6 +210,7 @@ def _clean(book: Book, options: CleanupOptions) -> tuple[CleanupResult, list[int
         cover=book.cover,
         raw=book.raw,
         warnings=book.warnings,
+        picture_pages=book.picture_pages,
     )
     matter = _find_matter(own_texts, book.title, chapter_lines, index_lines, authors=book.authors)
     skipped = frozenset(i for i, kind in enumerate(matter) if kind in options.skip)
@@ -256,11 +257,18 @@ def _clean_chapter(
             lines.extend(block.lines)
             if block.document_index:
                 listed.extend(block.lines)
-        if block.role is Role.TABLE and options.tables:
+        # A block read by OCR (Block.scanned) is never left out as a table or a caption. The
+        # OCR reader reads a box the layout model calls one as text (readers.scanned's
+        # page_blocks): the label is a guess from the picture, and the model calls paragraphs
+        # captions and a list of equations a table. And each block there is one line the
+        # model wrote, so a line in the middle of a paragraph can start like a caption ("…as
+        # magnified in / Fig. 21. So, draw the line"). A caption or a table spoken is noise,
+        # never a line of the text lost.
+        if block.role is Role.TABLE and options.tables and not block.scanned:
             log.append(("tables", _plain(" / ".join(block.lines)), block.page))
             continue
-        is_figure_text = block.role is Role.CAPTION or (
-            block.role is Role.BODY and is_caption(text)
+        is_figure_text = not block.scanned and (
+            block.role is Role.CAPTION or (block.role is Role.BODY and is_caption(text))
         )
         if is_figure_text and options.captions:
             log.append(("captions", _plain(text), block.page))
