@@ -12,11 +12,12 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fake_engine import write_fake_server
 
-from tomecast import downloads
+from tomecast import downloads, hardware
 from tomecast.audio import wav_info
 from tomecast.downloads import (
     UPDATE_FAILED_NOTE,
@@ -1217,21 +1218,113 @@ def test_closing_the_window_stops_the_card_probe_at_once(
     worker.join(timeout=10)
 
     assert not worker.is_alive()
-    assert time.monotonic() - started < 3  # not the 20 s the listing may take
+    assert time.monotonic() - started < 3  # not the 120 s the listing may take
     assert len(errors) == 1 and isinstance(errors[0], Cancelled)  # stopped, not a CPU run
     assert _starts(tmp_path) == []
     assert engine not in audiocpp._RUNNING
 
 
-def test_a_card_that_doesnt_answer_isnt_taken_for_no_card(
+def test_a_card_that_doesnt_answer_is_still_tried_and_used_when_it_starts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # On a busy machine the card list can fail to answer (it hung past its limit). That's not
+    # "no card", nor a card that doesn't work: the engine starts on the card anyway, with no
+    # device index (audio.cpp picks), and the book is made there. Before, it went to the CPU
+    # with "The graphics card didn't work" (ambrose-omarchy, two RTX 3090s, load 90-130).
+    monkeypatch.setenv("FAKE_LOG", str(tmp_path / "fake.log"))
+    card = "NVIDIA GeForce RTX 3090"
+    env = {"FAKE_LIST_FAIL": "1", "FAKE_GGML_DEVICES": json.dumps([card])}
+    stalled = write_fake_server(tmp_path / "audiocpp_server", env)
+    builds = {AUDIOCPP_VULKAN.slot: tmp_path / "engine", ESPEAK_NG.slot: tmp_path / "espeak"}
+
+    with AutoKokoro(tmp_path / "data", executable=stalled, startup_timeout=20) as engine:
+        assert (engine.backend, engine.device) == ("vulkan", None)
+        assert engine.warning is None and engine.fell_back is False
+        assert (engine.gpu_description, engine.device_label) == (card, "NVIDIA GEFORCE RTX 3090")
+        assert engine.proves(builds) == builds  # a book made on the card proves the build
+        engine.synthesize("Every sentence on the card.", tmp_path / "a.wav")
+
+    (start,) = _starts(tmp_path)
+    config = start["config"]
+    assert isinstance(config, dict)
+    assert config["backend"] == "vulkan" and "device" not in config
+    assert [e["backend"] for e in _events(tmp_path) if e["event"] == "voiced"] == ["vulkan"]
+
+
+def test_a_card_that_doesnt_answer_and_doesnt_name_itself_is_named_by_its_device(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("FAKE_LOG", str(tmp_path / "fake.log"))
-    stalled = write_fake_server(tmp_path / "audiocpp_server", {"FAKE_LIST_FAIL": "1"})
+    env = {"FAKE_LIST_FAIL": "1", "FAKE_LOADED_DEVICE": "1"}  # no ggml device lines logged
+    stalled = write_fake_server(tmp_path / "audiocpp_server", env)
+
+    with AutoKokoro(tmp_path / "data", executable=stalled, startup_timeout=20) as engine:
+        assert engine.backend == "vulkan" and engine.fell_back is False
+        assert engine.gpu_description == "Vulkan1"  # never "" (that would mean the CPU)
+
+
+def test_the_card_named_is_the_one_the_model_was_loaded_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_LOG", str(tmp_path / "fake.log"))
+    cards = ["NVIDIA GeForce RTX 3090", "AMD Radeon 860M Graphics (RADV KRACKAN1)"]
+    env = {"FAKE_LIST_FAIL": "1", "FAKE_LOADED_DEVICE": "1", "FAKE_GGML_DEVICES": json.dumps(cards)}
+    stalled = write_fake_server(tmp_path / "audiocpp_server", env)
+
+    with AutoKokoro(tmp_path / "data", executable=stalled, startup_timeout=20) as engine:
+        assert engine.gpu_description == cards[1]
+        assert engine.device_label == "AMD RADEON 860M"
+
+
+@pytest.mark.parametrize("failure", ["FAKE_CRASH_VULKAN", "FAKE_REPORT_BACKEND"])
+def test_a_card_that_doesnt_answer_and_then_fails_to_start_falls_back_with_the_note(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    monkeypatch.setenv("FAKE_LOG", str(tmp_path / "fake.log"))
+    env = {"FAKE_LIST_FAIL": "1", failure: "cpu" if failure == "FAKE_REPORT_BACKEND" else "1"}
+    stalled = write_fake_server(tmp_path / "audiocpp_server", env)
 
     with AutoKokoro(tmp_path / "data", executable=stalled, startup_timeout=20) as engine:
         assert engine.warning == audiocpp.CPU_FALLBACK_NOTE  # "didn't work", not "none found"
         assert engine.fell_back is True
+        assert (engine.backend, engine.device_label, engine.gpu_description) == ("cpu", "CPU", "")
+        engine.synthesize("Nothing is lost on the CPU either.", tmp_path / "a.wav")
+
+    configs = [start["config"] for start in _starts(tmp_path)]
+    assert [c["backend"] for c in configs if isinstance(c, dict)] == ["vulkan", "cpu"]
+
+
+def test_a_card_that_doesnt_answer_and_runs_out_of_memory_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_LOG", str(tmp_path / "fake.log"))
+    env = {"FAKE_LIST_FAIL": "1", "FAKE_OOM_VULKAN_START": "1"}
+    stalled = write_fake_server(tmp_path / "audiocpp_server", env)
+
+    with AutoKokoro(tmp_path / "data", executable=stalled, startup_timeout=20) as engine:
+        assert engine.warning == audiocpp.OUT_OF_MEMORY_NOTE
+        assert engine.out_of_memory is True and engine.backend == "cpu"
+
+
+def test_a_card_slow_to_answer_is_waited_for_and_used(
+    tmp_path: Path, fake_server: Path, with_devices: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The listing takes 1.5 real seconds, a minute on the listing's clock (sped up 40 times):
+    # longer than the old 20 s limit, well inside the new one. It's waited for, and the card
+    # it names is used, with the progress line said once.
+    start = time.monotonic()
+    fast = SimpleNamespace(monotonic=lambda: start + (time.monotonic() - start) * 40)
+    monkeypatch.setattr(hardware, "time", fast)
+    monkeypatch.setenv("FAKE_LIST_DELAY", "1.5")
+    told: list[bool] = []
+
+    engine = AutoKokoro(tmp_path / "data", executable=fake_server, startup_timeout=20)
+    engine.on_slow_listing = lambda: told.append(True)
+    with engine:
+        assert (engine.backend, engine.device) == ("vulkan", 0)
+        assert engine.device_label == "NVIDIA RTX PRO 1000"
+        assert engine.warning is None and engine.fell_back is False
+    assert told == [True]
 
 
 @pytest.mark.parametrize("broken", ["FAKE_LIST_FAIL", "FAKE_LIST_HANG"])
@@ -1471,9 +1564,12 @@ def test_no_build_that_can_list_the_cards_is_still_no_verdict(
 
 
 def _quick_list_devices(
-    executable: Path | str, timeout: float = 20, cancelled: Callable[[], bool] | None = None
+    executable: Path | str,
+    timeout: float = 20,
+    cancelled: Callable[[], bool] | None = None,
+    slow: Callable[[], None] | None = None,
 ) -> list[GpuDevice] | None:
-    return list_devices(executable, timeout=2, cancelled=cancelled)  # a hang, without the wait
+    return list_devices(executable, timeout=2, cancelled=cancelled, slow=slow)  # no wait
 
 
 def _listings(tmp_path: Path) -> list[dict[str, object]]:

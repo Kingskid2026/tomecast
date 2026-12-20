@@ -24,6 +24,9 @@ with it) change how it behaves:
                           voices it: a graphics card whose driver hasn't compiled the engine's
                           shaders yet (an empty shader cache, #110)
 ``FAKE_START_DELAY``      seconds before it starts serving (a slow first start)
+``FAKE_LIST_DELAY``       seconds ``--list-devices`` waits before it answers (a busy driver)
+``FAKE_GGML_DEVICES``     a JSON list of card descriptions ggml logs at a Vulkan start, as
+                          ``ggml_vulkan: 0 = <description> (<driver>) | uma: 0 | ...``
 ``FAKE_OOM_VULKAN_AFTER`` on the Vulkan backend, requests after this many log ggml's lines and
                           fail with HTTP 500, and the server stays up: what Kokoro did when the
                           graphics card was out of memory (``OOM_KOKORO_*``);
@@ -129,6 +132,7 @@ FAKE_SERVER = textwrap.dedent(
                 listed.write(json.dumps({"event": "list", "exe": sys.argv[0]}) + "\\n")
         if os.environ.get("FAKE_LIST_HANG"):
             time.sleep(60)
+        time.sleep(float(os.environ.get("FAKE_LIST_DELAY", "0")))  # a busy driver
         if os.environ.get("FAKE_LIST_FAIL"):
             sys.exit(3)  # crashed while asking the driver
         print("ggml_vulkan: Found 2 Vulkan devices", file=sys.stderr)
@@ -143,6 +147,12 @@ FAKE_SERVER = textwrap.dedent(
     log.flush()
     with open(os.environ["FAKE_LOG"]) as earlier:  # which start this is (1 for the first)
         START = sum(1 for line in earlier if '"event": "start"' in line)
+    if config["backend"] == "vulkan" and os.environ.get("FAKE_GGML_DEVICES"):
+        cards = json.loads(os.environ["FAKE_GGML_DEVICES"])
+        print(f"ggml_vulkan: Found {len(cards)} Vulkan devices:", file=sys.stderr)
+        for number, card in enumerate(cards):
+            print(f"ggml_vulkan: {number} = {card} (fake) | uma: 0 | fp16: 1 | warp size: 32",
+                  file=sys.stderr, flush=True)
 
     import ctypes, signal
     ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE, 0: its crashes write no core dump
