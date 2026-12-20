@@ -10,6 +10,7 @@ import socket
 import sys
 from collections.abc import Iterator, Sequence
 from pathlib import Path
+from typing import TextIO
 
 from PySide6.QtCore import QSocketNotifier, QTimer, QUrl
 from PySide6.QtGui import QFontDatabase, QGuiApplication, QIcon
@@ -57,17 +58,65 @@ def _image_provider() -> tuple[QQmlImageProviderBase | None, CoverSink | None]:
     return provider, provider.set_cover
 
 
+class _AfterHangUp:
+    """``sys.stdout`` or ``sys.stderr`` after a hang-up: the terminal it wrote to may be gone, so
+    a write or flush that fails (EIO, EPIPE) is dropped instead of raised. Otherwise the first
+    thing said while quitting (a warning, a traceback) would stop the quit half-way, and a book
+    being packaged would be left half-written. Once a write fails, the stream's file descriptor
+    goes to the null device, so Python's own flush as it exits doesn't fail either. A stream
+    that is still there (``2> log``) keeps getting everything."""
+
+    def __init__(self, stream: TextIO) -> None:
+        self.stream = stream
+        # The command line's own terminal streams (cli._TerminalText) know about hang-ups:
+        # told, each drops its own errors, so one stream's dead terminal can't silence the other.
+        if isinstance(getattr(stream, "hung_up", None), bool):
+            with contextlib.suppress(Exception):
+                stream.hung_up = True  # type: ignore[attr-defined]
+
+    def write(self, text: str) -> int:
+        with self._unless_gone():
+            self.stream.write(text)
+        return len(text)
+
+    def flush(self) -> None:
+        with self._unless_gone():
+            self.stream.flush()
+
+    def __getattr__(self, name: str) -> object:  # encoding, fileno, isatty and the rest
+        return getattr(self.stream, name)
+
+    @contextlib.contextmanager
+    def _unless_gone(self) -> Iterator[None]:
+        try:
+            yield
+        except (OSError, ValueError):  # ValueError: the stream was closed
+            with contextlib.suppress(OSError, ValueError, AttributeError):
+                nowhere = os.open(os.devnull, os.O_WRONLY)
+                try:
+                    os.dup2(nowhere, self.stream.fileno())
+                finally:
+                    os.close(nowhere)
+
+
 @contextlib.contextmanager
 def quit_on_signals(app: QGuiApplication) -> Iterator[None]:
-    """Quit cleanly on SIGTERM (logout, ``kill``) and Ctrl-C while the window runs.
+    """Quit cleanly on SIGTERM (logout, ``kill``), Ctrl-C and a hang-up (SIGHUP: the terminal
+    that started the window closed, an ssh session dropped) while the window runs.
 
     Python only runs signal handlers between bytecodes, and Qt's event loop keeps it inside C++,
     so without this the signals would be ignored until the system gave up and killed Tomecast
     (leaving no chance to stop the voice engine tidily). Python's C-level handler writes a byte
-    to a socket that Qt watches; reading that byte runs Python again, and so the handler.
+    to a socket that Qt watches; reading that byte runs Python again, and so the handler. A
+    hang-up would otherwise end the process at once: a book being packaged wouldn't be written,
+    and its hidden ``.partial`` file would stay in the book's folder.
 
     The quit is queued, so a signal that comes before the event loop runs (while the window
     starts) quits as soon as it does: ``app.quit()`` on its own does nothing until then.
+
+    A hang-up under ``nohup`` (SIGHUP ignored from the start) stays ignored. After a hang-up,
+    ``sys.stdout`` and ``sys.stderr`` drop write errors (:class:`_AfterHangUp`) until the
+    ``with`` block ends. The previous handlers are put back as it ends.
     """
     reader, writer = socket.socketpair()
     reader.setblocking(False)
@@ -80,21 +129,36 @@ def quit_on_signals(app: QGuiApplication) -> Iterator[None]:
                 pass
 
     notifier.activated.connect(drain)
+    streams: dict[str, TextIO] = {}  # what sys.stdout and sys.stderr were before a hang-up
 
-    def ask_to_quit(*_: object) -> None:
+    def ask_to_quit(signum: int, _frame: object) -> None:
+        if sys.platform != "win32" and signum == signal.SIGHUP and not streams:
+            for name in ("stdout", "stderr"):
+                stream = getattr(sys, name)
+                if stream is not None:
+                    streams[name] = stream
+                    setattr(sys, name, _AfterHangUp(stream))
         QTimer.singleShot(0, app.quit)
 
+    signals = [signal.SIGTERM, signal.SIGINT]
+    if sys.platform != "win32" and signal.getsignal(signal.SIGHUP) is not signal.SIG_IGN:
+        signals.append(signal.SIGHUP)
     previous_fd = signal.set_wakeup_fd(writer.fileno(), warn_on_full_buffer=False)
-    previous = {sig: signal.signal(sig, ask_to_quit) for sig in (signal.SIGTERM, signal.SIGINT)}
+    previous = {sig: signal.signal(sig, ask_to_quit) for sig in signals}
     try:
         yield
     finally:
         for sig, handler in previous.items():
-            signal.signal(sig, handler)
+            signal.signal(sig, signal.SIG_DFL if handler is None else handler)
         signal.set_wakeup_fd(previous_fd)
         notifier.setEnabled(False)
         reader.close()
         writer.close()
+        for name, stream in streams.items():
+            guarded = getattr(sys, name)
+            if isinstance(guarded, _AfterHangUp) and guarded.stream is stream:
+                guarded.flush()  # what's left goes now, or nowhere if the terminal is gone
+                setattr(sys, name, stream)
 
 
 def run(argv: Sequence[str] | None = None) -> int:
@@ -112,9 +176,10 @@ def run(argv: Sequence[str] | None = None) -> int:
     load_fonts()
 
     provider, cover_sink = _image_provider()
-    # From before the backend starts its worker thread until finish() has stopped it, SIGTERM
-    # and Ctrl-C ask the window to quit. Python's default (KeyboardInterrupt) would otherwise
-    # leave run() with the thread still running, for Qt to destroy: SIGABRT and a core dump.
+    # From before the backend starts its worker thread until finish() has stopped it, SIGTERM,
+    # Ctrl-C and a hang-up ask the window to quit. Python's defaults (KeyboardInterrupt, or
+    # ending at once) would otherwise leave run() with the thread still running, for Qt to
+    # destroy (SIGABRT and a core dump), or leave a book half-packaged.
     with quit_on_signals(app):
         # The backend is created before the QML engine and outlives it.
         backend = Backend(cover_sink=cover_sink)

@@ -324,22 +324,25 @@ def test_a_title_page_titled_with_a_credit_line_is_front_matter() -> None:
 
 
 @pytest.mark.parametrize(
-    ("title", "front"),
+    ("title", "text", "front"),
     [
-        ("by Lewis Carroll", True),
-        ("Translated by Isabel F. Hapgood", True),
-        ("BY MARK TWAIN", True),  # the author
-        ("BY THE SEA", False),
-        ("By Moonlight", False),
-        ("BY MOONLIGHT", False),
+        ("by Lewis Carroll", "LONDON: MACMILLAN AND CO. 1865.", True),
+        ("Translated by Isabel F. Hapgood", "New York: Thomas Y. Crowell & Co.", True),
+        ("BY MARK TWAIN", "Illustrated", True),  # the author
+        # A title page's credit with an epigraph under it: the epigraph is the book's.
+        ("by Lewis Carroll", BY_THE_SEA, False),
+        ("BY THE SEA", BY_THE_SEA, False),
+        ("By Moonlight", BY_THE_SEA, False),
+        ("BY MOONLIGHT", BY_THE_SEA, False),
     ],
 )
-def test_a_short_section_titled_with_a_credit_line(title: str, front: bool) -> None:
+def test_a_short_section_titled_with_a_credit_line(title: str, text: str, front: bool) -> None:
     """A credit line as a title marks a title page when it can't be a poem's title: "by" in
-    lowercase, as Project Gutenberg sets it, a translator's credit, or the author's name."""
+    lowercase, as Project Gutenberg sets it, a translator's credit, or the author's name. A
+    sentence of the book's own under it (an epigraph, a poem) is read, title page and all."""
     book = _book(
         ("Titlepage", ()),
-        (title, (BY_THE_SEA,)),
+        (title, (text,)),
         ("Chapter 1", (LONG,)),
         title="Poems",
         authors=("Mark Twain",),
@@ -349,7 +352,7 @@ def test_a_short_section_titled_with_a_credit_line(title: str, front: bool) -> N
 
     assert result.matter == (Matter.FRONT, Matter.FRONT if front else None, None)
     if not front:
-        _assert_voiced(result, BY_THE_SEA)
+        _assert_voiced(result, text)
 
 
 def test_short_sections_are_front_matter_only_in_the_first_few_sections() -> None:

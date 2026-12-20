@@ -27,14 +27,17 @@ from tomecast.speed import (
     WORDS_PER_MINUTE,
     Speeds,
     audio_minutes,
+    audiobook_bytes,
     engine_speed,
     forget_speeds,
     known_speed,
     make_minutes,
     measure,
+    pieces_bytes,
     probe,
     remember_speed,
     speed_key,
+    spoken_words,
 )
 
 
@@ -471,6 +474,28 @@ def test_the_estimates() -> None:
     # Making it stops getting quicker at 1.5x: faster than that is a quick time-stretch.
     assert make_minutes(hour, 3.0, 4.0) == make_minutes(hour, 1.5, 4.0) == 10
     assert make_minutes(hour, 1.0, 0) == 0
+
+
+def test_the_disk_space_estimates() -> None:
+    hour = WORDS_PER_MINUTE * 60
+    # The voiced pieces are 16-bit mono WAVs: Kokoro's 24 kHz is 172.8 MB an hour.
+    assert pieces_bytes(hour, 1.0) == 24_000 * 2 * 3600
+    # Kokoro speaks at 1.5x at most; the rest is a time-stretch when the book is made.
+    assert pieces_bytes(hour, 3.0) == pieces_bytes(hour, 1.5) == 24_000 * 2 * 2400
+    # The premium voice's are 44.1 kHz, and always spoken at 1.0.
+    assert pieces_bytes(hour, 1.0, premium=True) == pieces_bytes(hour, 2.0, premium=True)
+    assert pieces_bytes(hour, 1.0, premium=True) == 44_100 * 2 * 3600
+    # The audiobook is 64 kbps, M4B or MP3: 28.8 MB an hour, at the speed it's played.
+    assert audiobook_bytes(hour, 1.0) == 28_800_000
+    assert audiobook_bytes(hour, 2.0) == 14_400_000
+
+
+def test_unspaced_scripts_count_each_character_as_a_word() -> None:
+    assert spoken_words("It was a dark night.") == 5
+    assert spoken_words("學而時習之，不亦說乎？") == 9  # not 1
+    assert spoken_words("Chapter 1 學而第一") == 6
+    assert spoken_words("ひらがなとカタカナ") == 9
+    assert spoken_words("안녕하세요 세계") == 2  # Korean has spaces between words
 
 
 def test_the_speed_test_sentences_fit_in_one_request() -> None:

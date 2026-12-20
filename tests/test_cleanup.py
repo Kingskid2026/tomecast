@@ -356,6 +356,165 @@ def test_a_chapter_of_only_notes_goes_whole_with_them_and_keeps_its_name_otherwi
         assert kept[1] == Chapter("Notes", ("A note.",))
 
 
+def _book_with_note(note: str) -> Book:
+    """A chapter of one paragraph, with ``note`` as its footnote."""
+    blocks = (
+        Block(("The war went on for four long years, and then it stopped.",), page=0),
+        Block((note,), role=Role.FOOTNOTE, page=0),
+    )
+    return Book("B", (), None, (), raw=(RawChapter("One", blocks),))
+
+
+def _note_as_read(note: str) -> tuple[tuple[str, ...], list[str]]:
+    """``note`` as cleanup reads it at the chapter's end, and as it logs it when dropped."""
+    at_end = clean(_book_with_note(note), CleanupOptions(footnotes="end"))
+    dropped = clean(_book_with_note(note))
+    assert at_end.book.chapters[0].paragraphs[0].startswith("The war went on")
+    logged = [r.text for r in dropped.removed if r.rule == "footnotes"]
+    return at_end.book.chapters[0].paragraphs[1:], logged
+
+
+@pytest.mark.parametrize(
+    "note",
+    [
+        "1865 was the year the war ended.",
+        "1,000 men came over the hill that night.",
+        "3.5 metres of rope were let down the well.",
+        "1865. The year the war ended.",
+        "100,000 copies were sold in the first year.",
+        "2.5 miles from the town, on the old road.",
+        "19th-century editions leave this line out.",
+        "90s reprints set it in full.",
+        "3:16 is the verse he quoted.",
+        "3/4 of the first printing was lost.",
+        "3% of the copies were sent back.",
+        "3, 4 and 5 are the pages he means.",
+        "1 + cosh u sinh u cosh u + 1",  # McMahon, "Hyperbolic Functions", a formula as a note
+        "2 = 1 + 1, as the first proof shows.",
+        "1\u202f000 men came home that summer.",  # thousands set with a narrow no-break space
+        "10\u2009000 copies were sold.",  # and with a thin space
+        "2\u2007500 copies were sent back.",  # and with a figure space
+        "10\u00a0000 copies were sold.",  # and with a no-break space
+        "1 000 men came home that summer.",  # and with a plain one
+        "1 000 000 copies were sold.",
+        "3\u202f5 is how the table sets it.",
+        "3 \u00bd miles from the town.",
+        "3\u00bd miles from the town.",
+        "2 \u2153 of the first printing was lost.",
+        "3 1/2 miles from the town, on the old road.",  # a mixed number as plain text sets it
+        "12 1/2 miles from the town.",
+        "1 1/4 inches of rain fell that night.",
+        "3 1\u20442 miles from the town.",  # with a fraction slash
+        "50 % des hommes sont venus.",  # a percent sign set apart, as French sets it
+        "50\u00a0% des hommes sont venus.",  # with a no-break space
+        "100\u202f% des exemplaires.",  # with a narrow no-break space
+        "5 \u2030 of the copies were sent back.",
+        "40 \u00b0 of frost were measured that night.",
+        "12  000 men came home that summer.",  # thousands after two spaces
+        "12.\u202f000 men came home that summer.",  # after a "." and a narrow no-break space
+    ],
+)
+def test_a_note_that_opens_with_a_number_keeps_all_its_digits(note: str) -> None:
+    """A note's own label can be a number of up to three digits, but a number that goes on
+    (more digits, ",000", ".5", "th", ":16", "%", a thousands group after a narrow or thin
+    space, a fraction such as "½" or "1/2", a spaced "%" or "°") or starts a formula
+    ("1 + cosh u") is the note's first word, not its label. Every word of the note is read,
+    every digit included. Cleanup sets every space as a plain one."""
+    spoken, logged = _note_as_read(note)
+
+    read = " ".join(note.split())
+    assert spoken == (read,)
+    assert logged == [note]
+
+
+@pytest.mark.parametrize(
+    ("label", "text"),
+    [
+        ("12 ", "See Smith, Life of Johnson, vol. ii, p. 41."),
+        ("3. ", "Ibid."),
+        ("4) ", "Cf. the first edition, which leaves the line out."),
+        ("3.", "Ibid., p. 12."),
+        ("12\u00a0", "See Smith."),
+        ("12\u202f", "See Smith."),
+        (_marked("^5^ "), "Ibid., p. 9."),
+        (_marked("^12^ "), "1865 was the year the war ended."),
+        ("1", "The White Rabbit is thought to be modelled on Henry Liddell."),
+        ("1", "\u201cThe White Rabbit\u201d is thought to be modelled on Henry Liddell."),
+        ("* ", "December the twenty-fifth."),
+        ("\u2020 ", "December the twenty-fifth."),
+        ("12 ", "1865 was the year the war ended."),
+        ("7. ", "3.5 metres of rope were let down the well."),
+        ("8) ", "1,000 men came over the hill that night."),
+    ],
+)
+def test_a_notes_own_label_is_all_of_it_that_goes(label: str, text: str) -> None:
+    """A note's own label goes ("12 See…" reads "See…", and "1The…", as LibreOffice runs a
+    label into the first word, reads "The…"), and every word after it is read, a number
+    that opens the note's text included ("12 1865 was…" reads "1865 was…")."""
+    spoken, logged = _note_as_read(label + text)
+
+    assert spoken == (text,)
+    assert logged == [text]
+
+
+@pytest.mark.parametrize(
+    ("note", "read"),
+    [
+        ("12 250 men came over the hill.", "12 250 men came over the hill."),
+        ("3 \u00bd of the ships came back.", "3 \u00bd of the ships came back."),
+        ("3 1/2 of the ships came back.", "3 1/2 of the ships came back."),
+        ("12  250 men came over the hill.", "12 250 men came over the hill."),
+        ("4. 100 men came over the hill.", "100 men came over the hill."),
+        ("5) 250 men came over the hill.", "250 men came over the hill."),
+    ],
+)
+def test_a_label_that_could_start_a_number_is_read(note: str, read: str) -> None:
+    """A plain label before a three-digit number or a fraction can't be told from the first
+    digits of one number ("1 000", "3 ½", "3 1/2"), so it is read with them: a doubtful label is
+    spoken rather than real digits lost. A label with "." or ")" after it still goes."""
+    spoken, _ = _note_as_read(note)
+
+    assert spoken == (read,)
+
+
+def test_a_note_in_an_html_book_that_opens_with_a_number_is_read_whole(tmp_path: Path) -> None:
+    """The bug sweep's case, from a reader: notes that open with a year or a number of
+    thousands lost their first digits ("1865 was" read "5 was", "1,000 men" read ",000 men",
+    and "1 000 men", set with a narrow no-break space, read "000 men"), and so did a mixed
+    number ("3 1/2 miles" read "1/2 miles") and a French percent ("50 % des" read "% des")."""
+    notes = (
+        "1865 was the year the war ended.",
+        "1,000 men came home that summer.",
+        "1\u202f000 men came home that summer.",
+        "3 1/2 miles from the town, on the old road.",
+        "50\u00a0% des hommes sont venus.",
+    )
+    path = tmp_path / "notes.html"
+    path.write_text(
+        "<!DOCTYPE html><html lang='en'><head><title>Notes</title></head><body>"
+        "<h1>Chapter 1</h1><p>The war went on for four long years"
+        "<a epub:type='noteref' href='#n1'>1</a>, and then it stopped.</p>"
+        f"<aside epub:type='footnote' id='n1'><p>{notes[0]}</p></aside>"
+        f"<p class='foot'>{notes[1]}</p>"
+        f"<aside epub:type='footnote' id='n2'><p>{notes[2]}</p></aside>"
+        f"<aside epub:type='footnote' id='n3'><p>{notes[3]}</p></aside>"
+        f"<aside epub:type='footnote' id='n4'><p>{notes[4]}</p></aside></body></html>",
+        encoding="utf-8",
+    )
+
+    result = clean(read_html(path), CleanupOptions(footnotes="end"))
+
+    assert result.book.chapters == (
+        Chapter(
+            "Chapter 1",
+            (
+                "The war went on for four long years, and then it stopped.",
+                *(" ".join(note.split()) for note in notes),
+            ),
+        ),
+    )
+
+
 # The marker characters in a book's own text, as a medieval or an icon font puts them there:
 # raw, and as character references in markup.
 SCRIBE = (
@@ -720,7 +879,6 @@ def test_back_matter_after_the_last_numbered_chapter() -> None:
     assert find_matter(book) == (None, None, None, Matter.ALSO_BY, Matter.INDEX, Matter.INDEX)
 
 
-# Standard Ebooks' "Uncopyright" (CC0): its paragraphs before the longest (SE_UNCOPYRIGHT).
 SE_UNCOPYRIGHT_OPENING = (
     "May you do good and not evil. May you find forgiveness for yourself and forgive others. "
     "May you share freely, never taking more than you give.",
@@ -737,7 +895,8 @@ SE_UNCOPYRIGHT_OPENING = (
     "this ebook in any country other than the United States.",
 )
 
-# Standard Ebooks' "Uncopyright" (CC0), its longest paragraph.
+
+# The longest paragraph of Standard Ebooks' Uncopyright (CC0), 161 words.
 SE_UNCOPYRIGHT = (
     "Non-authorship activities performed on items that are in the public domain\u2014so-called "
     "\u201csweat of the brow\u201d work\u2014don\u2019t create a new copyright. That means that "
@@ -746,17 +905,32 @@ SE_UNCOPYRIGHT = (
     "this ebook release their contributions under the terms in the CC0 1.0 Universal Public "
     "Domain Dedication, thus dedicating to the worldwide public domain all of the work "
     "they\u2019ve done on this ebook, including but not limited to metadata, the titlepage, "
-    "imprint, colophon, this Uncopyright, and any changes or enhancements to, or markup on, "
-    "the original text and artwork. This dedication doesn\u2019t change the copyright status "
-    "of the source text or artwork. We make this dedication in the interest of enriching our "
-    "global cultural heritage, to promote free and libre culture around the world, and to give "
-    "back to the unrestricted culture that has given all of us so much."
+    "imprint, colophon, this Uncopyright, and any changes or enhancements to, or markup on, the "
+    "original text and artwork. This dedication doesn\u2019t change the copyright status of the "
+    "source text or artwork. We make this dedication in the interest of enriching our global "
+    "cultural heritage, to promote free and libre culture around the world, and to give back "
+    "to the unrestricted culture that has given all of us so much."
 )
 
 
 def test_an_uncopyright_is_a_copyright_page() -> None:
     """Standard Ebooks call their public-domain dedication "Uncopyright". Theirs is 345
-    words, with no copyright notice to find it by its text."""
+    words, with no copyright notice to find it by its text. Its long paragraphs are an e-book
+    producer's, not the book's own."""
+    book = _book(
+        ("Chapter 1", (WORDS_200,)),
+        (
+            "Uncopyright",
+            (" ".join(["word"] * 91) + " end.", " ".join(["word"] * 91) + " end.", SE_UNCOPYRIGHT),
+        ),
+    )
+
+    assert find_matter(book) == (None, Matter.COPYRIGHT)
+
+
+def test_an_uncopyright_with_its_opening_is_a_copyright_page() -> None:
+    """Standard Ebooks' "Uncopyright" with its real opening paragraphs, which talk of the
+    public domain and the ebook: still a copyright page."""
     book = _book(
         ("Chapter 1", (WORDS_200,)),
         ("Uncopyright", (*SE_UNCOPYRIGHT_OPENING, SE_UNCOPYRIGHT)),
@@ -1910,8 +2084,6 @@ def test_a_short_note_on_the_edition_is_still_front_matter(title: str) -> None:
     assert find_matter(book) == (Matter.FRONT, None, None)
 
 
-# The Scarlet Letter's "Preface to the Second Edition" (Hawthorne, 1850): its first sentences,
-# one paragraph of more than 100 words that says nothing of rights.
 SCARLET_PREFACE_LONG = (
     f"{SCARLET_PREFACE} It could hardly have been more violent, indeed, had he burned down the "
     "Custom-House, and quenched its last smoking ember in the blood of a certain venerable "
@@ -1921,7 +2093,8 @@ SCARLET_PREFACE_LONG = (
     "purpose to alter or expunge whatever might be found amiss, and to make the best "
     "reparation in his power for the atrocities of which he has been adjudged guilty."
 )
-# A copyright page's notice, one long paragraph.
+
+
 LONG_NOTICE = (
     "Copyright 1998 by the Estate of the Author. All rights reserved. No part of this "
     "publication may be reproduced, stored in a retrieval system, or transmitted, in any form "
@@ -2082,22 +2255,28 @@ def test_a_title_page_without_a_title_is_still_front_matter(
     assert find_matter(book)[0] is kind
 
 
-def test_a_title_and_its_credit_is_front_matter_in_a_file_without_an_author() -> None:
+def test_a_title_and_its_credit_over_the_first_storys_heading_is_read() -> None:
     """An old Project Gutenberg TXT file (advsh10.txt) gives neither its title nor its
-    author: the book is titled by the file's name, and its title page is one line."""
+    author: the book is titled by the file's name. Its first section holds the title page on
+    one line, the stories run together and the first story's heading. Nothing says the
+    heading isn't the book's, so the section is read rather than lose it (finish #146)."""
     opening = (
         "THE ADVENTURES OF SHERLOCK HOLMES by ARTHUR CONAN DOYLE",
         "A Scandal in Bohemia The Red-headed League The Man with the Twisted Lip",
         "ADVENTURE I. A SCANDAL IN BOHEMIA",
     )
-    book = _book(
-        ("", opening),
-        ("I.", _prose("Holmes", 2)),
-        ("II.", _prose("Watson", 2)),
-        ("III.", _prose("Irene", 2)),
-        title="files_1661_old_advsh10",
+    result = clean(
+        _book(
+            ("", opening),
+            ("I.", _prose("Holmes", 2)),
+            ("II.", _prose("Watson", 2)),
+            ("III.", _prose("Irene", 2)),
+            title="files_1661_old_advsh10",
+        )
     )
-    assert find_matter(book)[0] is Matter.FRONT
+
+    assert result.matter == (None, None, None, None)
+    _assert_planned(result, *opening)
 
 
 PARADISE_LOST = (
@@ -2173,6 +2352,138 @@ def test_a_short_untitled_piece_doesnt_end_the_opening_run() -> None:
         None, Matter.FRONT, Matter.FRONT, Matter.FRONT, Matter.CONTENTS, None, None,
     )  # fmt: skip
     _assert_planned(result, WALDEN_EPIGRAPH, *(p for _, text in sections[5:] for p in text))
+
+
+# The Gold-Bug's motto (Poe, 1843).
+GOLD_BUG_MOTTO = (
+    "What ho! what ho! this fellow is dancing mad! He hath been bitten by the Tarantula.",
+    "All in the Wrong.",
+)
+
+
+@pytest.mark.parametrize("heading", ["The Gold-Bug", "THE GOLD-BUG.", ""])
+def test_a_motto_under_the_books_title_is_read(heading: str) -> None:
+    """finish #94: a section titled with the book's title was a half-title page whatever it
+    held, so The Gold-Bug's motto under its title was skipped. A line of the book's own text
+    that ends a sentence keeps the section, heading and all. Without a heading, the title is
+    the section's first line."""
+    under = GOLD_BUG_MOTTO if heading else ("THE GOLD-BUG.", *GOLD_BUG_MOTTO)
+    sections = (
+        (heading, under),
+        ("I", _prose("Legrand", 2)),
+        ("II", _prose("Jupiter", 2)),
+        ("III", _prose("Kidd", 2)),
+    )
+    result = clean(_book(*sections, title="The Gold-Bug"))
+
+    assert result.matter == (None,) * 4
+    _assert_planned(result, *(line for _, text in sections for line in text))
+
+
+@pytest.mark.parametrize(
+    "under",
+    [
+        ("Edgar Allan Poe",),
+        ("by Edgar Allan Poe",),
+        ("A Novel",),
+        ("A Tale.",),
+        ("THE GOLD-BUG", "BY EDGAR A. POE.", "PHILADELPHIA:", "Published by Grigg & Elliot, 1843."),
+        ("With illustrations by F. O. C. Darley.", "First published in 1843."),
+    ],
+    ids=["author", "credit", "a-novel", "a-tale", "title-page", "publisher"],
+)
+@pytest.mark.parametrize("heading", ["The Gold-Bug", ""])
+def test_a_half_title_or_title_page_is_still_front_matter(
+    under: tuple[str, ...], heading: str
+) -> None:
+    """A half-title page holds the book's title and maybe its author, a credit, a subtitle or
+    who published it: none of that is a sentence of the book's own."""
+    first = under if heading else ("The Gold-Bug", *under)
+    book = Book(
+        "The Gold-Bug",
+        ("Edgar Allan Poe",),
+        "en",
+        (
+            Chapter(heading, first),
+            Chapter("I", _prose("Legrand", 2)),
+            Chapter("II", _prose("Jupiter", 2)),
+        ),
+    )
+    assert find_matter(book) == (Matter.FRONT, None, None)
+
+
+# The Scarlet Letter's preface (Hawthorne, 1850), cut into three paragraphs of over 100 words.
+HAWTHORNE = (
+    "It is a little remarkable, that though disinclined to talk overmuch of myself and my "
+    "affairs at the fireside, and to my personal friends, an autobiographical impulse should "
+    "twice in my life have taken possession of me in addressing the public. The first time was "
+    "three or four years since, when I favoured the reader, inexcusably, and for no earthly "
+    "reason that either the indulgent reader or the intrusive author could imagine, with a "
+    "description of my way of life in the deep quietude of an Old Manse. And now, because, "
+    "beyond my deserts, I was happy enough to find a listener or two on the former occasion, "
+    "I again seize the public by the button, and talk of my three years\u2019 experience in a "
+    "Custom-House.",
+    "The example of the famous \u201cP. P., Clerk of this Parish,\u201d was never more "
+    "faithfully followed. The truth seems to be, however, that when he casts his leaves forth "
+    "upon the wind, the author addresses, not the many who will fling aside his volume, or "
+    "never take it up, but the few who will understand him better than most of his schoolmates "
+    "or lifemates. Some authors, indeed, do far more than this, and indulge themselves in such "
+    "confidential depths of revelation as could fittingly be addressed only and exclusively to "
+    "the one heart and mind of perfect sympathy; as if the printed book, thrown at large on the "
+    "wide world, were certain to find out the divided segment of the writer\u2019s own nature.",
+    "It is scarcely decorous, however, to speak all, even where we speak impersonally. But, as "
+    "thoughts are frozen and utterance benumbed unless the speaker stand in some true relation "
+    "with his audience, it may be pardonable to imagine that a friend, a kind and apprehensive, "
+    "though not the closest friend, is listening to our talk; and then, a native reserve being "
+    "thawed by this genial consciousness, we may prate of the circumstances that lie around "
+    "us, and even of ourself, but still keep the inmost Me behind its veil. To this extent, "
+    "and within these limits, an author, methinks, may be autobiographical, without violating "
+    "either the reader\u2019s rights or his own.",
+)
+
+
+@pytest.mark.parametrize(
+    "notice",
+    [(), ("Entered according to Act of Congress, in the year 1850, by Nathaniel Hawthorne.",)],
+)
+def test_a_preface_under_a_copyright_heading_is_read(notice: tuple[str, ...]) -> None:
+    """A section titled "Copyright" under 400 words was a copyright page whatever it held, so
+    a preface the heading swallowed (as an EPUB of The Scarlet Letter can file it) was
+    skipped. A paragraph of 100 words or more with no notice in it is the book's own. (A
+    section with a notice such as "All rights reserved" is judged by its text too: see
+    cleanup's _says_copyright.)"""
+    sections = (
+        ("Copyright", (*notice, *HAWTHORNE)),
+        ("Chapter I. The Prison-Door", _prose("Hester", 2)),
+        ("Chapter II. The Market-Place", _prose("Pearl", 2)),
+    )
+    assert all(len(paragraph.split()) >= FRONT_MATTER_WORDS for paragraph in HAWTHORNE)
+
+    result = clean(_book(*sections, title="The Scarlet Letter"))
+
+    assert result.matter == (None, None, None)
+    _assert_planned(result, *HAWTHORNE)
+
+
+def test_a_copyright_page_with_long_notices_is_still_skipped() -> None:
+    notices = (
+        "Copyright \u00a9 1998 by A. Writer. All rights reserved. No part of this book may be "
+        "reproduced or transmitted in any form or by any means, electronic or mechanical, "
+        "including photocopying, recording, or by any information storage and retrieval system, "
+        "without permission in writing from the publisher, except by a reviewer who may quote "
+        "brief passages in a review to be printed in a magazine or newspaper, and except for the "
+        "uses permitted by the copyright law of the country where this book was printed and "
+        "bought, which the reader should check before copying any part of it for any reason.",
+        "ISBN 0-00-000000-0",
+        "Printed in the United States of America",
+    )
+    book = _book(
+        ("Copyright", notices),
+        ("Chapter 1", _prose("Ada", 2)),
+        ("Chapter 2", _prose("Bea", 2)),
+    )
+    assert len(notices[0].split()) >= FRONT_MATTER_WORDS
+    assert find_matter(book) == (Matter.COPYRIGHT, None, None)
 
 
 def test_a_title_page_with_the_preface_on_it_is_read() -> None:
@@ -2295,20 +2606,17 @@ def test_a_poem_or_a_scene_a_contents_heading_swallowed_is_read(
         ),
         ("PART ONE PART TWO PART THREE",),
         ("Curvature of Curves . . . . 109 XIII. Other Useful Dodges . . . . 120",),
+        # Titles run together, as the TXT reader keeps a list, with a misprinted entry.
+        (
+            "THE GOLDEN BIRD HANS IN LUCK JORINDA AND JORINDEL THE JUNIPER-TREE "
+            "the juniper-tree. THE WEDDING OF MRS FOX FIRST STORY SECOND STORY",
+        ),
         # Unfound titles with page numbers: no line has a mark only a list's has, but they
         # make a run.
         ("The Ode 1", "The Sonnet 5", "The Elegy 9"),
         ("The Ode 1", "The Sonnet 5", "The Elegy 9", "Index 312"),
         # Found titles, and a page number alone after the last.
         ("To Autumn", "Ode to a Nightingale", "312"),
-        # An editor's note in brackets after the list (Poe's Works, vol. 2).
-        (
-            "To Autumn",
-            "Ode to a Nightingale",
-            "NOTES TO THE SECOND VOLUME",
-            "[Redactor’s Note—Some endnotes are by Poe and some were added by Griswold. In "
-            "this volume the notes are at the end.]",
-        ),
     ],
     ids=[
         "unfound-titles",
@@ -2317,10 +2625,10 @@ def test_a_poem_or_a_scene_a_contents_heading_swallowed_is_read(
         "transcribers-note",
         "parts",
         "leaders",
+        "titles-run-together",
         "unfound-titles-and-pages",
         "unfound-titles-and-index",
         "found-titles-and-page",
-        "redactors-note",
     ],
 )
 def test_a_contents_list_that_ends_its_section_is_still_contents(
@@ -2333,3 +2641,25 @@ def test_a_contents_list_that_ends_its_section_is_still_contents(
         ("Ode to a Nightingale", NIGHTINGALE),
     )
     assert find_matter(book)[1] is Matter.CONTENTS
+
+
+def test_a_contents_list_with_an_editors_note_after_it_is_read() -> None:
+    """Poe's Works, vol. 2: an editor's note in brackets follows the list. It isn't a
+    transcriber's note, so it isn't the list's apparatus: the section is read, list and all,
+    rather than lose the note (finish #146 review)."""
+    note = (
+        "[Redactor’s Note—Some endnotes are by Poe and some were added by Griswold. In "
+        "this volume the notes are at the end.]"
+    )
+    contents = ("To Autumn", "Ode to a Nightingale", "NOTES TO THE SECOND VOLUME", note)
+    result = clean(
+        _book(
+            ("Preface", _prose("Keats", 2)),
+            ("Contents", contents),
+            ("To Autumn", TO_AUTUMN),
+            ("Ode to a Nightingale", NIGHTINGALE),
+        )
+    )
+
+    assert result.matter == (None, None, None, None)
+    _assert_planned(result, note)

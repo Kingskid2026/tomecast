@@ -534,9 +534,29 @@ def carries_on(before: Sequence[str], after: Sequence[str]) -> bool:
 
 _MARKER = re.compile(f"{MARKER_START}([^{MARKER_END}]*){MARKER_END}")
 _STRAY_MARKS = re.compile(f"[{MARKER_START}{MARKER_END}]")
-# A footnote's own label at its start: a marker, "1", "1.", "12)", "*", "†".
+# A footnote's own label at its start: a marker, "*", "†", or a number of up to three digits
+# with a space, the end, or "." or ")" after it ("12 See", "3. Ibid.", "4) Cf."), or run
+# straight into a capital ("1The…", "1“The…", as LibreOffice sets it). A number that goes on
+# ("1865 was", "1,000 men", "3.5 metres", "19th", "3:16", "3%") or starts a formula ("1 + x")
+# isn't a label, so none of its digits are cut. Nor is a number whose thousands go on after
+# a space ("1 000 men", "10 000"), as French and SI books set them. Any space, and any
+# number of them, counts there, since the HTML and EPUB readers turn a narrow no-break
+# space into a plain one. Nor is a number with a narrow, thin or figure space and a digit
+# after it (after a "." or ")" too: "12.\u202f000"), a whole number before a fraction
+# ("3 ½ miles", "3 1/2 miles", as plain-text books write it), or a number before a
+# spaced percent, per-mille or degree sign ("50 % des", as French sets it). No note's
+# text opens with one of those. So a note labelled "12" that opens with a three-digit
+# number ("12 250 men") reads its label too, as English rules read "12 250" as one number:
+# a doubtful label is spoken rather than real digits lost. A note that opens "12 men came"
+# can't be told from one labelled "12", so there the number goes as the label.
 _NOTE_LABEL = re.compile(
-    rf"^\s*(?:{MARKER_START}[^{MARKER_END}]*{MARKER_END}|\d{{1,3}}[.)]?|[*\u2020\u2021\u00a7\u00b6#]+)\s*"
+    rf"^\s*(?:{MARKER_START}[^{MARKER_END}]*{MARKER_END}"
+    r"|\d{1,3}(?:[.)](?!\d)(?![\u2007\u2009\u202f]\d)"
+    r"|(?=\s|$)(?!\s+\d{3}(?!\d))(?![\u2007\u2009\u202f]\d)(?!\s+\d{1,3}[/\u2044]\d)"
+    r"(?!\s+[-+=<>/%\u2030\u2031\u00b0\u00b1\u00d7\u00f7\u2212\u2260\u2264\u2265\u2248"
+    r"\u00bc-\u00be\u2150-\u215e])"
+    r"|(?=[\"'\u2018\u201c]?[A-Z\u00c0-\u00d6\u00d8-\u00de]))"
+    r"|[*\u2020\u2021\u00a7\u00b6#]+)\s*"
 )
 _TLD = r"(?:com|org|net|edu|gov|int|mil|info|biz|io|co|uk|us|ca|au|de|fr|eu)"
 # The rest of an address. It ends at a space, a quote, a dash ("www.census.gov—and", or
@@ -752,9 +772,14 @@ CONTENTS_SHARE = 0.1
 # list's nor a title's (a poem or a scene the heading swallowed) hold fewer than this many
 # words (see _ends_with_its_list).
 CONTENTS_TAIL_WORDS = 4
-# A short section without a title that holds this many lines of text (not titles or credits)
-# is the book's own, such as a play's cast, not a title page (see _has_lines_of_text).
+# A short section that holds this many lines of text (not a title page's lines), or one such
+# line that ends a sentence, is the book's own, such as a play's cast or an epigraph, not a
+# title page (see _has_text_of_its_own).
 TEXT_LINES = 3
+# A line of up to this many words that holds the book's title or its author's name is a title
+# page's ("The Great Gatsby by F. Scott Fitzgerald"). A longer one is a sentence that names
+# them (see _is_line_of_text).
+TITLE_PAGE_NAME_WORDS = 12
 
 _TITLES: dict[Matter, re.Pattern[str]] = {
     Matter.CONTENTS: re.compile(  # "Contents", "DETAILED CONTENTS", "Contents of Volume I."
@@ -809,10 +834,16 @@ _PRODUCED_BY = re.compile(
     r"(?:produced|prepared|transcribed|digiti[sz]ed|scanned|proofread|editing)\s+by\b",
     re.IGNORECASE,
 )
-# An editor's note in brackets: "[Redactor's Note—Some endnotes are by Poe…]", "[Note: …]".
-_BRACKETED_NOTE = re.compile(r"^\s*\[\s*(?:[\w'\u2019]+\s+)?notes?\b", re.IGNORECASE)
-# A title and its credit on one line (see _is_title_and_credit).
-_TITLE_AND_CREDIT = re.compile(r"^(.+?)\s+(by\s+.+)$", re.IGNORECASE | re.DOTALL)
+# A title page's other lines: who published or printed it and when, what it comes with.
+_TITLE_PAGE_LINE = re.compile(
+    r"^\W*(?:(?:first|originally)\s+)?(?:published|printed|reprinted|issued|entered)\b|"
+    r"^\W*(?:with|containing)\s+(?:[\w\u2019']+\s+){0,3}(?:illustrations|plates|drawings|"
+    r"engravings|notes|maps|portraits?|an?\s+(?:introduction|preface|memoir))\b|"
+    r"^\W*(?:in\s+\w+\s+volumes|a\s+new\s+edition|new\s+edition)\b",
+    re.IGNORECASE,
+)
+# A line that ends a sentence (not a colon, which a publisher's place ends with: "LONDON:").
+_ENDS_A_SENTENCE = re.compile(r"[.!?\u2026][\"'\u201d\u2019)\]]*$")
 # Where a book's title gives way to its subtitle (see _main_title).
 _SUBTITLE = re.compile(r"[:;(\[]|,\s*(?:or|and)\b", re.IGNORECASE)
 _EDGE_PUNCTUATION = re.compile(r"^[\W_]+|[\W_]+$")
@@ -826,13 +857,6 @@ _CHAPTER_ENTRY = re.compile(r"\bchap(?:ter|\.)\s+(?:\d+|[ivxlcdm]+)\b", re.IGNOR
 _COPYRIGHT_NOTICE = re.compile(
     r"\ball\s+rights\s+reserved\b|\bcopyright\s*(?:\u00a9|\(c\))?\s*\d{4}|\u00a9\s*\d{4}|"
     r"\bISBN\b",
-    re.IGNORECASE,
-)
-# Words a copyright page's prose uses, notice or not: Standard Ebooks' "Uncopyright" and
-# "Imprint" talk of copyright, the public domain and licenses (see _holds_other_prose).
-_RIGHTS_WORDS = re.compile(
-    r"copyright|\brights\b|\bpublic\s+domain\b|\blicen[cs]|\bpermission|\breproduc|"
-    r"\btrademark|\bISBN\b|\u00a9",
     re.IGNORECASE,
 )
 _PRINTED_IN = re.compile(
@@ -1097,18 +1121,21 @@ def _is_listed(paragraph: str, titles: Container[str]) -> bool:
 
 def _is_title_line(paragraph: str) -> bool:
     """Whether a line reads as titles in a list: not ending a clause (with a comma, a
-    semicolon, a colon, a question or exclamation mark or a dash), and every word of four
+    semicolon, a colon, a question or exclamation mark or a dash), and its words of four
     letters or more capitalised: "One Dollar and Eighty-Seven Cents", "PREFACE.", or titles run
-    together ("Economy Where I Lived, and What I Lived For Reading Sounds Solitude"). Not a
-    poem's line ("Thou still unravish'd bride of quietness,") or a play's ("HORATIO. Friends
-    to this ground.")."""
+    together ("Economy Where I Lived, and What I Lived For Reading Sounds Solitude"), where a
+    misprinted entry may be in lowercase (at most a tenth of those words: "… THE JUNIPER-TREE
+    the juniper-tree. THE WEDDING OF MRS FOX …"). Not a poem's line ("Thou still unravish'd
+    bride of quietness,") or a play's ("HORATIO. Friends to this ground.")."""
     if not paragraph.strip() or _ENDS_CLAUSE.search(paragraph):
         return False
-    return all(
-        word[:1].isupper()
+    words = [
+        word
         for word in (word.strip(_WORD_EDGES) for word in paragraph.split())
         if sum(character.isalpha() for character in word) >= 4
-    )
+    ]
+    lowercase = sum(1 for word in words if not word[:1].isupper())
+    return lowercase * 10 <= len(words)
 
 
 def _strongly_listed(paragraph: str, titles: Container[str]) -> bool:
@@ -1126,10 +1153,10 @@ def _strongly_listed(paragraph: str, titles: Container[str]) -> bool:
 
 
 def _is_note_line(paragraph: str) -> bool:
-    """Whether a line is an e-book producer's (a transcriber's note) or an editor's note in
-    brackets ("[Redactor's Note—Some endnotes are by Poe…]"): a list's apparatus, not a poem's
-    or a scene's line."""
-    return bool(_PRODUCER_NOTE.search(paragraph) or _BRACKETED_NOTE.match(paragraph))
+    """Whether a line is an e-book producer's (a transcriber's note): a list's apparatus, not a
+    poem's or a scene's line. An editor's note after a list ("[Redactor's Note—Some endnotes
+    are by Poe…]") isn't one: the section is read, list and all, rather than lose the note."""
+    return bool(_PRODUCER_NOTE.search(paragraph))
 
 
 def _ends_with_its_list(chapter: Chapter, titles: Container[str]) -> bool:
@@ -1207,6 +1234,20 @@ def _holds_text(chapter: Chapter, titles: Container[str]) -> bool:
     return False
 
 
+def _holds_own_paragraph(chapter: Chapter) -> bool:
+    """Whether a section holds a paragraph of the book's own: FRONT_MATTER_WORDS words or more,
+    with no copyright notice in it and not an e-book producer's. A preface a "Copyright"
+    heading swallowed has them. A copyright page's long paragraphs are its notices ("All rights
+    reserved. No part of…"), and the long paragraphs of Standard Ebooks' "Uncopyright" are
+    about the ebook."""
+    return any(
+        len(paragraph.split()) >= FRONT_MATTER_WORDS
+        and not _COPYRIGHT_NOTICE.search(paragraph)
+        and not _PRODUCER_NOTE.search(paragraph)
+        for paragraph in chapter.paragraphs
+    )
+
+
 def _looks_like(
     kind: Matter, chapter: Chapter, book_words: int, titles: Container[str] = frozenset()
 ) -> bool:
@@ -1217,8 +1258,8 @@ def _looks_like(
     heading level down, the "CONTENTS" section holds every story after the list. So a
     contents list must be short, or mostly lines of a list and not a large share of the
     book, and it must end with its list, not a poem or a scene (see _ends_with_its_list). A
-    copyright page must be short, and hold no paragraph of other prose (see
-    _holds_other_prose). A huge section of prose is never either, and a long section
+    copyright page must be short, and hold no paragraph of the book's own (see
+    :func:`_holds_own_paragraph`). A huge section of prose is never either, and a long section
     is never a title page or a dedication. (An index comes last, so all it can swallow is
     more back matter.)
     """
@@ -1226,7 +1267,7 @@ def _looks_like(
     if kind is Matter.FRONT:
         return words < SHORT_SECTION_WORDS
     if kind is Matter.COPYRIGHT:
-        if words >= COPYRIGHT_PAGE_WORDS or _holds_other_prose(chapter):
+        if words >= COPYRIGHT_PAGE_WORDS or _holds_own_paragraph(chapter):
             return False
         # A longer one's text must say so too (see _says_copyright), and its title is as good
         # a sign as being at the front: one sign is enough without a paragraph of prose.
@@ -1261,21 +1302,6 @@ def _has_prose(chapter: Chapter) -> bool:
     )
 
 
-def _holds_other_prose(chapter: Chapter) -> bool:
-    """Whether a section titled as a copyright page holds a paragraph of the book's own:
-    FRONT_MATTER_WORDS words or more that say nothing of rights, copyright, the public domain
-    or a license (see _RIGHTS_WORDS), and aren't an e-book producer's. That's a preface or an
-    afterword the "Copyright" heading swallowed, and it's read. A copyright page's long
-    paragraphs are its notices and licenses ("All rights reserved. No part of…", Standard
-    Ebooks' "Uncopyright")."""
-    return any(
-        len(paragraph.split()) >= FRONT_MATTER_WORDS
-        and not _RIGHTS_WORDS.search(paragraph)
-        and not _PRODUCER_NOTE.search(paragraph)
-        for paragraph in chapter.paragraphs
-    )
-
-
 def _reads_as_list(chapter: Chapter) -> bool:
     """Whether a section reads as a list: three entries or more, most of its words in short
     entries ("Aunt Polly Beguiled"), and no paragraph of prose. A preface that talks about
@@ -1293,7 +1319,10 @@ def _kind_by_title(
     title that says one thing and text that says another is no guide: the text is checked
     next. A list of illustrations is read no more than the contents, however long, if it
     reads as a list (see :func:`_reads_as_list`). A short preface is a preface, even of an
-    edition ("Preface to the Second Edition"): see _is_short_preface.
+    edition ("Preface to the Second Edition"): see _is_short_preface. A section titled with
+    the book's own title is a half-title page only if it holds nothing but a title page's
+    lines: The Gold-Bug's epigraph under its title is the book's (see
+    :func:`_has_text_of_its_own`).
     """
     if _PICTURE_LIST.search(chapter.title) and _reads_as_list(chapter):
         return Matter.CONTENTS  # a list of illustrations, however long
@@ -1304,10 +1333,14 @@ def _kind_by_title(
     if words >= FRONT_MATTER_WORDS:
         return None  # a preface, an essay or a story, whatever its title
     edition = _SHORT_FRONT_TITLE.search(chapter.title)
-    if (edition and not _WRITTEN_TO_BE_READ.match(chapter.title)) or (
-        _comparable(chapter.title) and _comparable(chapter.title) == _comparable(book_title)
-    ):
+    if edition and not _WRITTEN_TO_BE_READ.match(chapter.title):
         return Matter.FRONT
+    if (
+        _comparable(chapter.title)
+        and _comparable(chapter.title) == _comparable(book_title)
+        and not _has_text_of_its_own(chapter, book_title, (), titles)
+    ):
+        return Matter.FRONT  # a half-title page, not an epigraph or a motto under the title
     return None
 
 
@@ -1379,16 +1412,16 @@ def _front_by_look(
     A title with no text is front matter here, unless it heads a part (see
     :func:`_is_part_heading` and :func:`_find_matter`). Otherwise the section is front matter
     only if it says so: it's an e-book producer's note, it opens with a heading the reader
-    missed ("CONTENTS") and is what the heading says, or it reads like a title page (its title
-    is the book's title or part of it, the author's name or a credit line such as "by Lewis
-    Carroll"; it opens with the book's title or the author, or has a credit line such as "BY
-    MARK TWAIN"). One without a title is front matter too if it's a contents list (see
-    :func:`_is_a_list`), or if its opening lines name the book or its author, unless it holds
-    lines of text (see :func:`_has_lines_of_text`): a cast's first line may be the book's
-    title ("HAMLET, Prince of Denmark."). Anything else, such as a short poem, a prologue, an
-    epigraph, a dedication or a play's cast, is part of the book (``titles`` are the sections'
-    titles, for contents lists). So is a section that holds a paragraph of the book's own,
-    even under the title page (see :func:`_holds_text`).
+    missed ("CONTENTS") and is what the heading says, it has no title and is a contents list
+    (see :func:`_is_a_list`), or it reads like a title page (its title is the book's title or
+    part of it, the author's name or a credit line such as "by Lewis Carroll"; it opens with
+    the book's title or the author, or has a credit line such as "BY MARK TWAIN"; one without
+    a title may name the book or its author in one of its first lines). Even then, a section
+    that holds text of its own beside the title page's lines is part of the book (see
+    :func:`_has_text_of_its_own`): an epigraph, a motto, a play's cast (whose first line may
+    be the book's title: "HAMLET, Prince of Denmark.") or a preface. Anything else, such as a
+    short poem, a prologue, an epigraph or a dedication without a heading, is part of the book
+    (``titles`` are the sections' titles, for contents lists).
     """
     words = _words(chapter)
     if words >= FRONT_MATTER_WORDS:
@@ -1397,17 +1430,17 @@ def _front_by_look(
         return Matter.FRONT
     if _PRODUCER_NOTE.search(" ".join((chapter.title, *chapter.paragraphs))):
         return Matter.FRONT
-    if _holds_text(chapter, titles):
-        return None
-    if not chapter.title and _has_lines_of_text(chapter, titles):
-        return None  # a play's cast or a poem, even if its first line is the book's title
     opening = chapter.paragraphs[0]
     if len(opening.split()) <= 4:  # a heading, with the rest of the section under it
         kind = _kind_by_title(Chapter(opening, chapter.paragraphs[1:]), book_title, 0, titles)
         if kind is not None:
             return kind
+    if not chapter.title and _is_a_list(chapter, titles):
+        return Matter.CONTENTS
     book = _word_list(book_title)
     names = [name for name in map(_word_list, authors) if name]
+    if _has_text_of_its_own(chapter, book_title, names, titles):
+        return None  # an epigraph, a cast or a preface, even under the title page's lines
     title = _word_list(chapter.title)
     if _within(title, book) or _within(book, title) or title in names:
         return Matter.FRONT
@@ -1418,72 +1451,62 @@ def _front_by_look(
         return Matter.FRONT
     if chapter.title:
         return None
-    if _is_a_list(chapter, titles):
-        return Matter.CONTENTS
     if any(_PRODUCED_BY.match(paragraph) for paragraph in chapter.paragraphs):
         return Matter.FRONT  # "Produced by volunteers."
     # A title page without a heading: it opens with the book's title or author ("The Great
-    # Gatsby by F. Scott Fitzgerald"), or one of its first lines is the title, the author or
-    # a credit line. In a file that names no author (and so, most often, not the book's title
-    # either: the title is the file's name), a title and its credit naming another book count
-    # too, under the section's opening titles ("THE ADVENTURES OF SHERLOCK HOLMES by ARTHUR
-    # CONAN DOYLE"). In a book that names its author, an epigraph's "Paradise Lost by John
-    # Milton" is the epigraph's.
+    # Gatsby by F. Scott Fitzgerald"), or one of its first lines is the title, the author or a
+    # credit line.
     main = _word_list(_main_title(book_title))
     lines = [_word_list(paragraph) for paragraph in chapter.paragraphs[1:3]]
     if (
         _names_the_book(opening, book_title, names)
         or any(line and (line in (book, main, *names) or _within(line, book)) for line in lines)
         or any(_is_credit(paragraph) for paragraph in chapter.paragraphs[1:3])
-        or (not names and _opens_with_title_and_credit(chapter.paragraphs[:3]))
     ):
         return Matter.FRONT
     return None
 
 
-def _is_title_and_credit(line: str) -> bool:
-    """Whether a line is a title and its credit, as a title page sets them on one line: "THE
-    ADVENTURES OF SHERLOCK HOLMES by ARTHUR CONAN DOYLE". The title reads as one (see
-    :func:`_is_title_line`) and the rest is a credit line (see :func:`_is_credit`), so "Lines
-    written by a lake" isn't one."""
-    match = _TITLE_AND_CREDIT.match(line.strip())
-    return (
-        match is not None
-        and len(line.split()) < ENTRY_WORDS
-        and _is_title_line(match.group(1))
-        and _is_credit(match.group(2))
+def _is_line_of_text(line: str, book_title: str, names: Sequence[Sequence[str]]) -> bool:
+    """Whether a line of a short section is the book's own text, not a title page's: it has a
+    word of four letters or more in lowercase (a title's words are capitalised), and it isn't
+    a credit ("Translated by…"), an e-book producer's note, a copyright notice, a publisher's
+    or printer's line, or a short line that names the book or its author (``names``; see
+    :func:`_names_the_book`)."""
+    words = line.split()
+    if not any(
+        sum(character.isalpha() for character in word) >= 4
+        and word.strip(_WORD_EDGES)[:1].islower()
+        for word in words
+    ):
+        return False
+    return not (
+        _is_credit(line)
+        or _PRODUCER_NOTE.search(line)
+        or _PRODUCED_BY.match(line)
+        or _COPYRIGHT_NOTICE.search(line)
+        or _TITLE_PAGE_LINE.match(line)
+        or (len(words) <= TITLE_PAGE_NAME_WORDS and _names_the_book(line, book_title, names))
     )
 
 
-def _opens_with_title_and_credit(lines: Sequence[str]) -> bool:
-    """Whether one of ``lines`` is a title and its credit (see :func:`_is_title_and_credit`)
-    with only titles and credits before it: a title page's, not an epigraph's attribution
-    after its quote."""
-    for line in lines:
-        if _is_title_and_credit(line):
-            return True
-        if not (_is_title_line(line) or _is_credit(line)):
-            return False
-    return False
-
-
-def _has_lines_of_text(chapter: Chapter, titles: Container[str]) -> bool:
-    """Whether a section holds TEXT_LINES lines or more of the book's own: lines that aren't a
-    title's (see :func:`_is_title_line`), a credit, an e-book producer's or a list's. A play's
-    cast has them ("CLAUDIUS, King of Denmark, Hamlet's uncle."), and so has a poem. A title
-    page's lines are titles and credits."""
-    lines = 0
-    for paragraph in chapter.paragraphs:
-        if not (
-            _is_title_line(paragraph)
-            or _is_credit(paragraph)
-            or _PRODUCER_NOTE.search(paragraph)
-            or _is_listed(paragraph, titles)
-        ):
-            lines += 1
-            if lines >= TEXT_LINES:
-                return True
-    return False
+def _has_text_of_its_own(
+    chapter: Chapter, book_title: str, names: Sequence[Sequence[str]], titles: Container[str]
+) -> bool:
+    """Whether a short section holds text of the book's own, beside any title page's lines: a
+    paragraph of prose (see :func:`_holds_text`), a line of text that ends a sentence (see
+    :func:`_is_line_of_text`), or TEXT_LINES lines of text. An epigraph or a motto ("What ho!
+    what ho! this fellow is dancing mad!") has one, and so has a play's cast ("CLAUDIUS, King
+    of Denmark, Hamlet's uncle.") or a poem. A title page's lines are titles, names, credits
+    and its publisher's. A list's lines aren't text (see :func:`_is_listed`)."""
+    if _holds_text(chapter, titles):
+        return True
+    lines = [
+        paragraph
+        for paragraph in chapter.paragraphs
+        if _is_line_of_text(paragraph, book_title, names) and not _is_listed(paragraph, titles)
+    ]
+    return len(lines) >= TEXT_LINES or any(_ENDS_A_SENTENCE.search(line) for line in lines)
 
 
 def _main_title(book_title: str) -> str:
@@ -1638,13 +1661,13 @@ def _find_matter(
     short poem, an epigraph or a cast is kept. So is a short section with text whose title
     says it's a preface, foreword, introduction or prologue: it's written to be read, and the
     opening run goes on after it, so the front matter after it is still found. The same goes
-    for a short untitled piece that doesn't look like front matter. A title with
-    no text right before a section of the book heads a part, as "Act I" or "FIRST PART"
-    does, and is read like the later parts' headings (see _is_part_heading). Back matter is
-    looked for after the last numbered chapter: index, "Also by", copyright, and previews of
-    another book, which run from their introduction ("Read on for an excerpt…") to the end.
-    In a book without numbered chapters, only the closing run of such sections counts. A
-    book that would be all front and back matter has none.
+    for a short untitled piece that doesn't look like front matter. A title with no text
+    right before a section of the book heads a part, as "Act I" or "FIRST PART" does, and is
+    read like the later parts' headings (see _is_part_heading). Back matter is looked for
+    after the last numbered chapter: index, "Also by", copyright, and previews of another
+    book, which run from their introduction ("Read on for an excerpt…") to the end. In a book
+    without numbered chapters, only the closing run of such sections counts. A book that
+    would be all front and back matter has none.
 
     ``listed`` holds, for each chapter, the lines a layout model marked as a contents list
     or index: most of a section's lines marked so make it contents (or an index, at the back).

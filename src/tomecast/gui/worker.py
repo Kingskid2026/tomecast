@@ -475,12 +475,28 @@ class _Meter:
         return None
 
 
+# How an error's first line leads in to the log lines after it (the engines', ffmpeg's).
+_LOG_LEAD_INS = ("Its log:", "Its last lines of output:")
+
+
 def _as_sentence(message: str, *, capitalize: bool = True) -> str:
     """Error messages from the engine start in lower case; the banner shows sentences.
 
     Messages that start with a file name keep it as it is (``capitalize=False``).
+
+    A message of more than one line (the engine's "... Its log:" and its last lines) shows
+    only its first line, as a sentence; the whole message goes to the log on stderr, so the
+    banner stays a sentence tall and its Dismiss button stays in the window.
     """
     message = message.strip()
+    first, newline, _ = message.partition("\n")
+    if newline:
+        _log.error("%s", message)
+        first = first.strip()
+        shown = first
+        for lead_in in _LOG_LEAD_INS:
+            shown = shown.removesuffix(lead_in).rstrip()
+        message = shown.removesuffix(":").rstrip() or first
     if capitalize and message and message[0].islower():
         message = message[0].upper() + message[1:]
     if message and message[-1] not in ".!?:)\n":
@@ -1103,6 +1119,13 @@ _log = logging.getLogger(__name__)
 _DISK_FULL = frozenset({errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)})
 # What ffmpeg prints for those (its log is all the window gets from it).
 _FFMPEG_DISK_FULL = ("No space left on device", "Disk quota exceeded")
+# errno values that mean a folder can't be written to, and how the banner says why.
+_CANT_WRITE = {
+    errno.EACCES: "permission denied",
+    errno.EPERM: "permission denied",
+    errno.EROFS: "its disk is read-only",
+    errno.ENAMETOOLONG: "a file name there is too long for its disk",
+}
 _BOOK_FOLDER = "the book's folder"
 _DATA_FOLDER = "Tomecast's data folder"
 # How to try again, at the end of the advice.
@@ -1115,7 +1138,8 @@ def failure_sentence(
 ) -> str:
     """The banner's message for a conversion that stopped with ``error``.
 
-    A full disk, ffmpeg failing and a download that couldn't connect each get one plain
+    A full disk, ffmpeg failing, a download that couldn't connect and a folder Tomecast can't
+    write to (permission denied, a read-only disk, a name too long for it) each get one plain
     sentence that says what happened and what to do; the error's full text (ffmpeg's last
     lines, say) goes to the log on stderr instead. Anything else is the error's own message
     as a sentence. ``book_folder`` is where the audiobook is written, ``data_folder`` is
@@ -1167,6 +1191,24 @@ def _plain_failure(
                 f"Tomecast couldn't download the {error.asset_name}. Check the internet "
                 f"connection, then {again}."
             )
+    # A folder Tomecast can't write to, named by the file the error names (one that names no
+    # file keeps its own text). After the downloads: a refused connection isn't a folder's.
+    for link in _chain(error):
+        if not isinstance(link, OSError) or link.errno not in _CANT_WRITE:
+            continue
+        place = _place_of(link, book_folder, data_folder)
+        if place is None:
+            return None
+        label, folder = place
+        why = _CANT_WRITE[link.errno]
+        if label == _BOOK_FOLDER:
+            move = "with a shorter path" if link.errno == errno.ENAMETOOLONG else "you can write to"
+            return (
+                f"Tomecast can't save the audiobook in {folder}: {why}. Move the book to a "
+                f"folder {move}, and open it again."
+            )
+        where = f"its data folder ({folder})" if label == _DATA_FOLDER else str(folder)
+        return f"Tomecast can't use {where}: {why}. Check that you can write there, then {again}."
     return None
 
 
