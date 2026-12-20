@@ -1440,7 +1440,39 @@ def parse_document(data: bytes, name: str) -> etree._Element:
     fatal = next((e for e in parser.error_log if e.level == etree.ErrorLevels.FATAL), None)
     if fatal is not None:
         raise InvalidEbookError(_unparsed(name, fatal))
+    if _comment_takes_the_rest(source):
+        raise InvalidEbookError(
+            f'{name} has a comment that never ends (a "<!--" with no "-->" after it), '
+            "so the text after it can't be read"
+        )
     return readable_tree(root)
+
+
+def _comment_takes_the_rest(source: bytes) -> bool:
+    """Whether the HTML parser reads the rest of a file as a comment that never ends.
+
+    HTML reads everything after a "<!--" with no "-->" as one comment, and the HTML parser
+    does that without a word, so "Two <!--x> and more.</p><p>Three." loses "and more. Three."
+    Such a "<!--" is the last in the file, with no "-->" after it, so a file without one isn't
+    parsed again. One with one is parsed again with its comments kept, to see whether a comment
+    really holds the rest (a "<!--" in a script or an attribute is no comment). Nothing but
+    space in it, and nothing is lost.
+    """
+    last = source.rfind(b"<!--")
+    if last < 0 or source.find(b"-->", last + len(b"<!--")) >= 0:
+        return False
+    parser = lxml.html.HTMLParser(
+        encoding="utf-8", no_network=True, huge_tree=False, remove_comments=False, remove_pis=True
+    )
+    try:
+        root = lxml.html.document_fromstring(source, parser=parser)
+    except etree.ParserError:
+        return False
+    rest = source.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    return any(
+        comment.text and not comment.text.isspace() and rest.endswith(comment.text)
+        for comment in root.iter(etree.Comment)
+    )
 
 
 def _unparsed(name: str, error: etree._LogEntry) -> str:
