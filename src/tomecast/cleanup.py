@@ -153,6 +153,25 @@ def clean(book: Book, options: CleanupOptions | None = None) -> CleanupResult:
     cleaned paragraph by paragraph, and their sections checked for front and back matter.
     """
     options = options if options is not None else CleanupOptions()
+    result, _ = _clean(book, options)
+    return result
+
+
+def matter_by_chapter(book: Book, options: CleanupOptions | None = None) -> list[Matter | None]:
+    """What :func:`clean` takes each of ``book``'s chapters for, one per chapter of ``book``
+    itself: its kind of matter, or None for a chapter of the book (or one cleanup drops
+    because nothing of it is left). A reader that guesses where sections start (the
+    plain-text reader) uses this to check that no guess gets text skipped."""
+    result, sources = _clean(book, options if options is not None else CleanupOptions())
+    kinds: list[Matter | None] = [None] * len(book.raw or book.chapters)
+    for index, source in enumerate(sources):
+        kinds[source] = result.matter[index]
+    return kinds
+
+
+def _clean(book: Book, options: CleanupOptions) -> tuple[CleanupResult, list[int]]:
+    """:func:`clean`, and for each chapter of the cleaned book the index of the raw chapter
+    (or of ``book``'s chapter) it came from."""
     raw = book.raw or tuple(
         RawChapter(chapter.title, tuple(Block((paragraph,)) for paragraph in chapter.paragraphs))
         for chapter in book.chapters
@@ -168,6 +187,7 @@ def clean(book: Book, options: CleanupOptions | None = None) -> CleanupResult:
     chapter_lines: list[list[str]] = []
     index_lines: list[list[str]] = []
     removed: list[Removal] = []
+    sources: list[int] = []
     for raw_index, raw_chapter in enumerate(raw):
         log: list[tuple[str, str, int | None]] = []
         cleaned_chapter = _clean_chapter(raw_chapter, raw_index, furniture, options, log, words)
@@ -176,6 +196,7 @@ def clean(book: Book, options: CleanupOptions | None = None) -> CleanupResult:
         if cleaned_chapter is not None:
             chapter, own_text, lines, listed = cleaned_chapter
             chapters.append(chapter)
+            sources.append(raw_index)
             own_texts.append(own_text)
             chapter_lines.append(lines)
             index_lines.append(listed)
@@ -195,7 +216,7 @@ def clean(book: Book, options: CleanupOptions | None = None) -> CleanupResult:
         kind = matter[index]
         assert kind is not None
         removed.append(Removal(kind, _section_name(chapters[index]), index))
-    return CleanupResult(cleaned, matter, skipped, tuple(removed))
+    return CleanupResult(cleaned, matter, skipped, tuple(removed)), sources
 
 
 def find_matter(book: Book) -> tuple[Matter | None, ...]:
@@ -590,7 +611,7 @@ _CAPTION = re.compile(
     r"^\s*(?:"
     r"(?:fig(?:ure)?\.?|plate|illus(?:tration)?\.?|table|map|chart|diagram|exhibit)\s+"
     r"(?:\d+[\d.\-]*[a-z]?|[ivxlc]+)\s*[:.\u2014\u2013|]"
-    r"|\[\s*illustration\b[^\]]*\]\s*$"
+    r"|\[\s*illustration\b(?:[^\[\]]|\[[^\[\]]*\])*\]\s*$"  # "[_Copyright 1894_]" may be inside
     r")",
     re.IGNORECASE,
 )
@@ -1347,6 +1368,47 @@ def _kind_by_title(
     return None
 
 
+def skippable_by_title(title: str, book_title: str) -> bool:
+    """Whether a section titled ``title`` could be taken for front or back matter by its title
+    alone, at some length and some place in the book (see :func:`_find_matter`): a title that
+    says contents, copyright, index, "Also by", title page, dedication, an edition, an
+    epigraph or a preview of another book ("An Excerpt from…"), or that is the book's own
+    title.
+
+    The other rules judge a section by its text and size (a short untitled section in the
+    opening run is front matter), so a title for which this is false can't by itself get a
+    section skipped. A reader that has to guess where a section starts, or what titles it
+    (the plain-text reader), uses this to keep its guesses from leaving text out.
+    """
+    # With no text, a section looks like whatever its title says (see _looks_like), so this
+    # finds every title that could say so at some length.
+    return _kind_by_title(Chapter(title, ()), book_title, 0) is not None or bool(
+        _TITLES[Matter.PREVIEW].search(title)
+    )
+
+
+def reads_as_index(chapter: Chapter) -> bool:
+    """Whether every paragraph of a section is an index's: entries that end in a page number
+    ("Birds, golden, 1, 9"), or run together full of them ("Diary, 12. Fire, books by the,
+    17."), or a letter heading them ("B"). A section titled "Index" that holds a note or a
+    poem as well isn't. A reader that guesses where sections start (the plain-text reader)
+    only lets one go as an index when nothing else can be in it."""
+    return bool(chapter.paragraphs) and all(
+        len(paragraph.strip()) <= 3
+        or _INDEX_LINE.search(paragraph) is not None
+        or _full_of_numbers(paragraph.split())
+        for paragraph in chapter.paragraphs
+    )
+
+
+def is_matter_name(title: str, book_title: str) -> bool:
+    """Whether ``title`` is nothing but the name of a section of front or back matter
+    ("Contents.", "Index", "Dedication", "Copyright"; see :func:`_is_bare_title`). Not "The Law
+    of Copyright", and not a preview's name ("Excerpt"), since a preview of another book
+    takes every section after it."""
+    return _is_bare_title(title, book_title) and not _TITLES[Matter.PREVIEW].search(title)
+
+
 def _is_bare_title(title: str, book_title: str) -> bool:
     """Whether ``title`` is nothing but a name for front matter: "Contents.", "Frontispiece",
     "Main Matter", "Copyright", or the book's own title on a half-title page. Not "The Law of
@@ -1405,6 +1467,17 @@ def _is_short_preface(chapter: Chapter) -> bool:
     one."""
     words = _words(chapter)
     return 0 < words < FRONT_MATTER_WORDS and bool(_WRITTEN_TO_BE_READ.match(chapter.title))
+
+
+def _holds_prose(chapter: Chapter) -> bool:
+    """Whether a section holds a paragraph of the book's own: FRONT_MATTER_WORDS words or more
+    with no copyright notice in it. The Scarlet Letter's plain text opens with its copyright
+    lines and the author's 250-word preface in one section, and the preface must be read; a
+    copyright page's long paragraphs are its notices ("All rights reserved. No part of…")."""
+    return any(
+        len(paragraph.split()) >= FRONT_MATTER_WORDS and not _COPYRIGHT_NOTICE.search(paragraph)
+        for paragraph in chapter.paragraphs
+    )
 
 
 def _front_by_look(
@@ -1562,13 +1635,14 @@ def _is_part_heading(chapter: Chapter, book_title: str, authors: Sequence[str]) 
 
 
 def _says_copyright(chapter: Chapter, *, front: bool) -> bool:
-    """Whether a short section's text says it's a copyright page. A notice or an ISBN does.
-    Where it was printed and the Library of Congress's data are only signs, which a note or
-    an afterword can mention too: they count in a section without a paragraph of prose, and
+    """Whether a short section's text says it's a copyright page. A notice or an ISBN does,
+    unless the section also holds a paragraph of the book's own (see _holds_prose). Where it
+    was printed and the Library of Congress's data are only signs, which a note or an
+    afterword can mention too: they count in a section without a paragraph of prose, and
     after the story it takes both, or a printer's line that is all the section says."""
     text = " ".join(chapter.paragraphs)
     if _COPYRIGHT_NOTICE.search(text):
-        return True
+        return not _holds_prose(chapter)
     if _has_prose(chapter):
         return False
     signs = sum(1 for sign in (_PRINTED_IN, _LIBRARY_OF_CONGRESS) if sign.search(text))

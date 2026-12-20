@@ -1,5 +1,6 @@
 """Tests for the plain-text reader. Every file is built here from public-domain text."""
 
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -18,7 +19,8 @@ from format_factory import (
 
 from tomecast.book import Book
 from tomecast.cleanup import Matter, clean, is_numbered_chapter
-from tomecast.readers import InvalidEbookError, read_txt
+from tomecast.convert import plan_chunks
+from tomecast.readers import InvalidEbookError, read_txt, txt
 
 
 def _write(tmp_path: Path, text: str | bytes, name: str = "book.txt") -> Path:
@@ -1382,6 +1384,1406 @@ def test_a_hyphen_at_a_line_end_stays_if_the_book_never_spells_the_word_whole(
     book = read_txt(_write(tmp_path, text))
 
     assert paragraphs_of(book) == [[f"They saw {joined} at last."]]
+
+
+# --- Titles named by a contents list ------------------------------------------------------
+
+GOLDEN_BIRD = (
+    "A certain king had a beautiful garden, and in the garden stood a tree which bore golden "
+    "apples. These apples were always counted, and about the time when they began to grow ripe "
+    "it was found that every night one of them was gone. The king became very angry at this, "
+    "and ordered the gardener to keep watch all night under the tree. The gardener set his "
+    "eldest son to watch; but about twelve o\u2019clock he fell asleep, and in the morning "
+    "another of the apples was missing. Then the second son was ordered to watch; and at "
+    "midnight he too fell asleep, and in the morning another apple was gone."
+)
+HANS_IN_LUCK = (
+    "Some men are born to good luck: all they do or try to do comes right--all that falls to "
+    "them is so much gain--all their geese are swans."
+)
+JORINDA = (
+    "There was once an old castle, that stood in the middle of a deep gloomy wood, and in the "
+    "castle lived an old fairy."
+)
+NUTS = (
+    "‘The nuts are quite ripe now,’ said Chanticleer to his wife Partlet, ‘suppose "
+    "we go together to the mountains, and eat as many as we can.’"
+)
+KORBES = (
+    "Another day, Chanticleer and Partlet wished to ride out together; so Chanticleer built a "
+    "handsome carriage with four red wheels."
+)
+JUNIPER = (
+    "Long, long ago, some two thousand years or so, there lived a rich man with a good and "
+    "beautiful wife."
+)
+FIRST_STORY = (
+    "There was once upon a time an old fox with nine tails, who believed that his wife was not "
+    "faithful to him, and wished to put her to the test."
+)
+
+# Laid out as Project Gutenberg's Grimms' Fairy Tales (pg2591.txt): a "CONTENTS:" list of
+# titles with no numbers, two parts of a story indented under it, an entry the book misprints
+# in lowercase (and whose words a song in the story repeats), a book title between the list
+# and the first story, and a story whose two parts are listed as entries of their own.
+GRIMM = f"""Grimms’ Fairy Tales
+
+By Jacob Grimm and Wilhelm Grimm
+
+
+
+CONTENTS:
+
+     THE GOLDEN BIRD
+     HANS IN LUCK
+     JORINDA AND JORINDEL
+     THE ADVENTURES OF CHANTICLEER AND PARTLET
+       1. HOW THEY WENT TO THE MOUNTAINS TO EAT NUTS
+       2. HOW CHANTICLEER AND PARTLET WENT TO VISIT MR KORBES
+     THE JUNIPER-TREE
+     the juniper-tree.
+     THE WEDDING OF MRS FOX
+     FIRST STORY
+     SECOND STORY
+
+
+
+
+THE BROTHERS GRIMM FAIRY TALES
+
+
+
+
+THE GOLDEN BIRD
+
+
+{_wrap(GOLDEN_BIRD, 70)}
+
+
+
+
+HANS IN LUCK
+
+
+{_wrap(HANS_IN_LUCK, 70)}
+
+
+
+
+JORINDA AND JORINDEL
+
+
+{_wrap(JORINDA, 70)}
+
+
+
+
+THE ADVENTURES OF CHANTICLEER AND PARTLET
+
+
+1. HOW THEY WENT TO THE MOUNTAINS TO EAT NUTS
+
+{_wrap(NUTS, 70)}
+
+2. HOW CHANTICLEER AND PARTLET WENT TO VISIT MR KORBES
+
+{_wrap(KORBES, 70)}
+
+
+
+
+THE JUNIPER-TREE
+
+
+{_wrap(JUNIPER, 70)}
+
+  Underneath
+
+And now only five,
+
+  the juniper-tree.
+
+And now only one.
+
+
+
+
+THE WEDDING OF MRS FOX
+
+
+FIRST STORY
+
+{_wrap(FIRST_STORY, 70)}
+
+SECOND STORY
+
+{_wrap(KORBES, 70)}
+"""
+
+
+def test_titles_a_contents_list_names_start_chapters(tmp_path: Path) -> None:
+    book = read_txt(_write(tmp_path, GRIMM))
+
+    assert titles_of(book) == [
+        "",
+        "CONTENTS:",
+        "",
+        "THE GOLDEN BIRD",
+        "HANS IN LUCK",
+        "JORINDA AND JORINDEL",
+        "THE ADVENTURES OF CHANTICLEER AND PARTLET",
+        "THE JUNIPER-TREE",
+        "THE WEDDING OF MRS FOX",
+        "FIRST STORY",
+        "SECOND STORY",
+    ]
+    assert paragraphs_of(book)[3:8] == [
+        [GOLDEN_BIRD],
+        [HANS_IN_LUCK],
+        [JORINDA],
+        # The parts indented under a story in the list are part of its chapter.
+        [
+            "1. HOW THEY WENT TO THE MOUNTAINS TO EAT NUTS",
+            NUTS,
+            "2. HOW CHANTICLEER AND PARTLET WENT TO VISIT MR KORBES",
+            KORBES,
+        ],
+        # The misprinted lowercase entry starts no chapter in the middle of the song.
+        [JUNIPER, "Underneath", "And now only five,", "the juniper-tree.", "And now only one."],
+    ]
+    _assert_no_words_lost(GRIMM, book)
+
+
+def test_cleanup_skips_the_title_page_and_contents_of_titled_stories(tmp_path: Path) -> None:
+    result = clean(read_txt(_write(tmp_path, GRIMM)))
+
+    # The line over the first story isn't the book's title ("Grimms' Fairy Tales"), so
+    # cleanup reads it as the heading over the stories.
+    assert result.matter[:4] == (Matter.FRONT, Matter.CONTENTS, None, None)
+    assert [result.book.chapters[i].title for i in result.kept][:3] == [
+        "",
+        "THE GOLDEN BIRD",
+        "HANS IN LUCK",
+    ]
+    spoken = " ".join(p for i in result.kept for p in result.book.chapters[i].paragraphs)
+    assert "CONTENTS" not in spoken and "Jacob Grimm" not in spoken
+
+
+# Laid out as Project Gutenberg's Jekyll and Hyde (pg43.txt): two blank lines under
+# "Contents", one between entries, and two after the list.
+JEKYLL = f"""The Strange Case Of Dr. Jekyll And Mr. Hyde
+
+by Robert Louis Stevenson
+
+
+Contents
+
+
+ STORY OF THE DOOR
+
+ SEARCH FOR MR. HYDE
+
+ DR. LANYON’S NARRATIVE
+
+
+STORY OF THE DOOR
+
+{_wrap(GOLDEN_BIRD, 70)}
+
+SEARCH FOR MR. HYDE
+
+{_wrap(ALICE_2, 70)}
+
+DR. LANYON’S NARRATIVE
+
+{_wrap(ALICE_3, 70)}
+"""
+
+# Laid out as Project Gutenberg's Dubliners (pg2814.txt): entries in title case, headings in
+# capitals, and a story that prints its own title as a newspaper headline. A later title
+# stands alone in an earlier story, and another is a line of dialogue.
+DUBLINERS = f"""DUBLINERS
+
+by James Joyce
+
+
+Contents
+
+ Clay
+ A Painful Case
+ Grace
+
+
+
+
+CLAY
+
+
+{_wrap(GOLDEN_BIRD, 70)}
+
+GRACE
+
+{_wrap(ALICE_3, 70)}
+
+
+
+
+A PAINFUL CASE
+
+
+{_wrap(ISHMAEL, 70)}
+
+     A PAINFUL CASE
+
+{_wrap(ALICE_1, 70)}
+
+\u201cGrace!\u201d
+
+{_wrap(ALICE_2, 70)}
+
+
+
+
+GRACE
+
+
+{_wrap(HANS_IN_LUCK, 70)}
+"""
+
+
+# Laid out as Project Gutenberg's The Jungle Book (pg236.txt): two stories titled in
+# quotation marks, in the list and over the story, each with a song indented under it in the
+# list. A later title said in quotation marks in a story isn't its heading.
+JUNGLE_BOOK = f"""THE JUNGLE BOOK
+
+By Rudyard Kipling
+
+
+
+Contents
+
+     Mowgli\u2019s Brothers
+     Road-Song of the Bandar-Log
+     \u201cTiger! Tiger!\u201d
+      Mowgli\u2019s Song
+     The White Seal
+     Lukannon
+     \u201cRikki-Tikki-Tavi\u201d
+      Darzee\u2019s Chant
+
+
+
+
+Mowgli\u2019s Brothers
+
+{_wrap(GOLDEN_BIRD, 70)}
+
+
+
+Road-Song of the Bandar-Log
+
+{_wrap(HANS_IN_LUCK, 70)}
+
+
+
+\u201cTiger! Tiger!\u201d
+
+{_wrap(JORINDA, 70)}
+
+Mowgli\u2019s Song
+
+{_wrap(NUTS, 70)}
+
+
+
+The White Seal
+
+{_wrap(KORBES, 70)}
+
+\u201cLukannon!\u201d
+
+{_wrap(JUNIPER, 70)}
+
+
+
+Lukannon
+
+{_wrap(FIRST_STORY, 70)}
+
+
+
+\u201cRikki-Tikki-Tavi\u201d
+
+{_wrap(ALICE_1, 70)}
+
+Darzee\u2019s Chant
+
+{_wrap(ALICE_2, 70)}
+"""
+
+
+@pytest.mark.parametrize(
+    ("text", "titles"),
+    [
+        pytest.param(
+            JEKYLL,
+            ["", "Contents", "STORY OF THE DOOR", "SEARCH FOR MR. HYDE", "DR. LANYON’S NARRATIVE"],
+            id="jekyll",
+        ),
+        # Each title is looked for after the heading of the one before it, and a line in
+        # quotation marks isn't the heading of a title without them, so the stories start at
+        # their own headings.
+        pytest.param(
+            DUBLINERS, ["", "Contents", "CLAY", "A PAINFUL CASE", "GRACE"], id="dubliners"
+        ),
+        # A title in quotation marks is found in them, and the song indented under it in the
+        # list is part of its story. The last one's song is part of the list, not a section.
+        pytest.param(
+            JUNGLE_BOOK,
+            [
+                "",
+                "Contents",
+                "Mowgli\u2019s Brothers",
+                "Road-Song of the Bandar-Log",
+                "\u201cTiger! Tiger!\u201d",
+                "The White Seal",
+                "Lukannon",
+                "\u201cRikki-Tikki-Tavi\u201d",
+            ],
+            id="jungle-book",
+        ),
+    ],
+)
+def test_titled_stories_start_where_the_contents_list_says(
+    tmp_path: Path, text: str, titles: list[str]
+) -> None:
+    book = read_txt(_write(tmp_path, text))
+
+    assert titles_of(book) == titles
+    assert clean(book).matter[:2] == (Matter.FRONT, Matter.CONTENTS)
+    _assert_no_words_lost(text, book)
+
+
+def test_a_contents_list_with_a_page_number_after_each_title(tmp_path: Path) -> None:
+    text = (
+        "CONTENTS\n\nTHE GOLDEN BIRD .......... 1\nHANS IN LUCK .......... 9\n\n\n"
+        f"THE GOLDEN BIRD\n\n{GOLDEN_BIRD}\n\nHANS IN LUCK\n\n{HANS_IN_LUCK}\n"
+    )
+
+    book = read_txt(_write(tmp_path, text))
+
+    assert titles_of(book) == ["CONTENTS", "THE GOLDEN BIRD", "HANS IN LUCK"]
+    _assert_no_words_lost(text, book)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # The titles are never headings of their own in the text.
+        "Contents\n\nThe Golden Bird\nHans in Luck\n\n\n"
+        f"{GOLDEN_BIRD} The Golden Bird.\n\n{HANS_IN_LUCK} Hans in Luck.\n",
+        # Only one of three is.
+        "Contents\n\nThe Golden Bird\nHans in Luck\nJorinda\n\n\n"
+        f"THE GOLDEN BIRD\n\n{GOLDEN_BIRD}\n\n{HANS_IN_LUCK}\n",
+        # A "Contents" line with no list under it.
+        f"Contents\n\n\n{GOLDEN_BIRD}\n\nTHE GOLDEN BIRD\n\n{HANS_IN_LUCK}\n",
+    ],
+)
+def test_a_contents_list_that_names_no_headings_leaves_the_book_one_chapter(
+    tmp_path: Path, text: str
+) -> None:
+    book = read_txt(_write(tmp_path, text, "tales.txt"))
+
+    assert titles_of(book) == ["tales"]
+    _assert_no_words_lost(f"tales {text}", book)
+
+
+# Laid out as Project Gutenberg's Hamlet (pg1524.txt): a list of acts and scenes, then the
+# cast under "Dramatis Personæ", with no heading of the list's before the first act.
+HAMLET = """THE TRAGEDY OF HAMLET, PRINCE OF DENMARK
+
+by William Shakespeare
+
+
+
+
+Contents
+
+ ACT I
+ Scene I. Elsinore. A platform before the Castle
+ Scene II. Elsinore. A room of state in the Castle
+
+ ACT II
+ Scene I. A room in Polonius’s house
+
+
+
+
+Dramatis Personæ
+
+HAMLET, Prince of Denmark
+CLAUDIUS, King of Denmark, Hamlet’s uncle
+POLONIUS, Lord Chamberlain
+OPHELIA, Daughter to Polonius
+Lords, Ladies, Officers, Soldiers, Sailors, Messengers, and Attendants
+
+SCENE. Elsinore.
+
+
+
+
+ACT I
+
+SCENE I. Elsinore. A platform before the Castle.
+
+
+Enter Francisco and Barnardo, two sentinels.
+
+BARNARDO.
+Who’s there?
+
+FRANCISCO.
+Nay, answer me. Stand and unfold yourself.
+
+
+
+SCENE II. Elsinore. A room of state in the Castle.
+
+
+Enter Claudius King of Denmark, Gertrude the Queen, Hamlet, Polonius and Laertes.
+
+KING.
+Though yet of Hamlet our dear brother’s death
+The memory be green.
+
+
+
+
+ACT II
+
+SCENE I. A room in Polonius’s house.
+
+
+Enter Polonius and Reynaldo.
+
+POLONIUS.
+Give him this money and these notes, Reynaldo.
+"""
+
+
+def test_the_cast_before_the_first_act_is_a_section_that_is_read(tmp_path: Path) -> None:
+    """The cast is author text. Untitled, it would be short front matter to cleanup, so the
+    line standing alone over it titles it, as the play's EPUB does, and it's read."""
+    book = read_txt(_write(tmp_path, HAMLET))
+    result = clean(book)
+
+    assert titles_of(book) == [
+        "",
+        "Contents",
+        "Dramatis Personæ",
+        "ACT I",
+        "SCENE I. Elsinore. A platform before the Castle.",
+        "SCENE II. Elsinore. A room of state in the Castle.",
+        "ACT II",
+        "SCENE I. A room in Polonius’s house.",
+    ]
+    assert book.chapters[2].paragraphs[0].startswith("HAMLET, Prince of Denmark CLAUDIUS")
+    assert result.matter[:4] == (Matter.FRONT, Matter.CONTENTS, None, None)
+    assert result.kept[:2] == [2, 3]  # the cast, and the first act like the others
+    spoken = " ".join(
+        chunk.text for chapter in plan_chunks(result.book, 400, result.kept) for chunk in chapter
+    )
+    assert "Dramatis Person" in spoken
+    assert "POLONIUS, Lord Chamberlain OPHELIA, Daughter to Polonius" in spoken
+    assert "SCENE. Elsinore." in spoken
+    _assert_no_words_lost(HAMLET, book)
+
+
+def _opening_then_titles(opening: str) -> str:
+    """A list of titles, then ``opening``, then the stories it names."""
+    return (
+        "Contents\n\n The Golden Bird\n Hans in Luck\n\n\n\n"
+        f"{opening}\n\n\n\nTHE GOLDEN BIRD\n\n{GOLDEN_BIRD}\n\nHANS IN LUCK\n\n{HANS_IN_LUCK}\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("opening", "title"),
+    [
+        pytest.param(
+            "Dramatis Personæ\n\nHAMLET, Prince of Denmark\nPOLONIUS, Lord Chamberlain",
+            "Dramatis Personæ",
+            id="cast",
+        ),
+        pytest.param(
+            "_Dramatis Personæ_\n\nHAMLET, Prince of Denmark", "Dramatis Personæ", id="italics"
+        ),
+    ],
+)
+def test_text_before_the_first_title_is_titled_by_a_line_standing_alone_over_it(
+    tmp_path: Path, opening: str, title: str
+) -> None:
+    text = _opening_then_titles(opening)
+
+    book = read_txt(_write(tmp_path, text))
+
+    assert titles_of(book) == ["Contents", title, "THE GOLDEN BIRD", "HANS IN LUCK"]
+    _assert_no_words_lost(text, book)
+
+
+@pytest.mark.parametrize(
+    ("opening", "joined"),
+    [
+        # Walden's epigraph runs over lines, so no line of it stands alone.
+        pytest.param(
+            '    _"I do not propose to write an ode to dejection, but to brag as\n'
+            "    lustily as chanticleer in the morning, standing on his roost,\n"
+            '    if only to wake my neighbors up."_',
+            False,
+            id="epigraph",
+        ),
+        # A line in quotation marks is an epigraph, not a title.
+        pytest.param(
+            '"I do not propose to write an ode to dejection."\n\nHenry David Thoreau',
+            False,
+            id="quoted-line",
+        ),
+        # Poe's redactor's note.
+        pytest.param(
+            "[Redactor\u2019s Note\u2014Some endnotes are by Poe and some were added by\n"
+            "Griswold. In this volume the notes are at the end.]",
+            False,
+            id="note",
+        ),
+        pytest.param("[Illustration]\n\nThe golden bird in its cage.", False, id="illustration"),
+        pytest.param("these are the tales\n\nThe Golden Bird is first.", False, id="lowercase"),
+        # A numbered title would change how cleanup reads the whole book, so it titles
+        # nothing.
+        pytest.param("IV.\n\nThe golden bird in its cage.", False, id="numbered"),
+        # A title cleanup takes for front matter could get the section skipped by itself.
+        # Untitled, cleanup still takes a copyright notice or a dedication for front matter.
+        pytest.param(
+            "Copyright, 1905, by Charles Scribner\u2019s Sons\n\nAll rights reserved.",
+            True,
+            id="copyright",
+        ),
+        pytest.param("DEDICATION\n\nTo my mother.", True, id="dedication"),
+    ],
+)
+def test_short_untitled_text_before_the_first_title_is_read(
+    tmp_path: Path, opening: str, joined: bool
+) -> None:
+    """The text between the list and the first title could be an epigraph, a note or a first
+    poem whose heading wasn't found. Cleanup reads short untitled text unless its text says
+    it's front matter, so that text is a section of its own. When cleanup would skip it, it
+    isn't: the first story's section starts with it, and the story's heading stays a line
+    where it was printed. Either way, all of it is read."""
+    text = _opening_then_titles(opening)
+
+    book = read_txt(_write(tmp_path, text))
+    result = clean(book)
+
+    if joined:
+        assert titles_of(book) == ["Contents", "", "HANS IN LUCK"]
+        assert book.chapters[1].paragraphs[-2:] == ("THE GOLDEN BIRD", GOLDEN_BIRD)
+        assert result.matter == (Matter.CONTENTS, None, None)
+        assert result.book.chapters[1].paragraphs[-2:] == ("THE GOLDEN BIRD", GOLDEN_BIRD)
+    else:
+        assert titles_of(book) == ["Contents", "", "THE GOLDEN BIRD", "HANS IN LUCK"]
+        assert result.matter == (Matter.CONTENTS, None, None, None)
+        assert result.book.chapters[2].paragraphs == (GOLDEN_BIRD,)
+    spoken = _letters(_spoken(text, tmp_path))
+    assert _letters(" ".join(result.book.chapters[1].paragraphs)) in spoken
+    assert _letters(GOLDEN_BIRD) in spoken
+    _assert_no_words_lost(text, book)
+
+
+def _spoken(text: str, tmp_path: Path) -> str:
+    """What cleanup keeps of a TXT book: its kept sections' titles and paragraphs."""
+    result = clean(read_txt(_write(tmp_path, text)))
+    return " ".join(
+        part
+        for index in result.kept
+        for part in (
+            result.book.chapters[index].title,
+            *result.book.chapters[index].paragraphs,
+        )
+    )
+
+
+PREFACE = f"{GOLDEN_BIRD} {ALICE_1} {ALICE_2}"  # 223 words
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Copyright, 1905, by Charles Scribner\u2019s Sons",
+        "Copyright 1905 by Charles Scribner\u2019s Sons",  # a notice to cleanup
+        "IMPRINT",
+    ],
+)
+def test_a_copyright_line_over_a_long_preface_doesnt_title_it(tmp_path: Path, line: str) -> None:
+    """The review's case: a line cleanup takes for a copyright page's title, standing alone
+    between a list of titles and a long preface. As the section's title, it would get the
+    preface skipped. Untitled, the section is judged by its text, and the preface is read."""
+    text = (
+        "GRIMM\u2019S FAIRY TALES\n\n\nCONTENTS:\n\nTHE GOLDEN BIRD\nHANS IN LUCK\nTHE WOLF"
+        f"\n\n\n\n{line}\n\n{_wrap(PREFACE, 70)}\n\n\n\n"
+        f"THE GOLDEN BIRD\n\n{_wrap(GOLDEN_BIRD, 70)}\n\n\n\n"
+        f"HANS IN LUCK\n\n{_wrap(HANS_IN_LUCK, 70)}\n\n\n\nTHE WOLF\n\n{_wrap(JORINDA, 70)}\n"
+    )
+
+    book = read_txt(_write(tmp_path, text))
+    result = clean(book)
+
+    assert titles_of(book) == ["", "CONTENTS:", "", "THE GOLDEN BIRD", "HANS IN LUCK", "THE WOLF"]
+    assert book.chapters[2].paragraphs == (line, PREFACE)
+    # With no "Title:" header and no author's line, cleanup can't tell the title page's one
+    # line is the book's title, so it reads it.
+    assert result.matter[:3] == (None, Matter.CONTENTS, None)
+    assert PREFACE in _spoken(text, tmp_path)
+    _assert_no_words_lost(text, book)
+
+
+# Essays whose titles have words cleanup takes for front or back matter by: a copyright
+# page's, an "Also by" list's and a preview's. Each is an essay of the book. The diary
+# excerpt is much shorter than the essays before it, as a preview of another book is.
+ESSAYS = f"""ESSAYS
+
+by A. Writer
+
+
+Contents
+
+ The Law of Copyright
+ The Golden Bird
+ Hans in Luck
+ An Excerpt from My Diary
+ Jorinda
+ Books by the Fire
+ Index
+
+
+
+
+THE LAW OF COPYRIGHT
+
+{_wrap(PREFACE, 70)}
+
+
+THE GOLDEN BIRD
+
+{_wrap(PREFACE, 70)}
+
+
+HANS IN LUCK
+
+{_wrap(PREFACE, 70)}
+
+
+AN EXCERPT FROM MY DIARY
+
+{_wrap(ALICE_3, 70)}
+
+
+JORINDA
+
+{_wrap(JORINDA, 70)}
+
+
+BOOKS BY THE FIRE
+
+{_wrap(ISHMAEL, 70)}
+
+
+INDEX
+
+Birds, golden, 1, 9. Diary, 12. Fire, books by the, 17.
+"""
+
+
+def test_a_title_cleanup_could_skip_a_story_by_starts_no_section(tmp_path: Path) -> None:
+    """As sections of their own, near the start or the end of the book, cleanup would skip
+    "The Law of Copyright" as a copyright page, "Books by the Fire" as an "Also by" list,
+    and "An Excerpt from My Diary" as a preview of another book, with every section after it.
+    Each stays a line of the section before, so all of them are read. "INDEX" is only the
+    name of an index, so it's a section, and cleanup skips it."""
+    book = read_txt(_write(tmp_path, ESSAYS))
+    result = clean(book)
+
+    assert titles_of(book) == [
+        "",
+        "Contents",
+        "",
+        "THE GOLDEN BIRD",
+        "HANS IN LUCK",
+        "JORINDA",
+        "INDEX",
+    ]
+    assert paragraphs_of(book)[2:6] == [
+        ["THE LAW OF COPYRIGHT", PREFACE],
+        [PREFACE],
+        [PREFACE, "AN EXCERPT FROM MY DIARY", ALICE_3],
+        [JORINDA, "BOOKS BY THE FIRE", ISHMAEL],
+    ]
+    assert result.matter == (Matter.FRONT, Matter.CONTENTS, None, None, None, None, Matter.INDEX)
+    spoken = _spoken(ESSAYS, tmp_path)
+    assert spoken.count(PREFACE) == 3
+    for essay in (ALICE_3, JORINDA, ISHMAEL):
+        assert essay in spoken
+    _assert_no_words_lost(ESSAYS, book)
+
+
+# Blake's Songs of Innocence (1789).
+THE_SHEPHERD = (
+    "How sweet is the Shepherd\u2019s sweet lot!\nFrom the morn to the evening he strays;\n"
+    "He shall follow his sheep all the day,\nAnd his tongue shall be filled with praise.\n\n"
+    "For he hears the lamb\u2019s innocent call,\nAnd he hears the ewe\u2019s tender reply;\n"
+    "He is watchful while they are in peace,\nFor they know when their Shepherd is nigh."
+)
+INFANT_JOY = (
+    "I have no name:\nI am but two days old.\nWhat shall I call thee?\nI happy am,\n"
+    "Joy is my name.\nSweet joy befall thee!\n\nPretty joy!\nSweet joy, but two days old.\n"
+    "Sweet joy I call thee:\nThou dost smile,\nI sing the while;\nSweet joy befall thee!"
+)
+
+
+def _stanzas(poem: str) -> list[str]:
+    return [" ".join(stanza.split("\n")) for stanza in poem.split("\n\n")]
+
+
+def _poems(header: str, entries: Sequence[str], bodies: Sequence[str], end: str = "") -> str:
+    """A Gutenberg book of poems: a title page, a list of titles, and each poem under its
+    title (``bodies`` hold the title line or lines too), then ``end``."""
+    listed = "\n".join(f"  {entry}" for entry in entries)
+    poems = "\n\n\n\n".join(bodies)
+    return (
+        f"{header}\n\n*** START OF THE PROJECT GUTENBERG EBOOK POEMS ***\n\n"
+        f"POEMS\n\nby A. Poet\n\n\n\nCONTENTS\n\n{listed}\n\n\n\n{poems}\n{end}"
+    )
+
+
+def test_a_short_first_poem_titled_like_the_book_is_read(tmp_path: Path) -> None:
+    """The review's first case: in "The Lake Swans and Other Poems", the 61-word title poem
+    comes first. Its title is part of the book's, but it holds lines of the book's own, so
+    cleanup doesn't take it for a title page. It's a section of its own, and read."""
+    text = _poems(
+        "Title: The Lake Swans and Other Poems",
+        ["The Lake Swans", "The Old Mill", "Evening"],
+        [
+            f"THE LAKE SWANS\n\n{THE_SHEPHERD}",
+            f"THE OLD MILL\n\n{PREFACE}",
+            f"EVENING\n\n{PREFACE}",
+        ],
+    )
+    book = read_txt(_write(tmp_path, text))
+    result = clean(book)
+
+    assert titles_of(book) == ["", "CONTENTS", "THE LAKE SWANS", "THE OLD MILL", "EVENING"]
+    assert paragraphs_of(book)[2] == _stanzas(THE_SHEPHERD)
+    assert result.matter == (Matter.FRONT, Matter.CONTENTS, None, None, None)
+    spoken = _spoken(text, tmp_path)
+    for stanza in _stanzas(THE_SHEPHERD):
+        assert stanza in spoken
+    assert spoken.count(PREFACE) == 2
+    _assert_no_words_lost(text.split("***")[-1], book)
+
+
+def test_a_short_last_poem_over_a_copyright_line_is_read(tmp_path: Path) -> None:
+    """The review's second case: the last poem, in two stanzas, is followed by the book's
+    copyright line. As a section of its own, cleanup would take it for a copyright page and
+    skip it. So it joins the poem before it, and all of it is read, the line too, as the
+    book read as one chapter would."""
+    copyright_line = "Copyright, 1916, by the Author. All rights reserved."
+    text = _poems(
+        "Title: Field Songs",
+        ["The Old Mill", "Evening", "Swans at Dusk"],
+        [
+            f"THE OLD MILL\n\n{PREFACE}",
+            f"EVENING\n\n{THE_SHEPHERD}",
+            f"SWANS AT DUSK\n\n{INFANT_JOY}",
+        ],
+        end=f"\n\n\n{copyright_line}\n",
+    )
+    book = read_txt(_write(tmp_path, text))
+    result = clean(book)
+
+    assert all(kind in (Matter.FRONT, Matter.CONTENTS) for kind in result.matter[:2])
+    assert result.matter[2:] == (None,) * (len(result.matter) - 2)
+    spoken = _spoken(text, tmp_path)
+    for stanza in [*_stanzas(THE_SHEPHERD), *_stanzas(INFANT_JOY)]:
+        assert stanza in spoken
+    assert "SWANS AT DUSK" in spoken
+    assert copyright_line in spoken
+    _assert_no_words_lost(text.split("***")[-1], book)
+
+
+def test_two_short_poems_are_read_whole(tmp_path: Path) -> None:
+    """Two short poems, the first titled like the book. On its own, the first would be a
+    title page to cleanup, so it takes in the second. Then every section would be front
+    matter, and cleanup skips none of a book like that."""
+    first = " ".join(INFANT_JOY.split()[:20])
+    text = _poems(
+        "Title: The Lake Swans and Other Poems",
+        ["The Lake Swans", "Infant Joy"],
+        [f"THE LAKE SWANS\n\n{first}", f"INFANT JOY\n\n{first}"],
+    )
+    book = read_txt(_write(tmp_path, text))
+
+    assert titles_of(book) == ["", "CONTENTS", "THE LAKE SWANS"]
+    assert clean(book).matter == (None, None, None)
+    _assert_no_words_lost(text.split("***")[-1], book)
+
+
+def test_a_book_whose_guesses_dont_settle_is_one_chapter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When the sections the reader guessed still leave text skipped after its last try, it
+    gives them up, and the book is one chapter, read whole, as with no list of titles."""
+    monkeypatch.setattr(txt, "_MAX_GUESS_PASSES", 0)
+
+    book = read_txt(_write(tmp_path, GRIMM))
+
+    assert titles_of(book) == ["book"]
+    assert clean(book).matter == (None,)
+    _assert_no_words_lost(f"book\n\n{GRIMM}", book)  # titled by the file's name
+
+
+@pytest.mark.parametrize(
+    ("first", "title"),
+    [
+        # Its heading has a line under it, so it isn't found as a heading.
+        pytest.param(
+            f"THE SHEPHERD\n(From the Engraved Plate)\n\n{THE_SHEPHERD}",
+            "THE SHEPHERD",
+            id="subtitle",
+        ),
+        pytest.param(f"THE SHEPHERD\n{THE_SHEPHERD}", "THE SHEPHERD", id="text-under-it"),
+        # A title cleanup could skip a poem by starts no section of its own.
+        pytest.param(
+            f"AN EXCERPT FROM THE SHEPHERD\u2019S DIARY\n\n{THE_SHEPHERD}", "", id="excerpt"
+        ),
+    ],
+)
+def test_a_short_first_poem_whose_heading_isnt_found_is_read(
+    tmp_path: Path, first: str, title: str
+) -> None:
+    """The review's case from Blake: the first poem's heading isn't found as one, so the
+    poem is the text between the list and the first title found. A line that says a title
+    the list names titles it, even with no blank line under it. A title cleanup could skip a
+    poem by titles nothing, and cleanup reads the poem untitled, heading and all."""
+    entry = first.split("\n")[0].title()
+    text = _poems(
+        "Title: Songs of Innocence",
+        [entry, "Infant Joy", "Night"],
+        [first, f"INFANT JOY\n\n{INFANT_JOY}", f"NIGHT\n\n{PREFACE}"],
+    )
+    book = read_txt(_write(tmp_path, text))
+    result = clean(book)
+
+    assert titles_of(book) == ["", "CONTENTS", title, "INFANT JOY", "NIGHT"]
+    assert result.matter[:2] == (Matter.FRONT, Matter.CONTENTS)
+    assert set(result.matter[2:]) == {None}
+    spoken = _spoken(text, tmp_path)
+    for stanza in [*_stanzas(THE_SHEPHERD), *_stanzas(INFANT_JOY)]:
+        assert stanza in spoken
+    _assert_no_words_lost(text.split("***")[-1], book)
+
+
+def test_a_list_whose_titles_are_all_matter_names_leaves_the_book_one_chapter(
+    tmp_path: Path,
+) -> None:
+    text = (
+        "Contents\n\n The Law of Copyright\n Books by the Fire\n\n\n"
+        f"THE LAW OF COPYRIGHT\n\n{GOLDEN_BIRD}\n\nBOOKS BY THE FIRE\n\n{ALICE_1}\n"
+    )
+
+    book = read_txt(_write(tmp_path, text, "essays.txt"))
+
+    assert titles_of(book) == ["essays"]
+    _assert_no_words_lost(f"essays {text}", book)
+
+
+def _all_spoken(text: str, tmp_path: Path) -> None:
+    """Every letter after the Gutenberg header but the title page's and the list's is
+    spoken, in order: the book read as one chapter, less what cleanup may skip."""
+    book_text = text.split("***")[-1]
+    story = book_text[book_text.index("\n\n\n\n", book_text.index("CONTENTS")) :]
+    assert _letters(story) in _letters(_spoken(text, tmp_path))
+
+
+@pytest.mark.parametrize(
+    "dedication",
+    [
+        # The section the list names "DEDICATION" runs on into a poem the list doesn't name.
+        pytest.param(f"DEDICATION\n\nTo my mother.\n\n\nPROEM\n\n{THE_SHEPHERD}", id="proem"),
+        # The first poem's heading has a line under it, so it isn't found as a heading.
+        pytest.param(
+            "DEDICATION\n\nTo my friend Thomas Butts.\n\n\n"
+            f"THE SHEPHERD\n(From the Engraved Plate)\n\n{THE_SHEPHERD}",
+            id="subtitle",
+        ),
+        # A dedicatory poem of 300 words: cleanup takes a section titled so for front matter
+        # up to 400 words.
+        pytest.param(f"DEDICATION\n\n{PREFACE}\n\n{_wrap(INFANT_JOY)}", id="long-poem"),
+    ],
+)
+def test_a_section_titled_dedication_is_read_whatever_it_holds(
+    tmp_path: Path, dedication: str
+) -> None:
+    """A section a list names "DEDICATION" runs on to the next title found, so it can hold
+    a poem whose heading wasn't found. Cleanup would skip it as front matter, so its
+    heading starts no section: it's read with the section before it, all of it."""
+    entries = ["Dedication", "The Shepherd", "Infant Joy", "Night"]
+    text = _poems(
+        "Title: Songs of Innocence",
+        entries if "SHEPHERD" in dedication else [entries[0], *entries[2:]],
+        [dedication, f"INFANT JOY\n\n{INFANT_JOY}", f"NIGHT\n\n{PREFACE}"],
+    )
+    book = read_txt(_write(tmp_path, text))
+    result = clean(book)
+
+    assert titles_of(book)[:3] == ["", "CONTENTS", ""]
+    assert titles_of(book)[-1] == "NIGHT"
+    assert book.chapters[2].paragraphs[0] == "DEDICATION"
+    assert result.matter[:2] == (Matter.FRONT, Matter.CONTENTS)
+    assert set(result.matter[2:]) == {None}
+    _all_spoken(text, tmp_path)
+    _assert_no_words_lost(text.split("***")[-1], book)
+
+
+@pytest.mark.parametrize(
+    ("header", "poem"),
+    [
+        pytest.param("Title: The Lake Swans", THE_SHEPHERD, id="one-line-title"),
+        # Only the header's first line is the book's title.
+        pytest.param(
+            "Title: The Lake Swans\n       and Other Poems", THE_SHEPHERD, id="two-line-title"
+        ),
+        pytest.param(
+            "Title: The Lake Swans",
+            f"{THE_SHEPHERD}\n\n{' '.join(ISHMAEL.split()[:38])}",
+            id="99-words",
+        ),
+    ],
+)
+def test_a_short_first_poem_titled_just_like_the_book_is_read(
+    tmp_path: Path, header: str, poem: str
+) -> None:
+    """A title poem whose title is the whole of the book's title, under 100 words. It holds
+    lines of the book's own, so cleanup doesn't take it for a half-title page. It's a
+    section of its own, and all of it is read."""
+    text = _poems(
+        header,
+        ["The Lake Swans", "The Old Mill", "Evening"],
+        [f"THE LAKE SWANS\n\n{poem}", f"THE OLD MILL\n\n{PREFACE}", f"EVENING\n\n{PREFACE}"],
+    )
+    book = read_txt(_write(tmp_path, text))
+
+    assert titles_of(book) == ["", "CONTENTS", "THE LAKE SWANS", "THE OLD MILL", "EVENING"]
+    assert clean(book).matter == (Matter.FRONT, Matter.CONTENTS, None, None, None)
+    _all_spoken(text, tmp_path)
+    _assert_no_words_lost(text.split("***")[-1], book)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        pytest.param(
+            '"TO SEE A WORLD IN A GRAIN OF SAND, AND A HEAVEN IN A WILD FLOWER."', id="quoted"
+        ),
+        pytest.param("WHAT THE HEART SAYS, THE HAND WRITES.", id="motto"),
+        pytest.param("TO MY MOTHER", id="no-title-words"),
+        pytest.param("THE SONGS OF A SHEPHERD BOY ON THE HILL", id="few-title-words"),
+    ],
+)
+def test_a_line_in_capitals_before_the_first_title_is_read_unless_its_the_books_title(
+    tmp_path: Path, line: str
+) -> None:
+    """A lone line in capitals between the list and the first title is a half-title, which
+    cleanup may skip, only when it repeats the book's title. An epigraph or a motto in
+    capitals is read, as a section of its own."""
+    text = _poems(
+        "Title: Hill Songs",
+        ["The Old Mill", "Evening", "Swans"],
+        [
+            f"{line}\n\n\n\nTHE OLD MILL\n\n{PREFACE}",
+            f"EVENING\n\n{PREFACE}",
+            f"SWANS\n\n{PREFACE}",
+        ],
+    )
+    book = read_txt(_write(tmp_path, text))
+    result = clean(book)
+
+    assert titles_of(book) == ["", "CONTENTS", "", "THE OLD MILL", "EVENING", "SWANS"]
+    assert book.chapters[2].paragraphs == (line,)
+    assert result.matter[:2] == (Matter.FRONT, Matter.CONTENTS)
+    assert set(result.matter[2:]) == {None}
+    assert _letters(line) in _letters(_spoken(text, tmp_path))
+    _all_spoken(text, tmp_path)
+    _assert_no_words_lost(text.split("***")[-1], book)
+
+
+@pytest.mark.parametrize(
+    ("header", "line", "kind"),
+    [
+        # Not the book's title word for word, so cleanup reads it as the heading over the
+        # stories. It's still a section of its own: the reader would let cleanup skip it.
+        pytest.param(
+            "Title: Grimms\u2019 Fairy Tales",
+            "THE BROTHERS GRIMM FAIRY TALES",
+            None,
+            id="grimm",
+        ),
+        pytest.param("Title: Utopia", "UTOPIA", Matter.FRONT, id="utopia"),
+        pytest.param("Title: Utopia", "UTOPIA.", Matter.FRONT, id="full-stop"),
+        # With no Gutenberg header, the title page's first line is the book's title.
+        pytest.param("", "THE BROTHERS GRIMM FAIRY TALES", None, id="no-header"),
+    ],
+)
+def test_a_half_title_before_the_first_title_may_be_skipped(
+    tmp_path: Path, header: str, line: str, kind: Matter | None
+) -> None:
+    title = header.removeprefix("Title: ") or "Grimms\u2019 Fairy Tales"
+    text = (
+        f"{header}\n\n*** START OF THE PROJECT GUTENBERG EBOOK TALES ***\n\n{title}\n\n"
+        "By Jacob Grimm\n\n\n\nCONTENTS\n\n  The Golden Bird\n  Hans in Luck\n\n\n\n"
+        f"{line}\n\n\n\nTHE GOLDEN BIRD\n\n{GOLDEN_BIRD}\n\nHANS IN LUCK\n\n{HANS_IN_LUCK}\n"
+    )
+    book = read_txt(_write(tmp_path, text))
+    result = clean(book)
+
+    assert titles_of(book) == ["", "CONTENTS", "", "THE GOLDEN BIRD", "HANS IN LUCK"]
+    assert book.chapters[2].paragraphs == (line,)
+    assert result.matter == (Matter.FRONT, Matter.CONTENTS, kind, None, None)
+    _assert_no_words_lost(text.split("***")[-1], book)
+
+
+def test_the_books_title_listed_over_the_first_chapter_is_read_after_an_epigraph(
+    tmp_path: Path,
+) -> None:
+    """Laid out as Walden (pg205.txt): the list names the book's title, which stands alone
+    over the first chapter, after an epigraph. Cleanup reads the epigraph and keeps looking
+    for front matter after it, so it would skip "WALDEN" as a half-title. The title is only
+    a matter name, so its heading starts no section: it's read with the epigraph, and
+    "Economy" keeps its title."""
+    epigraph = (
+        '    _"I do not propose to write an ode to dejection, but to brag as\n'
+        "    lustily as chanticleer in the morning, standing on his roost,\n"
+        '    if only to wake my neighbors up."_'
+    )
+    story = f"{epigraph}\n\n\n\n\nWALDEN\n\nEconomy\n\n{_wrap(PREFACE, 70)}\n\n\n\nReading\n\n"
+    text = (
+        "Title: Walden\n\n*** START OF THE PROJECT GUTENBERG EBOOK WALDEN ***\n\n"
+        "WALDEN\n\nby Henry David Thoreau\n\n\n"
+        "Contents\n\n\n WALDEN\n\n Economy\n Reading\n\n\n\n\n"
+        f"{story}{_wrap(PREFACE, 70)}\n"
+    )
+    book = read_txt(_write(tmp_path, text))
+    result = clean(book)
+
+    assert titles_of(book) == ["", "Contents", "", "Economy", "Reading"]
+    assert book.chapters[2].paragraphs[-1] == "WALDEN"
+    assert result.matter == (Matter.FRONT, Matter.CONTENTS, None, None, None)
+    assert _letters(f"{story}{PREFACE}") in _letters(_spoken(text, tmp_path))
+    _assert_no_words_lost(text.split("***")[-1], book)
+
+
+def test_an_index_that_holds_more_than_its_entries_is_read(tmp_path: Path) -> None:
+    """An "INDEX" the list names runs to the end of the book. Only one that holds nothing but
+    entries may be skipped (the essays above). One with a poem after it, whose heading the
+    list doesn't name, joins the section before it, and all of it is read."""
+    text = _poems(
+        "Title: Field Songs",
+        ["The Old Mill", "Evening", "Index"],
+        [
+            f"THE OLD MILL\n\n{PREFACE}",
+            f"EVENING\n\n{PREFACE}",
+            f"INDEX\n\nBirds, golden, 1, 9.\nDiary, 12.\n\n\nENVOY\n\n{THE_SHEPHERD}",
+        ],
+    )
+    book = read_txt(_write(tmp_path, text))
+    result = clean(book)
+
+    assert titles_of(book) == ["", "CONTENTS", "THE OLD MILL", "EVENING"]
+    assert result.matter == (Matter.FRONT, Matter.CONTENTS, None, None)
+    _all_spoken(text, tmp_path)
+    _assert_no_words_lost(text.split("***")[-1], book)
+
+
+STORIES = {
+    "THE GOLDEN BIRD": GOLDEN_BIRD,
+    "HANS IN LUCK": HANS_IN_LUCK,
+    "JORINDA AND JORINDEL": JORINDA,
+    "THE TRAVELLING MUSICIANS": NUTS,
+    "OLD SULTAN": KORBES,
+    "BRIAR ROSE": JUNIPER,
+    "THE FROG-PRINCE": FIRST_STORY,
+    "THE GOOSE-GIRL": ALICE_1,
+}
+
+
+def test_text_under_the_list_after_a_blank_line_is_not_part_of_it(tmp_path: Path) -> None:
+    """Only a part right under the list's last title found ("Darzee's Chant" under
+    "Rikki-Tikki-Tavi") is part of the list. A note indented under the list after a blank line
+    is text of its own, and read."""
+    note = "\n".join(f"        {line}" for line in _wrap(GOLDEN_BIRD, 90).split("\n"))
+    listed = "\n".join(STORIES)
+    stories = "\n\n\n".join(f"{title}\n\n{_wrap(story, 70)}" for title, story in STORIES.items())
+    text = f"Contents\n\n{listed}\n  The Goose-Girl\u2019s Song\n\n{note}\n\n\n\n{stories}\n"
+
+    book = read_txt(_write(tmp_path, text))
+
+    assert titles_of(book) == ["Contents", "", *STORIES]
+    assert book.chapters[0].paragraphs == (f"{' '.join(STORIES)} The Goose-Girl\u2019s Song",)
+    assert book.chapters[1].paragraphs == (GOLDEN_BIRD,)
+    assert GOLDEN_BIRD in _spoken(text, tmp_path)
+    _assert_no_words_lost(text, book)
+
+
+# --- Project Gutenberg's markup ----------------------------------------------------------------
+
+# Laid out as Project Gutenberg's Pride and Prejudice (pg1342.txt): a picture's caption over
+# blank lines, with the copyright line in brackets of its own inside, _italics_, and raised
+# letters ("M^{r.}"). This is the sweep's cleanup/repro/gutenberg_txt_markup.txt, and more.
+GUTENBERG_MARKUP = """CHAPTER I.
+
+She was reading _The Times._ Then she put it down and looked at _Alice in
+Wonderland._ It was a gift from _her sister._
+
+[Illustration:
+
+“I hope Mr. Bingley will like it”
+
+[_Copyright 1894 by George Allen._]]
+
+It is a truth universally acknowledged, that a single man in possession
+of a good fortune must be in want of a wife.
+
+CHAPTER II.
+
+[Illustration: M^{r.} & M^{rs.} Bennet
+
+[_Copyright 1894 by George Allen._]]
+
+Mr. Bennet was among the earliest of those who waited on Mr. Bingley,
+on the 1_st_ of May.
+
+                            [Illustration:
+
+                                  THE
+                                  END
+                                   ]
+"""
+
+
+def test_an_illustration_over_blank_lines_is_one_caption_and_markup_isnt_read(
+    tmp_path: Path,
+) -> None:
+    book = read_txt(_write(tmp_path, GUTENBERG_MARKUP))
+
+    assert paragraphs_of(book) == [
+        [
+            "She was reading The Times. Then she put it down and looked at Alice in Wonderland. "
+            "It was a gift from her sister.",
+            "[Illustration: “I hope Mr. Bingley will like it” [Copyright 1894 by George Allen.]]",
+            "It is a truth universally acknowledged, that a single man in possession of a good "
+            "fortune must be in want of a wife.",
+        ],
+        [
+            "[Illustration: Mr. & Mrs. Bennet [Copyright 1894 by George Allen.]]",
+            "Mr. Bennet was among the earliest of those who waited on Mr. Bingley, on the 1st "
+            "of May.",
+            "[Illustration: THE END ]",
+        ],
+    ]
+    _assert_no_words_lost(GUTENBERG_MARKUP, book)
+
+    result = clean(book)
+    chunks = [
+        chunk.text for chapter in plan_chunks(result.book, 400, result.kept) for chunk in chapter
+    ]
+    assert not [chunk for chunk in chunks if "Illustration" in chunk or "_" in chunk]
+    assert [removal.rule for removal in result.removed] == ["captions"] * 3
+    # Every word but the captions' is spoken.
+    spoken = [p for i in result.kept for p in result.book.chapters[i].paragraphs]
+    assert spoken == [
+        paragraphs_of(book)[0][0],
+        paragraphs_of(book)[0][2],
+        paragraphs_of(book)[1][1],
+    ]
+
+
+@pytest.mark.parametrize(
+    ("text", "why"),
+    [
+        ("[Illustration:\n\nHe came down to see the place\n\n" + "And more. " * 20, "never closes"),
+        (
+            "[Illustration:\n\n" + "\n\n".join(["A line of the caption."] * 7) + "\n\n]",
+            "over 12 lines",
+        ),
+        ("[Illustration:\n\n" + "word " * 85 + "\n\n]", "over 80 words"),
+        ("[Illustration:\n\nHe came down\n\n] and went home again.", "text after it"),
+    ],
+)
+def test_an_illustration_too_long_or_left_open_is_not_joined(
+    tmp_path: Path, text: str, why: str
+) -> None:
+    # Keeping a doubtful line beats dropping real text: these stay paragraphs of their own.
+    source = f"CHAPTER I.\n\n{text}\n\nThe End.\n"
+
+    book = read_txt(_write(tmp_path, source))
+
+    assert len(paragraphs_of(book)[0]) > 2, why
+    assert paragraphs_of(book)[0][0] == "[Illustration:"
+    _assert_no_words_lost(source, book)
+
+
+def test_an_illustration_around_a_chapter_heading_keeps_the_heading(tmp_path: Path) -> None:
+    # Pride and Prejudice opens its first chapter inside a picture of the book's title.
+    text = (
+        "[Illustration: ·PRIDE AND PREJUDICE·\n\n\n\n\nChapter I.]\n\n\n"
+        f"{ALICE_1}\n\nCHAPTER II.\n\n{ALICE_2}\n"
+    )
+
+    book = read_txt(_write(tmp_path, text))
+
+    assert titles_of(book)[1:] == ["Chapter I.]", "CHAPTER II."]
+    _assert_no_words_lost(text, book)
+
+
+@pytest.mark.parametrize(
+    ("written", "read"),
+    [
+        ("She read _The Times._ Then", "She read The Times. Then"),
+        ("“_Indeed!_” said he, (_see_ p. 3)", "“Indeed!” said he, (see p. 3)"),
+        ("_a phrase that runs\nover two lines._", "a phrase that runs over two lines."),
+        ("the _Times_’s editor", "the Times’s editor"),
+        ("on the 21_st_ of May, at 7_s._ 6_d._", "on the 21st of May, at 7s. 6d."),
+        ("Parnell, 6_th October_ 1891. 1_st Gent_. Ay", "Parnell, 6th October 1891. 1st Gent. Ay"),
+        (
+            "M^{r.} & M^{rs.} Bennet, M^{rs}. Long and y^{e} 1^{st}",
+            "Mr. & Mrs. Bennet, Mrs. Long and ye 1st",
+        ),
+        # Underscores that aren't italics, and powers, are text.
+        (
+            "snake_case, __init__ and Mr. ____ said _ so",
+            "snake_case, __init__ and Mr. ____ said _ so",
+        ),
+        ("varieties a_1 and m_1", "varieties a_1 and m_1"),
+        # A number and letters with no italics' end after them are a name, not "1_st_".
+        ("h2_chapters, pg1661_old and utf8_bom", "h2_chapters, pg1661_old and utf8_bom"),
+        ("fb2_utf16.fb2 h3_chapters_after.html", "fb2_utf16.fb2 h3_chapters_after.html"),
+        ("10^{6} and x^{2}", "10^{6} and x^{2}"),
+        # Raised letters as a power: after a letter on its own, or after a number.
+        (
+            "The square of a^{n} is a^{2n}, and x^{y} grows, as 2^{n} does.",
+            "The square of a^{n} is a^{2n}, and x^{y} grows, as 2^{n} does.",
+        ),
+        ("y^{t} w^{ch} the 2^{d} and 3^{rd} D^{r.}", "yt wch the 2d and 3rd Dr."),
+        # After a capital on its own, one raised letter is a power unless it shortens a word.
+        ("Let A^{n} be N^{k} and x2^{n}.", "Let A^{n} be N^{k} and x2^{n}."),
+        ("M^{r} Smith, N^{o} 4, S^{t} Paul, the 21^{st}", "Mr Smith, No 4, St Paul, the 21st"),
+    ],
+)
+def test_gutenberg_italics_and_raised_letters_are_not_read(
+    tmp_path: Path, written: str, read: str
+) -> None:
+    book = read_txt(_write(tmp_path, f"CHAPTER I. _The Pool of Tears_\n\n{written}\n"))
+
+    assert titles_of(book) == ["CHAPTER I. The Pool of Tears"]
+    assert paragraphs_of(book) == [[read]]
+
+
+SCARLET_LETTER_PREFACE = (
+    "Much to the author\u2019s surprise, and (if he may say so without additional offence) "
+    "considerably to his amusement, he finds that his sketch of official life, introductory to "
+    "THE SCARLET LETTER, has created an unprecedented excitement in the respectable community "
+    "immediately around him. It could hardly have been more violent, indeed, had he burned "
+    "down the Custom-House, and quenched its last smoking ember in the blood of a certain "
+    "venerable personage, against whom he is supposed to cherish a peculiar malevolence. As "
+    "the public disapprobation would weigh very heavily on him, were he conscious of deserving "
+    "it, the author begs leave to say, that he has carefully read over the introductory pages, "
+    "with a purpose to alter or expunge whatever might be found amiss, and to make the best "
+    "reparation in his power for the atrocities of which he has been adjudged guilty."
+)
+
+# Laid out as Project Gutenberg's The Scarlet Letter (pg25344.txt): the title page, the
+# copyright lines (one of them in italics) and the author's preface come before the contents
+# list, with no chapter line between them, so they are one section.
+SCARLET_LETTER = f"""                          THE SCARLET LETTER.
+
+                                  BY
+
+                         NATHANIEL HAWTHORNE.
+
+                       COPYRIGHT, 1850 AND 1877.
+           BY NATHANIEL HAWTHORNE AND JAMES R. OSGOOD & CO.
+
+                        _All rights reserved._
+                           October 22, 1874.
+
+                            [Illustration]
+
+
+
+                    PREFACE TO THE SECOND EDITION.
+
+
+{_wrap(SCARLET_LETTER_PREFACE, 70)}
+
+The author is constrained, therefore, to republish his introductory
+sketch without the change of a word.
+
+    SALEM, March 30, 1850.
+
+
+
+                               CONTENTS.
+
+I. THE PRISON-DOOR                                51
+
+II. THE MARKET-PLACE                              54
+
+III. THE RECOGNITION                              68
+
+
+
+                                  I.
+
+                           THE PRISON-DOOR.
+
+{_wrap(ALICE_1, 70)}
+
+                                  II.
+
+                          THE MARKET-PLACE.
+
+{_wrap(ALICE_2, 70)}
+
+                                 III.
+
+                           THE RECOGNITION.
+
+{_wrap(ALICE_3, 70)}
+"""
+
+
+def test_a_preface_after_copyright_lines_in_italics_is_still_read(tmp_path: Path) -> None:
+    """Without its italics, "All rights reserved." is a copyright notice to cleanup, but the
+    author's preface in the same section keeps the section from being a copyright page."""
+    book = read_txt(_write(tmp_path, SCARLET_LETTER))
+    result = clean(book)
+
+    assert titles_of(book) == ["", "CONTENTS.", "I.", "II.", "III."]
+    assert "All rights reserved. October 22, 1874." in book.chapters[0].paragraphs
+    assert result.matter[:2] == (None, Matter.CONTENTS)
+    spoken = " ".join(
+        chunk.text for chapter in plan_chunks(result.book, 400, result.kept) for chunk in chapter
+    )
+    assert "PREFACE TO THE SECOND EDITION." in spoken
+    assert "atrocities of which he has been adjudged guilty" in spoken
+    _assert_no_words_lost(SCARLET_LETTER, book)
 
 
 # --- Encodings -----------------------------------------------------------------------------

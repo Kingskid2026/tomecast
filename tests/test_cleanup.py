@@ -32,6 +32,8 @@ from tomecast.cleanup import (
     is_numbered_chapter,
     is_page_number,
     join_lines,
+    matter_by_chapter,
+    reads_as_index,
 )
 from tomecast.convert import plan_chunks
 from tomecast.gui.models import display_title
@@ -864,6 +866,71 @@ def test_only_a_short_section_titled_like_the_book_is_a_title_page() -> None:
 
     assert find_matter(book) == (Matter.FRONT, None, None)
     assert clean(book).kept == [1, 2]
+
+
+def test_a_copyright_notice_over_the_authors_prose_is_not_a_copyright_page() -> None:
+    """The Scarlet Letter's plain text opens with its title page, its copyright lines and the
+    author's preface, with no heading between them. A paragraph of 100 words or more with no
+    copyright notice in it is the book's own, so the section is read. A copyright page's long
+    paragraphs hold its notices, and it's still found by them."""
+    notice = "All rights reserved. No part of this book may be reproduced. " + WORDS_200
+    book = _book(
+        (
+            "",
+            (
+                "THE SCARLET LETTER.",
+                "COPYRIGHT, 1850 AND 1877.",
+                "All rights reserved. October 22, 1874.",
+                "PREFACE TO THE SECOND EDITION.",
+                WORDS_200,
+            ),
+        ),
+        ("", ("Copyright 1865.", notice)),
+        ("Chapter 1", (WORDS_200,)),
+        title="The Scarlet Letter",
+    )
+
+    assert find_matter(book) == (None, Matter.COPYRIGHT, None)
+
+
+def test_matter_by_chapter_is_one_kind_per_chapter_of_the_book_given() -> None:
+    """Cleanup drops a chapter with nothing left in it (an illustration's caption alone), so
+    its result has fewer chapters than the book. matter_by_chapter lines the kinds up with
+    the book's own chapters again, so a reader can tell which of its sections is which."""
+    book = _book(
+        ("", ("A BOOK", "by Someone")),
+        ("", ("[Illustration: The frontispiece.]",)),
+        ("Contents", ("Chapter 1. ..... 1", "Chapter 2. ..... 9", "Chapter 3. ..... 20")),
+        ("Chapter 1", (WORDS_200,)),
+        ("Chapter 2", (WORDS_200,)),
+    )
+
+    assert len(clean(book).book.chapters) == 4
+    assert matter_by_chapter(book) == [Matter.FRONT, None, Matter.CONTENTS, None, None]
+    assert matter_by_chapter(book, CleanupOptions.keep_everything()) == [
+        Matter.FRONT,
+        Matter.FRONT,
+        Matter.CONTENTS,
+        None,
+        None,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("paragraphs", "index"),
+    [
+        (("A", "Birds, golden, 1, 9", "Diary, 12. Fire, books by the, 17."), True),
+        (("Agassiz, 139. Alps, 365, 370. Arthur, King, 12-14.",), True),
+        # A poem or a note after the entries is more than an index.
+        (("Birds, golden, 1, 9", "How sweet is the Shepherd\u2019s sweet lot!"), False),
+        (("To my mother, who taught me my letters.",), False),
+        ((), False),
+    ],
+)
+def test_reads_as_index_only_when_every_paragraph_is_entries(
+    paragraphs: tuple[str, ...], index: bool
+) -> None:
+    assert reads_as_index(Chapter("Index", paragraphs)) is index
 
 
 def test_back_matter_after_the_last_numbered_chapter() -> None:
