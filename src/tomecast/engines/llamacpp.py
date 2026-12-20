@@ -50,6 +50,7 @@ from typing import Any, Self
 
 from tomecast import manifest
 from tomecast.downloads import Asset, build_in_use
+from tomecast.engines.audiocpp import _NO_GRAPHICS_CARD
 from tomecast.hardware import GpuDevice, list_devices, pick_device
 from tomecast.oslayer import start_tied
 
@@ -72,9 +73,11 @@ class LlamaServerTimeout(LlamaServerError):
 
 @dataclass(frozen=True, slots=True)
 class ServerConfig:
-    """What :class:`LlamaServer` runs. ``gpu_layers=0`` keeps everything on the CPU (and
-    ``--device none``, so a Vulkan build doesn't touch the card at all); otherwise
-    ``device`` names the card as llama-server lists it (``"Vulkan0"``, see :func:`placement`).
+    """What :class:`LlamaServer` runs. ``gpu_layers=0`` keeps everything on the CPU: the
+    server gets ``--device none`` and an environment that hides every card and gives the
+    Vulkan loader no driver to load (see :func:`server_environment`), so a Vulkan build doesn't
+    touch the card at all. Otherwise ``device`` names the card as llama-server lists it
+    (``"Vulkan0"``, see :func:`placement`).
     """
 
     executable: Path  # llama-server
@@ -114,6 +117,19 @@ def server_command(config: ServerConfig, port: int) -> list[str]:
     elif config.device:
         command += ["--device", config.device]
     return command + list(config.extra_args)
+
+
+def server_environment(config: ServerConfig, key: str) -> dict[str, str]:
+    """The environment llama-server starts with for ``config``, with the API key ``key``.
+
+    ``--device none`` alone isn't enough on the CPU: a Vulkan build still starts the Vulkan
+    loader, which loads every graphics driver and opens every card, so a broken or hung
+    driver (often why the CPU is used) could still break the run. So a CPU run gets the same
+    environment as audio.cpp's CPU runs: no card visible to ggml, and no driver for the loader
+    to load. (The CPU build has no Vulkan, so this changes nothing for it.) ``extra_env``
+    applies too, but can't bring a card back into a CPU run."""
+    no_card = _NO_GRAPHICS_CARD if config.gpu_layers == 0 else {}
+    return {**os.environ, **config.extra_env, **no_card, _KEY_VARIABLE: key}
 
 
 @dataclass(slots=True)
@@ -262,7 +278,7 @@ class LlamaServer:
         else:
             self._own_log = Path(tempfile.mkdtemp(prefix="tomecast-llama-"))
             self._log = self._own_log / "server.log"
-        env = {**os.environ, **self.config.extra_env, _KEY_VARIABLE: self._key}
+        env = server_environment(self.config, self._key)
         try:
             with self._log.open("ab") as log:
                 process = start_tied(

@@ -68,6 +68,60 @@ def test_on_the_card_the_command_names_it_and_takes_the_add_on_s_own_options() -
     assert "--device" not in server_command(_config(gpu_layers=99), 8123)
 
 
+_HIDDEN = {
+    "GGML_VK_VISIBLE_DEVICES": "",
+    "VK_DRIVER_FILES": "/nonexistent/tomecast-cpu-run.json",
+    "VK_ICD_FILENAMES": "/nonexistent/tomecast-cpu-run.json",
+}
+
+
+def _started_env(monkeypatch: pytest.MonkeyPatch, config: ServerConfig) -> dict[str, str]:
+    """The environment :meth:`LlamaServer.start` gives the process it starts for ``config``."""
+    seen: dict[str, str] = {}
+
+    def start(command: list[str], **kwargs: Any) -> Any:
+        seen.update(kwargs["env"])
+        raise OSError("not really started")
+
+    monkeypatch.setattr(llamacpp, "start_tied", start)
+    for name in _HIDDEN:
+        monkeypatch.delenv(name, raising=False)
+    with pytest.raises(LlamaServerError, match="couldn't be started"):
+        LlamaServer(config).start()
+    assert seen
+    return seen
+
+
+def test_on_the_cpu_the_server_can_t_see_or_load_a_graphics_driver(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # --device none alone still lets a Vulkan build load the NVIDIA driver and open the cards.
+    env = _started_env(monkeypatch, _config(log=tmp_path / "server.log"))
+    assert {name: env[name] for name in _HIDDEN} == _HIDDEN
+    assert not Path(_HIDDEN["VK_DRIVER_FILES"]).exists()
+
+
+def test_on_the_card_the_server_sees_the_cards_as_usual(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    config = _config(gpu_layers=99, device="Vulkan0", log=tmp_path / "server.log")
+    env = _started_env(monkeypatch, config)
+    assert not set(_HIDDEN) & set(env)
+
+
+def test_the_add_on_s_environment_applies_but_can_t_show_the_card_to_a_cpu_run(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    extra = {"LLAMA_ARG_JINJA": "1", "GGML_VK_VISIBLE_DEVICES": "0"}
+    log = tmp_path / "server.log"
+    env = _started_env(monkeypatch, _config(extra_env=extra, log=log))
+    assert env["LLAMA_ARG_JINJA"] == "1"
+    assert env["GGML_VK_VISIBLE_DEVICES"] == ""
+    on_card = _config(gpu_layers=99, device="Vulkan0", extra_env=extra, log=log)
+    env = _started_env(monkeypatch, on_card)
+    assert env["LLAMA_ARG_JINJA"] == "1" and env["GGML_VK_VISIBLE_DEVICES"] == "0"
+
+
 # --- Reading a streamed reply -----------------------------------------------------------------
 
 
