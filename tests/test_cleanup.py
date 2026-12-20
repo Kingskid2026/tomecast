@@ -354,6 +354,165 @@ def test_a_chapter_of_only_notes_goes_whole_with_them_and_keeps_its_name_otherwi
         assert kept[1] == Chapter("Notes", ("A note.",))
 
 
+def _book_with_note(note: str) -> Book:
+    """A chapter of one paragraph, with ``note`` as its footnote."""
+    blocks = (
+        Block(("The war went on for four long years, and then it stopped.",), page=0),
+        Block((note,), role=Role.FOOTNOTE, page=0),
+    )
+    return Book("B", (), None, (), raw=(RawChapter("One", blocks),))
+
+
+def _note_as_read(note: str) -> tuple[tuple[str, ...], list[str]]:
+    """``note`` as cleanup reads it at the chapter's end, and as it logs it when dropped."""
+    at_end = clean(_book_with_note(note), CleanupOptions(footnotes="end"))
+    dropped = clean(_book_with_note(note))
+    assert at_end.book.chapters[0].paragraphs[0].startswith("The war went on")
+    logged = [r.text for r in dropped.removed if r.rule == "footnotes"]
+    return at_end.book.chapters[0].paragraphs[1:], logged
+
+
+@pytest.mark.parametrize(
+    "note",
+    [
+        "1865 was the year the war ended.",
+        "1,000 men came over the hill that night.",
+        "3.5 metres of rope were let down the well.",
+        "1865. The year the war ended.",
+        "100,000 copies were sold in the first year.",
+        "2.5 miles from the town, on the old road.",
+        "19th-century editions leave this line out.",
+        "90s reprints set it in full.",
+        "3:16 is the verse he quoted.",
+        "3/4 of the first printing was lost.",
+        "3% of the copies were sent back.",
+        "3, 4 and 5 are the pages he means.",
+        "1 + cosh u sinh u cosh u + 1",  # McMahon, "Hyperbolic Functions", a formula as a note
+        "2 = 1 + 1, as the first proof shows.",
+        "1\u202f000 men came home that summer.",  # thousands set with a narrow no-break space
+        "10\u2009000 copies were sold.",  # and with a thin space
+        "2\u2007500 copies were sent back.",  # and with a figure space
+        "10\u00a0000 copies were sold.",  # and with a no-break space
+        "1 000 men came home that summer.",  # and with a plain one
+        "1 000 000 copies were sold.",
+        "3\u202f5 is how the table sets it.",
+        "3 \u00bd miles from the town.",
+        "3\u00bd miles from the town.",
+        "2 \u2153 of the first printing was lost.",
+        "3 1/2 miles from the town, on the old road.",  # a mixed number as plain text sets it
+        "12 1/2 miles from the town.",
+        "1 1/4 inches of rain fell that night.",
+        "3 1\u20442 miles from the town.",  # with a fraction slash
+        "50 % des hommes sont venus.",  # a percent sign set apart, as French sets it
+        "50\u00a0% des hommes sont venus.",  # with a no-break space
+        "100\u202f% des exemplaires.",  # with a narrow no-break space
+        "5 \u2030 of the copies were sent back.",
+        "40 \u00b0 of frost were measured that night.",
+        "12  000 men came home that summer.",  # thousands after two spaces
+        "12.\u202f000 men came home that summer.",  # after a "." and a narrow no-break space
+    ],
+)
+def test_a_note_that_opens_with_a_number_keeps_all_its_digits(note: str) -> None:
+    """A note's own label can be a number of up to three digits, but a number that goes on
+    (more digits, ",000", ".5", "th", ":16", "%", a thousands group after a narrow or thin
+    space, a fraction such as "½" or "1/2", a spaced "%" or "°") or starts a formula
+    ("1 + cosh u") is the note's first word, not its label. Every word of the note is read,
+    every digit included. Cleanup sets every space as a plain one."""
+    spoken, logged = _note_as_read(note)
+
+    read = " ".join(note.split())
+    assert spoken == (read,)
+    assert logged == [note]
+
+
+@pytest.mark.parametrize(
+    ("label", "text"),
+    [
+        ("12 ", "See Smith, Life of Johnson, vol. ii, p. 41."),
+        ("3. ", "Ibid."),
+        ("4) ", "Cf. the first edition, which leaves the line out."),
+        ("3.", "Ibid., p. 12."),
+        ("12\u00a0", "See Smith."),
+        ("12\u202f", "See Smith."),
+        (_marked("^5^ "), "Ibid., p. 9."),
+        (_marked("^12^ "), "1865 was the year the war ended."),
+        ("1", "The White Rabbit is thought to be modelled on Henry Liddell."),
+        ("1", "\u201cThe White Rabbit\u201d is thought to be modelled on Henry Liddell."),
+        ("* ", "December the twenty-fifth."),
+        ("\u2020 ", "December the twenty-fifth."),
+        ("12 ", "1865 was the year the war ended."),
+        ("7. ", "3.5 metres of rope were let down the well."),
+        ("8) ", "1,000 men came over the hill that night."),
+    ],
+)
+def test_a_notes_own_label_is_all_of_it_that_goes(label: str, text: str) -> None:
+    """A note's own label goes ("12 See…" reads "See…", and "1The…", as LibreOffice runs a
+    label into the first word, reads "The…"), and every word after it is read, a number
+    that opens the note's text included ("12 1865 was…" reads "1865 was…")."""
+    spoken, logged = _note_as_read(label + text)
+
+    assert spoken == (text,)
+    assert logged == [text]
+
+
+@pytest.mark.parametrize(
+    ("note", "read"),
+    [
+        ("12 250 men came over the hill.", "12 250 men came over the hill."),
+        ("3 \u00bd of the ships came back.", "3 \u00bd of the ships came back."),
+        ("3 1/2 of the ships came back.", "3 1/2 of the ships came back."),
+        ("12  250 men came over the hill.", "12 250 men came over the hill."),
+        ("4. 100 men came over the hill.", "100 men came over the hill."),
+        ("5) 250 men came over the hill.", "250 men came over the hill."),
+    ],
+)
+def test_a_label_that_could_start_a_number_is_read(note: str, read: str) -> None:
+    """A plain label before a three-digit number or a fraction can't be told from the first
+    digits of one number ("1 000", "3 ½", "3 1/2"), so it is read with them: a doubtful label is
+    spoken rather than real digits lost. A label with "." or ")" after it still goes."""
+    spoken, _ = _note_as_read(note)
+
+    assert spoken == (read,)
+
+
+def test_a_note_in_an_html_book_that_opens_with_a_number_is_read_whole(tmp_path: Path) -> None:
+    """The bug sweep's case, from a reader: notes that open with a year or a number of
+    thousands lost their first digits ("1865 was" read "5 was", "1,000 men" read ",000 men",
+    and "1 000 men", set with a narrow no-break space, read "000 men"), and so did a mixed
+    number ("3 1/2 miles" read "1/2 miles") and a French percent ("50 % des" read "% des")."""
+    notes = (
+        "1865 was the year the war ended.",
+        "1,000 men came home that summer.",
+        "1\u202f000 men came home that summer.",
+        "3 1/2 miles from the town, on the old road.",
+        "50\u00a0% des hommes sont venus.",
+    )
+    path = tmp_path / "notes.html"
+    path.write_text(
+        "<!DOCTYPE html><html lang='en'><head><title>Notes</title></head><body>"
+        "<h1>Chapter 1</h1><p>The war went on for four long years"
+        "<a epub:type='noteref' href='#n1'>1</a>, and then it stopped.</p>"
+        f"<aside epub:type='footnote' id='n1'><p>{notes[0]}</p></aside>"
+        f"<p class='foot'>{notes[1]}</p>"
+        f"<aside epub:type='footnote' id='n2'><p>{notes[2]}</p></aside>"
+        f"<aside epub:type='footnote' id='n3'><p>{notes[3]}</p></aside>"
+        f"<aside epub:type='footnote' id='n4'><p>{notes[4]}</p></aside></body></html>",
+        encoding="utf-8",
+    )
+
+    result = clean(read_html(path), CleanupOptions(footnotes="end"))
+
+    assert result.book.chapters == (
+        Chapter(
+            "Chapter 1",
+            (
+                "The war went on for four long years, and then it stopped.",
+                *(" ".join(note.split()) for note in notes),
+            ),
+        ),
+    )
+
+
 # The marker characters in a book's own text, as a medieval or an icon font puts them there:
 # raw, and as character references in markup.
 SCRIBE = (
