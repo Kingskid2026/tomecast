@@ -3707,13 +3707,15 @@ def test_keep_page_numbers_says_what_it_cannot_bring_back_on_scanned_pages(
 def test_ocr_without_the_layout_extra_is_refused_before_anything_downloads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(ocr, "layout_extra_missing", lambda: ocr.LAYOUT_EXTRA_MISSING)
+    command = manifest.OCR_ADDON.install_extra
+    why = ocr.LAYOUT_EXTRA_MISSING.format(command=command)
+    monkeypatch.setattr(ocr, "layout_extra_missing", lambda: why)
 
     assert cli.main(["convert", str(_scan_pdf(tmp_path)), "--ocr", "--yes"]) == 1
 
     error = capsys.readouterr().err
     assert "needs Tomecast's 'layout' extra" in error
-    assert "uv tool install 'tomecast[layout]'" in error
+    assert command.startswith("uv tool install --managed-python") and command in error
     assert not (tmp_path / "data" / "models").exists()
 
 

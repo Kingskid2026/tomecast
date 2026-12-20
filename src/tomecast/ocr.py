@@ -87,17 +87,18 @@ def assets(root: Path, use_gpu: bool) -> tuple[Asset, ...]:
 
 
 LAYOUT_EXTRA_MISSING = (
-    "Reading scanned PDFs needs Tomecast's 'layout' extra, which isn't installed: "
-    "uv tool install 'tomecast[layout]'"
+    "Reading scanned PDFs needs Tomecast's 'layout' extra, which isn't installed: {command}"
 )
 
 
 def layout_extra_missing() -> str | None:
     """Why the layout model can't run here (the ``layout`` extra, ONNX Runtime and numpy,
-    isn't installed), or ``None``. Checked before anything downloads."""
+    isn't installed), or ``None``. Checked before anything downloads. It gives the command
+    that adds the extra on uv's own Python (``manifest.OCR_ADDON.install_extra``), as the
+    layout pass does."""
     if all(importlib.util.find_spec(name) is not None for name in ("numpy", "onnxruntime")):
         return None
-    return LAYOUT_EXTRA_MISSING
+    return LAYOUT_EXTRA_MISSING.format(command=manifest.OCR_ADDON.install_extra)
 
 
 def missing(root: Path, use_gpu: bool) -> list[Asset]:

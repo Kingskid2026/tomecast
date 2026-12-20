@@ -109,7 +109,7 @@ A scanned PDF is pictures of pages, with no text in them (or only a library's sm
 
 - **In the window,** dropping a scan shows how many pages it has, about how long reading them takes here, and the download, with **Read the pages** and **Choose another book**. The pages are read under a grid of dots, one per page, and then you choose chapters as usual.
 - **On the command line,** `tomecast convert scan.pdf` says it's a scan and how long reading it would take; `tomecast convert scan.pdf --ocr` asks before downloading, then reads the pages and makes the audiobook. In a PDF that's mostly text, the pages that are only pictures are named (in the window, over the chapter list), and `--ocr` also reads them.
-- **The download** is about 1.9 GB, once (the OCR model, the layout model and llama.cpp). It needs Tomecast's `layout` extra: `uv tool install 'tomecast[layout]'`.
+- **The download** is about 1.9 GB, once (the OCR model, the layout model and llama.cpp). It needs Tomecast's `layout` extra, which the command under AI page layout above adds.
 - **Speed:** about 18 seconds a page on 4 CPU threads, and about 3 seconds on a graphics card, measured on a small book page. Each page is saved as it's read, so if you stop, it carries on from there next time.
 - **Nothing is dropped silently:** a page the model couldn't read in full keeps the text it did read, and is named (on the chapter list and when the book is done).
 
