@@ -17,9 +17,12 @@ from functools import cache
 
 import pytest
 
+from tomecast.book import Book, Chapter
+from tomecast.cleanup import clean
 from tomecast.downloads import data_dir, local_path
 from tomecast.manifest import ESPEAK_NG
 from tomecast.marks import APOSTROPHE_LIKE, speakable
+from tomecast.ocr_latex import _MULTI_WORD, _SYMBOLS, plain_text
 from tomecast.textprep import TextPrep
 
 pytestmark = pytest.mark.integration
@@ -255,3 +258,252 @@ def test_a_word_next_to_an_enclosed_letter_is_still_read(
     assert phonemes(prep.body("Park 🅿️here")) == "pˈɑːɹk pˈiː hˈɪɹ"
     assert phonemes(prep.body("🅿️Parking only")) == "pˈiː pˈɑːɹkɪŋ ˈoʊnli"
     assert phonemes(prep.body("🅷️🅴️🅻️🅻️🅾️ world")) == "həlˈoʊ wˈɜːld"
+
+
+# The characters tomecast.ocr_latex writes for the OCR model's LaTeX that eSpeak says nothing
+# for, on purpose: a book's marks for its notes and lists ("†", "‡", "•"), which are just as
+# silent in a book typed as text, and the prime, written only after a number (text prep reads
+# "5" with a prime as feet or minutes; elsewhere it's the word).
+_SILENT_ON_PURPOSE = frozenset("†‡•′")
+
+
+@pytest.mark.parametrize(
+    "name",
+    sorted(
+        name
+        for name, value in _SYMBOLS.items()
+        if not value.isascii() and value not in _SILENT_ON_PURPOSE
+    ),
+)
+def test_each_symbol_written_for_the_ocr_models_latex_is_spoken(
+    phonemes: Callable[[str], str], name: str
+) -> None:
+    prep = TextPrep.for_language("en")
+    assert phonemes(prep.body(f"a {_SYMBOLS[name]} b")) != phonemes("a b")
+
+
+@pytest.mark.parametrize(
+    ("reply", "said"),
+    [
+        ("\\(\\sqrt[4]{2}\\)", "ɹˈuːt fˈɔːɹ ʌv tˈuː"),  # it was "two"
+        ("\\(f^{\\prime}(x)\\)", "ˈɛf pɹˈaɪm ˈɛks"),  # it was "f x"
+        ("\\(a \\mid b\\)", "bˈɑːɹ"),
+        ("\\(\\|v\\|\\)", "dˈʌbəl bˈɑːɹ vˈiː dˈʌbəl bˈɑːɹ"),
+        ("\\(f \\circ g\\)", "kəmpˈoʊzd wɪð"),
+        ("we may class them among \\(\\hat{a}\\) priori", "ɐ pɹaɪˈɔːɹi"),
+        ("at the Reverend's at 9.30\\(\\frac{1}{2}\\).", "nˈaɪn θˈɜːɾi ænd ɐ hˈæf"),
+        # A minus, which a hyphen wasn't ("x two three x", "two to three", "n one").
+        ("\\[ x^{3}+x^{2}-3x+9=0. \\]", "skwˈɛɹd mˈaɪnəs θɹˈiː ˈɛks"),
+        ("\\(2-3=-1\\)", "tˈuː mˈaɪnəs θɹˈiː ˈiːkwəlz mˈaɪnəs wˌʌn"),
+        ("\\(n - 1\\)", "ˈɛn mˈaɪnəs wˌʌn"),
+        ("\\(x - \\alpha_{1}\\)", "ˈɛks mˈaɪnəs ˈælfə"),
+        ("\\(a - bi\\)", "mˈaɪnəs bˈaɪ"),
+        # A prime after a subscript, or written as an apostrophe, which was silent.
+        ("\\(c_{1}^{\\prime}x^{n-2}\\)", "sˈiː wˈʌn pɹˈaɪm ˈɛks tə ðə pˈaʊɚɹ ʌv ˈɛn mˈaɪnəs tˈuː"),
+        ("\\(a_{2}'\\) is", "pɹˈaɪm ɪz"),
+        ("\\(f^{'}(x)\\)", "ˈɛf pɹˈaɪm ˈɛks"),
+        ("the line \\(\\overline{A'B'}\\) is equal", "ɐ pɹˈaɪm bˈiː pɹˈaɪm"),
+        # The fourth review: a root next to a bracket was "square" ("√(x+1)" "square x plus
+        # one"), "<" and ">" were silent, and a prime in a math font after "\\alpha" or a
+        # subscript was an apostrophe, also silent.
+        ("\\(\\sqrt{x+1}\\)", "skwˈɛɹ ɹˈuːt ˈɛks plˈʌs wˌʌn"),
+        ("\\(\\frac{1}{\\sqrt{a}}\\)", "wˈʌn slˈæʃ skwˈɛɹ ɹˈuːt ɐ"),
+        ("\\(\\sqrt[3]{x+1}\\)", "kjˈuːb ɹˈuːt ˈɛks plˈʌs wˌʌn"),
+        ("\\( x = \\sqrt{-p} \\)", "skwˈɛɹ ɹˈuːt mˈaɪnəs pˈiː"),
+        ("\\(x = \\pm 2\\)", "plˈʌs ɔːɹ mˈaɪnəs tˈuː"),
+        ("\\(ac > b^2\\)", "ˌeɪsˈiː ɡɹˈeɪɾɚ ðɐn bˈiː skwˈɛɹd"),
+        ("\\(ac < b^2\\)", "ˌeɪsˈiː lˈɛs ðɐn bˈiː skwˈɛɹd"),
+        ("\\(a \\lt b\\)", "ɐ lˈɛs ðɐn bˈiː"),
+        ("\\(a \\gt b\\)", "ɐ ɡɹˈeɪɾɚ ðɐn bˈiː"),
+        ("\\(n!\\)", "ˈɛn fæktˈɔːɹɪəl"),
+        ("\\(\\boldsymbol{\\alpha'}\\)", "ˈælfə pɹˈaɪm"),
+        ("\\(\\mathbf{x_1'}\\)", "ˈɛks wˈʌn pɹˈaɪm"),
+        # Prose after a "\\(" that never closes is read as written: it was "it prime s the
+        # well minus known case of O prime Brien prime s men".
+        (
+            "We have \\(x + 1 and then it's the well-known case of O'Brien's men.",
+            "ɪts ðə wˈɛlnˈoʊn kˈeɪs ʌv oʊbɹˈaɪənz mˈɛn",
+        ),
+    ],
+)
+def test_the_ocr_models_latex_is_said_in_words(
+    phonemes: Callable[[str], str], reply: str, said: str
+) -> None:
+    assert said in phonemes(TextPrep.for_language("en").body(plain_text(reply).text))
+
+
+# The fifth review: eSpeak says nothing for "^", and text prep reads only "^" and a whole number
+# right after its base. So "x^(-1)" was "x minus one", "sin ^2 x" "sin two x", and the real
+# fn-scan "\\coth^{-1}2" would have been "coth to the power of minus twelve" had the bracket just
+# gone. Every power is said as one now, and the top of an integral or an evaluation bracket is
+# its upper limit, not a power ("∫_4^5" was "integral four to the power of five").
+@pytest.mark.parametrize(
+    ("reply", "said"),
+    [
+        ("\\(x^{-1}\\)", "ˈɛks tə ðə pˈaʊɚɹ ʌv mˈaɪnəs wˌʌn"),  # it was "x minus one"
+        ("\\(10^{-6}\\)", "tˈɛn tə ðə pˈaʊɚɹ ʌv mˈaɪnəs sˈɪks"),  # "ten minus six"
+        # It was "sin two x plus cos two x".
+        ("\\(\\sin^{2} x + \\cos^{2} x = 1\\)", "sˈɪn skwˈɛɹd ˈɛks plˈʌs kˈɑːs skwˈɛɹd ˈɛks"),
+        ("\\(\\tan^{-1} x\\)", "tˈæn tə ðə pˈaʊɚɹ ʌv mˈaɪnəs wˈʌn ˈɛks"),
+        # Real fn-scan replies: an inverse function before a number, and its integrals.
+        (
+            "\\(\\coth^{-1}2 - \\coth^{-1}3\\)",
+            "kˈɑːθ tə ðə pˈaʊɚɹ ʌv mˈaɪnəs wˈʌn tˈuː mˈaɪnəs "
+            "kˈɑːθ tə ðə pˈaʊɚɹ ʌv mˈaɪnəs wˈʌn θɹˈiː",
+        ),
+        (
+            "\\(\\int_{4}^{5} \\frac{dx}{x^{2} - 4x + 3} = -\\coth^{-1}(x - 2)\\big]_{4}^{5}\\)",
+            "ˈɪntᵻɡɹəl fˈɔːɹ tə fˈaɪv",
+        ),
+        ("\\(\\coth^{-1}(x - 2)\\big]_{4}^{5}\\)", "ˈɛks mˈaɪnəs tˈuː fˈɔːɹ tə fˈaɪv"),
+        # Real fn-scan replies: a letter or a sum raised, said "two h plus one"
+        # and "two h minus one roots" as if they weren't.
+        ("of the form \\(2^{h} + 1\\).", "tˈuː tə ðə pˈaʊɚɹ ʌv ˈeɪtʃ plˈʌs wˌʌn"),
+        ("each of \\(2^{h-1}\\) roots", "tˈuː tə ðə pˈaʊɚɹ ʌv ˈeɪtʃ mˈaɪnəs wˈʌn ɹˈuːts"),
+        ("\\(e^{-x^{2}}\\)", "ˈiː tə ðə pˈaʊɚɹ ʌv mˈaɪnəs ˈɛks skwˈɛɹd"),
+        ("\\(\\sum_{i=1}^{n} a_{i}\\)", "sˈʌm sˈaɪn ˈaɪ ˈiːkwəlz wˈʌn tʊ ˈɛn"),
+        ("a mass of \\(5\\,\\mathrm{kg}^{2}\\) here", "fˈaɪv kˈɪləɡɹˌæmz skwˈɛɹd hˈɪɹ"),
+        # Not powers: a derivative's order and a star keep their text, and the star is said.
+        ("\\(f^{(n)}(x)\\)", "ˈɛf ˈɛn ˈɛks"),
+        ("\\(z^{*}\\)", "zˈiː ˈæstɚɹˌɪsk"),
+    ],
+)
+def test_a_raised_part_is_said_as_a_power_or_a_limit(
+    phonemes: Callable[[str], str], reply: str, said: str
+) -> None:
+    assert said in phonemes(TextPrep.for_language("en").body(plain_text(reply).text))
+
+
+def _spoken(reply: str) -> str:
+    """A reply as the voice gets it: plain text, through cleanup (which takes the footnote
+    markers out) and text prep."""
+    book = clean(Book("B", (), "en", (Chapter("One", (plain_text(reply).text,)),))).book
+    return TextPrep.for_language("en").body(book.chapters[0].paragraphs[0])
+
+
+# The sixth review: a formula of nothing but a raised number was said as a power after a word a
+# guess took for a unit ("lived in to the power of one", "et al squared"). It's a footnote marker,
+# or the number as printed, said as the number. eSpeak said nothing for "∮", "∭" or "∐".
+@pytest.mark.parametrize(
+    ("reply", "said"),
+    [
+        ("The house he lived in\\(^{1}\\) is still there.", "lˈɪvd ɪn ɪz stˈɪl"),
+        ("There were 300 men\\(^{1}\\) in the army.", "hˈʌndɹɪd mˈɛn ɪnðɪ"),
+        ("He died in 1859\\(^{1}\\), and was buried.", "fˈɪftinˈaɪn ænd"),
+        ("by Smith et al\\(^{2}\\) in their paper", "ˈæl tˈuː ɪn"),
+        ("a plate of 6 in\\(^{2}\\) is", "sˈɪks ɪn tˈuː ɪz"),
+        ("a mass of 5 kg\\(^{2}\\) here", "fˈaɪv kˌeɪdʒˈiː tˈuː hˈɪɹ"),
+        ("In 1859\\(^{2}\\) Darwin published", "fˈɪftinˈaɪn tˈuː dˈɑːɹwɪn"),
+        ("10\\(^{6}\\) miles", "tˈɛn tə ðə pˈaʊɚɹ ʌv sˈɪks mˈaɪlz"),
+        ("\\(\\oint_{C} f\\)", "kˈɑːntʊɹ ˈɪntᵻɡɹəl"),
+        ("\\(\\iiint h\\)", "tɹˈɪpəl ˈɪntᵻɡɹəl"),
+        ("\\(\\coprod G\\)", "kˈoʊpɹədˌʌkt"),
+        ("\\(\\int^{1}_{0} f\\)", "ˈɪntᵻɡɹəl zˈiəɹoʊ tə wˈʌn"),
+    ],
+)
+def test_a_raised_number_in_prose_is_never_said_as_a_power_it_is_not(
+    phonemes: Callable[[str], str], reply: str, said: str
+) -> None:
+    spoken = phonemes(_spoken(reply))
+    assert said in spoken
+    if "10" not in reply:
+        assert "pˈaʊɚ" not in spoken and "skwˈɛɹd" not in spoken
+
+
+def test_a_minus_in_a_formula_is_said_each_time(phonemes: Callable[[str], str]) -> None:
+    said = phonemes(
+        TextPrep.for_language("en").body(plain_text("\\(y^{3}+12y^{2}-32y-256=0\\)").text)
+    )
+    assert said.count("mˈaɪnəs") == 2
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "A = B, \\quad B = C, \\qquad A < C.",
+        "(1) \\( 1 + 1 = 2; \\quad (2) \\quad 2 + 1 = 3; la,",
+        "(1) \\( 1 + 1 = 2; \\",
+        "a \\left[ x \\right] b",
+    ],
+)
+def test_the_ocr_models_spacing_and_cut_off_markup_are_never_said_backslash(
+    phonemes: Callable[[str], str], reply: str
+) -> None:
+    said = phonemes(TextPrep.for_language("en").body(plain_text(reply).text))
+    assert "bˈækslæʃ" not in said and "kwˈɑːd" not in said
+
+
+def test_a_root_is_said_each_time_in_a_real_formula(phonemes: Callable[[str], str]) -> None:
+    """A real MiniCPM reply (fn-scan page 9). Each root was "square" ("slash square a")."""
+    reply = (
+        "\\(\\int \\frac{dx}{\\sqrt{ax^2 + 2bx + c}} = \\frac{1}{\\sqrt{a}}\\sinh^{-1}"
+        "\\frac{ax + b}{\\sqrt{ac - b^2}}, a\\)"
+    )
+    said = phonemes(TextPrep.for_language("en").body(plain_text(reply).text))
+    assert said.count("skwˈɛɹ ɹˈuːt") == 3
+
+
+def _bare(word: str) -> str:
+    """A word's phonemes without stress marks, and without the last sounds eSpeak changes with
+    the next word (it says "to" and "greater" two ways each)."""
+    return word.replace("ˈ", "").replace("ˌ", "").rstrip("əʊɹ")
+
+
+@pytest.mark.parametrize(
+    "name",
+    sorted(
+        name
+        for name, value in _SYMBOLS.items()
+        if not value.isascii() and value not in _SILENT_ON_PURPOSE
+    ),
+)
+def test_each_symbol_named_in_more_than_one_word_is_kept_apart(
+    phonemes: Callable[[str], str], name: str
+) -> None:
+    """eSpeak says a symbol's whole name ("√" is "square root", "≤" "less or equal to") only
+    with a letter, a digit or a space on each side: next to a bracket or a sign it says the
+    first word. So each one named in more than one word is in _MULTI_WORD, which plain_text
+    keeps a space apart from brackets and signs."""
+    value = _SYMBOLS[name]
+    words = phonemes(TextPrep.for_language("en").body(f"a {value} b")).split()[1:-1]
+    assert (len(words) > 1) == (value in _MULTI_WORD)
+
+
+@pytest.mark.parametrize(
+    "name", sorted(name for name, value in _SYMBOLS.items() if value in _MULTI_WORD)
+)
+def test_a_symbol_named_in_words_is_said_in_full_next_to_brackets_and_signs(
+    phonemes: Callable[[str], str], name: str
+) -> None:
+    prep = TextPrep.for_language("en")
+    words = [_bare(word) for word in phonemes(prep.body(f"a {_SYMBOLS[name]} b")).split()[1:-1]]
+    for formula in (
+        f"\\(x=\\{name} 2\\)",
+        f"\\((\\{name} x)\\)",
+        f"\\(x^{{\\{name} 1}}\\)",
+        f"\\(\\frac{{1}}{{\\{name} a}}\\)",
+        f"\\(a\\{name}(b)\\)",
+        f"\\(-\\{name} a\\)",
+        f"x\\(\\{name}\\)(y)",
+    ):
+        said = [_bare(word) for word in phonemes(prep.body(plain_text(formula).text)).split()]
+        rest = iter(said)
+        assert all(word in rest for word in words), (formula, said)
+
+
+def test_every_symbol_kept_apart_is_named_in_more_than_one_word(
+    phonemes: Callable[[str], str],
+) -> None:
+    prep = TextPrep.for_language("en")
+    for symbol in _MULTI_WORD:  # "∛" too, which \\sqrt[3] writes
+        assert len(phonemes(prep.body(f"a {symbol} b")).split()) > 3, symbol
+
+
+@pytest.mark.parametrize("sign", "<>!=+*/")
+def test_each_sign_in_a_formula_is_spoken(phonemes: Callable[[str], str], sign: str) -> None:
+    """The ASCII signs a formula can hold, as plain_text writes them, are spoken: "<", ">" and
+    "!" were silent ("ac < b^2" was "ac b squared"). Punctuation (",", ".", ";", ":", brackets)
+    is silent as in prose; "'", "-", "|", "^" and "_" have their own tests."""
+    prep = TextPrep.for_language("en")
+    said = phonemes(prep.body(plain_text(f"\\(a {sign} b\\)").text))
+    assert said != phonemes(prep.body("a b"))

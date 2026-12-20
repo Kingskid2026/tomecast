@@ -93,6 +93,9 @@ allowed-confusables = ["⁄"]
 "src/tomecast/textprep_en.py" = ["SIM905"]
 # The language module names the apostrophes eSpeak keeps inside a word, and lists words.
 "src/tomecast/language.py" = ["RUF002", "RUF003", "SIM905"]
+# The OCR replies' LaTeX becomes the symbols it stands for (Greek letters, "×"), and the
+# command names are long word lists.
+"src/tomecast/ocr_latex.py" = ["RUF001", "RUF002", "RUF003", "SIM905"]
 
 [tool.mypy]
 strict = true

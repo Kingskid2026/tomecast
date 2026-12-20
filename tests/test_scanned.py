@@ -33,6 +33,7 @@ from pdf_factory import (
 
 from tomecast.book import MARKER_END, MARKER_START, Band, Role
 from tomecast.cleanup import CleanupOptions, clean
+from tomecast.ocr_latex import plain_text
 from tomecast.readers.errors import InvalidEbookError, ScannedPdfError
 from tomecast.readers.pdf import read_pdf
 from tomecast.readers.pdf_layout import Label, Region, label_role
@@ -2163,6 +2164,99 @@ def test_the_cache_is_emptied_when_the_settings_change(tmp_path: Path) -> None:
     broken = OcrCache(tmp_path / "cache", "key two")
     (tmp_path / "cache" / "page-00005.json").write_text("{not json")
     assert broken.get(4) is None
+
+
+def test_a_cached_page_with_latex_in_it_is_spoken_without_it(tmp_path: Path) -> None:
+    """A page saved by a build that left MiniCPM-OCR's LaTeX in (an older one, or another
+    change merged with the same pipeline version) is turned into plain text as it's loaded,
+    and read again if some markup can't be turned into words."""
+    cache = OcrCache(tmp_path / "cache", "key")
+    reply = "under the wire at the Reverend's at 9.30\\(\\frac{1}{2}\\). She's up"
+    _put_as_an_older_build(
+        tmp_path / "cache", ScannedPage(4, (_block(reply), _block("So Della did it.")), seconds=3.0)
+    )
+    loaded = OcrCache(tmp_path / "cache", "key").get(4)
+    assert loaded is not None
+    assert [block.text for block in loaded.blocks] == [
+        "under the wire at the Reverend's at 9.30½. She's up",
+        "So Della did it.",
+    ]
+    assert loaded.seconds == 3.0
+    _put_as_an_older_build(tmp_path / "cache", ScannedPage(5, (_block("by \\(\\Wobble\\) here"),)))
+    assert cache.get(5) is None  # read again
+    # A formula that never closes: what follows can't be told for math or prose. Read again.
+    unclosed = "We have \\(x + 1 and then it's the well-known case of O'Brien's men."
+    _put_as_an_older_build(tmp_path / "cache", ScannedPage(6, (_block(unclosed),)))
+    assert cache.get(6) is None
+
+
+def _put_as_an_older_build(folder: Path, page: ScannedPage) -> None:
+    """Save ``page`` as a build that didn't turn LaTeX into plain text did: unmarked."""
+    (folder / f"page-{page.page + 1:05d}.json").write_text(
+        json.dumps(page.to_json(), ensure_ascii=False), "utf-8"
+    )
+
+
+def test_a_page_this_build_cached_is_loaded_as_it_was_saved(tmp_path: Path) -> None:
+    """Its text is plain already. A second pass could change it: the "$" pair an escaped
+    "\\$x\\$" left would be read as math, and the dollars lost."""
+    cache = OcrCache(tmp_path / "cache", "key")
+    read = plain_text("it cost \\$x\\$ and \\$y\\$ then, \\frac\\){\\sqrt#")
+    assert read.text == "it cost $x$ and $y$ then, \\frac{\\sqrt#" and not read.unresolved
+    page = ScannedPage(4, (_block(read.text),), seconds=2.0)
+    cache.put(page)
+    assert OcrCache(tmp_path / "cache", "key").get(4) == page
+
+
+def test_a_footnote_marker_ending_a_reply_is_taken_out_too(tmp_path: Path) -> None:
+    """The math ends the reply, so nothing follows it: still a marker, not a power that
+    would be spoken "axiom dot one"."""
+    path = build_pdf(tmp_path / "scan.pdf", [_scan()])
+    read = "John Stuart Mill asserted that every definition contains an axiom.\\(^{1}\\)"
+    pages = {0: ScannedPage(0, (_block(plain_text(read).text, (54, 400, 378, 594)),))}
+    spoken = _spoken(path, ScannedText(pages))
+    assert "Mill asserted that every definition contains an axiom." in spoken
+    assert "^" not in spoken and "axiom.1" not in spoken
+
+
+def test_a_footnote_marker_the_model_raised_is_taken_out_like_a_text_pdfs(
+    tmp_path: Path,
+) -> None:
+    path = build_pdf(tmp_path / "scan.pdf", [_scan()])
+    read = "John Stuart Mill asserted\\(^{1}\\) that every definition contains an axiom."
+    pages = {0: ScannedPage(0, (_block(plain_text(read).text, (54, 400, 378, 594)),))}
+    spoken = _spoken(path, ScannedText(pages))
+    assert "Mill asserted that every definition contains an axiom." in spoken
+    kept = _spoken(path, ScannedText(pages), CleanupOptions.keep_everything())
+    assert "asserted1 that" in kept  # with cleanup off, the marker is spoken, as in a text PDF
+
+
+@pytest.mark.parametrize(
+    ("read", "said"),
+    [
+        # The sixth review: these were said as powers ("lived in to the power of one", "et al
+        # squared"). A marker is taken out; a number that may be a power is kept as printed.
+        (
+            "The house he lived in\\(^{1}\\) is still there.",
+            "The house he lived in is still there.",
+        ),
+        (
+            "John Stuart Mill asserted \\( ^{1} \\) that every definition contains an axiom.",
+            "John Stuart Mill asserted that every definition contains an axiom.",
+        ),
+        ("There were 300 men\\(^{1}\\) in the army.", "There were 300 men in the army."),
+        (
+            "As Smith et al\\(^{2}\\) showed, a plate of 6 in\\(^{2}\\) holds 10\\(^{6}\\) grains.",
+            "As Smith et al² showed, a plate of 6 in² holds 10^6 grains.",
+        ),
+    ],
+)
+def test_a_raised_number_the_model_wrote_alone_is_a_marker_or_kept_as_printed(
+    tmp_path: Path, read: str, said: str
+) -> None:
+    path = build_pdf(tmp_path / "scan.pdf", [_scan()])
+    pages = {0: ScannedPage(0, (_block(plain_text(read).text, (54, 400, 378, 594)),))}
+    assert said in _spoken(path, ScannedText(pages))
 
 
 def test_the_cache_key_names_the_pdf_the_pipeline_and_the_settings(tmp_path: Path) -> None:

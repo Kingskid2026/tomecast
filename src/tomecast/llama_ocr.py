@@ -10,6 +10,12 @@ the text as it grows and can stop a model that has started repeating itself: clo
 connection makes llama-server stop generating. Without streaming, a loop would run on to the
 token limit, which on a CPU can take minutes.
 
+:func:`~tomecast.ocr_latex.plain_text` turns the LaTeX the model sometimes writes for
+fractions, accents and formulas ("9.30\\(\\frac{1}{2}\\)") into plain text ("9.30½") before a
+reply is returned, so the voice never reads markup out. Markup it can't turn into words makes
+the read count as failed, like a loop, so the block is read again and its page flagged if
+every read has it.
+
 :func:`minicpm_ocr` gives the pinned model files (:mod:`tomecast.manifest`), and refuses
 cleanly if they or the server program aren't installed.
 """
@@ -23,6 +29,7 @@ from typing import Any
 
 from tomecast import downloads, manifest
 from tomecast.engines.llamacpp import LlamaServer, LlamaServerError, ServerConfig
+from tomecast.ocr_latex import plain_text
 from tomecast.readers.scanned import Crop, OcrUnavailable, ReadResult
 
 PROMPT = "Text Recognition:"  # MiniCPM-OCR's prompt for a block of text
@@ -124,8 +131,14 @@ class LlamaOcrReader:
         stopped = reply.stopped
         if stopped is None and reply.finish == "length":
             stopped = "it reached the token limit"
+        plain = plain_text(reply.text)
+        if stopped is None and plain.unresolved:
+            # Read again like a loop: a warmer read may write it plainly, and if none does,
+            # the page is named as read only in part.
+            markup = ", ".join(plain.unresolved[:3])
+            stopped = f"it wrote formula markup that couldn't be turned into words ({markup})"
         return ReadResult(
-            text=reply.text,
+            text=plain.text,
             seconds=reply.seconds,
             stopped=stopped,
             prompt_tokens=reply.prompt_tokens,

@@ -82,6 +82,7 @@ import pypdfium2.raw as pdfium_c
 
 from tomecast.book import MARKER_END, MARKER_START, Band, Role
 from tomecast.cleanup import carries_on
+from tomecast.ocr_latex import plain_text
 from tomecast.readers.errors import InvalidEbookError
 from tomecast.readers.pdf import (
     _SECTION_NUMBER,
@@ -1712,6 +1713,14 @@ class OcrCache:
 
     ``key`` names what the pages were read with (the PDF, the models, the settings). A folder
     holding pages read some other way is emptied first.
+
+    A page saved by this build is marked as plain text already and loaded as saved: a second
+    pass could read the "$" pair an escaped "\\$x\\$" left as math, or find markup the first
+    pass's output only looks like. A page saved without the mark, by a build that left the
+    model's LaTeX in, goes through :func:`~tomecast.ocr_latex.plain_text` as it's loaded, so
+    it's spoken without it, even if that build had the same pipeline version (two changes
+    merged with the same number). One with markup that can't be turned into words is read
+    again.
     """
 
     def __init__(self, folder: Path, key: str) -> None:
@@ -1736,10 +1745,32 @@ class OcrCache:
             result = ScannedPage.from_json(data)
         except (OSError, ValueError):
             return None
-        return result if result.page == page else None
+        if result.page != page:
+            return None
+        if isinstance(data, dict) and data.get(_PLAIN_TEXT) is True:
+            return result
+        return _without_markup(result)
 
     def put(self, result: ScannedPage) -> None:
-        _write_atomic(self._path(result.page), json.dumps(result.to_json(), ensure_ascii=False))
+        """Save ``result``, whose text the reader already turned into plain text."""
+        data = {**result.to_json(), _PLAIN_TEXT: True}
+        _write_atomic(self._path(result.page), json.dumps(data, ensure_ascii=False))
+
+
+# In a cached page saved by a build that turns LaTeX into plain text as it reads.
+_PLAIN_TEXT = "plain_text"
+
+
+def _without_markup(page: ScannedPage) -> ScannedPage | None:
+    """``page`` with any LaTeX left in its text turned into plain text, or ``None`` if some
+    couldn't be (then it's read again, and flagged if the model writes it again)."""
+    blocks = []
+    for block in page.blocks:
+        plain = plain_text(block.text)
+        if plain.unresolved:
+            return None
+        blocks.append(block if plain.text == block.text else replace(block, text=plain.text))
+    return replace(page, blocks=tuple(blocks))
 
 
 def cache_key(pdf: Path, settings: Iterable[str]) -> str:
