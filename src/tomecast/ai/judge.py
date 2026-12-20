@@ -22,14 +22,15 @@ which lines it may drop:
 
 - **Only a line with a sign of junk can be dropped.** The model can't tell a short line of
   real text (a line of verse, a dedication, "Dear Sir", "Epilogue") from junk, so its "drop"
-  only counts on a line that is plainly junk on its own: a page number ("12", "xiv"), a line
-  with no words ("* * *"), the heading of a contents list or a list of illustrations, an
-  entry in one ("I. Down the Rabbit-Hole 1", in a list under such a heading), a running
-  header with the page's own number at the top or bottom of the page, in a book laid out in
-  pages ("THE POOL OF TEARS 13"), an editor's note in brackets ("[Illustration:" and the
-  lines inside it), or an ebook producer's note in the words producers use ("Transcriber's
-  note", "Project Gutenberg", "Produced by"). The model decides which of those really are
-  junk; on every other line, a "drop" is refused. A line of real text can look like junk
+  only counts on a line that is plainly junk on its own: a page number ("12", "xiv"), the
+  heading of a contents list or a list of illustrations, an entry in one ("I. Down the
+  Rabbit-Hole 1", in a list under such a heading), a running header with the page's own
+  number at the top or bottom of the page, in a book laid out in pages ("THE POOL OF TEARS
+  13"), an editor's note in brackets ("[Illustration:" and the lines inside it), or an ebook
+  producer's note in the words producers use ("Transcriber's note", "End of Project
+  Gutenberg's", "Produced by"). The model decides which of those really are junk; on every
+  other line, a "drop" is refused. A scene break ("* * *") has no sign: it speaks no word,
+  but the audiobook pauses there. A line of real text can look like junk
   ("Monday, March 12", "Harvard 12", "THE GUTENBERG BIBLE"), so each sign asks for more
   than the line itself: a heading over the list, the page it's on, the producer's words.
 - **Only short lines can be dropped.** A drop on a line longer than
@@ -261,8 +262,8 @@ drop: lines a narrator skips: page numbers; running headers and footers (the boo
 chapter's title repeated at the top or bottom of a page, maybe with a page number); entries \
 in a table of contents or a list of illustrations (a title followed by a page number, even \
 in quotation marks); notes like "[Illustration]" or "[Illustration:" and every line inside \
-them up to the closing "]"; transcriber's or scanner's notes; decorative lines like \
-"* * *"; a footnote number alone on a line.
+them up to the closing "]"; transcriber's or scanner's notes; a footnote number alone on a \
+line.
 
 chapter_start: a heading in the text that begins a new chapter, like "CHAPTER III.", \
 "Chapter 3", "III. THE STORM" or "BOOK TWO". A chapter title listed in a table of contents \
@@ -301,7 +302,7 @@ EXAMPLE: tuple[tuple[str, Verdict], ...] = (
     ("The White Rabbit", Verdict.DROP),
     ("]", Verdict.DROP),
     ("Down, down, down.", Verdict.KEEP),
-    ("* * * * *", Verdict.DROP),
+    ("* * * * *", Verdict.KEEP),  # a scene break: a pause in the audiobook
     ("“Curiouser and curiouser!” cried Alice.", Verdict.KEEP),
     ("CHAPTER II.", Verdict.CHAPTER_START),
     ("The Pool of Tears", Verdict.KEEP),
@@ -674,7 +675,6 @@ def _names_a_chapter(
 # whatever the model says: short real lines (a line of verse, a dedication, "Dear Sir",
 # "Epilogue") look like junk to the model, but have none of these.
 PAGE_NUMBER = "a page number"
-NO_WORDS = "a line with no words"
 CONTENTS_HEADING = "the heading of a contents list"
 CONTENTS_ENTRY = "an entry in a contents list"
 RUNNING_HEADER = "a running header with a page number"
@@ -705,17 +705,28 @@ _ENTRY_PAGE = re.compile(rf"(?<!\w)({_PAGE_FIGURE})\s*$")
 _LEADING_NUMBER = re.compile(rf"\s*({_PAGE_FIGURE})\s+[^\W\d_]")
 _TRAILING_NUMBER = re.compile(rf"\s({_PAGE_FIGURE})\s*$")
 # What ebook producers and transcribers add, in the words they use: "Transcriber's Note",
-# "End of Project Gutenberg's …", "Produced by … and the Online Distributed Proofreading
-# Team", "This ebook is …", a copyright line ("Copyright, 1916,", "© 1925 by …"), "All rights
-# reserved", an ISBN, or a web address on its own. Only these phrases count: "THE GUTENBERG
-# BIBLE", "My Ebook Diary", "Copyright is theft, he cried" and a play's "Produced by Mr.
-# Charles Frohman" are the book's own text.
+# "End of Project Gutenberg's …", "The Project Gutenberg EBook of …", "Project Gutenberg's
+# Hamlet, by William Shakespeare", the old licence's "SMALL PRINT", "Typographical Errors
+# corrected in Project Gutenberg edition", "Produced by … and the Online Distributed
+# Proofreading Team", "This ebook is …", a copyright line ("Copyright, 1916,", "© 1925 by
+# …"), "All rights reserved", an ISBN, or a web address on its own. Only these phrases
+# count: "THE GUTENBERG BIBLE", "My Ebook Diary", "Copyright is theft, he cried" and a play's
+# "Produced by Mr. Charles Frohman" are the book's own text, and so are the headings of a
+# book about Project Gutenberg ("PROJECT GUTENBERG'S PRACTICES", "EVOLUTION IN
+# PROOFREADING: DISTRIBUTED PROOFREADERS"): the name alone isn't a producer's note.
 _PRODUCERS_NOTE = re.compile(
-    r"project\s+gutenberg|gutenberg(?:-tm|['\u2019]?s?\s+e-?(?:book|text))|"
+    r"\b(?:end|start)\s+of\s+(?:the\s+|this\s+)?project\s+gutenberg|"
+    r"^\W*project\s+gutenberg['\u2019]s\s.*,\s+by\s|"
+    r"project\s+gutenberg(?:['\u2019]s)?[\s-]+(?:tm\b|licen[cs]e\b|literary\s+archive)|"
+    r"project\s+gutenberg\s+(?:of\s+)?(?:australia|canada)\s+e-?(?:book|text)|"
+    r"project\s+gutenberg\W*small\s+print|"
+    r"\bin\s+(?:the\s+|this\s+)?project\s+gutenberg\s+(?:edition|e-?text|version)\b|"
+    r"gutenberg(?:-tm|['\u2019]?s?\s+e-?(?:book|text))|"
     r"transcriber['\u2019]?s?['\u2019]?\s+notes?\b|scanner['\u2019]?s?['\u2019]?\s+notes?\b|"
     r"^\W*(?:produced|scanned|prepared)\s+by\b.*\b(?:proof-?read\w*|e-?texts?|e-?books?|"
     r"scans?|page\s+images|images|internet\s+archive|hathitrust|google)\b|"
-    r"\be-?text\s+prepared\s+by\b|distributed\s+proof-?read|"
+    r"\be-?text\s+prepared\s+by\b|"
+    r"distributed\s+proof-?read\w*\s+(?:team|canada|europe|at\b)|"
     r"\bthis\s+(?:particular\s+)?e-?(?:book|text)\b|\be-?(?:book|text)\s+(?:no\.|#)\s*\d|"
     r"\bstandard\s+ebooks\b|"
     r"^\W*(?:copyright|\u00a9|\(c\))\s*,?\s*(?:\u00a9\s*|\(c\)\s*)?(?:\d{4}|by\b)|"
@@ -1041,7 +1052,11 @@ def _splits_a_sentence(texts: Sequence[str], index: int) -> bool:
 
 
 def junk_signs(
-    lines: Sequence[str], *, title: str = "", layout: Mapping[int, str] | None = None
+    lines: Sequence[str],
+    *,
+    title: str = "",
+    layout: Mapping[int, str] | None = None,
+    pages: bool = False,
 ) -> tuple[str | None, ...]:
     """For each line, what marks it as junk a narrator skips, or None if nothing does.
 
@@ -1056,19 +1071,27 @@ def junk_signs(
     - **A list around it**: a contents list or a list of illustrations
       (:func:`find_contents_lists`): its entries, its heading, and page numbers among them.
     - **A page number in the middle of a sentence** ("…a White Rabbit with pink", "2", "eyes
-      ran close by her."), where a scan's page broke.
+      ran close by her."), where a scan's page broke, in a text without pages only. In a
+      book laid out in pages (``pages``), a page number needs ``layout``: there, a number
+      alone between prose and a line in lowercase is most often part of a formula (an
+      exponent, a numerator: "We now have 100 operations…; or", "100", "yn = …").
     - **An editor's words**: an editor's note in brackets that opens the way only editors'
       notes do ("[Illustration]", "[Transcriber's note", "[Pg 12]", "[_Copyright 1894 by
       George Allen._]"), and the lines inside one that's split over lines, up to its "]".
     - **A producer's words**: an ebook producer's or transcriber's note in the phrases they
-      use ("Transcriber's Note", "Project Gutenberg", "Produced by … Distributed
-      Proofreading", "This ebook", a copyright line, an ISBN).
-    - **Nothing to say**: a line with no letters or figures ("* * *", "]"), which the
-      conversion would make silence anyway.
+      use ("Transcriber's Note", "End of the Project Gutenberg EBook", "Produced by …
+      Distributed Proofreading", "This ebook", a copyright line, an ISBN), not just a name
+      such as "Project Gutenberg" in a heading.
+
+    A line with no letters or figures ("* * *", "* * * * *") has no sign of its own: it
+    speaks no word, but the conversion makes it a scene break's pause, which dropping it
+    would lose. Inside an editor's note ("]" closing "[Illustration:"), it's part of the
+    note.
 
     ``title`` is the title of the chapter the lines are in: when it's "Contents", the entries
     at the top of the chapter are in a contents list. ``layout`` maps the indices of the
-    lines that are the pages' furniture to their sign.
+    lines that are the pages' furniture to their sign, and ``pages`` says the lines come from
+    a book laid out in pages (:attr:`Book.has_pages`).
     """
     texts = [plain(line).strip() for line in lines]
     lists = find_contents_lists(texts, title=title)
@@ -1080,7 +1103,7 @@ def junk_signs(
         elif index in layout:
             sign = layout[index]
         elif not any(char.isalnum() for char in text):
-            sign = NO_WORDS
+            sign = None  # a scene break ("* * *"): a pause, not junk
         elif index in lists.headings:
             sign = CONTENTS_HEADING
         elif _note_opens(text):
@@ -1090,7 +1113,7 @@ def junk_signs(
         elif index in lists.entries:
             sign = CONTENTS_ENTRY
         elif _PAGE_LINE.match(text) and (
-            index in lists.page_numbers or _splits_a_sentence(texts, index)
+            index in lists.page_numbers or (not pages and _splits_a_sentence(texts, index))
         ):
             sign = PAGE_NUMBER
         else:
@@ -1138,6 +1161,10 @@ def looks_like_title(line: str) -> bool:
     )
 
 
+# A number, then a word in lowercase: "1 us when we reach…".
+_NUMBER_THEN_WORD = re.compile(r"^\s*\d+\.?\s+([^\W\d_])")
+
+
 def _start_refusal(line: str) -> str | None:
     """Why a chapter can't start at this line, or None if it can (length aside)."""
     if not line.strip():
@@ -1147,6 +1174,11 @@ def _start_refusal(line: str) -> str | None:
         # section that cleanup could leave out as front matter, like the poem after the
         # preface's "—Thomas Wentworth Higginson".
         return "it looks like a signature"
+    after_number = _NUMBER_THEN_WORD.match(line)
+    if after_number and after_number[1].islower() and looks_like_sentence(line):
+        # A number, then a sentence in lowercase: the rest of a sentence that a formula's
+        # number begins ("1 us when we reach the chapter on integrating."), not "1 Purpose".
+        return "it reads as a sentence, not a heading"
     if looks_like_heading(line):
         return None
     if looks_like_contents_entry(line):
@@ -1658,7 +1690,7 @@ def _units(book: Book) -> list[_Unit]:
     units: list[_Unit] = []
     for number, (title, lines) in enumerate(judged_lines(book)):
         furniture = frozenset(on_pages.get(number, ()))
-        signs = junk_signs(lines, title=title, layout=layout[number])
+        signs = junk_signs(lines, title=title, layout=layout[number], pages=book.has_pages)
         units.append(
             _Unit(
                 title,
@@ -1714,7 +1746,8 @@ def judge_book(
     (:func:`check_edit`, and :func:`check_chapters` or :func:`check_raw_chapters`) before
     it's used. ``progress`` is called with the chapters done and the total after each
     chapter, and ``cancelled`` before each request: when it returns True, the pass stops as
-    if the model had (:attr:`JudgedBook.stopped`).
+    if the model had (:attr:`JudgedBook.stopped`). It's also checked while the edits are
+    checked against cleanup; a stop then keeps none of them (the book as it was read).
 
     The AI pass never stops the conversion: if the model keeps timing out or stops working,
     the chapters judged so far keep their edits, the rest are kept as they were, and
@@ -1749,7 +1782,15 @@ def judge_book(
         found_verdicts.append(verdicts)
         if progress is not None:
             progress(number + 1, len(units))
-    judged, edits = _rebuild(book, found_verdicts, options, units)
+    try:
+        # A stop while the model was asked has been heard: the edits made so far are kept.
+        judged, edits = _rebuild(
+            book, found_verdicts, options, units, cancelled if stopped is None else None
+        )
+    except JudgeStopped as error:  # stopped while the edits were checked: none are kept
+        stopped = str(error)
+        found_verdicts = [{} for _ in units]
+        judged, edits = _build(book, units, found_verdicts, options, {}, {})
     return JudgedBook(judged, edits, stopped, book, tuple(found_verdicts), options)
 
 
@@ -1803,7 +1844,13 @@ def _build(
 ) -> tuple[Book, tuple[Edit, ...]]:
     """Make and check the edits, with the chapter starts in the chapters (by number) in
     ``starts_back``, and the drops in those in ``drops_back``, taken back: refused, with the
-    reason each maps to."""
+    reason each maps to.
+
+    Every chapter start (or drop) the model gave in such a chapter is taken back, not only
+    those the guards let through the first time: a guard can depend on another verdict (a
+    drop under a chapter start is the chapter's name, so it's refused), so with one taken
+    back, another could pass that didn't before. Each time a chapter's edits are taken back,
+    that chapter then has none of that kind left, so :func:`_rebuild` always ends."""
     chapters: list[Chapter] = []
     layout: list[RawChapter] = []
     edits: list[Edit] = []
@@ -1812,19 +1859,28 @@ def _build(
         edit = apply_verdicts(
             unit.lines, found, options, title=unit.title, signs=unit.signs, bars=unit.bars
         )
-        taken_back: list[Refusal] = []
-        if number in starts_back:
-            reason = starts_back[number]
-            taken_back += [Refusal(i, Verdict.CHAPTER_START, reason) for i in edit.starts]
-        if number in drops_back:
-            taken_back += [Refusal(i, Verdict.DROP, drops_back[number]) for i in edit.dropped]
-        if taken_back:
-            lines = {refusal.line for refusal in taken_back}
-            kept = {index: verdict for index, verdict in found.items() if index not in lines}
+        back = {
+            index: starts_back[number] if verdict is Verdict.CHAPTER_START else drops_back[number]
+            for index, verdict in found.items()
+            if (verdict is Verdict.CHAPTER_START and number in starts_back)
+            or (verdict is Verdict.DROP and number in drops_back)
+        }
+        if back:
+            # A line the guards refused the first time keeps the guards' reason; a line
+            # they let through is refused with the reason it's taken back.
+            guarded = [refusal for refusal in edit.refused if refusal.line in back]
+            taken_back = [
+                Refusal(index, found[index], reason)
+                for index, reason in back.items()
+                if index in edit.starts or index in edit.dropped
+            ]
+            kept = {index: verdict for index, verdict in found.items() if index not in back}
             edit = apply_verdicts(
                 unit.lines, kept, options, title=unit.title, signs=unit.signs, bars=unit.bars
             )
-            refused = sorted([*edit.refused, *taken_back], key=lambda refusal: refusal.line)
+            refused = sorted(
+                [*edit.refused, *guarded, *taken_back], key=lambda refusal: refusal.line
+            )
             edit = replace(edit, refused=tuple(refused))
         if book.raw:
             made_raw = raw_chapters_from(book.raw[number], edit, unit.furniture)
@@ -1856,10 +1912,17 @@ def _rebuild(
     verdicts: Sequence[Mapping[int, Verdict]],
     options: JudgeOptions,
     units: Sequence[_Unit] | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> tuple[Book, tuple[Edit, ...]]:
     """Make the edits, taking back those that make the book, cleaned with every rule on,
     read out what the rules alone leave out, or chapter starts that make it leave out text
-    it reads without them (see :func:`judge_book`)."""
+    it reads without them (see :func:`judge_book`).
+
+    Each round takes back a kind of edit (starts or drops) in at least one more chapter
+    (:func:`_build` takes back all of them), so it ends after at most two rounds a chapter.
+    A round that takes back nothing new would be a bug: it raises :class:`EditCheckError`
+    rather than loop, and the pass's edits are thrown away. ``cancelled`` is checked before
+    each round: when it returns True, this raises :class:`JudgeStopped`."""
     units = _units(book) if units is None else units
     starts_back: dict[int, str] = {}
     drops_back: dict[int, str] = {}
@@ -1881,6 +1944,9 @@ def _rebuild(
     )
     baselines: dict[frozenset[int], Counter[str]] = {}  # by the chapters with drops taken back
     while True:
+        if cancelled is not None and cancelled():
+            raise JudgeStopped("The AI pass was stopped.", {})
+        taken = (set(starts_back), set(drops_back))
         result = clean(judged)
         spoken, headings = _spoken_words(result, headings_alone)
         if any(word in left_out_words for word in spoken - rules_spoken):
@@ -1911,6 +1977,8 @@ def _rebuild(
             starts_back.update(dict.fromkeys(culprits, START_LOSES_TEXT))
         else:
             return judged, edits
+        if (set(starts_back), set(drops_back)) == taken:
+            raise EditCheckError("the AI pass's edits couldn't be settled")
         judged, edits = _build(book, units, verdicts, options, starts_back, drops_back)
 
 

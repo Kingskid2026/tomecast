@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from tomecast.ai import judge as judge_module
 from tomecast.ai.judge import (
     CONTENTS_ENTRY,
     CONTENTS_HEADING,
@@ -21,7 +22,6 @@ from tomecast.ai.judge import (
     EXAMPLE,
     IN_A_LIST,
     INSIDE_NOTE,
-    NO_WORDS,
     PAGE_FURNITURE,
     PAGE_NUMBER,
     PRODUCERS_NOTE,
@@ -84,7 +84,7 @@ STORY = (
     "pennies. Pennies saved one and two at a time by bulldozing the grocer and the vegetable "
     "man and the butcher until one's cheeks burned with the silent imputation of parsimony that "
     "such close dealing implied.",
-    "*",  # 4 footnote marker
+    "[Pg 13]",  # 4 an editor's page marker
     "CHAPTER II.",  # 5 chapter heading
     "There was clearly nothing to do but flop down on the shabby little couch and howl.",
     "So Della did it.",
@@ -328,7 +328,7 @@ def test_the_worked_example_shows_each_label_and_survives_the_guards() -> None:
         ("CHAPTER II.", True),  # a heading: it could start a chapter
         ("CHAPTER I. The Rabbit Hole.", True),  # a heading, even one that ends like a sentence
         ("[Illustration]", True),
-        ("* * *", True),
+        ("* * *", False),  # a scene break: a pause in the audiobook, never dropped
         ("Transcriber's Note", True),
         ("And the sky was blue", False),  # a line of verse: no sign of junk, not a heading
         ("Because I could not stop for Death", False),
@@ -611,10 +611,12 @@ def test_the_reviews_lines_all_at_once_are_kept() -> None:
         ("[Note the hour.]", None),
         ("[Picture discovered.]", None),
         ("[Greek: kai]", None),  # the words it stands for
+        # No words: a scene break, which the audiobook makes a pause, so it's never dropped.
+        ("* * *", None),
+        ("* * * * *", None),
+        ("]", None),
+        ("\u2020", None),
         # What only an editor or a producer writes.
-        ("* * *", NO_WORDS),
-        ("]", NO_WORDS),
-        ("\u2020", NO_WORDS),
         ("[Illustration]", EDITORS_NOTE),
         ("[Illustration:", EDITORS_NOTE),
         ("[_Copyright 1894 by George Allen._]]", EDITORS_NOTE),
@@ -637,8 +639,22 @@ def test_the_reviews_lines_all_at_once_are_kept() -> None:
         ("All rights reserved", PRODUCERS_NOTE),
         ("ISBN 978-0-14-143951-8", PRODUCERS_NOTE),
         ("http://www.gutenberg.org", PRODUCERS_NOTE),
+        ("Project Gutenberg's Hamlet, by William Shakespeare", PRODUCERS_NOTE),
+        ("*** START OF THIS PROJECT GUTENBERG EBOOK HAMLET ***", PRODUCERS_NOTE),
+        ("*** END OF THE PROJECT GUTENBERG EBOOK HAMLET ***", PRODUCERS_NOTE),
+        ("End of the Project Gutenberg EBook of Hamlet", PRODUCERS_NOTE),
+        ("Project Gutenberg-tm", PRODUCERS_NOTE),
+        ("Distributed Proofreading Team at http://www.pgdp.net", PRODUCERS_NOTE),
+        ("Distributed Proofreaders Canada", PRODUCERS_NOTE),
+        ("A Project Gutenberg of Australia eBook", PRODUCERS_NOTE),
+        ("PROJECT GUTENBERG \u201dSMALL PRINT\u201d", PRODUCERS_NOTE),
+        ("Typographical Errors corrected in Project Gutenberg edition", PRODUCERS_NOTE),
         # The book's own text, with one of those words in it.
         ("THE GUTENBERG BIBLE", None),
+        ("PROJECT GUTENBERG\u2019S PRACTICES", None),  # a book about Project Gutenberg
+        ("EVOLUTION IN PROOFREADING: DISTRIBUTED PROOFREADERS", None),
+        ("Project Gutenberg", None),
+        ("Urbana, Illinois: Project Gutenberg", None),  # a reference in a bibliography
         ("My Ebook Diary", None),
         ("Copyright is theft, he cried", None),
         ("The transcriber looked up", None),
@@ -875,7 +891,7 @@ def test_a_book_without_pages_has_no_running_headers() -> None:
 
 def test_the_lines_inside_an_editors_note_split_over_lines() -> None:
     lines = ["[Illustration:", "The White Rabbit", "]", "Down, down, down."]
-    assert junk_signs(lines) == (EDITORS_NOTE, INSIDE_NOTE, NO_WORDS, None)
+    assert junk_signs(lines) == (EDITORS_NOTE, INSIDE_NOTE, INSIDE_NOTE, None)
     lines = ["[Illustration:", "Alice", "“Who are you?” ]", "Text."]
     assert junk_signs(lines)[1:3] == (INSIDE_NOTE, INSIDE_NOTE)
     # With no closing bracket soon after, the lines after it are the book's own.
@@ -957,12 +973,12 @@ def test_judge_lines_maps_request_numbers_back_to_the_whole_text() -> None:
 
 
 def test_judge_lines_shows_context_but_only_asks_about_short_non_sentences() -> None:
-    lines = [STORY[1], STORY[3], STORY[6], "* * *", STORY[7], STORY[1], STORY[3]]
+    lines = [STORY[1], STORY[3], STORY[6], "[Pg 12]", STORY[7], STORY[1], STORY[3]]
     model = FakeModel([{"drop": [3]}])
     stats = Stats()
     verdicts = judge_lines(lines, model, JudgeOptions(context_lines=2), stats)
     assert verdicts == {3: Verdict.DROP}
-    assert model.asked() == [3]  # "* * *", the 4th line, is the 3rd line shown
+    assert model.asked() == [3]  # "[Pg 12]", the 4th line, is the 3rd line shown
     shown = model.prompts[0].splitlines()
     assert len(shown) == 7  # 5 lines, a blank line, the question
     assert shown[0].startswith("[1] pennies.") and shown[4].startswith("[5] One dollar")
@@ -971,7 +987,7 @@ def test_judge_lines_shows_context_but_only_asks_about_short_non_sentences() -> 
 
 
 def test_a_bad_reply_is_asked_again_then_the_lines_are_kept() -> None:
-    lines = ["[Pg 12]", "* * *"]
+    lines = ["[Pg 12]", "[Illustration]"]
     model = FakeModel(["oops", '{"1": "drop", "2": "keep"}'])
     stats = Stats()
     assert judge_lines(lines, model, stats=stats) == {0: Verdict.DROP}
@@ -1109,22 +1125,22 @@ def test_a_signature_made_a_heading_that_cleanup_would_leave_out_is_taken_back()
 
 def test_left_out_lines_are_grouped_and_any_can_be_put_back() -> None:
     chapters = (
-        Chapter("The Pool", ("* * *", "Text one.", "[Pg 12]")),
-        Chapter("The Rabbit", ("* * *", "Text two.")),
+        Chapter("The Pool", ("[Illustration]", "Text one.", "[Pg 12]")),
+        Chapter("The Rabbit", ("[Illustration]", "Text two.")),
     )
     book = Book("T", (), "en", chapters)
     judged = judge_book(book, FakeModel([DROP_EVERYTHING, DROP_EVERYTHING]))
     assert judged.dropped == 3
     groups = judged.left_out()
     assert [(g.text, g.places, g.chapters) for g in groups] == [
-        ("* * *", ((0, 0), (1, 0)), ("The Pool", "The Rabbit")),  # the most first
+        ("[Illustration]", ((0, 0), (1, 0)), ("The Pool", "The Rabbit")),  # the most first
         ("[Pg 12]", ((0, 2),), ("The Pool",)),
     ]
     # Put one back: the book is made again with it, and it's still listed.
     restored = judged.restore([(1, 0)])
     assert [c.paragraphs for c in restored.book.chapters] == [
         ("Text one.",),
-        ("* * *", "Text two."),
+        ("[Illustration]", "Text two."),
     ]
     assert restored.dropped == 2 and restored.restored == {(1, 0)}
     assert [g.places for g in restored.left_out()] == [((0, 0), (1, 0)), ((0, 2),)]
@@ -1217,7 +1233,7 @@ def test_a_model_that_drops_everything_only_loses_short_lines() -> None:
     kept = [p for c in judged.book.chapters for p in c.spoken_paragraphs()]
     # Every sentence stays, and so does the chapter heading.
     assert kept == [STORY[1], STORY[3], "CHAPTER II.", STORY[6], STORY[7]]
-    assert [line for line in STORY if line not in kept] == [STORY[0], "12", "*"]
+    assert [line for line in STORY if line not in kept] == [STORY[0], "12", "[Pg 13]"]
     assert judged.refused == 1  # the heading: the sentences weren't even asked about
     assert model.asked() == [1, 3, 5, 6]
 
@@ -1328,6 +1344,9 @@ def test_contents_entries_can_go_even_when_they_start_with_a_chapter_number() ->
         ("Heading to Chapter IV. 18", "it looks like a contents entry"),
         ("“The apothecary came” 43", "it looks like a contents entry"),
         ("So Della did it.", "it reads as a sentence, not a heading"),
+        # A formula's number, then the rest of the sentence (Calculus Made Easy, from its
+        # PDF): not a numbered chapter such as "1 Purpose".
+        ("1 us when we reach the chapter on integrating.", "it reads as a sentence, not a heading"),
         ("[Illustration:", "a note in brackets isn't a heading"),
         ("OF", "it's too short to be a heading"),
         ("\u2014-Thomas Wentworth Higginson", "it looks like a signature"),
@@ -1343,6 +1362,12 @@ def test_a_chapter_start_on_a_contents_entry_or_a_sentence_is_refused(
     assert edit.refused[0].reason == reason
 
 
+@pytest.mark.parametrize("line", ["1 Purpose", "1. The Storm.", "12 Years a Slave", "2 Kings"])
+def test_a_numbered_heading_can_still_start_a_chapter(line: str) -> None:
+    edit = apply_verdicts(["Text.", line, "More text."], {1: Verdict.CHAPTER_START})
+    assert edit.starts == (1,)
+
+
 @pytest.mark.parametrize(
     ("line", "signature"),
     [
@@ -1351,7 +1376,7 @@ def test_a_chapter_start_on_a_contents_entry_or_a_sentence_is_refused(
         ("\u2014Shakespeare.", True),
         ("[Illustration]", False),
         ("[Pg 12]", False),
-        ("* * *", False),
+        ("Transcriber's Note", False),
     ],
 )
 def test_signatures_are_never_dropped(line: str, signature: bool) -> None:
@@ -1775,6 +1800,143 @@ def test_only_the_chapter_whose_lines_are_read_out_loses_its_starts() -> None:
     assert {r.reason for r in judged.edits[0].refused} >= {START_READS_JUNK}
     assert judged.edits[1].starts == (3, 7)
     assert spoken_after_cleanup(judged.book) == spoken_after_cleanup(book)
+
+
+def test_taking_edits_back_always_ends() -> None:
+    """From the review of PR #63: a drop the guards refuse under a chapter start (the line
+    after a bare "Twelve" is that chapter's name) passes once the start is taken back. It
+    used to come back after its chapter's drops were taken back too (only the first edit's
+    drops were), so the book was made again and again, for ever. Now every drop and start
+    the model gave in such a chapter is taken back, and the rules' book is what's left."""
+    front = Chapter(
+        "Of the Road",
+        (
+            "Published by Smith and Sons",
+            "Twelve",
+            "Produced by Jane Doe and the Online Distributed Proofreading Team",
+            "Printed in London",
+        ),
+    )
+    story = tuple(
+        Chapter(
+            f"CHAPTER {numeral}",
+            tuple(
+                f"Sentence {n} of chapter {numeral}, {' '.join(['word'] * 9)}." for n in range(3)
+            ),
+        )
+        for numeral in ("I", "II", "III")
+    )
+    book = Book("The Long Road", (), "en", (front, *story))
+    builds = 0
+    build = judge_module._build
+
+    def counted(*args: object, **kwargs: object) -> object:
+        nonlocal builds
+        builds += 1
+        assert builds < 20, "the edits are made again and again"
+        return build(*args, **kwargs)  # type: ignore[arg-type]
+
+    model = FakeModel([{"chapter_start": [2], "drop": [3]}] + ["{}"] * 3)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(judge_module, "_build", counted)
+        judged = judge_book(book, model, cancelled=lambda: False)
+    assert builds <= 4
+    assert judged.edits[0].starts == () and judged.edits[0].dropped == ()
+    assert {r.line for r in judged.edits[0].refused} == {1, 2}
+    assert spoken_after_cleanup(judged.book) == spoken_after_cleanup(book)
+    # Putting lines back makes the book again the same way, and ends too.
+    with pytest.MonkeyPatch.context() as patch:
+        builds = 0
+        patch.setattr(judge_module, "_build", counted)
+        assert judged.restore([]).book == judged.book
+
+
+def test_a_stop_while_the_edits_are_checked_keeps_none() -> None:
+    """Stop is heard while the edits are checked against cleanup, not only while the model
+    is asked: the pass ends with the book as it was read."""
+    title_page = Chapter(TOM_SAWYER, ("BY MARK TWAIN", "CONTENTS", *ENTRIES))
+    book = tom_sawyer(title_page)
+    asked = 0
+
+    def cancelled() -> bool:
+        nonlocal asked
+        asked += 1
+        return asked > 1  # not while the model is asked: once the edits are made
+
+    judged = judge_book(book, FakeModel([START_EVERYTHING] * 2), cancelled=cancelled)
+    assert judged.stopped == "The AI pass was stopped."
+    assert all(edit.starts == () and edit.dropped == () for edit in judged.edits)
+    assert spoken_after_cleanup(judged.book) == spoken_after_cleanup(book)
+
+
+# Calculus Made Easy (Silvanus P. Thompson, 1914; Project Gutenberg ebook 33283, from its
+# PDF): a number alone between prose and a formula line in lowercase is part of the formula
+# (an exponent, a numerator), not a page number.
+CALCULUS = (
+    "We now have 100 operations lasting over the ten years; or",
+    "100",
+    "yn = \u00a3100 1 +",
+    "which works out to \u00a3270, 9s. 7d.",
+    "working backwards, we get",
+    "1",
+    "y = xn+1 + C.",
+)
+
+
+def test_a_number_in_a_pdfs_formula_is_never_a_page_number() -> None:
+    """From the review of PR #63: in a book laid out in pages, a page number needs the
+    page's edge (:func:`layout_signs`). The sign for a number in the middle of a sentence is
+    for texts without pages only, as docs/architecture.md says: in a PDF, a formula's
+    exponent or numerator sits just like that."""
+    lines = list(CALCULUS)
+    assert junk_signs(lines)[1] == PAGE_NUMBER  # without pages, it could be a scan's break
+    assert junk_signs(lines, pages=True) == (None,) * len(lines)
+    book = paged_book([lines[:4], lines[4:]])
+    assert book.has_pages
+    model = FakeModel([DROP_EVERYTHING] * 4)
+    judged = judge_book(book, model)
+    assert judged.dropped == 0
+    assert "100" not in model.asked_lines() and "1" not in model.asked_lines()
+    assert spoken_after_cleanup(judged.book) == spoken_after_cleanup(book)
+
+
+def test_a_scene_break_is_kept_for_its_pause() -> None:
+    """From the review of PR #63: a line with no words ("* * * * *") speaks nothing, but the
+    conversion makes it a scene break's pause. Dropping it would run the scenes together, so
+    it has no sign of junk, and the model isn't asked about it."""
+    lines = (
+        "and he turned away from the window.",
+        "* * * * *",
+        "When the morning came, the castle was silent.",
+        "*       *       *       *       *",
+        "The end of the night.",
+    )
+    book = Book("Dracula", (), "en", (Chapter("CHAPTER II", lines),))
+    model = FakeModel([DROP_EVERYTHING] * 2)
+    judged = judge_book(book, model)
+    assert model.prompts == [] and judged.dropped == 0
+    assert judged.book.chapters[0].paragraphs == lines
+    # Inside an editor's note, a line with no words is part of the note.
+    note = ["[Illustration:", "The castle", "]", "Text."]
+    assert junk_signs(note) == (EDITORS_NOTE, INSIDE_NOTE, INSIDE_NOTE, None)
+    assert apply_verdicts(note, dict.fromkeys(range(3), Verdict.DROP)).dropped == (0, 1, 2)
+
+
+def test_a_book_about_project_gutenberg_keeps_its_headings() -> None:
+    """From the review of PR #63: "Forty-Five Years of Digitizing Ebooks: Project
+    Gutenberg's Practices" (Project Gutenberg ebook 60600) names Project Gutenberg and
+    Distributed Proofreaders in its own headings. A producer's note needs the producers'
+    wording, not the name."""
+    lines = [
+        "FORTY-FIVE YEARS OF DIGITIZING EBOOKS",
+        "PROJECT GUTENBERG\u2019S PRACTICES",
+        "EVOLUTION IN PROOFREADING: DISTRIBUTED PROOFREADERS",
+        "From 2002-2004 an important innovation was developed by Charles Franks.",
+    ]
+    assert junk_signs(lines) == (None,) * 4
+    book = Book("Forty-Five Years", (), "en", (Chapter("CHAPTER 1", tuple(lines)),))
+    judged = judge_book(book, FakeModel([DROP_EVERYTHING] * 2))
+    assert judged.dropped == 0
 
 
 # --- the gold set (tests/data/judge, public-domain books, labelled by hand) ---
