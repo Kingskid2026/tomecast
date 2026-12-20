@@ -23,6 +23,7 @@ from tomecast.textprep import (
     words_lost,
 )
 from tomecast.textprep_en import (
+    _LENGTH_UNITS,
     NOT_SENTENCE_ENDS,
     EnglishRules,
     cardinal,
@@ -1422,6 +1423,8 @@ def test_every_word_around_a_date_is_said_once() -> None:
         "Chained signs: " + "1<" * 40_000 + "1",
         "Areas: " + " ".join(f"{n} m\u00b2, {n} sq. ft. and {n} in.\u00b3," for n in range(3_000)),
         "Titles: " + " ".join(f"Mme. Roland and Mlle Dupont {n}," for n in range(3_000)),
+        "Hearts and words: " + "I < 3 " * 20_000 + "no divisor > 1 " * 10_000,
+        "Chains and hyperbolic functions: " + "k > \u00b7 > kt, BC is > BH, a cosh (" * 5_000,
     ],
     ids=[
         "commas",
@@ -1452,6 +1455,8 @@ def test_every_word_around_a_date_is_said_once() -> None:
         "chained signs",
         "squared units",
         "french titles",
+        "hearts and words",
+        "chains and hyperbolic functions",
     ],
 )
 def test_a_long_paragraph_is_prepared_in_time_that_grows_with_its_length(paragraph: str) -> None:
@@ -2632,6 +2637,62 @@ _TITLES_MATHS_AND_UNITS = [
     ("100 sq in, or 3 sq. in. of it", "one hundred square inches, or three square inches of it"),
     ("at $5 per sq. ft. and a sq. mi. of land", "at five dollars per square foot and a square "
      "mile of land"),
+    # Operands the comparison rule once missed: a raised power, a fraction, a sign that stands
+    # for an operand, capitals, a word before a number, and a root or currency sign after.
+    ("if x\u00b2 < 4 then", "if x squared less than four then"),
+    ("a\u00b2 + b\u00b2 > c\u00b2", "a squared + b squared greater than c squared"),
+    ("that is, p\u00b2 > 4r", "that is, p squared greater than four r"),
+    ("if q\u00b2 < 4l\u00b3", "if q squared less than four l cubed"),
+    ("3 1\u20444 < \u03c0", "three and one quarter less than \u03c0"),
+    ("x > \u00bd", "x greater than one half"),
+    ("if \u2206 < 0, there are", "if \u2206 less than zero, there are"),
+    ("|f(z)| > P", "|f(z)| greater than P"),
+    ("ac > b\u00b2", "ac greater than b squared"),
+    ("BG + GH > BH", "BG + GH greater than BH"),
+    ("AE : AG > 12 : 5", "AE : AG greater than twelve : five"),
+    ("no divisor > 1 in common", "no divisor greater than one in common"),
+    ("a positive integer < n", "a positive integer less than n"),
+    ("has no root > 4", "has no root greater than four"),
+    ("x < \u221a2", "x less than \u221atwo"),
+    ("the price < $5 here", "the price less than five dollars here"),
+    ("x > $5 here", "x greater than five dollars here"),
+    ("30\u00b0 > 20\u00b0", "thirty\u00b0 greater than twenty\u00b0"),
+    # Operands that an earlier rule once turned into words before the comparison rule ran.
+    ("p < 5% here", "p less than five percent here"),
+    ("(example: >10% cover = 1, <10% cover = 0)", "(example: greater than ten percent cover = "
+     "one, less than ten percent cover = zero)"),
+    ("if x\u00b2 + y\u00b2 < 1 the point is inside", "if x squared + y squared less than one "
+     "the point is inside"),
+    ("when n\u00b2 > 100", "when n squared greater than one hundred"),
+    (">90% of them", "greater than ninety percent of them"),
+    # "<3" before a measure, and a spaced "I < 3" before maths, aren't hearts.
+    ("a dose of <3 mg daily", "a dose of less than three milligrams daily"),
+    ("in <3% of cases", "in less than three percent of cases"),
+    ("I < 3 and x > 2", "I less than three and x greater than two"),
+    # Hyperbolic functions before a short bracket after a space, and before two letters
+    # where another function shows it is maths.
+    ("cosh (2t) and sech (x)", "hyperbolic cosine (two t) and hyperbolic secant (x)"),
+    ("A cosh mx + B sinh mx", "A hyperbolic cosine mx + B hyperbolic sine mx"),
+    ("gd v = cosh (sec v) = sinh (tan v)", "gd v = hyperbolic cosine (sec v) = hyperbolic sine "
+     "(tan v)"),
+    ("= 2 cosh (2u + \u2206u) sinh \u2206u", "= two hyperbolic cosine (two u + \u2206u) "
+     "hyperbolic sine \u2206u"),
+    # A chain through dots, and letters after a sign with no space.
+    ("where k1 > k2 > \u00b7 \u00b7 \u00b7 > kt", "where k1 greater than k2 greater than "
+     "\u00b7 \u00b7 \u00b7 greater than kt"),
+    ("if a < b < c \u00b7 \u00b7 \u00b7 < l, and", "if a less than b less than c \u00b7 \u00b7 "
+     "\u00b7 less than l, and"),
+    ("the real roots > a or more", "the real roots greater than a or more"),
+    ("x<a and i>j", "x less than a and i greater than j"),
+    ("therefore BC is > BH.", "therefore BC is greater than BH."),
+    ("|f(z)| > \u03c1n(1 \u2212 p)", "|f(z)| greater than \u03c1n(one \u2212 p)"),
+    # A French title before punctuation, and "sq." before a unit written in full.
+    ("Mme, said he.", "Madame, said he."),
+    ("\u201cMme!\u201d he cried.", "\u201cMadame!\u201d he cried."),
+    ("5 sq. miles of land and 100 sq feet", "five square miles of land and one hundred square "
+     "feet"),
+    ("an area of 1500 in\u00b2 of board", "an area of one thousand five hundred inches squared "
+     "of board"),
 ]  # fmt: skip
 
 # The same symbols and words where they are something else: left as they are, but for their
@@ -2679,6 +2740,22 @@ _NOT_TITLES_MATHS_OR_UNITS = [
     ("x<-2", "x<minus two"),
     ("\u221a2 and \u221a\u22122", "\u221atwo and \u221aminus two"),  # eSpeak says "square root"
     ("the sq. of it", "the sq. of it"),
+    # A menu path with capitals, a spaced heart, and a stamp glued to a word.
+    ("Home > FAQ", "Home > FAQ"),
+    ("I < 3 you", "I < three you"),
+    # "cosh" and "sech" in prose before a bracket with spaces in it, and before "o" and a word.
+    ("a cosh (a club) in his hand", "a cosh (a club) in his hand"),
+    ("at sech (as I said) a time", "at sech (as I said) a time"),
+    ("at sech o them", "at sech o them"),
+    ("He lived at Nth. Shields.", "He lived at Nth. Shields."),  # North
+    # "in" and a note's mark after a year, before a lowercase word too.
+    (
+        "born in 1859 in\u00b3 a small town",
+        "born in eighteen fifty-nine in\u00b3 a small town",
+    ),
+    # A spaced "m" in a formula that has a bare "m" too: a variable.
+    ("x = 2 m^2 - 4 m + 4", "x = two m squared - four m + four"),
+    ("See p. 45 sq. The end.", "See page forty-five sq. The end."),
 ]
 
 
@@ -2716,6 +2793,24 @@ def test_the_safety_net_counts_the_word_in_after_sq(written: str, garbled: str) 
     assert words_lost(written, garbled, english.consumed_words, english.bare_abbreviations) == [
         "in"
     ]
+
+
+@pytest.mark.parametrize(
+    ("written", "garbled", "lost"),
+    [
+        ("p. 45 sq. a long way", "p. 45 sq. long way", ["a"]),
+        ("p. 45 sq. no doubt", "p. 45 sq. doubt", ["no"]),
+    ],
+)
+def test_the_safety_net_counts_other_words_after_sq(
+    written: str, garbled: str, lost: list[str]
+) -> None:
+    """Only a unit of length may go after "sq": "sq." (sequens) comes before ordinary words."""
+    assert words_lost(written, garbled, english.consumed_words, english.bare_abbreviations) == lost
+
+
+def test_the_safety_nets_squared_units_match_the_rules() -> None:
+    assert frozenset(_LENGTH_UNITS) == textprep.SQUARED_UNITS
 
 
 def test_the_safety_net_lets_inches_after_sq_go() -> None:

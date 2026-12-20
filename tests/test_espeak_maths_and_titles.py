@@ -49,6 +49,13 @@ def phonemes() -> Callable[[str], str]:
         ("an area of 12 m\u00b2", "an area of twelve metres squared"),
         ("6 in.\u00b2 of board", "six inches squared of board"),
         ("3 sq. ft.", "three square feet"),
+        ("if x\u00b2 < 4 then", "if x squared less than four then"),
+        ("p < 5% here", "p less than five percent here"),
+        ("the price < $5 here", "the price less than five dollars here"),
+        ("no divisor > 1 in common", "no divisor greater than one in common"),
+        ("x < \u221a2", "x less than square root two"),
+        ("5 sq. miles of land", "five square miles of land"),
+        ("Mme, said he.", "Madame, said he."),
     ],
 )
 def test_espeak_says_the_words_text_prep_means(
