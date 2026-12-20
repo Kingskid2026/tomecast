@@ -1915,9 +1915,6 @@ def _opening_then_titles(opening: str) -> str:
         pytest.param(
             "_Dramatis Personæ_\n\nHAMLET, Prince of Denmark", "Dramatis Personæ", id="italics"
         ),
-        # A line in capitals alone, with nothing under it before the first title (Grimm's
-        # book title), is a half-title: untitled, and cleanup may skip it.
-        pytest.param("THE BROTHERS GRIMM FAIRY TALES", "", id="nothing-under-it"),
     ],
 )
 def test_text_before_the_first_title_is_titled_by_a_line_standing_alone_over_it(
@@ -2292,6 +2289,177 @@ def test_a_list_whose_titles_are_all_matter_names_leaves_the_book_one_chapter(
     _assert_no_words_lost(f"essays {text}", book)
 
 
+def _all_spoken(text: str, tmp_path: Path) -> None:
+    """Every letter after the Gutenberg header but the title page's and the list's is
+    spoken, in order: the book read as one chapter, less what cleanup may skip."""
+    book_text = text.split("***")[-1]
+    story = book_text[book_text.index("\n\n\n\n", book_text.index("CONTENTS")) :]
+    assert _letters(story) in _letters(_spoken(text, tmp_path))
+
+
+@pytest.mark.parametrize(
+    "dedication",
+    [
+        # The section the list names "DEDICATION" runs on into a poem the list doesn't name.
+        pytest.param(f"DEDICATION\n\nTo my mother.\n\n\nPROEM\n\n{THE_SHEPHERD}", id="proem"),
+        # The first poem's heading has a line under it, so it isn't found as a heading.
+        pytest.param(
+            "DEDICATION\n\nTo my friend Thomas Butts.\n\n\n"
+            f"THE SHEPHERD\n(From the Engraved Plate)\n\n{THE_SHEPHERD}",
+            id="subtitle",
+        ),
+        # A dedicatory poem of 300 words: cleanup takes a section titled so for front matter
+        # up to 400 words.
+        pytest.param(f"DEDICATION\n\n{PREFACE}\n\n{_wrap(INFANT_JOY)}", id="long-poem"),
+    ],
+)
+def test_a_section_titled_dedication_is_read_whatever_it_holds(
+    tmp_path: Path, dedication: str
+) -> None:
+    """A section a list names "DEDICATION" runs on to the next title found, so it can hold
+    a poem whose heading wasn't found. Cleanup would skip it as front matter, so its
+    heading starts no section: it's read with the section before it, all of it."""
+    entries = ["Dedication", "The Shepherd", "Infant Joy", "Night"]
+    text = _poems(
+        "Title: Songs of Innocence",
+        entries if "SHEPHERD" in dedication else [entries[0], *entries[2:]],
+        [dedication, f"INFANT JOY\n\n{INFANT_JOY}", f"NIGHT\n\n{PREFACE}"],
+    )
+    book = read_txt(_write(tmp_path, text))
+    result = clean(book)
+
+    assert titles_of(book)[:3] == ["", "CONTENTS", ""]
+    assert titles_of(book)[-1] == "NIGHT"
+    assert book.chapters[2].paragraphs[0] == "DEDICATION"
+    assert result.matter[:2] == (Matter.FRONT, Matter.CONTENTS)
+    assert set(result.matter[2:]) == {None}
+    _all_spoken(text, tmp_path)
+    _assert_no_words_lost(text.split("***")[-1], book)
+
+
+@pytest.mark.parametrize(
+    ("header", "poem"),
+    [
+        pytest.param("Title: The Lake Swans", THE_SHEPHERD, id="one-line-title"),
+        # Only the header's first line is the book's title.
+        pytest.param(
+            "Title: The Lake Swans\n       and Other Poems", THE_SHEPHERD, id="two-line-title"
+        ),
+        pytest.param(
+            "Title: The Lake Swans",
+            f"{THE_SHEPHERD}\n\n{' '.join(ISHMAEL.split()[:38])}",
+            id="99-words",
+        ),
+    ],
+)
+def test_a_short_first_poem_titled_just_like_the_book_is_read(
+    tmp_path: Path, header: str, poem: str
+) -> None:
+    """A title poem whose title is the whole of the book's title: cleanup would take it for a
+    half-title page and skip it under 100 words. It's a poem the list names, so it takes in
+    the next poem, and all of it is read."""
+    text = _poems(
+        header,
+        ["The Lake Swans", "The Old Mill", "Evening"],
+        [f"THE LAKE SWANS\n\n{poem}", f"THE OLD MILL\n\n{PREFACE}", f"EVENING\n\n{PREFACE}"],
+    )
+    book = read_txt(_write(tmp_path, text))
+
+    assert titles_of(book) == ["", "CONTENTS", "THE LAKE SWANS", "EVENING"]
+    assert clean(book).matter == (Matter.FRONT, Matter.CONTENTS, None, None)
+    _all_spoken(text, tmp_path)
+    _assert_no_words_lost(text.split("***")[-1], book)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        pytest.param(
+            '"TO SEE A WORLD IN A GRAIN OF SAND, AND A HEAVEN IN A WILD FLOWER."', id="quoted"
+        ),
+        pytest.param("WHAT THE HEART SAYS, THE HAND WRITES.", id="motto"),
+        pytest.param("TO MY MOTHER", id="no-title-words"),
+        pytest.param("THE SONGS OF A SHEPHERD BOY ON THE HILL", id="few-title-words"),
+    ],
+)
+def test_a_line_in_capitals_before_the_first_title_is_read_unless_its_the_books_title(
+    tmp_path: Path, line: str
+) -> None:
+    """A lone line in capitals between the list and the first title is a half-title, which
+    cleanup may skip, only when it repeats the book's title. An epigraph or a motto in
+    capitals is read with the first poem."""
+    text = _poems(
+        "Title: Hill Songs",
+        ["The Old Mill", "Evening", "Swans"],
+        [
+            f"{line}\n\n\n\nTHE OLD MILL\n\n{PREFACE}",
+            f"EVENING\n\n{PREFACE}",
+            f"SWANS\n\n{PREFACE}",
+        ],
+    )
+    book = read_txt(_write(tmp_path, text))
+    result = clean(book)
+
+    assert titles_of(book)[3:] == ["EVENING", "SWANS"]
+    assert result.matter[:2] == (Matter.FRONT, Matter.CONTENTS)
+    assert set(result.matter[2:]) == {None}
+    assert _letters(line) in _letters(_spoken(text, tmp_path))
+    _all_spoken(text, tmp_path)
+    _assert_no_words_lost(text.split("***")[-1], book)
+
+
+@pytest.mark.parametrize(
+    ("header", "line"),
+    [
+        pytest.param(
+            "Title: Grimms\u2019 Fairy Tales", "THE BROTHERS GRIMM FAIRY TALES", id="grimm"
+        ),
+        pytest.param("Title: Utopia", "UTOPIA", id="utopia"),
+        pytest.param("Title: Utopia", "UTOPIA.", id="full-stop"),
+        # With no Gutenberg header, the title page's first line is the book's title.
+        pytest.param("", "THE BROTHERS GRIMM FAIRY TALES", id="no-header"),
+    ],
+)
+def test_a_half_title_before_the_first_title_may_be_skipped(
+    tmp_path: Path, header: str, line: str
+) -> None:
+    title = header.removeprefix("Title: ") or "Grimms\u2019 Fairy Tales"
+    text = (
+        f"{header}\n\n*** START OF THE PROJECT GUTENBERG EBOOK TALES ***\n\n{title}\n\n"
+        "By Jacob Grimm\n\n\n\nCONTENTS\n\n  The Golden Bird\n  Hans in Luck\n\n\n\n"
+        f"{line}\n\n\n\nTHE GOLDEN BIRD\n\n{GOLDEN_BIRD}\n\nHANS IN LUCK\n\n{HANS_IN_LUCK}\n"
+    )
+    book = read_txt(_write(tmp_path, text))
+    result = clean(book)
+
+    assert titles_of(book) == ["", "CONTENTS", "", "THE GOLDEN BIRD", "HANS IN LUCK"]
+    assert book.chapters[2].paragraphs == (line,)
+    assert result.matter == (Matter.FRONT, Matter.CONTENTS, Matter.FRONT, None, None)
+    _assert_no_words_lost(text.split("***")[-1], book)
+
+
+def test_an_index_that_holds_more_than_its_entries_is_read(tmp_path: Path) -> None:
+    """An "INDEX" the list names runs to the end of the book. Only one that holds nothing but
+    entries may be skipped (the essays above). One with a poem after it, whose heading the
+    list doesn't name, joins the section before it, and all of it is read."""
+    text = _poems(
+        "Title: Field Songs",
+        ["The Old Mill", "Evening", "Index"],
+        [
+            f"THE OLD MILL\n\n{PREFACE}",
+            f"EVENING\n\n{PREFACE}",
+            f"INDEX\n\nBirds, golden, 1, 9.\nDiary, 12.\n\n\nENVOY\n\n{THE_SHEPHERD}",
+        ],
+    )
+    book = read_txt(_write(tmp_path, text))
+    result = clean(book)
+
+    assert titles_of(book) == ["", "CONTENTS", "THE OLD MILL", "EVENING"]
+    assert result.matter == (Matter.FRONT, Matter.CONTENTS, None, None)
+    _all_spoken(text, tmp_path)
+    _assert_no_words_lost(text.split("***")[-1], book)
+
+
 STORIES = {
     "THE GOLDEN BIRD": GOLDEN_BIRD,
     "HANS IN LUCK": HANS_IN_LUCK,
@@ -2462,6 +2630,9 @@ def test_an_illustration_around_a_chapter_heading_keeps_the_heading(tmp_path: Pa
             "The square of a^{n} is a^{2n}, and x^{y} grows, as 2^{n} does.",
         ),
         ("y^{t} w^{ch} the 2^{d} and 3^{rd} D^{r.}", "yt wch the 2d and 3rd Dr."),
+        # After a capital on its own, one raised letter is a power unless it shortens a word.
+        ("Let A^{n} be N^{k} and x2^{n}.", "Let A^{n} be N^{k} and x2^{n}."),
+        ("M^{r} Smith, N^{o} 4, S^{t} Paul, the 21^{st}", "Mr Smith, No 4, St Paul, the 21st"),
     ],
 )
 def test_gutenberg_italics_and_raised_letters_are_not_read(

@@ -1387,6 +1387,20 @@ def skippable_by_title(title: str, book_title: str) -> bool:
     )
 
 
+def reads_as_index(chapter: Chapter) -> bool:
+    """Whether every paragraph of a section is an index's: entries that end in a page number
+    ("Birds, golden, 1, 9"), or run together full of them ("Diary, 12. Fire, books by the,
+    17."), or a letter heading them ("B"). A section titled "Index" that holds a note or a
+    poem as well isn't. A reader that guesses where sections start (the plain-text reader)
+    only lets one go as an index when nothing else can be in it."""
+    return bool(chapter.paragraphs) and all(
+        len(paragraph.strip()) <= 3
+        or _INDEX_LINE.search(paragraph) is not None
+        or _full_of_numbers(paragraph.split())
+        for paragraph in chapter.paragraphs
+    )
+
+
 def is_matter_name(title: str, book_title: str) -> bool:
     """Whether ``title`` is nothing but the name of a section of front or back matter
     ("Contents.", "Index", "Dedication", "Copyright"; see :func:`_is_bare_title`). Not "The Law

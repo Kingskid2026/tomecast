@@ -38,7 +38,9 @@ Plain text has no structure, so this reader finds it:
   alone over the text between the list and the first title ("Dramatis Personæ" over Hamlet's
   cast) titles that text's section, unless cleanup could skip the section by it. These
   sections are guesses, so none may get text skipped: one that cleanup would skip, other
-  than the title page, the list, an "INDEX" or a half-title line, joins its neighbour.
+  than the title page, the list, an "INDEX" of nothing but entries, or a line that repeats
+  the book's title, joins its neighbour. So does a "DEDICATION", which may run on into a
+  poem whose heading wasn't found.
 - **Paragraphs:** blank lines separate paragraphs, and lines wrapped inside a paragraph are
   joined. A word hyphenated at a line end ("pen-" + "nies") is rejoined only if the book spells
   it whole somewhere else, since most hyphens left at line ends are real ("sea-" + "nymphs").
@@ -69,6 +71,7 @@ from tomecast.cleanup import (
     is_matter_name,
     is_numbered_chapter,
     matter_by_chapter,
+    reads_as_index,
     skippable_by_title,
 )
 from tomecast.readers._decoding import decode_text, readable_text
@@ -124,8 +127,8 @@ _FIRST_WORD = re.compile(r"[^\W\d_]+")
 # next underscore ends the italics ("the 1_st_", read "one saint", "6_th October_ 1891"). One
 # between letters ("snake_case") or between a number and letters with no italics' end after
 # them ("h2_chapters"), alone, or in a run ("Mr. ____", a blank) is text. "M^{r.}" is a
-# raised "r." ("Mr."), as are "y^{e}" ("ye") and "1^{st}"; "10^{6}", "a^{n}" and "2^{n}" are
-# powers, and stay as they are.
+# raised "r." ("Mr."), as are "y^{e}" ("ye") and "1^{st}"; "10^{6}", "a^{n}", "A^{n}",
+# "2^{n}" and "x2^{n}" are powers, and stay as they are.
 _ITALIC_MARK = re.compile(
     r"(?<!\w)_(?=[^\s_])|(?<=[^\s_])_(?!\w)|(?<=\d)_(?=[^\W\d_][^_]*(?<=[^\s_])_(?!\w))"
 )
@@ -135,6 +138,9 @@ _ORDINAL_ENDINGS = frozenset({"st", "nd", "rd", "th", "d"})
 # A letter on its own that raised letters shorten a word with ("y^{e}" is "the"), where
 # after another lone letter they're a power ("x^{y}").
 _SHORTENED_LETTERS = frozenset("yw")
+# Words a capital and one raised letter shorten ("M^{r}" is "Mr", "N^{o}" is "No"), where
+# others are a power ("A^{n}").
+_SHORTENED_WORDS = frozenset({"Mr", "Dr", "St", "Sr", "Jr", "No", "Wm", "Co", "Ye", "Mt", "Ld"})
 # An illustration, as Gutenberg marks one: "[Illustration: caption]". Its caption may run over
 # blank lines, and it's joined into one paragraph across them when its bracket closes within
 # this many lines (and the caption is short enough for cleanup to call it one).
@@ -145,6 +151,11 @@ _MAX_ILLUSTRATION_LINES = 12
 _TITLE_WORD = re.compile(r"[^\W_]+")
 _PAGE_NUMBER = re.compile(r"(?:[ \t]+|[ \t]*(?:\.{2,}|\u2026)[ \t]*)\d{1,4}[ \t]*$")
 _OPENING_QUOTES = "\"'\u201c\u2018\u00ab"
+# What a sentence has and a half-title (a book's title on a line of its own) doesn't: commas,
+# a colon, a question or an exclamation, and quotation marks.
+_SENTENCE_MARKS = frozenset(',;:!?"\u201c\u201d\u2018\u00ab\u00bb')
+# Words a half-title may add to the book's title ("THE BROTHERS GRIMM FAIRY TALES").
+_SMALL_WORDS = frozenset({"a", "an", "and", "the", "of", "or", "in", "on", "to", "by"})
 
 # The last line of the "Small Print" license that opens texts from the 1990s.
 _SMALL_PRINT_END = re.compile(r"^[ \t]*\*END\*?[ \t]*THE SMALL PRINT!.*$", re.IGNORECASE | re.M)
@@ -447,13 +458,18 @@ def _guesses_to_undo(
     """The section starts to undo so that no section the reader guessed gets text skipped.
 
     As one chapter, a book is read whole. Split at the titles its contents list names, its
-    title page (the text before the list) and the list may be skipped, and so may a section
-    whose title is only the name of such matter ("INDEX"). Any other section that cleanup
-    would skip (as front or back matter, with any options) joins a neighbour, with every line
-    where it was printed: in the opening run, it takes in the section after it (a 61-word
-    title poem titled like the book, an epigraph before the first title); later, it joins the
-    section before it (a last poem that ends with a copyright line). A section that has
-    taken in another is judged again as a whole, and is never let go as matter.
+    title page (the text before the list) and the list may be skipped, and so may a lone line
+    after the list that repeats the book's title (a half-title, see :func:`_is_half_title`),
+    and an "INDEX" that is nothing but index entries (``cleanup.reads_as_index``). Any other
+    section that cleanup would skip (as front or back matter, with any options) joins a
+    neighbour, with every line where it was printed: in the opening run, it takes in the
+    section after it (a 61-word title poem titled like the book, an epigraph before the first
+    title); later, it joins the section before it (a last poem that ends with a copyright
+    line). A section a list names is never let go by its title alone, even one titled only by
+    a matter name ("DEDICATION", "INDEX"): it runs on to the next title found, so it may hold
+    a piece whose heading wasn't found. Such a section joins the section before it wherever it
+    is, so its title doesn't name what follows (see :func:`_names_matter`). A section that
+    has taken in another is judged again as a whole, and is never let go as matter.
     """
     groups: list[list[Event]] = [[]]
     for event in layout.events:
@@ -477,6 +493,10 @@ def _guesses_to_undo(
         )
     ]
     story = next((index for index, kind in enumerate(flagged) if not kind), len(chapters))
+    # What a half-title may repeat: the book's title, or the title page's first line.
+    names = book_title
+    if chapters and owners[0] == 0 and keys[0] is None and chapters[0].paragraphs:
+        names = f"{book_title} {chapters[0].paragraphs[0][:_MAX_CHAPTER_LINE]}"
     # Where each group starts: a group holds another's text when an undone key is inside it.
     places = [-1 if key is None else key for key in keys]
     ends = [*places[1:], sys.maxsize]
@@ -490,12 +510,16 @@ def _guesses_to_undo(
         if whole and (
             key is None
             or key in layout.contents
-            or is_matter_name(chapter.title, book_title)
-            or _is_lone_heading(chapter)
+            or _is_half_title(chapter, names)
+            or (is_matter_name(chapter.title, book_title) and reads_as_index(chapter))
         ):
-            continue  # a title page, a contents list, an index, a half-title: as cleanup finds
+            continue  # a title page, a contents list, a half-title, an index: as cleanup finds
         after = keys[owners[index + 1]] if index + 1 < len(chapters) else None
-        target = after if (index < story or key is None) and after is not None else key
+        target: int | None = key
+        if key is not None and key not in layout.contents and _names_matter(chapter, book_title):
+            pass  # its heading is a line of the section before, and the text after it too
+        elif (index < story or key is None) and after is not None:
+            target = after
         if target is not None:
             undo.add(target)
     return undo
@@ -890,14 +914,47 @@ def _bare_roman_lines(lines: list[str]) -> set[int]:
     return found if len(found) >= 2 else set()
 
 
-def _is_lone_heading(chapter: Chapter) -> bool:
-    """Whether an untitled section is one line in capitals and nothing else: Grimm's "THE
-    BROTHERS GRIMM FAIRY TALES" or Utopia's "UTOPIA" between the contents list and the first
-    title, a half-title, which cleanup may skip like the title page."""
+def _names_matter(chapter: Chapter, book_title: str) -> bool:
+    """Whether a section is titled only by the name of front or back matter ("DEDICATION",
+    "INDEX"). Its title may say what its first lines are, but not what follows them before
+    the next title found (a poem whose heading wasn't found), so when cleanup would skip the
+    section, its heading gives up its section, and all of it is read with the section before.
+    A title poem titled like the book isn't one: it's a poem, and takes in the next section."""
+    return is_matter_name(chapter.title, book_title) and _title_key(chapter.title) != _title_key(
+        book_title
+    )
+
+
+def _is_half_title(chapter: Chapter, names: str) -> bool:
+    """Whether an untitled section is a half-title, which cleanup may skip like the title
+    page: one line in capitals and nothing else, between the contents list and the first
+    title, that repeats the book's title (``names``: the book's title, and the title page's
+    first line). Grimm's "THE BROTHERS GRIMM FAIRY TALES" ("Grimms' Fairy Tales") and
+    Utopia's "UTOPIA" are. A motto or an epigraph in capitals ("WHAT THE HEART SAYS, THE
+    HAND WRITES.") isn't: it has a sentence's punctuation, or a quotation mark, or shares too
+    few words with the book's title, and it's read with the first story. More than half of its
+    words (other than "the", "of" and the like) must be the title's.
+    """
     if chapter.title or len(chapter.paragraphs) != 1:
         return False
     line = chapter.paragraphs[0]
-    return len(line) <= _MAX_CHAPTER_LINE and not any(c.islower() for c in line)
+    if (
+        len(line) > _MAX_CHAPTER_LINE
+        or any(c.islower() for c in line)
+        or line[:1] in _OPENING_QUOTES
+        or any(c in _SENTENCE_MARKS for c in line.rstrip("."))
+    ):
+        return False
+    words = [_word_stem(word) for word in _title_key(line).split()]
+    words = [word for word in words if word not in _SMALL_WORDS] or words
+    title = {_word_stem(word) for word in _title_key(names).split()}
+    shared = sum(1 for word in words if word in title)
+    return bool(words) and shared * 2 > len(words)
+
+
+def _word_stem(word: str) -> str:
+    """A word as a half-title and the book's title are compared: "grimms" is "grimm"."""
+    return word[:-1] if len(word) > 3 and word.endswith("s") else word
 
 
 def _without_markup(text: str) -> str:
@@ -912,13 +969,17 @@ def _without_markup(text: str) -> str:
 
 def _raised_letters(match: re.Match[str]) -> str:
     """A word and the raised letters after it, as one word ("M^{r.}" is "Mr."), unless they're
-    a power: after a number, letters that aren't an ordinal's ending ("2^{n}"), and after a
-    letter on its own, letters other than a shortened word's ("a^{n}", "x^{y}"; not "y^{e}")."""
+    a power: after a number, letters that aren't an ordinal's ending ("2^{n}", "x2^{n}"); after
+    a small letter on its own, letters other than a shortened word's ("a^{n}", "x^{y}"; not
+    "y^{e}"); and after a capital on its own, one letter that shortens no word with it
+    ("A^{n}", "N^{k}"; not "M^{r}", "D^{r.}" or "M^{rs}")."""
     word, raised = match.groups()
-    if word.isdigit():
+    if word[-1].isdigit():
         ordinal = raised.rstrip(".'\u2019").casefold() in _ORDINAL_ENDINGS
         return word + raised if ordinal else match.group()
     if len(word) == 1 and word.islower() and word not in _SHORTENED_LETTERS:
+        return match.group()
+    if word.isupper() and len(word) == 1 == len(raised) and word + raised not in _SHORTENED_WORDS:
         return match.group()
     return word + raised
 

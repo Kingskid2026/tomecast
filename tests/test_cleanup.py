@@ -33,6 +33,7 @@ from tomecast.cleanup import (
     is_page_number,
     join_lines,
     matter_by_chapter,
+    reads_as_index,
 )
 from tomecast.convert import plan_chunks
 from tomecast.gui.models import display_title
@@ -913,6 +914,23 @@ def test_matter_by_chapter_is_one_kind_per_chapter_of_the_book_given() -> None:
         None,
         None,
     ]
+
+
+@pytest.mark.parametrize(
+    ("paragraphs", "index"),
+    [
+        (("A", "Birds, golden, 1, 9", "Diary, 12. Fire, books by the, 17."), True),
+        (("Agassiz, 139. Alps, 365, 370. Arthur, King, 12-14.",), True),
+        # A poem or a note after the entries is more than an index.
+        (("Birds, golden, 1, 9", "How sweet is the Shepherd\u2019s sweet lot!"), False),
+        (("To my mother, who taught me my letters.",), False),
+        ((), False),
+    ],
+)
+def test_reads_as_index_only_when_every_paragraph_is_entries(
+    paragraphs: tuple[str, ...], index: bool
+) -> None:
+    assert reads_as_index(Chapter("Index", paragraphs)) is index
 
 
 def test_back_matter_after_the_last_numbered_chapter() -> None:
