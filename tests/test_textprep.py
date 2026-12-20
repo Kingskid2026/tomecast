@@ -3519,6 +3519,7 @@ class _EnglishLosingAWord:
 
     language = "en"
     consumed_words = english.consumed_words
+    bare_abbreviations = english.bare_abbreviations
 
     def heading(self, text: str) -> str:
         return self.body(text)
