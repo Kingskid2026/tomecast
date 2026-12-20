@@ -2168,6 +2168,8 @@ def page_blocks(
                 numerals.append(built)  # read as text, after the page numbers are split off
             elif role is Role.FOOTNOTE:  # a note: its rest carries on the note before it
                 built.continues = paragraph_index > 0 or place in rests
+                if paragraph_index == 0 and place in labelled:
+                    _mark_run_in_label(lines[0])
             elif role is Role.BODY and band is None:
                 if from_foot:  # it carries on a word hyphenated over the line above it
                     starts = bool(blocks) and _ends_in_split_word(blocks[-1])
@@ -2194,6 +2196,9 @@ _SYMBOL_OF = {form: symbol for symbol, forms in _SYMBOLS.items() for form in for
 _ANY_SYMBOL = "|".join(re.escape(form) for form in sorted(_SYMBOL_OF, key=len, reverse=True))
 # A raised label in LaTeX, as MiniCPM-OCR writes one: "^{1}", "^{a}", "^{\dagger}".
 _RAISED = rf"\^\s*\{{?\s*(\d{{1,3}}|[a-z]|{_ANY_SYMBOL})\s*\}}?"
+# A number run into a capital ("1See"): see below. Where the page's text has its marker,
+# it's put in marker brackets, so cleanup knows it for a label (see _mark_run_in_label).
+_RUN_IN_LABEL = re.compile(r"^\s*(\d{1,3})(?=[\"'\u2018\u201c]?[A-Z\u00c0-\u00d6\u00d8-\u00de])")
 # A note's label at the start of a box's text, before the note's words: raised in LaTeX
 # ("\(^{1}\) See", "$^{a}$ See", "^{2} See"), a raised number ("¹ See"), a number ("1 See",
 # "12. See", "3) See", "[2] See", "(2) See", or run into a capital, "1See", as a text layer
@@ -2206,7 +2211,7 @@ _LABELS = (
     re.compile(rf"^\s*([{_SUPERSCRIPTS}]+)\s*(?=\S)"),
     re.compile(r"^\s*(\d{1,3})[.)]?\s+(?=\S)"),
     re.compile(r"^\s*[\[(]\s*(\d{1,3})\s*[\])]\s*(?=\S)"),
-    re.compile(r"^\s*(\d{1,3})(?=[\"'\u2018\u201c]?[A-Z\u00c0-\u00d6\u00d8-\u00de])"),
+    _RUN_IN_LABEL,
     re.compile(
         rf"^\s*[\[(]?\s*({_ANY_SYMBOL})(?:{_ANY_SYMBOL})?\s*[\])]?\s*(?=\S)(?!{_ANY_SYMBOL})"
     ),
@@ -2305,6 +2310,17 @@ def _page_notes(page: ScannedPage) -> tuple[frozenset[int], frozenset[int]]:
                 rests.add(place)
         last = place
     return frozenset(labelled), frozenset(rests)
+
+
+def _mark_run_in_label(line: _Line) -> None:
+    """Put a note's own label that runs into its first word ("1See…") in marker brackets.
+    Only for a note whose marker is in the page's text (:func:`_page_notes`): cleanup takes
+    a number run into a word for a label only in them, so an unmarked "3Com…" keeps its
+    number."""
+    match = _RUN_IN_LABEL.match(line.text)
+    if match is not None:
+        start, end = match.span(1)
+        line.text = f"{line.text[:start]}{MARKER_START}{match[1]}{MARKER_END}{line.text[end:]}"
 
 
 def _below(block: BlockText, note: BlockText) -> bool:

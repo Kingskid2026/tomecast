@@ -3344,8 +3344,9 @@ def _mark_footnotes(page: _Page, body: float, unfinished: bool) -> bool:
     and starts in lowercase (mid-sentence). Every block after the first note is a note too;
     one whose label runs into its first word ("2The…") starts a note of its own only where a
     raised marker with that number confirms it, and otherwise carries on the note before it.
-    A sidenote from the margin is never a footnote: it's read where it was put (see
-    :func:`_place_sidenotes`).
+    A confirmed run-in label is put in marker brackets (see :func:`_mark_run_in_label`), so
+    cleanup knows it for a label. A sidenote from the margin is never a footnote: it's read
+    where it was put (see :func:`_place_sidenotes`).
     """
     last_note: _PageBlock | None = None
     units: dict[int, list[_PageBlock]] = {}
@@ -3386,6 +3387,8 @@ def _mark_footnotes(page: _Page, body: float, unfinished: bool) -> bool:
             # raised marker confirms it: "3Com…" keeps its number, not stripped as a label.
             label = _note_label(block)
             block.continues = label is None or (_run_in(block) and label[0] not in markers)
+            if not block.continues and _run_in(block):
+                _mark_run_in_label(block)
             last_note = block
         unfinished = False
     if last_note is None:
@@ -3472,6 +3475,18 @@ def _run_in(block: _PageBlock) -> bool:
     "1A…": see :data:`_PLAIN_LABEL`), not set apart by a space, a stop or a bracket."""
     plain = _PLAIN_LABEL.match(block.lines[0].text)
     return plain is not None and plain.end() == plain.end(1)
+
+
+def _mark_run_in_label(block: _PageBlock) -> None:
+    """Put a note's own label that runs into its first word ("1The…"), which a raised marker
+    in the text confirmed, in marker brackets, as a raised label is. Cleanup takes a number
+    run into a word for a label only in them: unmarked, "3Com…" keeps its number."""
+    line = block.lines[0]
+    plain = _PLAIN_LABEL.match(line.text)
+    if plain is None:
+        return
+    start, end = plain.span(1)
+    line.text = f"{line.text[:start]}{MARKER_START}{plain[1]}{MARKER_END}{line.text[end:]}"
 
 
 def _marker_keys(marker: str) -> list[str]:
