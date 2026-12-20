@@ -24,6 +24,7 @@ file that holds no book text (the cover, the table of contents) doesn't stop the
 from __future__ import annotations
 
 import posixpath
+import re
 import zipfile
 import zlib
 from collections.abc import Mapping, Sequence
@@ -33,7 +34,8 @@ from urllib.parse import unquote, urlsplit
 
 from lxml import etree
 
-from tomecast.book import Book, Cover, RawChapter
+from tomecast.book import MARKER_END, MARKER_START, Book, Cover, RawChapter
+from tomecast.chunking import normalize_whitespace
 from tomecast.readers._markup import (
     Block,
     ChapterStart,
@@ -57,6 +59,7 @@ from tomecast.readers._markup import (
     picture_caption,
     tokens,
 )
+from tomecast.readers._markup import _is_noteref as is_noteref
 from tomecast.readers.errors import InvalidEbookError
 
 __all__ = ["InvalidEbookError", "read_epub"]
@@ -96,6 +99,9 @@ _FONT_OBFUSCATION = frozenset(
 # A table of contents misses most of the book when one of its chapters would run over at
 # least this many files and hold more than half the book's words.
 _SPARSE_TOC_FILES = 3
+
+# A note reference as the walker marks it, with its label in group 1.
+_MARKED_LABEL = re.compile(f"{MARKER_START}([^{MARKER_END}]*){MARKER_END}")
 
 
 def read_epub(path: Path) -> Book:
@@ -434,7 +440,8 @@ def _read_nav(archive: _Archive, nav_path: str) -> list[_TocEntry]:
     """Read the ``<nav epub:type="toc">`` list. Nested lists are flattened in reading order.
 
     Every level is kept: Standard Ebooks nest chapters three or four levels deep (book, part,
-    chapter), so cutting the table at two levels would merge whole parts into one chapter.
+    chapter), so cutting the table at two levels would merge whole parts into one chapter. A
+    note reference in an entry's label is marked as one (see :func:`_toc_label`).
     """
     root = parse_document(archive.read(nav_path), nav_path)
     toc = next((nav for nav in descendants(root, "nav") if "toc" in epub_types(nav)), None)
@@ -442,12 +449,50 @@ def _read_nav(archive: _Archive, nav_path: str) -> list[_TocEntry]:
         return []
     entries: list[_TocEntry] = []
     for link in descendants(toc, "a"):
+        if _depth(link, toc, "a"):
+            continue  # a link in an entry's label, like a note reference, is part of its title
         href = link.get("href")
         if href and not urlsplit(href).scheme:  # skip links to the web
             path, fragment = _resolve_href(nav_path, href)
             level = max(1, _depth(link, toc, "li"))
-            entries.append(_TocEntry(element_text(link), archive.canonical(path), fragment, level))
+            entries.append(_TocEntry(_toc_label(link), archive.canonical(path), fragment, level))
     return entries
+
+
+def _toc_label(link: etree._Element) -> str:
+    """Return a nav entry's text, with note references in it marked as the walker marks them
+    in the text (see :class:`~tomecast.readers._markup.DocumentWalker`).
+
+    Some tables of contents copy a heading's markup, note link and all: ``CHAPTER XVIII.<a
+    epub:type="noteref" href="#n1">[1]</a> TITLE``. Marked, the label goes the way of the
+    note references in the text: cleanup's footnote-markers rule decides whether it's read,
+    so "CHAPTER XVIII. TITLE" is spoken by default, and no text is lost either way.
+    """
+    pieces: list[str] = []
+
+    def visit(element: etree._Element) -> None:
+        if element.text:
+            pieces.append(element.text)
+        for child in element:
+            if isinstance(child.tag, str):  # an element, not a comment
+                if is_noteref(child, local_name(child)):
+                    label = element_text(child)
+                    gap = " " if label[:1].isdigit() and _ends_in_word(pieces) else ""
+                    pieces.append(f"{MARKER_START}{gap}{label}{MARKER_END}")
+                else:
+                    visit(child)
+            if child.tail:
+                pieces.append(child.tail)
+
+    visit(link)
+    return normalize_whitespace("".join(pieces))
+
+
+def _ends_in_word(pieces: Sequence[str]) -> bool:
+    """Return whether the text so far ends in a letter or digit, which a raised number after
+    it must not run into ("1905" then a note "1" isn't "19051")."""
+    last = "".join(pieces)[-1:]
+    return last.isalnum()
 
 
 def _find_ncx(package: etree._Element, manifest: Mapping[str, _Item]) -> _Item | None:
@@ -619,7 +664,72 @@ def _read_document(
             continue  # it names a picture in a chapter that's already started
         targets.setdefault(entry.fragment, []).append(entry.label)
     events.extend(DocumentWalker(targets).walk(root))
-    return events
+    return _with_marked_title_labels(events)
+
+
+def _with_marked_title_labels(events: Sequence[Event]) -> list[Event]:
+    """Return the events with note labels in each chapter's title marked as note references,
+    where the chapter's own opening heading has them as note references.
+
+    A table of contents often copies a heading's text whole, the label of a note link in it
+    too: Gutenberg's The Prince (pg1232) titles a chapter "CHAPTER XVIII.[1] CONCERNING THE
+    WAY IN WHICH PRINCES SHOULD KEEP FAITH" from ``<h2>CHAPTER XVIII.<a href="#fn-18.1"><sup>
+    [1]</sup></a><br/>CONCERNING…</h2>``. The NCX's labels, and many nav documents', are
+    plain text, so only the heading shows that "[1]" is a note's label. When the heading's
+    text, with its note references, is found in the title, those labels in the title are
+    marked as they are in the heading, so cleanup's footnote-markers rule decides whether
+    they're read, as it does in the text. Nothing else in the title changes, and a title the
+    heading doesn't match (or that has brackets of its own, "Book [II]") is left as it is.
+    """
+    result = list(events)
+    for index, event in enumerate(result):
+        if not isinstance(event, ChapterStart) or MARKER_START in event.title:
+            continue
+        title = event.title
+        for block in result[index + 1 :]:
+            if not isinstance(block, Block) or not (block.is_heading or block.caption):
+                break  # past the chapter's opening headings and their captions
+            if block.is_heading and MARKER_START in block.text:
+                title = _mark_note_labels(title, block.text)
+        if title != event.title:
+            result[index] = ChapterStart(title)
+    return result
+
+
+def _mark_note_labels(title: str, heading: str) -> str:
+    """Return ``title`` with the note labels marked where it holds ``heading``'s text, note
+    labels and all, as whole words (spacing and case aside). Otherwise return it unchanged.
+
+    Only marks are added, so the title's own text is never changed.
+    """
+    pattern: list[str] = []
+    position = 0
+    for found in _MARKED_LABEL.finditer(heading):
+        pattern.append(_loose(heading[position : found.start()]))
+        label = found.group(1).strip()
+        if not label:
+            return title
+        pattern.append(rf"\s*({_loose(label)})")
+        position = found.end()
+    pattern.append(_loose(heading[position:]))
+    words = r"\s*".join(part for part in pattern if part)
+    if not _MARKED_LABEL.sub("", heading).strip():
+        return title  # a heading of nothing but a note's label says nothing about the title
+    match = re.search(rf"(?<!\w){words}(?!\w)", title, re.IGNORECASE)
+    if match is None:
+        return title
+    marked = title
+    for group in range(match.re.groups, 0, -1):  # from the end, so positions stay right
+        start, end = match.span(group)
+        marked = f"{marked[:start]}{MARKER_START}{marked[start:end]}{MARKER_END}{marked[end:]}"
+    if _MARKED_LABEL.sub(lambda label: label.group(1), marked) != title:
+        return title  # never change the title's own text
+    return marked
+
+
+def _loose(text: str) -> str:
+    """A pattern for ``text``'s words with any whitespace between them."""
+    return r"\s+".join(re.escape(word) for word in text.split())
 
 
 def _resolve_href(base_path: str, href: str) -> tuple[str, str]:
