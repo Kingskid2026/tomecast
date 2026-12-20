@@ -38,6 +38,8 @@ from tomecast.convert import (
     plan_chunks,
 )
 from tomecast.downloads import (
+    PROVE_WAIT,
+    ROLL_BACK_WAIT,
     UPDATE_FAILED_NOTE,
     AddOn,
     Asset,
@@ -52,6 +54,7 @@ from tomecast.downloads import (
     forget_failures,
     installed_sha256,
     is_installed,
+    lost_card,
     mark_proven,
     needs_download,
     roll_back,
@@ -720,7 +723,9 @@ def _convert(args: argparse.Namespace) -> int:
                 engine is not None
                 and (engine.out_of_memory or engine.device_lost or isinstance(engine, AutoMing))
             )
-            if not blameless and roll_back(root, builds, str(error)):
+            # But losing the card counts towards rolling a just-switched build back (#86).
+            lost = _lost_card(root, engine, builds)
+            if lost or (not blameless and roll_back(root, builds, str(error))):
                 raise CliError(f"{error}\nNote: {UPDATE_FAILED_NOTE} {AGAIN_NOTE}") from error
             raise CliError(_stopped(error, workdir, root, output)) from error
         except OutputExistsError as error:
@@ -749,14 +754,38 @@ def _convert(args: argparse.Namespace) -> int:
         f"made in {_duration(time.monotonic() - started)})."
     )
     sys.stdout.flush()
-    # After "Done", and never waiting long on another Tomecast's install. A run that fell back
-    # to the CPU (as it started, or partway) says nothing about how the engine build does on
-    # the card, so it proves only the others (eSpeak NG). The book is made either way, so a
-    # disk that won't take installed.json isn't an error.
+    # After "Done", and never waiting long on another Tomecast's install. A finished book that
+    # lost the card on a just-switched build counts too (#86); if that rolls it back, it's
+    # said just after "Done". A run that fell back to the CPU (as it started, or partway) says
+    # nothing about how the engine build does on the card, so it proves only the others
+    # (eSpeak NG). The book is made either way, so a disk that won't take installed.json
+    # isn't an error.
+    if _lost_card(root, engine, builds, wait=PROVE_WAIT):
+        print(f"Note: {UPDATE_FAILED_NOTE}")
+        sys.stdout.flush()
     if engine is not None:
         with contextlib.suppress(OSError):
             mark_proven(root, engine.proves(builds))
     return 0
+
+
+def _lost_card(
+    root: Path,
+    engine: AutoKokoro | None,
+    builds: Mapping[str, Path],
+    *,
+    wait: float = ROLL_BACK_WAIT,
+) -> bool:
+    """If the run lost the graphics card on a just-switched engine build, count it, and roll
+    that build back once it has lost the card on 3 books (:func:`tomecast.downloads.lost_card`,
+    #86). True if it was rolled back. A data folder that can't be written to isn't an error
+    here: the run's own outcome is what to report."""
+    if engine is None:
+        return False
+    try:
+        return lost_card(root, voices.lost_card_on(engine, builds), wait=wait)
+    except OSError:
+        return False
 
 
 _SLASHES = tuple(sep for sep in (os.sep, os.altsep) if sep)

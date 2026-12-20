@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 from fake_engine import LOST_CRASH, LOST_GGML, LOST_REPLY, write_fake_server
 
+from tomecast import voices
 from tomecast.book import Book, Chapter
 from tomecast.convert import convert_book, plan_chunks
 from tomecast.downloads import Cancelled, Inconclusive
@@ -27,11 +28,13 @@ from tomecast.engines.audiocpp import (
     EngineError,
     GpuDeviceLost,
     GpuOutOfMemory,
+    GpuUnavailable,
     KokoroServer,
     check_build,
     graphics_card_lost,
     out_of_graphics_memory,
 )
+from tomecast.manifest import AUDIOCPP_VULKAN, ESPEAK_NG
 
 _DEVICES = json.dumps(
     {
@@ -369,6 +372,53 @@ def test_the_next_book_tries_the_card_again(
         assert (engine.backend, engine.warning, engine.device_lost) == ("vulkan", None, False)
         assert not engine.fell_back
     assert _backends_started(tmp_path) == ["vulkan", "cpu", "vulkan"]
+
+
+# --- Counted against a just-switched build, even when the CPU then fails too (#86) -------------
+
+
+@pytest.mark.parametrize("when", ["at start", "partway"])
+def test_a_lost_card_counts_against_the_build_even_if_the_cpu_then_fails(
+    tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    # The real AutoKokoro, not flags set by hand: the card is lost, then the CPU side of the
+    # same build won't start either. The run fails, but it lost the card on this build, so it
+    # counts (and never proves the build).
+    if when == "at start":
+        monkeypatch.setenv("FAKE_LOST_VULKAN_START", "1")
+    else:
+        monkeypatch.setenv("FAKE_LOST_VULKAN_AFTER", "0")
+    monkeypatch.setenv("FAKE_CRASH_CPU", "1")
+    builds = {AUDIOCPP_VULKAN.slot: tmp_path / "engine", ESPEAK_NG.slot: tmp_path / "espeak"}
+    engine = _auto(tmp_path, fake_server)
+
+    with pytest.raises(EngineError) as raised:
+        engine.start()
+        engine.synthesize("Hello there.", tmp_path / "out.wav")
+
+    assert not isinstance(raised.value, GpuUnavailable)  # the CPU's own failure
+    assert engine.device_lost and engine.fell_back and not engine.out_of_memory
+    assert _backends_started(tmp_path)[:2] == ["vulkan", "cpu"]
+    assert voices.lost_card_on(engine, builds) == {AUDIOCPP_VULKAN.slot: tmp_path / "engine"}
+    assert engine.proves(builds) == {ESPEAK_NG.slot: tmp_path / "espeak"}
+    engine.close()
+
+
+def test_running_out_of_memory_then_failing_on_the_cpu_isnt_counted(
+    tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_OOM_VULKAN_START", "1")  # other programs filled the card
+    monkeypatch.setenv("FAKE_CRASH_CPU", "1")
+    builds = {AUDIOCPP_VULKAN.slot: tmp_path / "engine", ESPEAK_NG.slot: tmp_path / "espeak"}
+    engine = _auto(tmp_path, fake_server)
+
+    with pytest.raises(EngineError):
+        engine.start()
+
+    assert engine.out_of_memory and engine.fell_back and not engine.device_lost
+    assert voices.lost_card_on(engine, builds) == {}
+    assert engine.proves(builds) == {ESPEAK_NG.slot: tmp_path / "espeak"}
+    engine.close()
 
 
 # --- The self-check ----------------------------------------------------------------------------

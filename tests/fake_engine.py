@@ -8,7 +8,8 @@ with it) change how it behaves:
 ``FAKE_DEVICES``          what ``--list-devices --json`` prints (default: no devices)
 ``FAKE_LIST_FAIL``        ``--list-devices`` crashes; ``FAKE_LIST_HANG``: it hangs;
                           ``FAKE_LIST_EXIT``: it prints the list, then exits with this status
-``FAKE_CRASH``            exit at start-up; ``FAKE_CRASH_VULKAN``: only on the Vulkan backend
+``FAKE_CRASH``            exit at start-up; ``FAKE_CRASH_VULKAN``: only on the Vulkan backend;
+                          ``FAKE_CRASH_CPU``: only on the CPU backend
 ``FAKE_FAILS_FROM_START`` ``FAKE_CRASH_VULKAN``, ``FAKE_OOM_VULKAN_START`` and
                           ``FAKE_LOST_VULKAN_START`` happen only from this start on (1, the
                           first, by default): a crash restart that won't start on the card
@@ -182,7 +183,7 @@ FAKE_SERVER = textwrap.dedent(
         os.environ.get("FAKE_FAILS_FROM_START", "1"))  # the start-up failures on the card
     if TARGETED and (os.environ.get("FAKE_CRASH") or (
         os.environ.get("FAKE_CRASH_VULKAN") and ON_THE_CARD
-    )):
+    ) or (os.environ.get("FAKE_CRASH_CPU") and config["backend"] == "cpu")):
         print("model failed to load", flush=True)
         sys.exit(3)
     if os.environ.get("FAKE_OOM_LOG"):

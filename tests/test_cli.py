@@ -31,7 +31,14 @@ from pdf_factory import Line, PageBuilder, build_pdf, spans
 from tomecast import __version__, cli, listen_back, machine, packaging
 from tomecast.audio import wav_info
 from tomecast.convert import ConversionProgress
-from tomecast.downloads import UPDATE_FAILED_NOTE, Asset, build_in_use, failure, roll_back
+from tomecast.downloads import (
+    LOST_CARD_REASON,
+    UPDATE_FAILED_NOTE,
+    Asset,
+    build_in_use,
+    failure,
+    roll_back,
+)
 from tomecast.engines import audiocpp
 from tomecast.engines.audiocpp import EngineError
 from tomecast.hardware import GpuDevice
@@ -2266,6 +2273,176 @@ def test_the_threads_line_follows_a_switch_to_the_cpu_partway(
     assert out.count(threads) == 1  # not at first: it began on the card
     assert f"Note: {audiocpp.RAN_OUT_OF_MEMORY_NOTE}\n{threads}" in out  # right after the note
     assert FakeKokoro.made[-1].kwargs["threads"] == 4
+
+
+# --- A build that loses the card on every book (#86) -------------------------------------------
+
+
+def _lost_card_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Asset, Path, Path]:
+    """A graphics-card engine update that passes its check, then loses the card on the first
+    piece of every book. Returns the asset, the old build and the new one."""
+    asset, legacy = _engine_update(tmp_path, gpu=True)
+    monkeypatch.setattr(cli, "vulkan_possible", lambda: True)
+    monkeypatch.setattr(audiocpp, "required_assets", lambda use_gpu: (asset,))
+    monkeypatch.setattr(audiocpp, "self_check", lambda root, gpu, cancelled: lambda n, o: None)
+    FakeKokoro.lost_at = 1
+    return asset, legacy, tmp_path / "data" / asset.path / asset.sha256[:12]
+
+
+def test_an_update_that_loses_the_card_on_three_books_is_rolled_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    asset, legacy, new_build = _lost_card_update(tmp_path, monkeypatch)
+    root, book = tmp_path / "data", _epub(tmp_path)
+    for _ in range(2):
+        FakeKokoro.texts = []
+        assert cli.main(["convert", str(book), "--yes", "--force"]) == 0
+        out = capsys.readouterr().out
+        assert f"Note: {audiocpp.DEVICE_LOST_NOTE}" in out
+        assert UPDATE_FAILED_NOTE not in out
+        assert build_in_use(asset, root) == new_build  # two don't roll back...
+        assert failure(asset, root) is None  # ...or blame the build
+    every_piece = list(FakeKokoro.texts)
+    FakeKokoro.texts = []
+
+    assert cli.main(["convert", str(book), "--yes", "--force"]) == 0  # the third
+
+    out = capsys.readouterr().out
+    assert FakeKokoro.texts == every_piece  # the book is made all the same: nothing lost
+    assert f"Note: {UPDATE_FAILED_NOTE}\n" in out
+    assert out.index("Done:") < out.index(UPDATE_FAILED_NOTE)  # the book is reported first
+    assert build_in_use(asset, root) == legacy  # the build that worked on the card
+    assert failure(asset, root) == LOST_CARD_REASON  # not picked again for 3 days
+
+    FakeKokoro.lost_at = None
+    assert cli.main(["convert", str(book), "--yes", "--force"]) == 0  # the next book
+    assert FakeKokoro.made[-1].kwargs["builds"] == {"audiocpp-vulkan": legacy}
+    assert "Checking the new voice engine" not in capsys.readouterr().out
+
+
+def test_a_finished_book_is_reported_done_before_a_lost_card_is_counted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The count can wait up to 2 s for another Tomecast's install lock: Ctrl-C then must not
+    # hide that the audiobook was made.
+    _lost_card_update(tmp_path, monkeypatch)
+    counted: list[dict[str, Path]] = []
+
+    def ctrl_c_while_waiting(root: Path, used: dict[str, Path], **kwargs: object) -> bool:
+        counted.append(dict(used))
+        assert "Done:" in capsys.readouterr().out  # already said
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "lost_card", ctrl_c_while_waiting)
+
+    assert cli.main(["convert", str(_epub(tmp_path)), "--yes"]) == 130
+
+    assert len(counted) == 1 and list(counted[0]) == ["audiocpp-vulkan"]
+    assert next(tmp_path.glob("*.m4b")).exists()  # the book is there
+
+
+def test_books_that_fail_after_losing_the_card_count_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    asset, legacy, new_build = _lost_card_update(tmp_path, monkeypatch)
+    FakeKokoro.fail_after = 0  # and then the CPU fails too
+    root, book = tmp_path / "data", _epub(tmp_path)
+    for _ in range(2):
+        assert cli.main(["convert", str(book), "--yes"]) == 1
+        assert UPDATE_FAILED_NOTE not in capsys.readouterr().err
+        assert build_in_use(asset, root) == new_build
+
+    assert cli.main(["convert", str(book), "--yes"]) == 1
+
+    err = capsys.readouterr().err
+    assert "interrupted" in err  # the run's own error, then the note
+    assert f"Note: {UPDATE_FAILED_NOTE} {cli.AGAIN_NOTE}" in err
+    assert build_in_use(asset, root) == legacy
+    assert failure(asset, root) == LOST_CARD_REASON
+
+
+def test_a_book_finished_on_the_card_proves_the_build_for_good(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    asset, _, new_build = _lost_card_update(tmp_path, monkeypatch)
+    root, book = tmp_path / "data", _epub(tmp_path)
+    for _ in range(2):
+        assert cli.main(["convert", str(book), "--yes", "--force"]) == 0
+    assert _slot(tmp_path, "audiocpp-vulkan")["lost_card"] == 2
+    FakeKokoro.lost_at = None
+    assert cli.main(["convert", str(book), "--yes", "--force"]) == 0  # on the card throughout
+    assert _slot(tmp_path, "audiocpp-vulkan")["proven"] is True
+    FakeKokoro.lost_at = 1
+
+    for _ in range(4):  # a driver that resets the card now and then, say
+        assert cli.main(["convert", str(book), "--yes", "--force"]) == 0
+
+    assert UPDATE_FAILED_NOTE not in capsys.readouterr().out
+    assert build_in_use(asset, root) == new_build  # a proven build never rolls back
+    assert "lost_card" not in _slot(tmp_path, "audiocpp-vulkan")
+
+
+def test_books_that_ran_out_of_graphics_memory_dont_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    asset, _, new_build = _lost_card_update(tmp_path, monkeypatch)
+    FakeKokoro.lost_at, FakeKokoro.oom_at = None, 1
+    book = _epub(tmp_path)
+
+    for _ in range(4):
+        assert cli.main(["convert", str(book), "--yes", "--force"]) == 0
+
+    assert UPDATE_FAILED_NOTE not in capsys.readouterr().out
+    assert build_in_use(asset, tmp_path / "data") == new_build
+    assert "lost_card" not in _slot(tmp_path, "audiocpp-vulkan")
+
+
+def test_books_stopped_with_ctrl_c_after_losing_the_card_dont_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asset, _, new_build = _lost_card_update(tmp_path, monkeypatch)
+    voice = FakeKokoro.synthesize
+
+    def then_ctrl_c(self: FakeKokoro, text: str, output: Path) -> None:
+        voice(self, text, output)
+        if self.device_lost:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(FakeKokoro, "synthesize", then_ctrl_c)
+    book = _epub(tmp_path)
+
+    for _ in range(4):
+        assert cli.main(["convert", str(book), "--yes"]) == 130
+
+    assert build_in_use(asset, tmp_path / "data") == new_build
+    assert "lost_card" not in _slot(tmp_path, "audiocpp-vulkan")
+
+
+def test_a_newer_tomecasts_build_that_loses_the_card_is_left_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    asset, _, _ = _lost_card_update(tmp_path, monkeypatch)
+    root, book = tmp_path / "data", _epub(tmp_path)
+    theirs = root / "engines" / "engine" / ("9" * 12)  # a newer Tomecast's, still unproven
+    theirs.mkdir(parents=True)
+    (theirs / ".tomecast-sha256").write_text("9" * 64 + "\n")
+    slot = {
+        "current": "engines/engine/" + "9" * 12,
+        "previous": "engines/engine-0.1",
+        "chosen_by": "9.9.9",
+        "proven": False,
+    }
+    (root / "installed.json").write_text(
+        json.dumps({"format": 2, "slots": {"audiocpp-vulkan": slot}})
+    )
+
+    for _ in range(4):
+        assert cli.main(["convert", str(book), "--yes", "--force"]) == 0
+
+    assert FakeKokoro.made[-1].kwargs["builds"] == {"audiocpp-vulkan": theirs}
+    assert UPDATE_FAILED_NOTE not in capsys.readouterr().out
+    assert build_in_use(asset, root) == theirs
+    assert _slot(tmp_path, "audiocpp-vulkan") == slot  # not counted, and never wiped
 
 
 # --- The listen-back check (#65), for a voice that asks for it ---------------------------------
