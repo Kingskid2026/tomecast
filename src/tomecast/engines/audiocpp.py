@@ -61,6 +61,7 @@ from tomecast.downloads import (
 from tomecast.hardware import (
     GpuDevice,
     cards_missing,
+    index_in,
     list_devices,
     pick_device,
     same_card,
@@ -1546,15 +1547,20 @@ def self_check(
     on that build's CPU side anyway) is it checked on the CPU.
 
     With the card, the new builds must first see every card the builds in use see: each
-    ``gpu`` and ``igpu``, matched by what it is (:func:`~tomecast.hardware.same_card`), not
-    by its index or its free memory just then. If one is missing, they have failed: runs
-    would use another card, or the CPU, and a book made on the CPU because there's "no usable
-    card" would prove builds the card was never tried with. So have new builds that don't
+    ``gpu`` and ``igpu``, matched by its bus ID where both builds give one, else by what it
+    is (:func:`~tomecast.hardware.same_card`), not by its index or its free memory just
+    then. If one is missing, they have failed: runs would use another card, or the CPU, and
+    a book made on the CPU because there's "no usable card" would prove builds the card was
+    never tried with. So have new builds that don't
     answer at all (they crash or hang listing the cards) while the builds in use do: a run
     lists the cards first, so it would wait for them (up to 120 s) and couldn't pick the best
     card. Either way, the new build is asked once more on the retry before it counts. If no
     build answers, or the card runs out of memory (other programs are using it), there's no
     verdict. Otherwise each build's cards are listed once per check, retries included.
+
+    When the builds in use are tried on the card the new ones failed on, it's by their own
+    index for that card, found by its bus ID (:func:`~tomecast.hardware.index_in`): two
+    builds can list two of the same card in different orders.
     """
     engine_slot = engine_asset(use_gpu).slot
 
@@ -1627,12 +1633,15 @@ def self_check(
                 )
                 if problem is None or isinstance(problem, Inconclusive) or old_engine is None:
                     return problem  # out of memory on the card says nothing about any build
+                # The same card, by the build in use's own index for it: two builds can list
+                # two of the same card in different orders, and the build in use tried on the
+                # other one would put the blame on the wrong thing.
                 old_problem = check_build(
                     root,
                     old_engine,
                     old_espeak,
                     backend="vulkan",
-                    device=device.index,
+                    device=index_in(old_devices, device),
                     cancelled=cancelled,
                     server=server,
                     listen=listen,

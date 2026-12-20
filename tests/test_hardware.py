@@ -12,7 +12,9 @@ import pytest
 from tomecast import hardware
 from tomecast.hardware import (
     GpuDevice,
+    bus_id,
     cards_missing,
+    index_in,
     list_devices,
     pick_device,
     same_card,
@@ -123,6 +125,70 @@ def test_lists_only_the_vulkan_devices(tmp_path: Path) -> None:
             20_000_000_000,
         ),
     ]
+
+
+# What audio.cpp 0.9.8's Vulkan build listed on two RTX 3090s (2026-12-20): each card's PCI bus
+# ID, and null for the CPU.
+_TWINS_LISTING = (
+    '{"schema_version":1,"devices":['
+    '{"backend":"vulkan","registry":"Vulkan","index":0,"name":"Vulkan0",'
+    '"description":"NVIDIA GeForce RTX 3090","type":"gpu","pci_bus_id":"0000:04:00.0",'
+    '"memory":{"free_bytes":25541541888,"total_bytes":26027753472}},'
+    '{"backend":"vulkan","registry":"Vulkan","index":1,"name":"Vulkan1",'
+    '"description":"NVIDIA GeForce RTX 3090","type":"gpu","pci_bus_id":"0000:0a:00.0",'
+    '"memory":{"free_bytes":23449567232,"total_bytes":26027753472}},'
+    '{"backend":"cpu","registry":"CPU","index":0,"name":"CPU","description":"AMD Ryzen",'
+    '"type":"cpu","pci_bus_id":null,"memory":{"free_bytes":1,"total_bytes":2}}]}'
+)
+
+
+@pytest.mark.posix_only
+def test_each_cards_bus_id_is_kept(tmp_path: Path) -> None:
+    script = _executable(tmp_path, f"print({_TWINS_LISTING!r})")
+
+    devices = list_devices(script)
+
+    assert devices is not None
+    assert [(d.index, d.description, d.pci_bus_id) for d in devices] == [
+        (0, "NVIDIA GeForce RTX 3090", "0000:04:00.0"),
+        (1, "NVIDIA GeForce RTX 3090", "0000:0a:00.0"),
+    ]
+
+
+@pytest.mark.posix_only
+def test_a_build_that_doesnt_say_where_a_card_is_lists_it_without_a_bus_id(
+    tmp_path: Path,
+) -> None:
+    script = _executable(tmp_path, f"print({_LISTING!r})")  # before audio.cpp 0.9.8
+    devices = list_devices(script)
+    assert devices is not None and [d.pci_bus_id for d in devices] == [None, None]
+
+
+@pytest.mark.parametrize(
+    ("value", "spelled"),
+    [
+        ("0000:0a:00.0", "0000:0a:00.0"),
+        ("00000000:0A:00.0", "0000:0a:00.0"),  # as nvidia-smi spells it
+        (" 0000:04:00.0 ", "0000:04:00.0"),
+        ("04:00.0", "0000:04:00.0"),  # no domain: domain 0
+        ("0001:c1:00.1", "0001:c1:00.1"),
+        # Not a bus ID in that form: not used, so the card is known by what it is, and an
+        # odd spelling never makes a card look missing.
+        ("PCI:4:0:0", None),
+        ("", None),
+        (None, None),
+        (4, None),
+    ],
+)
+def test_bus_ids_are_spelled_one_way(value: object, spelled: str | None) -> None:
+    assert bus_id(value) == spelled
+
+
+@pytest.mark.posix_only
+def test_a_bus_id_that_isnt_one_is_left_out(tmp_path: Path) -> None:
+    listing = _TWINS_LISTING.replace('"0000:04:00.0"', '"somewhere"').replace('"0000:0a:00.0"', "5")
+    devices = list_devices(_executable(tmp_path, f"print({listing!r})"))
+    assert devices is not None and [d.pci_bus_id for d in devices] == [None, None]
 
 
 @pytest.mark.posix_only
@@ -330,6 +396,53 @@ def test_two_of_the_same_card_are_two_cards() -> None:
     two = [_card(0, "gpu", _NVIDIA), _card(1, "gpu", _NVIDIA)]
     assert cards_missing(two, two[:1]) == [two[1]]
     assert cards_missing(two[:1], two) == []
+
+
+_3090 = "NVIDIA GeForce RTX 3090"
+
+
+def _twin(index: int, bus: str | None, free: int = 20 * GB) -> GpuDevice:
+    return GpuDevice(index, f"Vulkan{index}", _3090, "gpu", free, 24 * GB, bus)
+
+
+def test_two_of_the_same_card_are_told_apart_by_their_bus_ids() -> None:
+    assert same_card(_twin(0, "0000:04:00.0"), _twin(1, "0000:04:00.0", 9 * GB))
+    assert not same_card(_twin(0, "0000:04:00.0"), _twin(0, "0000:0a:00.0"))  # same index
+    # Only one side says where it is (a build before audio.cpp 0.9.8): by what it is.
+    assert same_card(_twin(0, "0000:04:00.0"), _twin(1, None))
+    assert same_card(_twin(0, None), _twin(1, None))
+
+
+def test_twin_cards_in_reversed_order_are_both_there_by_bus_id() -> None:
+    seen = [_twin(0, "0000:04:00.0"), _twin(1, "0000:0a:00.0")]
+    reversed_order = [_twin(0, "0000:0a:00.0"), _twin(1, "0000:04:00.0")]
+    assert cards_missing(seen, reversed_order) == []
+    # Two RTX 3090s, but not the same two: the one at 0a:00.0 is missing.
+    assert cards_missing(seen, [_twin(0, "0000:04:00.0"), _twin(1, "0000:0b:00.0")]) == [seen[1]]
+
+
+def test_another_builds_index_for_the_same_card_is_found_by_its_bus_id() -> None:
+    in_use = [_twin(0, "0000:04:00.0"), _twin(1, "0000:0a:00.0")]
+    new = [_twin(0, "0000:0a:00.0"), _twin(1, "0000:04:00.0")]  # the other way round
+    assert index_in(in_use, new[1]) == 0
+    assert index_in(in_use, new[0]) == 1
+
+
+@pytest.mark.parametrize(
+    ("listed", "card"),
+    [
+        # No bus IDs (builds before audio.cpp 0.9.8): the card's own index, as before.
+        ([_twin(0, None), _twin(1, None)], _twin(1, None)),
+        ([_twin(0, None), _twin(1, None)], _twin(1, "0000:04:00.0")),
+        ([_twin(0, "0000:04:00.0"), _twin(1, "0000:0a:00.0")], _twin(1, None)),
+        (None, _twin(1, "0000:04:00.0")),  # the other build didn't answer
+        ([_twin(0, "0000:0a:00.0")], _twin(1, "0000:04:00.0")),  # not in its listing
+    ],
+)
+def test_without_a_match_by_bus_id_the_index_is_the_cards_own(
+    listed: list[GpuDevice] | None, card: GpuDevice
+) -> None:
+    assert index_in(listed, card) == 1
 
 
 def test_only_graphics_cards_can_be_missing() -> None:

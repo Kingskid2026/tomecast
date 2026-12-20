@@ -341,7 +341,8 @@ def test_with_cpu_a_card_that_wont_start_means_the_cpu(
 ) -> None:
     monkeypatch.setenv("FAKE_CRASH_VULKAN", "1")
     with _engine(tmp_path, fake_server, if_card_fails="cpu") as engine:
-        assert (engine.backend, engine.warning) == ("cpu", CPU_FALLBACK_NOTE)
+        assert engine.backend == "cpu"
+        assert engine.warning == ming.cpu_at_start_note(CPU_FALLBACK_NOTE)  # "much slower"
 
 
 # --- Stopping, and resuming on a working card ("stop") ------------------------------------------

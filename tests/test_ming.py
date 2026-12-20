@@ -13,7 +13,7 @@ from tomecast import manifest
 from tomecast.audio import wav_info
 from tomecast.convert import convert_book, plan_chunks
 from tomecast.downloads import Cancelled
-from tomecast.engines import ming
+from tomecast.engines import audiocpp, ming
 from tomecast.engines.audiocpp import AUDIOCPP_CPU, AUDIOCPP_VULKAN, EngineError
 from tomecast.engines.ming import AutoMing, MingServer
 from tomecast.manifest import ASSETS, MING_Q8, RECOGNISER
@@ -302,6 +302,97 @@ def test_with_if_card_fails_cpu_auto_ming_falls_back_to_the_cpu_like_kokoro(
         assert engine.voice == ming.DEFAULT_VOICE  # still Ming, on the same build
     starts = _events(tmp_path, "start")
     assert [start["config"]["models"][0]["id"] for start in starts] == ["ming", "ming"]  # type: ignore[index]
+
+
+# As the book starts, why the card wasn't used, and AutoKokoro's own note for it.
+_AT_START = [
+    pytest.param({"FAKE_DEVICES": _DEVICES, "FAKE_CRASH_VULKAN": "1"},
+                 "The graphics card didn't work", id="wont-start"),
+    pytest.param({"FAKE_DEVICES": _DEVICES, "FAKE_OOM_VULKAN_START": "1"},
+                 "The graphics card didn't have enough free memory", id="out-of-memory"),
+    pytest.param({"FAKE_DEVICES": _DEVICES, "FAKE_LOST_VULKAN_START": "1"},
+                 "The graphics card didn't work", id="lost"),
+    pytest.param({}, "No usable graphics card was found", id="no-card"),
+]  # fmt: skip
+
+
+@pytest.mark.parametrize(("env", "why"), _AT_START)
+def test_with_cpu_at_the_start_the_note_says_the_premium_voice_on_the_cpu_is_much_slower(
+    tmp_path: Path,
+    fake_server: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    env: dict[str, str],
+    why: str,
+) -> None:
+    # AutoKokoro's own note ("...so Tomecast used the CPU.") hid that the premium voice runs
+    # many times slower there than on a card: about 0.08x real time on a busy machine.
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    with AutoMing(
+        tmp_path / "data", executable=fake_server, startup_timeout=20, if_card_fails="cpu"
+    ) as engine:
+        assert (engine.backend, engine.switched_to) == ("cpu", None)  # still Ming
+        assert engine.warning == (
+            f"{why}, so Tomecast used the premium voice on the CPU, which is much slower."
+        )
+        assert engine.warning == ming.cpu_at_start_note(
+            {
+                "The graphics card didn't work": audiocpp.CPU_FALLBACK_NOTE,
+                "The graphics card didn't have enough free memory": audiocpp.OUT_OF_MEMORY_NOTE,
+                "No usable graphics card was found": audiocpp.NO_DEVICE_NOTE,
+            }[why]
+        )
+        engine.synthesize("Every sentence is spoken.", tmp_path / "out.wav")
+    assert _voiced(tmp_path) == ["Every sentence is spoken."]  # nothing lost to the note
+
+
+@pytest.mark.parametrize(("env", "why"), _AT_START)
+def test_with_stop_at_the_start_the_note_says_the_card_didnt_work_not_that_it_stopped(
+    tmp_path: Path,
+    fake_server: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    env: dict[str, str],
+    why: str,
+) -> None:
+    # "The graphics card stopped working" was wrong here: it never worked in this run.
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    engine = AutoMing(
+        tmp_path / "data", executable=fake_server, startup_timeout=20, if_card_fails="stop"
+    )
+    with pytest.raises(ming.CardStopped) as stopped:
+        engine.start()
+    assert str(stopped.value) == f"{why}, so Tomecast stopped before voicing anything."
+    assert "stopped working" not in str(stopped.value)
+    assert engine._process is None  # nothing left running
+    assert not _events(tmp_path, "voiced")
+
+
+def test_the_notes_when_the_card_fails_partway_stay_the_same(
+    tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_DEVICES", _DEVICES)
+    monkeypatch.setenv("FAKE_OOM_VULKAN_AFTER", "1")
+    texts = ["The first sentence.", "The second sentence.", "The third sentence."]
+    with AutoMing(
+        tmp_path / "data", executable=fake_server, startup_timeout=20, if_card_fails="cpu"
+    ) as engine:
+        assert (engine.backend, engine.warning) == ("vulkan", None)
+        for number, text in enumerate(texts):
+            engine.synthesize(text, tmp_path / f"cpu-{number}.wav")
+        assert engine.backend == "cpu"
+        assert engine.warning == ming.CPU_NOTE  # "stopped working": it worked, then didn't
+    assert _voiced(tmp_path) == texts  # each once: the failed one again, on the CPU
+
+    (tmp_path / "fake.log").unlink()
+    with AutoMing(
+        tmp_path / "data", executable=fake_server, startup_timeout=20, if_card_fails="stop"
+    ) as engine:
+        engine.synthesize(texts[0], tmp_path / "stop-0.wav")
+        with pytest.raises(ming.CardStopped) as stopped:
+            engine.synthesize(texts[1], tmp_path / "stop-1.wav")
+    assert str(stopped.value) == ming.STOPPED_NOTE
+    assert ming.STOPPED_NOTE == "The graphics card stopped working, so Tomecast stopped."
 
 
 def test_ming_on_the_cpu_restarts_after_a_request_that_runs_out_of_time(

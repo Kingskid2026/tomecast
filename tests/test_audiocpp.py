@@ -1691,6 +1691,91 @@ def test_two_of_the_same_card_count_as_two(tmp_path: Path, engine_root: Path) ->
     assert reason is not None and f"can't see the {_NVIDIA}" in reason
 
 
+_3090 = "NVIDIA GeForce RTX 3090"
+
+
+def _twins(*cards: tuple[int, str | None, int]) -> str:
+    """Two (or more) of the same card, as audio.cpp 0.9.8 lists them: (index, PCI bus ID or
+    None for a build that doesn't say, free memory)."""
+    return json.dumps({"devices": [
+        {"backend": "vulkan", "index": index, "name": f"Vulkan{index}", "type": "gpu",
+         "description": _3090, "memory": {"free_bytes": free, "total_bytes": 24 * 2**30},
+         **({} if bus is None else {"pci_bus_id": bus})}
+        for index, bus, free in cards
+    ] + [{"backend": "cpu", "index": 0, "name": "CPU", "type": "cpu", "description": "CPU",
+          "pci_bus_id": None, "memory": {"free_bytes": 1, "total_bytes": 2}}]})  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("old_buses", "new_buses", "old_device"),
+    [
+        # Both say where each card is: the build in use is tried on its own index for the
+        # card the new build failed on (04:00.0, its 0), not on the new build's index (1),
+        # which is the other card in its order (seen on two RTX 3090s, 2026-12-20).
+        (("0000:04:00.0", "0000:0a:00.0"), ("00000000:0A:00.0", "00000000:04:00.0"), 0),
+        # Without bus IDs (builds before 0.9.8), the cards can't be told apart: as before.
+        ((None, None), (None, None), 1),
+        ((None, None), ("0000:0a:00.0", "0000:04:00.0"), 1),
+    ],
+    ids=["bus-ids", "no-bus-ids", "only-the-new-build-says"],
+)
+def test_the_build_in_use_is_tried_on_the_same_one_of_two_twin_cards(
+    tmp_path: Path,
+    engine_root: Path,
+    old_buses: tuple[str | None, str | None],
+    new_buses: tuple[str | None, str | None],
+    old_device: int,
+) -> None:
+    # The new build lists the same two cards the other way round, and fails on the card with
+    # the most free memory (04:00.0: its index 1). The build in use, tried on index 1 of its
+    # own order, was tried on 0a:00.0, and the new build got the blame for the wrong card.
+    old = _engine_build(tmp_path, "old", gpu=True, env={"FAKE_DEVICES": _twins(
+        (0, old_buses[0], 22 * 2**30), (1, old_buses[1], 20 * 2**30))})  # fmt: skip
+    new = _engine_build(tmp_path, "new", gpu=True, env={
+        "FAKE_DEVICES": _twins((0, new_buses[0], 20 * 2**30), (1, new_buses[1], 22 * 2**30)),
+        "FAKE_REPORT_BACKEND": "cpu"})  # fmt: skip
+
+    prepared = _update(engine_root, old, new, gpu=True)
+
+    assert prepared.switched == ()
+    assert "reported the cpu backend" in (failure(new, engine_root) or "")
+    assert _checks(tmp_path) == [(new.sha256[:12], "vulkan"), (old.sha256[:12], "vulkan")] * 2
+    devices = [start["config"]["device"] for start in _starts(tmp_path)]  # type: ignore[index]
+    assert devices == [1, old_device] * 2
+
+
+def test_two_twin_cards_with_bus_ids_are_matched_by_where_they_are(
+    tmp_path: Path, engine_root: Path
+) -> None:
+    # The same two cards, the other way round and with other free memory: nothing is missing,
+    # and the new build is checked on its own index for the card a run would use.
+    old = _engine_build(tmp_path, "old", gpu=True, env={"FAKE_DEVICES": _twins(
+        (0, "0000:04:00.0", 22 * 2**30), (1, "0000:0a:00.0", 20 * 2**30))})  # fmt: skip
+    new = _engine_build(tmp_path, "new", gpu=True, env={"FAKE_DEVICES": _twins(
+        (0, "0000:0a:00.0", 20 * 2**30), (1, "0000:04:00.0", 22 * 2**30))})  # fmt: skip
+
+    prepared = _update(engine_root, old, new, gpu=True)
+
+    assert prepared.switched == (new,)
+    assert [s["config"]["device"] for s in _starts(tmp_path)] == [1]  # type: ignore[index]
+
+
+def test_a_new_build_that_sees_one_twin_card_in_another_place_fails(
+    tmp_path: Path, engine_root: Path
+) -> None:
+    # By description alone, two RTX 3090s are two RTX 3090s. By bus ID, the card at 0a:00.0
+    # is missing, so a run could use a card the build in use never used.
+    old = _engine_build(tmp_path, "old", gpu=True, env={"FAKE_DEVICES": _twins(
+        (0, "0000:04:00.0", 22 * 2**30), (1, "0000:0a:00.0", 20 * 2**30))})  # fmt: skip
+    new = _engine_build(tmp_path, "new", gpu=True, env={"FAKE_DEVICES": _twins(
+        (0, "0000:04:00.0", 22 * 2**30), (1, "0000:0b:00.0", 20 * 2**30))})  # fmt: skip
+
+    prepared = _update(engine_root, old, new, gpu=True)
+
+    assert prepared.switched == ()
+    assert f"can't see the {_3090}" in (failure(new, engine_root) or "")
+
+
 def test_a_new_build_that_sees_nothing_while_the_old_one_cant_list_is_no_verdict(
     tmp_path: Path, engine_root: Path
 ) -> None:
