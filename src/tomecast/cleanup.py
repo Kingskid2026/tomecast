@@ -827,9 +827,11 @@ _PRODUCER_NOTE = re.compile(
     r"\bmillennium\s+fulcrum\b",
     re.IGNORECASE,
 )
-# A producer's credit at the start of a line: "Produced by volunteers.", "Etext prepared by…".
+# A producer's credit at the start of a line: "Produced by volunteers.", "Etext prepared by…",
+# "(Additional editing by Jose Menendez)".
 _PRODUCED_BY = re.compile(
-    r"^\W*(?:e-?text\s+)?(?:produced|prepared|transcribed|digiti[sz]ed|scanned|proofread)\s+by\b",
+    r"^\W*(?:e-?text\s+)?(?:additional\s+)?"
+    r"(?:produced|prepared|transcribed|digiti[sz]ed|scanned|proofread|editing)\s+by\b",
     re.IGNORECASE,
 )
 # A title page's other lines: who published or printed it and when, what it comes with.
@@ -1058,6 +1060,21 @@ def _title_keys(chapters: Sequence[Chapter]) -> frozenset[str]:
     )
 
 
+class _TitleKeys(Container[str]):
+    """The sections' titles (see :func:`_title_keys`), worked out the first time a contents
+    list is checked: most books have one contents page, and a book of thousands of sections
+    with none costs nothing (the window cleans the book again on every switch change)."""
+
+    def __init__(self, chapters: Sequence[Chapter]) -> None:
+        self._chapters = chapters
+        self._keys: frozenset[str] | None = None
+
+    def __contains__(self, key: object) -> bool:
+        if self._keys is None:
+            self._keys = _title_keys(self._chapters)
+        return key in self._keys
+
+
 def _names_a_section(paragraph: str, titles: Container[str]) -> bool:
     """Whether a short line is only a label and a number ("Chapter 3", "VOLUME I") or names a
     section of the book (``titles``, see :func:`_title_keys`), with or without its number and
@@ -1121,22 +1138,67 @@ def _is_title_line(paragraph: str) -> bool:
     return lowercase * 10 <= len(words)
 
 
+def _strongly_listed(paragraph: str, titles: Container[str]) -> bool:
+    """Whether a line has a mark only a list's line has: it's an entry ("Chapter IV. In
+    which…") or entries run together, it names a section of the book ("Down the Rabbit-Hole
+    1") or is a label and its number ("VOLUME I"), or it has dot leaders before a page number.
+    A number alone ("1819."), a short line with a year in it ("Winchester, 1819.", "September
+    19, 1819") or a speech ending in "I." has the other marks of a list's line (see
+    :func:`_is_listed`), and so has a poem's date or a preface's signature."""
+    if _is_entry(paragraph) or _entries_run_together(paragraph) or _has_leaders(paragraph):
+        return True
+    if not _names_a_section(paragraph, titles):
+        return False
+    return bool(_entry_key(paragraph)) or not _BARE_NUMBER.match(_plain(paragraph))
+
+
+def _is_note_line(paragraph: str) -> bool:
+    """Whether a line is an e-book producer's (a transcriber's note): a list's apparatus, not a
+    poem's or a scene's line. An editor's note after a list ("[Redactor's Note—Some endnotes
+    are by Poe…]") isn't one: the section is read, list and all, rather than lose the note."""
+    return bool(_PRODUCER_NOTE.search(paragraph))
+
+
 def _ends_with_its_list(chapter: Chapter, titles: Container[str]) -> bool:
-    """Whether a contents section ends with its list: after the last line with the marks of a
-    list (see :func:`_is_listed`), the lines that don't read as titles (see
-    :func:`_is_title_line`) or an e-book producer's (a transcriber's note) hold fewer than
-    CONTENTS_TAIL_WORDS words. A heading swallows what comes after it, so a poem or a scene
-    the reader filed under "Contents" follows the list, and its lines aren't a list's. A
-    synopsis between the entries is the list's own."""
+    """Whether a contents section ends with its list: after the list's last line, the lines
+    that don't read as titles (see :func:`_is_title_line`) or a note (see
+    :func:`_is_note_line`) hold fewer than CONTENTS_TAIL_WORDS words. A heading swallows what
+    comes after it, so a poem or a scene the reader filed under "Contents" follows the list,
+    and its lines aren't a list's. A synopsis between the entries is the list's own.
+
+    A line with a list's marks (see :func:`_is_listed`) ends the list only if it closes one
+    (see :func:`_closes_a_list`). A poem's date ("1819.", "September 19, 1819"), a preface's
+    place and date ("Winchester, 1819.") or a speech ending in "I." after the poem or the
+    scene has a list's marks too, but no list before it: it adds nothing to the tail, and the
+    poem or scene before it is the tail, so the section is read."""
+    paragraphs = chapter.paragraphs
     tail = 0
-    for paragraph in reversed(chapter.paragraphs):
+    for index in range(len(paragraphs) - 1, -1, -1):
+        paragraph = paragraphs[index]
         if _is_listed(paragraph, titles):
-            return True
-        if not _is_title_line(paragraph) and not _PRODUCER_NOTE.search(paragraph):
+            if _closes_a_list(paragraphs, index, titles):
+                return True
+        elif not _is_title_line(paragraph) and not _is_note_line(paragraph):
             tail += len(paragraph.split())
             if tail >= CONTENTS_TAIL_WORDS:
                 return False
     return True
+
+
+def _closes_a_list(paragraphs: Sequence[str], index: int, titles: Container[str]) -> bool:
+    """Whether the line at ``index``, which has a list's marks, is the last of a list: the
+    lines with a list's marks that end there (titles and notes between them aside) are
+    RUN_TOGETHER_ENTRIES or more, or one of them has a mark only a list's line has (see
+    :func:`_strongly_listed`). A poem's date, or its place and its date, doesn't close one."""
+    listed = 0
+    for paragraph in reversed(paragraphs[: index + 1]):
+        if _is_listed(paragraph, titles):
+            listed += 1
+            if listed >= RUN_TOGETHER_ENTRIES or _strongly_listed(paragraph, titles):
+                return True
+        elif not _is_title_line(paragraph) and not _is_note_line(paragraph):
+            return False
+    return False
 
 
 def _is_a_list(chapter: Chapter, titles: Container[str]) -> bool:
@@ -1462,9 +1524,12 @@ def _names_the_book(line: str, book_title: str, names: Sequence[Sequence[str]]) 
     words = _word_list(line)
     book = _word_list(book_title)
     main = _word_list(_main_title(book_title))
+    # A line opening with "(" or "[" has no main title: it doesn't name a book whose own
+    # main title is empty ("(Untitled)").
+    line_main = _word_list(_main_title(line))
     return bool(words) and (
         words in (book, main)
-        or _word_list(_main_title(line)) in (book, main)
+        or (bool(line_main) and line_main in (book, main))
         or _within(words, book)
         or _within(book, words)
         or any(words == list(name) or _within(name, words) for name in names)
@@ -1477,10 +1542,10 @@ def _is_part_heading(chapter: Chapter, book_title: str, authors: Sequence[str]) 
     matter ("Contents", "Dedication", "Epigraph": see :func:`_kind_by_title`), a preface or
     introduction (only a heading over the sections after it), an e-book producer, the book or
     its author (see :func:`_names_the_book`), or is a credit line ("Translated by W. K.
-    Marriott")."""
+    Marriott", or "BY" alone over the author's name)."""
     title = chapter.title
     words = _word_list(title)
-    if not words or chapter.paragraphs:
+    if not words or words == ["by"] or chapter.paragraphs:
         return False
     names = [name for name in map(_word_list, authors) if name]
     return not (
@@ -1595,13 +1660,14 @@ def _find_matter(
     section under 100 words is also front matter if it looks it (see _front_by_look); a
     short poem, an epigraph or a cast is kept. So is a short section with text whose title
     says it's a preface, foreword, introduction or prologue: it's written to be read, and the
-    opening run goes on after it, so the front matter after it is still found. A title with
-    no text right before a section of the book heads a part, as "Act I" or "FIRST PART"
-    does, and is read like the later parts' headings (see _is_part_heading). Back matter is
-    looked for after the last numbered chapter: index, "Also by", copyright, and previews of
-    another book, which run from their introduction ("Read on for an excerpt…") to the end.
-    In a book without numbered chapters, only the closing run of such sections counts. A
-    book that would be all front and back matter has none.
+    opening run goes on after it, so the front matter after it is still found. The same goes
+    for a short untitled piece that doesn't look like front matter. A title with no text
+    right before a section of the book heads a part, as "Act I" or "FIRST PART" does, and is
+    read like the later parts' headings (see _is_part_heading). Back matter is looked for
+    after the last numbered chapter: index, "Also by", copyright, and previews of another
+    book, which run from their introduction ("Read on for an excerpt…") to the end. In a book
+    without numbered chapters, only the closing run of such sections counts. A book that
+    would be all front and back matter has none.
 
     ``listed`` holds, for each chapter, the lines a layout model marked as a contents list
     or index: most of a section's lines marked so make it contents (or an index, at the back).
@@ -1615,10 +1681,11 @@ def _find_matter(
     last = numbered[-1] if numbered else None
     sizes = [_words(chapter) for chapter in chapters]
     book_words = sum(sizes)
-    titles = _title_keys(chapters)
+    titles = _TitleKeys(chapters)
 
-    run = True  # still in the opening run: every section so far is front matter (or a preface)
-    prefaces: set[int] = set()  # short prefaces in the opening run, which don't end it
+    run = True  # still in the opening run: every section so far is front matter (or is read
+    # without ending it: see `prefaces`)
+    prefaces: set[int] = set()  # short prefaces and untitled pieces read in the opening run
     for index in range(first if first is not None else min(count, OPENING_SECTIONS)):
         if first is None and not run and index >= count // 2:
             break  # without numbered chapters, the opening part is in the first half
@@ -1641,6 +1708,12 @@ def _find_matter(
             continue  # read however short, and the opening run goes on after it
         if kind is None and run and index < OPENING_SECTIONS:
             kind = _front_by_look(chapter, book_title, authors, titles)
+            if kind is None and not chapter.title and sizes[index] < FRONT_MATTER_WORDS:
+                # A short piece without a title (an epigraph, a cast, a note) is read, but
+                # it doesn't end the opening run: the title page and contents after it are
+                # still found.
+                prefaces.add(index)
+                continue
         if kind is Matter.INDEX:  # an index can't come first
             kind = Matter.CONTENTS
         run = run and kind is not None  # a section of the book itself ends the opening run
@@ -1649,14 +1722,17 @@ def _find_matter(
     # it's read, as the later parts' headings are. From the last, so a part's heading over its
     # subtitle's ("BOOK ONE", "The Arrival") is read with it. The first section must be
     # numbered as a part: otherwise it's the book's own heading over the rest ("<h1>The
-    # Book</h1>"). A short preface in the opening run isn't the book yet: the title page's
-    # last piece may come before it.
+    # Book</h1>"). A short preface or untitled piece in the opening run isn't the book yet:
+    # the title page's last piece may come before it. But a title numbered as a part ("ACT
+    # I", "BOOK ONE") over one heads its part: the piece is the part's opening (a scene's
+    # setting, a stage direction).
     for index in range(count - 2, -1, -1):
+        numbered_part = _PART_HEADING.match(chapters[index].title) is not None
         if (
             kinds[index] is Matter.FRONT
             and kinds[index + 1] is None
-            and index + 1 not in prefaces
-            and (index > 0 or _PART_HEADING.match(chapters[index].title))
+            and (index + 1 not in prefaces or numbered_part)
+            and (index > 0 or numbered_part)
             and _is_part_heading(chapters[index], book_title, authors)
         ):
             kinds[index] = None
