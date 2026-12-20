@@ -865,6 +865,18 @@ _DIMENSION_WORDS = frozenset(
         "space plane shape shapes view views grid grids vector vectors world worlds art artwork"
     ).split()
 )
+# Things sold for a few pence, which "a 3d." is the price of: "a 3d. stamp", "a 6d. loaf". Only
+# with the full stop and after "a" or "an": "a 4d. hypercube" stays four-dimensional.
+_PENNY_GOODS = frozenset(
+    (
+        "stamp stamps loaf loaves bun buns cake cakes pie pies tart tarts piece pieces bit bits "
+        "coin coins tin tins packet packets bottle bottles bag bags cup cups pint pints ticket "
+        "tickets fare ride rides cigar cigars paper papers newspaper newspapers magazine novel "
+        "novels dinner dinners meal meals telegram telegrams"
+    ).split()
+)
+# A full stop with a word right after it, whose first letter says whether a sentence ends there.
+_STOP_BEFORE_WORD = re.compile(r"\.\s+(?P<word>[^\W\d_]+)")
 # "Dec. 3d." and "the 3d." are dates; the full stop of a month's abbreviation is allowed.
 _WORD_RIGHT_BEFORE = re.compile(r"\b([^\W\d_]+\.?)\s+$")
 # What a number before them counts, so "21/2 hours" isn't "twenty-one and two" (shillings), and
@@ -950,6 +962,17 @@ def _is_label(word: str) -> bool:
     if word in _LABEL_WORDS:
         return True
     return re.fullmatch(_CARDINAL_KEYWORDS, word, re.IGNORECASE) is not None
+
+
+def _word_after_stop(text: str, end: int) -> str | None:
+    """The word after the full stop at ``end`` if it starts with a small letter, so the stop is
+    an abbreviation's and no sentence ends there: "he" in "On the 3d. he left", "stamp" in "a
+    3d. stamp". ``None`` before a capital, a number or the end of the paragraph ("It cost 3d.
+    He left.")."""
+    after = _STOP_BEFORE_WORD.match(text, end)
+    if after is None or not after["word"][0].islower():
+        return None
+    return after["word"]
 
 
 def _is_old_ordinal_number(number: int) -> bool:
@@ -1132,6 +1155,12 @@ def _is_pence(match: re.Match[str], old_money: bool) -> bool:
         return False
     if not dotted and written in ("2", "3") and not _price_follows(text, match.end()):
         return False
+    if (
+        dotted
+        and _word_before(text, start) in ("a", "an")
+        and _word_after_stop(text, match.end() - 1) in _PENNY_GOODS
+    ):
+        return True  # "a 3d. stamp"; not "a 4d. hypercube"
     if not _money_signal(text, match, dotted, old_money):
         return False
     return not (
@@ -2099,13 +2128,22 @@ def _is_old_ordinal(match: re.Match[str], number: int) -> bool:
 
 
 def _ordinals(text: str) -> str:
-    def replace(match: re.Match[str]) -> str:
+    pieces: list[str] = []
+    cursor = 0
+    for match in _ORDINAL.finditer(text):
         number = int(match["n"].replace(",", ""))
         if match["old"] and not _is_old_ordinal(match, number):
-            return match.group(0)
-        return ordinal(number)
-
-    return _ORDINAL.sub(replace, text)
+            continue
+        pieces.append(text[cursor : match.start()])
+        pieces.append(ordinal(number))
+        cursor = match.end()
+        # "On the 3d. he left" is "On the third he left": the full stop of "3d." ends no
+        # sentence when a small letter comes next, so it goes. Before a capital or at the end
+        # of the paragraph it stays ("We met on the 3d.").
+        if match["old"] and _word_after_stop(text, cursor) is not None:
+            cursor += 1
+    pieces.append(text[cursor:])
+    return "".join(pieces)
 
 
 def _fraction_words(numerator: int, denominator: int) -> str:
