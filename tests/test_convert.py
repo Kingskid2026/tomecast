@@ -1341,6 +1341,38 @@ def test_a_word_that_joins_two_scripts_still_gets_a_warning(
     assert f": “{quoted}”." in warnings[0]
 
 
+@pytest.mark.parametrize(
+    ("code", "voice", "paragraph", "script", "quoted"),
+    [
+        # eSpeak keeps the ideographic zero in the word and spells it out: "Hangul giyeok...".
+        ("en", "af_heart", "The witness 김〇〇 said so.", "Hangul", "김"),
+        ("fr", "ff_siwis", "Le témoin 김〇〇 a parlé.", "Hangul", "김"),
+        ("hi", "hf_alpha", "गवाह 김〇〇 ने कहा।", "Hangul", "김"),
+        ("en", "af_heart", "Say नमस्ते𒑒 now.", "Devanagari", "नमस्ते"),
+        # A vowel syllable on its own is named ("Hangul ui"), in quotes or before "?" too.
+        ("en", "bf_emma", "The possessive particle ‘의’ marks ownership.", "Hangul", "의"),
+        ("es", "ef_dora", "La partícula '이' marca el sujeto.", "Hangul", "이"),
+        ("fr", "ff_siwis", "Est-ce 의?", "Hangul", "의"),
+        # The Hindi voices spell out "THE" in quotes too.
+        ("hi", "hf_alpha", "उसने ‘THE’ लिखा।", "Latin", "THE"),
+    ],
+)  # fmt: skip
+def test_a_word_espeak_spells_out_for_what_is_around_it_still_gets_a_warning(
+    code: str, voice: str, paragraph: str, script: str, quoted: str
+) -> None:
+    """eSpeak reads these words alone, between spaces, but not next to a character it keeps in
+    the word, nor a Hangul vowel syllable or "THE" (for the Hindi voices) with nothing else in
+    its word: the chapter is named, every word kept."""
+    warnings: list[str] = []
+
+    (chunks,) = plan_chunks(_one_chapter(code, paragraph), 200, voice=voice, warn=warnings.append)
+
+    verify_coverage(["Chapter One", paragraph], chunks)
+    assert len(warnings) == 1
+    assert f"has {language.script_text(script)} that the voice {voice} can't read" in warnings[0]
+    assert f": “{quoted}”." in warnings[0]
+
+
 def test_a_book_mostly_in_words_that_join_two_scripts_is_still_refused() -> None:
     book = _one_chapter("fr", " ".join(["d’अहिंसा l’अहिंसा d’सत्य."] * 20))
 

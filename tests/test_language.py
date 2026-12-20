@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import re
+import time
 import unicodedata
 from collections import Counter
 from collections.abc import Callable
@@ -388,6 +389,34 @@ def test_the_hindi_voices_say_a_lone_ipa_letter_by_its_name() -> None:
     ]
     assert unreadable_runs("एक ṛ दो", "hi", espeak=True) == [ScriptRun("Latin", "ṛ")]
     assert language.unreadable_counts("एक µ और ʃip दो", "hi", espeak=True) == {"Latin": 3}
+    # Not one an apostrophe joins to more, which it may drop: "x'µ" is "ex", "1'ʃ" is "one".
+    assert unreadable_runs("एक x'µ और 1'ʃ और BE’ª दो", "hi", espeak=True) == [
+        ScriptRun("Latin", "x'µ"),
+        ScriptRun("Latin", "ʃ"),
+        ScriptRun("Latin", "BE’ª"),
+    ]
+    assert unreadable_runs("एक ‘µ’ और ʃ' और µ? दो", "hi", espeak=True) == []
+
+
+@pytest.mark.parametrize(
+    ("text", "code", "runs"),
+    [
+        # eSpeak drops one there: "x'ж" is "ex", "1'ж" is "one".
+        ("one x'ж and 1’ч two", "en", [ScriptRun("Cyrillic", "ж"), ScriptRun("Cyrillic", "ч")]),
+        ("un l’ж deux", "fr", [ScriptRun("Cyrillic", "ж")]),
+        ("uno x'ж dos", "es", [ScriptRun("Cyrillic", "ж")]),
+        # It reads some ("beta's"), but they count too, to be safe.
+        ("The β's were fine.", "en", [ScriptRun("Greek", "β")]),
+        # On its own, in quotes, or next to a digit or a letter, one is said by its name.
+        ("one ж, ‘ж’, 1ж, жx, xж two", "en", []),
+    ],
+)  # fmt: skip
+def test_a_lone_letter_an_apostrophe_joins_to_more_is_a_stretch(
+    text: str, code: str, runs: list[ScriptRun]
+) -> None:
+    """A letter of a script the voice spells out keeps its name on its own, but eSpeak may drop
+    it from a word an apostrophe joins it to."""
+    assert unreadable_runs(text, code, espeak=True) == runs
 
 
 @pytest.mark.parametrize(
@@ -431,6 +460,69 @@ def test_a_word_that_joins_two_scripts_is_still_a_stretch(
     assert unreadable_runs(text, code, espeak=True) == runs
 
 
+@pytest.mark.parametrize(
+    ("text", "code", "runs"),
+    [
+        # A number eSpeak keeps in the word, which it then spells out ("Hangul giyeok, Hangul
+        # i, Hangul m, letter 3007"): U+3007, Hangzhou numerals, cuneiform.
+        ("The witness 김〇〇 said so.", "en", [ScriptRun("Hangul", "김")]),
+        ("Le témoin 김〇〇 a parlé.", "fr", [ScriptRun("Hangul", "김")]),
+        ("गवाह 김〇〇 ने कहा।", "hi", [ScriptRun("Hangul", "김")]),
+        ("The poet 홍길동〇 wrote.", "en", [ScriptRun("Hangul", "홍길동")]),
+        ("Say नमस्ते𒑒 now.", "en", [ScriptRun("Devanagari", "नमस्ते")]),
+        ("one 안녕〇하세요 two", "en", [ScriptRun("Hangul", "안녕〇하세요")]),
+        ("uno नमस्ते〤 dos", "es", [ScriptRun("Devanagari", "नमस्ते")]),
+        # A symbol or punctuation mark it keeps in a word: the katakana middle dot, a voicing
+        # mark, Braille (in Hindi too: "na, ma, sa, halant...").
+        ("one 서울・부산 two", "en", [ScriptRun("Hangul", "서울・부산")]),
+        ("one नमस्ते゛ two", "it", [ScriptRun("Devanagari", "नमस्ते")]),
+        ("एक नमस्ते⠁ दो", "hi", [ScriptRun("Devanagari", "नमस्ते")]),
+        # After "՞" (and two other Armenian marks), a word with a virama is read wrong
+        # ("kana nada") up to the next space.
+        ("one ՞2ಕನ್ನಡ and ՛.नमस्ते two", "en",
+         [ScriptRun("Kannada", "ಕನ್ನಡ"), ScriptRun("Devanagari", "नमस्ते")]),
+        # A character newer than the measurement, or one of a private use area: eSpeak passes
+        # over these two, but one may join a word, so it counts, to be safe.
+        ("one नमस्ते\u0378 two", "en", [ScriptRun("Devanagari", "नमस्ते")]),
+        ("one 안녕\ue000 two", "pt", [ScriptRun("Hangul", "안녕")]),
+        # A number before an apostrophe joins it to the word too ("a half tick, Hangul a...").
+        ("one ½'안녕하세요 two", "en", [ScriptRun("Hangul", "안녕하세요")]),
+        ("un ৩’नमस्ते deux", "fr", [ScriptRun("Devanagari", "नमस्ते")]),
+        # All of the word, across the apostrophes that join it.
+        ("एक London'z׀ दो", "hi", [ScriptRun("Latin", "London'z")]),
+        # But not quotes, apostrophes or "?" with a space, punctuation or the end past them.
+        ("He said ‘नमस्ते’, '안녕'. नमस्ते? 안녕’… (नमस्ते') 2नमस्ते 안녕2", "en", []),
+        ("one 안녕'", "en", []),
+        # The Hindi voices read Latin letters and numbers joined by an apostrophe as one English
+        # word, as the English voices do, but not a number in other digits ("Bengali three,
+        # tick, H, E, L, L, O").
+        ("एक CAN'T, o’clock, 1990's, don´t, rock'n'roll, '60s, 1'hello दो", "hi", []),
+        ("एक ৩'hello दो", "hi", [ScriptRun("Latin", "hello")]),
+    ],
+)  # fmt: skip
+def test_a_word_next_to_a_character_that_may_join_it_to_more_is_still_a_stretch(
+    text: str, code: str, runs: list[ScriptRun]
+) -> None:
+    """A word eSpeak reads whole between characters measured to end its word (spaces,
+    punctuation, digits, most symbols) may be spelled out next to any other character."""
+    assert unreadable_runs(text, code, espeak=True) == runs
+
+
+@pytest.mark.parametrize(
+    "unit",
+    ["의", "가의", "안'", "a'b'안'c'", "안'1'", "안〇", "‘의’", "THE'", "x'ж", "µ'", "안\u200c"],
+)
+def test_a_long_run_of_joined_words_is_checked_in_one_pass(unit: str) -> None:
+    """Each word of a long run with no space (a PDF that lost its spaces, or a crafted book)
+    isn't looked around, or widened, across the whole run: that took minutes for this one."""
+    text = unit * (60_000 // len(unit))
+    started = time.monotonic()
+    for code in ("en", "hi"):
+        unreadable_runs(text, code, espeak=True)
+        language.unreadable_counts(text, code, espeak=True)
+    assert time.monotonic() - started < 5
+
+
 def test_a_book_mostly_in_words_that_join_two_scripts_counts_as_unreadable() -> None:
     text = " ".join(["d’अहिंसा l’अहिंसा d’सत्य"] * 20)
     assert language.unreadable_counts(text, "fr", espeak=True) == {"Devanagari": 180}
@@ -446,6 +538,17 @@ def test_a_book_mostly_in_words_that_join_two_scripts_counts_as_unreadable() -> 
         ("Il a dit 와.", "fr", [ScriptRun("Hangul", "와")]),
         ("एक 이 दो", "hi", [ScriptRun("Hangul", "이")]),
         ("Dijo 이 y 의, 이것.", "es", [ScriptRun("Hangul", "이"), ScriptRun("Hangul", "의")]),
+        # In quotes, or before "?" or an apostrophe, which eSpeak leaves out at a word's edge.
+        ("The possessive particle ‘의’ marks ownership.", "en", [ScriptRun("Hangul", "의")]),
+        ("The particle '의' marks possession.", "en", [ScriptRun("Hangul", "의")]),
+        ("Is it 의?", "en", [ScriptRun("Hangul", "의")]),
+        ("one ‘이’, ‘의’ two", "en", [ScriptRun("Hangul", "이’, ‘의")]),
+        ("La particule ‘의’ marque la possession.", "fr", [ScriptRun("Hangul", "의")]),
+        ("Est-ce 의?", "fr", [ScriptRun("Hangul", "의")]),
+        ("uno '이' dos", "es", [ScriptRun("Hangul", "이")]),
+        ("¿Es 의? Sí: 이’", "es", [ScriptRun("Hangul", "의"), ScriptRun("Hangul", "이")]),
+        # Not one in a word with another syllable, in quotes or not.
+        ("He wrote ‘이것’ and '안녕', then 이것?", "en", []),
     ],
 )  # fmt: skip
 def test_a_hangul_vowel_syllable_on_its_own_is_still_a_stretch(
@@ -462,10 +565,18 @@ def test_a_hangul_vowel_syllable_on_its_own_is_still_a_stretch(
         ("NOT all that Missus Bennet, AT five o’clock, OF course.",
          [ScriptRun("Latin", "NOT"), ScriptRun("Latin", "AT"), ScriptRun("Latin", "OF")]),
         ("एक “HE” और (SIR) दो", [ScriptRun("Latin", "HE"), ScriptRun("Latin", "SIR")]),
+        # In quotes, or before an apostrophe, which eSpeak leaves out at a word's edge.
+        ("एक ‘THE’ दो", [ScriptRun("Latin", "THE")]),
+        ("एक 'THE' दो", [ScriptRun("Latin", "THE")]),
+        ("एक THE’ दो", [ScriptRun("Latin", "THE")]),
         # Rightly for letters ("BBC", and "UP" for Uttar Pradesh), and a longer word is read.
         ("एक BBC, UP, NASA, THEM, THERE, The, the दो", []),
         # And as part of a longer word for eSpeak ("THEनमस्ते" too: see above).
-        ("एक CAN'T, IT’S दो", []),
+        ("एक CAN'T, IT’S, THE'S दो", []),
+        # But not with a number, or past two apostrophes, which end the word: "THE'1" is "T,
+        # H, E, one", and "BE''S" is "B, E" and "S".
+        ("एक THE'1 और 1'THE और BE''S दो",
+         [ScriptRun("Latin", "THE"), ScriptRun("Latin", "THE"), ScriptRun("Latin", "BE''S")]),
     ],
 )  # fmt: skip
 def test_the_hindi_voices_spell_out_common_english_words_in_capitals(
@@ -945,56 +1056,183 @@ def _within_named(letter: str) -> bool:
     return language._within(language._NAMED_ALSO["hi"], ord(letter))
 
 
-def _tags(phonemes: Callable[[str], str], text: str) -> int:
-    return len(_TAG.findall(phonemes(text)))
+# A word of three of the scripts eSpeak reads as words, to measure what ends a word, and one of
+# Latin for the Hindi voices, which read it in English. These give the same tables as a word of
+# each of the ten scripts.
+_ENDED = {"Hangul": "안녕하세요", "Devanagari": "नमस्ते", "Tamil": "தமிழ்"}
+
+
+def _ended(code: str) -> list[str]:
+    return [*_ENDED.values(), *(["hello"] if code == "hi" else [])]
+
+
+def _sounds(phonemes: Callable[[str], str], code: str, word: str) -> str:
+    """eSpeak's sounds for ``word`` alone, between two of the voice's own words: without the
+    language tags, stress marks or spaces, and without the sounds of the words around it."""
+    before, after = _AROUND[code]
+    said = _without_stress(phonemes(f"{before} {word} {after}"))
+    first, last = _without_stress(phonemes(before)), _without_stress(phonemes(after))
+    assert said.startswith(first) and said.endswith(last), (code, word, said)
+    return said[len(first) : len(said) - len(last)]
+
+
+def _whole(phonemes: Callable[[str], str], code: str, text: str, sounds: str) -> int:
+    """How many times eSpeak reads a word with ``sounds`` whole in ``text``, between two of the
+    voice's own words."""
+    before, after = _AROUND[code]
+    return _without_stress(phonemes(f"{before} {text} {after}")).count(sounds)
+
+
+# Their eSpeak aborts on a Hangul or Devanagari word right before U+1F17F ("안녕🅿"), so that
+# one isn't tried with the Hindi voices, and doesn't count as ending a word.
+_ABORTS = {"hi": {0x1F17F}}
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("code", sorted(_ESPEAK_VOICES))
-def test_the_characters_espeak_keeps_inside_a_word_are_measured(code: str) -> None:
-    """language._INSIDE_WORD, measured again: every character up to U+2FFFF that isn't a
-    letter, mark or digit, between "d" and a word eSpeak reads in another language, before and
-    after it. With one of the table's, eSpeak spells the word out (more language switches than
-    with a space); with any other, it reads both words."""
+def test_the_characters_that_end_a_word_are_measured() -> None:
+    """language._SPLITS and _EDGES, measured again: every character that isn't a letter or a
+    mark, right after and right before a word eSpeak reads in another language (in the Hindi
+    voices, a Devanagari and a Latin word too), and between two of the word. One of _SPLITS
+    keeps the word's sounds whole in all three, in every voice; one of _EDGES keeps them after
+    and before it, but not between two words, in every voice; any other doesn't somewhere. If
+    the eSpeak pin moves, this says what changed."""
     found = _espeak()
     if found is None:
         pytest.skip("eSpeak NG isn't installed (tomecast convert downloads it)")
     library, phonemes = found
+    characters = [
+        point
+        for point in range(1, 0x110000)
+        if unicodedata.category(chr(point))[0] not in "LM"
+        and unicodedata.category(chr(point)) not in {"Cs", "Co", "Cn"}
+    ]
+    ends = set(characters)  # whatever is past it
+    edges = set(characters)  # with a space past it
+    for code, voices in _ESPEAK_VOICES.items():
+        for voice in voices:
+            assert library.espeak_SetVoiceByName(voice.encode()) == 0
+            for word in _ended(code):
+                its = _sounds(phonemes, code, word)
+                for point in characters:
+                    if point not in edges:
+                        continue
+                    if point in _ABORTS.get(code, ()):
+                        edges.discard(point)
+                        continue
+                    x = chr(point)
+                    if not (
+                        _whole(phonemes, code, f"{word}{x}", its)
+                        and _whole(phonemes, code, f"{x}{word}", its)
+                    ):
+                        edges.discard(point)
+                    elif _whole(phonemes, code, f"{word}{x}{word}", its) < 2:
+                        ends.discard(point)
+    ends &= edges
+    expected = {point for point in characters if language._within(language._SPLITS, point)}
+    assert ends == expected, (
+        f"newly ending a word {sorted(f'{c:04X}' for c in ends - expected)[:40]}, "
+        f"no longer {sorted(f'{c:04X}' for c in expected - ends)[:40]}"
+    )
+    # And the backspace, which language.py counts as joining a word, to be safe.
+    assert edges - ends == {ord(c) for c in language._EDGES} | {0x08}
+
+
+# audio.cpp's espeak_raw (g2p_multilingual.cpp) gives eSpeak the text between these a part at a
+# time, and keeps them itself.
+_ENGINE_SPLITS = re.compile('[;:,.!?¡¿—…"«»“”()]')
+
+
+def _as_the_engine(phonemes: Callable[[str], str], text: str) -> str:
+    """eSpeak's phonemes for ``text`` as audio.cpp gets them: a part at a time."""
+    return " ".join(phonemes(part) for part in _ENGINE_SPLITS.split(text) if part.strip())
+
+
+def _read(phonemes: Callable[[str], str], code: str, text: str, word: str, sounds: str) -> bool:
+    """Whether the engine reads ``word`` (at the start or the end of ``text``, between two of
+    the voice's own words) whole: with ``sounds``, or for a Latin word with the Hindi voices,
+    as one English word, not spelled out ("1'hello" is one, with its stress moved)."""
     before, after = _AROUND[code]
-    # The Hindi voices read Devanagari themselves, so a Devanagari word goes with a Korean one.
-    # And their eSpeak aborts on a Hangul or Devanagari word right before U+1F17F ("안녕🅿"), so
-    # that one is left out.
-    other = "नमस्ते" if code != "hi" else "안녕"
-    pairs = [("d", other), ("d" if code != "hi" else "नमस्ते", "안녕")]
-    crashes = {0x1F17F} if code == "hi" else set()
+    said = _as_the_engine(phonemes, f"{before} {text} {after}")
+    if sounds in _without_stress(said):
+        return True
+    english = re.findall(r"\(en\)(.*?)\(hi\)", said)
+    its = english[0 if text.startswith(word) else -1] if english else ""
+    return code == "hi" and word.isascii() and len(its.split()) == 1
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("code", sorted(_ESPEAK_VOICES))
+def test_a_word_between_characters_that_end_it_is_read_whole(code: str) -> None:
+    """What's past a character of language._SPLITS doesn't change the word on the other side
+    of it: a letter, a number, a symbol eSpeak reads as a letter, or a word of another script.
+    Nor what's past one of _EDGES and then one of _SPLITS. Each is tried with a spread of
+    _SPLITS (every 23rd), and wherever language.py doesn't call the word spelled out, the
+    engine reads it whole. "՞" is the one character found to reach further, up to a space."""
+    found = _espeak()
+    if found is None:
+        pytest.skip("eSpeak NG isn't installed (tomecast convert downloads it)")
+    library, phonemes = found
+    splits = [
+        chr(point)
+        for first, last in language._SPLITS
+        for point in range(first, last + 1)
+        if unicodedata.category(chr(point))[0] not in "LM"
+        and unicodedata.category(chr(point)) not in {"Cs", "Co", "Cn"}
+        and point not in _ABORTS.get(code, ())
+    ][::23]
+    past = ["〇", "゛", "⠁", "d", "1", "½", "՞", "안녕", "नमस्ते", "λόγος"]
     for voice in _ESPEAK_VOICES[code]:
         assert library.espeak_SetVoiceByName(voice.encode()) == 0
-        apart = {
-            (first, second): _tags(phonemes, f"{before} {first} {second} {after}")
-            for one, other in pairs
-            for first, second in ((one, other), (other, one))
-        }
-        joining = {
-            point
-            for point in range(0x20, 0x30000)
-            if point not in crashes
-            and unicodedata.category(chr(point))[0] not in "LMN"
-            and unicodedata.category(chr(point)) not in {"Cs", "Co", "Cn"}
-            and any(
-                _tags(phonemes, f"{before} {first}{chr(point)}{second} {after}") > tags + 2
-                for (first, second), tags in apart.items()
-            )
-        }
-        expected = {
-            point
-            for first, last in language._INSIDE_WORD
-            for point in range(first, last + 1)
-            if unicodedata.category(chr(point)) not in {"Cs", "Co", "Cn"} and point not in crashes
-        }
-        assert joining == expected, (
-            f"{voice}: new {sorted(f'{c:04X}' for c in joining - expected)[:40]}, "
-            f"gone {sorted(f'{c:04X}' for c in expected - joining)[:40]}"
-        )
+        wrong = []
+        for word in _ended(code):
+            its = _sounds(phonemes, code, word)
+            for split in splits:
+                for edge in ("", *sorted(language._EDGES)):
+                    for other in past:
+                        for text in (f"{word}{edge}{split}{other}", f"{other}{split}{edge}{word}"):
+                            if not _flagged(code, text, word) and not _read(
+                                phonemes, code, text, word, its
+                            ):
+                                wrong.append(text)
+        assert not wrong, (voice, len(wrong), wrong[:20])
+
+
+def _flagged(code: str, text: str, word: str) -> bool:
+    """Whether language.py calls ``word`` in ``text`` spelled out, between two of the voice's
+    own words."""
+    before, after = _AROUND[code]
+    start = len(before) + 1 + text.index(word)
+    spelled = language._spelled_words(f"{before} {text} {after}", code, True)
+    return any(first < start + len(word) and start < last for first, last in spelled)
+
+
+@pytest.mark.integration
+def test_the_hindi_voices_read_an_english_word_with_an_apostrophe_as_the_english_ones_do() -> None:
+    """language._ENGLISH_WORDS: the Hindi voices' eSpeak reads Latin letters joined by an
+    apostrophe (or another of _EDGES) as one English word, with the English voices' sounds, and
+    a number joined to one too; language.py doesn't call any of them spelled out."""
+    found = _espeak()
+    if found is None:
+        pytest.skip("eSpeak NG isn't installed (tomecast convert downloads it)")
+    library, phonemes = found
+    words = [
+        "don't", "CAN'T", "O'Brien", "rock'n'roll", "y'all", "'tis", "goin'", "Achilles'",
+        "ma'am", "it’s", "I’m", "o’clock", "IT’S", "THE'S", "1'hello", "1990's", "60’s",
+    ]  # fmt: skip
+    words += [f"don{edge}t" for edge in sorted(language._EDGES - {"'"})]
+    wrong = []
+    for word in words:
+        assert not language._spelled_words(f"एक {word} दो", "hi", True), word
+        assert library.espeak_SetVoiceByName(b"hi") == 0
+        english = re.findall(r"\(en\)(.*?)\(hi\)", phonemes(f"एक {word} दो"))
+        if any(char.isdigit() for char in word):  # the number in Hindi, the rest in English
+            if not english or any(len(part.split()) != 1 for part in english):
+                wrong.append(word)
+            continue
+        assert library.espeak_SetVoiceByName(b"en") == 0
+        if [_without_stress(part) for part in english] != [_sounds(phonemes, "en", word)]:
+            wrong.append(word)
+    assert not wrong, wrong
 
 
 # A word of each script to join to another, both ways round.
@@ -1056,8 +1294,17 @@ def test_the_capital_words_the_hindi_voices_spell_out_are_read_by_the_english_on
     wrong = []
     for word in sorted(language._SPELLED_CAPITALS["hi"]):
         assert library.espeak_SetVoiceByName(b"hi") == 0
-        if len(_TAG.sub(" ", phonemes(f"एक {word} दो")).split()) <= 3:
-            wrong.append(f"hi reads {word}")
+        # In quotes, before an apostrophe, or with a number past one, too.
+        for text in (word, f"‘{word}’", f"'{word}'", f"{word}’", f"{word}'1"):
+            said = _as_the_engine(phonemes, f"एक {text} दो")
+            if len(_TAG.sub(" ", said).split()) <= 3 + text.endswith("1"):
+                wrong.append(f"hi reads {text}")
+            if not language._spelled_words(f"एक {text} दो", "hi", True):
+                wrong.append(f"language.py misses {text}")
+        # Some it reads, but language.py counts them, to be safe.
+        for text in (f"1'{word}", f"{word}''s"):
+            if not language._spelled_words(f"एक {text} दो", "hi", True):
+                wrong.append(f"language.py misses {text}")
         for voice in (b"en", b"en-us"):
             assert library.espeak_SetVoiceByName(voice) == 0
             said, letters = (phonemes(f"one {w} two") for w in (word, " ".join(word)))
@@ -1131,4 +1378,10 @@ def test_the_hangul_syllables_named_on_their_own_are_measured(code: str) -> None
             # Before the switch to Korean, only the word before it: not "Hangul" or "Korean".
             if len(phonemes(f"{before} {chr(point)} {after}").split("(ko)")[0].split()) != 1
         }
+        # In quotes, or before "?" or an apostrophe, they're named too, and language.py says so.
+        for syllable in language._SPELLED_ALONE:
+            for text in (f"‘{syllable}’", f"'{syllable}'", f"{syllable}?", f"{syllable}’"):
+                said = _as_the_engine(phonemes, f"{before} {text} {after}")
+                assert len(said.split("(ko)")[0].split()) != 1, (voice, text, said)
+                assert language._spelled_words(f"{before} {text} {after}", code, True), text
     assert named == set(language._SPELLED_ALONE)
