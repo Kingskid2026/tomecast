@@ -864,55 +864,191 @@ def _paragraph(text: str, style: str = "") -> str:
     ids=["text-entity", "file-entity", "outside-dtd"],
 )
 def test_a_document_that_defines_xml_entities_is_refused(tmp_path: Path, doctype: str) -> None:
-    """python-docx doesn't expand entities, so the text after each reference would be lost:
-    "Alpha &hero; rode out at dawn." was read as "Alpha". Word never writes a DOCTYPE, so a
-    file with one is refused, as an FB2 file that defines entities is."""
+    """python-docx doesn't expand entities, so the text of each reference would be lost:
+    "Alpha &hero; rode out at dawn." was read as "Alpha". Word never writes one, so a book that
+    uses one is refused, whether its DOCTYPE defines it or leaves it to another file."""
     path = build_docx(tmp_path / "book.docx", [("Normal", "PLACEHOLDER")])
     _rewrite_part(
         path,
         "word/document.xml",
-        lambda xml: xml.replace(b"<w:document", f"{doctype}\n<w:document".encode(), 1).replace(
-            b"PLACEHOLDER", b"Alpha &hero; rode out at dawn."
+        lambda xml: (
+            xml.replace(b"<w:document", f"{doctype}\n<w:document".encode(), 1)
+            .replace(b"PLACEHOLDER", b"Alpha &hero; rode out at dawn.")
+            # A standalone document can't use an entity another file defines: libxml2 refuses
+            # it, and so does python-docx.
+            .replace(b" standalone='yes'", b"", 1)
         ),
     )
 
     with pytest.raises(
         InvalidEbookError,
-        match=r"^book\.docx defines XML entities in word/document\.xml, which Tomecast doesn't "
+        match=r"^book\.docx uses XML entities in word/document\.xml, which Tomecast doesn't "
         "read$",
     ):
         read_docx(path)
 
 
+def _use_an_entity_in_styles(xml: bytes) -> bytes:
+    """Styles whose DOCTYPE defines an entity that a style's description uses."""
+    xml = xml.replace(b"<w:styles", b'<!DOCTYPE w:styles [<!ENTITY x "y">]>\n<w:styles', 1)
+    return xml.replace(b"</w:styles>", b"<w:latentStyles>&x;</w:latentStyles></w:styles>", 1)
+
+
 def test_entities_in_any_part_python_docx_parses_are_refused(tmp_path: Path) -> None:
     path = build_docx(tmp_path / "book.docx", [("Normal", "Text.")])
-    _rewrite_part(
-        path,
-        "word/styles.xml",
-        lambda xml: xml.replace(
-            b"<w:styles", b'<!DOCTYPE w:styles [<!ENTITY x "y">]>\n<w:styles', 1
-        ),
-    )
+    _rewrite_part(path, "word/styles.xml", _use_an_entity_in_styles)
 
-    with pytest.raises(InvalidEbookError, match=r"defines XML entities in word/styles\.xml"):
+    with pytest.raises(InvalidEbookError, match=r"uses XML entities in word/styles\.xml"):
         read_docx(path)
 
 
 def test_entities_in_relationships_are_refused(tmp_path: Path) -> None:
-    """python-docx parses the relationships as XML whatever their type says."""
+    """python-docx parses the relationships as XML whatever their type says. libxml2 leaves an
+    entity that another file defines out of an attribute, so "styl&x;es.xml" would be read as
+    "styles.xml" without a word."""
     path = build_docx(tmp_path / "book.docx", [("Normal", "Text.")])
     _rewrite_part(
         path,
         "word/_rels/document.xml.rels",
-        lambda xml: xml.replace(
-            b"<Relationships", b'<!DOCTYPE Relationships [<!ENTITY x "y">]>\n<Relationships', 1
+        lambda xml: (
+            xml.replace(
+                b"<Relationships", b'<!DOCTYPE Relationships SYSTEM "rels.dtd">\n<Relationships', 1
+            )
+            .replace(b'Target="styles.xml"', b'Target="styl&x;es.xml"', 1)
+            .replace(b" standalone='yes'", b"", 1)
         ),
     )
 
     with pytest.raises(
-        InvalidEbookError, match=r"defines XML entities in word/_rels/document\.xml\.rels"
+        InvalidEbookError, match=r"uses XML entities in word/_rels/document\.xml\.rels"
     ):
         read_docx(path)
+
+
+def _all_text(book: Any) -> list[str]:
+    """Every line of a book as found, notes included, in order."""
+    return [line for chapter in book.raw for block in chapter.blocks for line in block.lines]
+
+
+_UNUSED_DOCTYPES = [
+    pytest.param("<!DOCTYPE {root}>", id="plain"),
+    pytest.param('<!DOCTYPE {root} [<!ENTITY hero "the hero">]>', id="unused-entity"),
+    pytest.param('<!DOCTYPE {root} SYSTEM "outside.dtd">', id="outside-dtd"),
+]
+
+
+@pytest.mark.parametrize("doctype", _UNUSED_DOCTYPES)
+@pytest.mark.parametrize(
+    ("part", "root"),
+    [("word/document.xml", "w:document"), ("word/styles.xml", "w:styles")],
+    ids=["document", "styles"],
+)
+def test_a_doctype_that_no_text_uses_doesnt_refuse_the_book(
+    tmp_path: Path, doctype: str, part: str, root: str
+) -> None:
+    """A DOCTYPE alone loses no text, so a book whose parts have one, but use no entity, is
+    read in full. (They were refused as "defines XML entities", though nothing did.)"""
+    path = tmp_path / "book.docx"
+    document = Document()
+    document.add_heading("Chapter 1", level=1)
+    document.add_paragraph("The river ran fast and cold under the bridge.")
+    document.save(str(path))
+    _rewrite_part(
+        path,
+        part,
+        lambda xml: xml.replace(
+            f"<{root}".encode(), f"{doctype.format(root=root)}\n<{root}".encode(), 1
+        ),
+    )
+
+    book = read_docx(path)
+
+    assert titles_of(book) == ["Chapter 1"]
+    assert paragraphs_of(book) == [["The river ran fast and cold under the bridge."]]
+
+
+@pytest.mark.parametrize("doctype", _UNUSED_DOCTYPES)
+def test_notes_with_a_doctype_that_no_text_uses_are_read_in_full(
+    tmp_path: Path, doctype: str
+) -> None:
+    """The reader checks the notes it parses itself the same way: a DOCTYPE alone doesn't
+    refuse the book, and every note is read."""
+    path = _book_with_notes(tmp_path)
+    expected = _all_text(read_docx(path))
+    _rewrite_part(
+        path,
+        "word/footnotes.xml",
+        lambda xml: xml.replace(
+            b"<w:footnotes", f"{doctype.format(root='w:footnotes')}\n<w:footnotes".encode(), 1
+        ),
+    )
+
+    book = read_docx(path)
+
+    assert _all_text(book) == expected
+    assert any(FOOTNOTE in line for line in expected)
+    assert any(ENDNOTE in line for line in expected)
+
+
+def test_an_entity_a_doctype_defines_is_expanded_in_an_attribute(tmp_path: Path) -> None:
+    """libxml2 expands an entity the DOCTYPE defines in an attribute, so it loses nothing
+    there, and the book is read: the style that makes the heading comes through the entity."""
+    path = build_docx(tmp_path / "book.docx", [("Heading 1", "Chapter 1"), ("Normal", "Text.")])
+    _rewrite_part(
+        path,
+        "word/document.xml",
+        lambda xml: xml.replace(
+            b"<w:document", b'<!DOCTYPE w:document [<!ENTITY h "Heading1">]>\n<w:document', 1
+        ).replace(b'w:val="Heading1"', b'w:val="&h;"', 1),
+    )
+
+    book = read_docx(path)
+
+    assert titles_of(book) == ["Chapter 1"]
+    assert paragraphs_of(book) == [["Text."]]
+
+
+def _notes_under_an_html_root(note: bytes) -> Callable[[bytes], bytes]:
+    """Footnotes whose root is <html>, defining "&hero;": the reader keeps any child named
+    footnote, whatever the root."""
+
+    def change(xml: bytes) -> bytes:
+        start = xml.index(b"<w:footnotes")
+        tag_end = xml.index(b">", start) + 1
+        attributes = xml[start + len(b"<w:footnotes") : tag_end - 1]
+        inner = xml[tag_end : xml.index(b"</w:footnotes>")]
+        return (
+            b'<?xml version="1.0"?>\n<!DOCTYPE html [<!ENTITY hero "the hero">]>\n<html'
+            + attributes
+            + b">"
+            + inner.replace(FOOTNOTE.encode(), note)
+            + b"</html>"
+        )
+
+    return change
+
+
+def test_entities_in_notes_with_an_html_root_are_refused(tmp_path: Path) -> None:
+    """Notes are parsed as XML whatever their root, so an <html> root doesn't excuse them: the
+    first note was read as just "Alpha", losing "the hero rode out at dawn." without a word."""
+    path = _book_with_notes(tmp_path)
+    _rewrite_part(
+        path, "word/footnotes.xml", _notes_under_an_html_root(b"Alpha &hero; rode out at dawn.")
+    )
+
+    with pytest.raises(
+        InvalidEbookError,
+        match=r"^notes\.docx uses XML entities in word/footnotes\.xml, which Tomecast",
+    ):
+        read_docx(path)
+
+
+def test_notes_with_an_html_root_that_use_no_entity_are_read(tmp_path: Path) -> None:
+    path = _book_with_notes(tmp_path)
+    expected = _all_text(read_docx(path))
+    _rewrite_part(path, "word/footnotes.xml", _notes_under_an_html_root(FOOTNOTE.encode()))
+
+    assert _all_text(read_docx(path)) == expected
 
 
 def test_the_parts_python_docx_parses_are_known() -> None:
@@ -1059,7 +1195,7 @@ def test_entities_in_notes_whose_type_says_they_are_imported_html_are_refused(
 
     with pytest.raises(
         InvalidEbookError,
-        match=r"^notes\.docx defines XML entities in word/footnotes\.xml, which Tomecast",
+        match=r"^notes\.docx uses XML entities in word/footnotes\.xml, which Tomecast",
     ):
         read_docx(path)
 
@@ -1077,15 +1213,9 @@ def test_a_part_typed_as_html_that_python_docx_parses_is_still_checked(tmp_path:
             1,
         ),
     )
-    _rewrite_part(
-        path,
-        "word/styles.xml",
-        lambda xml: xml.replace(
-            b"<w:styles", b'<!DOCTYPE w:styles [<!ENTITY x "y">]>\n<w:styles', 1
-        ),
-    )
+    _rewrite_part(path, "word/styles.xml", _use_an_entity_in_styles)
 
-    with pytest.raises(InvalidEbookError, match=r"defines XML entities in word/styles\.xml"):
+    with pytest.raises(InvalidEbookError, match=r"uses XML entities in word/styles\.xml"):
         read_docx(path)
 
 
@@ -1369,7 +1499,7 @@ def test_entities_in_notes_whose_type_says_they_are_a_picture_are_refused(
 
     with pytest.raises(
         InvalidEbookError,
-        match=r"^notes\.docx defines XML entities in word/footnotes\.xml, which Tomecast",
+        match=r"^notes\.docx uses XML entities in word/footnotes\.xml, which Tomecast",
     ):
         read_docx(path)
 

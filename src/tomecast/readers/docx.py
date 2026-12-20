@@ -88,6 +88,8 @@ _TEXT_PART_SUFFIXES = (".xml", ".rels", ".htm", ".html", ".xhtml", ".txt")
 _MEDIA_TYPES = ("image/", "audio/", "video/", "font/")
 _READ_CHUNK = 1024 * 1024
 _PROLOG_CHUNK = 4096
+# libxml2's warning for a reference to an entity the DOCTYPE doesn't define.
+_UNDECLARED_ENTITY = etree.ErrorTypes.WAR_UNDECLARED_ENTITY
 # The content types python-docx parses as XML when it opens the file: the document, its styles,
 # numbering, settings, headers, footers and comments, and the core properties. It keeps every
 # other part as bytes (pictures, imported files, custom XML, charts), and the reader parses
@@ -213,12 +215,13 @@ def _check_zip(path: Path) -> _Checked:
     read once, and the book is refused if:
 
     - its parts that hold text have more markup in all than is safe (see :class:`MarkupBudget`);
-    - a part python-docx parses as XML (see :func:`_parsed_as_xml`) declares a DOCTYPE, which
-      can define XML entities. Word never writes one, and python-docx doesn't expand entities,
-      so it would silently lose the text after each one. Other parts aren't checked: python-docx
-      keeps them as bytes, so an entity in them can't lose text. Of those, the reader parses
-      notes as XML itself, and checks them then (:meth:`_Reader._blob`), and imported HTML,
-      whose entities the markup reader expands itself;
+    - a part python-docx parses as XML (see :func:`_parsed_as_xml`) uses an XML entity in a
+      way that would lose text (see :func:`_loses_entities`). Word never writes one, and
+      python-docx doesn't expand entities, so it would silently lose the text of each one. A
+      DOCTYPE alone loses nothing, so it doesn't refuse the book. Other parts aren't checked:
+      python-docx keeps them as bytes, so an entity in them can't lose text. Of those, the
+      reader parses notes as XML itself, and checks them then (:meth:`_Reader._blob`), and
+      imported HTML, whose entities the markup reader expands itself;
     - a part that holds text is damaged (it fails its checksum, say), which is named.
 
     A damaged picture (or other part that isn't text) doesn't stop the text being read: the
@@ -369,21 +372,39 @@ def _damaged(name: str, member: str, error: Exception) -> str:
 
 
 def _refuse_entities(book: str, name: str, data: bytes) -> None:
-    """Refuse a part that declares a DOCTYPE (see :func:`_declares_doctype`)."""
-    if _declares_doctype(data):
-        raise InvalidEbookError(
-            f"{book} defines XML entities in {name}, which Tomecast doesn't read"
-        )
+    """Refuse a part whose text would lose an XML entity (see :func:`_loses_entities`)."""
+    if _loses_entities(data):
+        raise InvalidEbookError(f"{book} uses XML entities in {name}, which Tomecast doesn't read")
+
+
+def _loses_entities(data: bytes) -> bool:
+    """Whether parsing an XML part without expanding entities, as python-docx and this reader
+    do, would lose text: the part refers to an entity in its text (kept as a reference, whose
+    text is never read), or to one its DOCTYPE doesn't define in an attribute (left out).
+
+    Only a part that declares a DOCTYPE can refer to an entity at all; in any other, a
+    reference is an error python-docx raises. So the rest are only checked to their start. A
+    DOCTYPE that defines no entities, or defines ones the part never uses, loses nothing. An
+    entity the DOCTYPE defines is expanded in an attribute, so it loses nothing there either. A
+    part that isn't XML is python-docx's to refuse.
+    """
+    if not _declares_doctype(data):
+        return False
+    parser = xml_parser()
+    try:
+        root = etree.fromstring(data, parser)
+    except etree.XMLSyntaxError:
+        return False
+    if next(root.iter(etree.Entity), None) is not None:
+        return True
+    return any(error.type == _UNDECLARED_ENTITY for error in parser.error_log)
 
 
 def _declares_doctype(data: bytes) -> bool:
     """Whether an XML part declares a DOCTYPE before its root element.
 
     Only the start is parsed, a little at a time, since the parser builds a tree of all it's
-    given. A part that isn't XML is python-docx's to refuse. Imported HTML is read by the
-    markup reader, which expands entities itself, so a part with an ``<html>`` root isn't
-    refused, whatever its type (one python-docx doesn't parse isn't checked at all; see
-    :func:`_parsed_as_xml`).
+    given. A part that isn't XML is python-docx's to refuse.
     """
     parser = etree.XMLPullParser(
         events=("start",), resolve_entities=False, load_dtd=False, no_network=True
@@ -394,7 +415,7 @@ def _declares_doctype(data: bytes) -> bool:
         except etree.XMLSyntaxError:
             return False
         for _, root in parser.read_events():
-            return bool(root.getroottree().docinfo.doctype) and local_name(root) != "html"
+            return bool(root.getroottree().docinfo.doctype)
     return False
 
 
