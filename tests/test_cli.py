@@ -2561,6 +2561,59 @@ def test_a_failure_after_the_card_was_lost_doesnt_roll_back(
     assert failure(asset, root) is None  # ...and not blamed
 
 
+def test_a_piece_too_slow_on_a_busy_cpu_doesnt_roll_back_an_update(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A busy computer made the voice engine run out of time (seen on the 3090 desktop): that
+    # isn't the new build's fault. Rolling it back would blame the update, block it for 3
+    # days, and start the book over in a new work folder.
+    asset, _ = _engine_update(tmp_path)
+    monkeypatch.setattr(audiocpp, "required_assets", lambda use_gpu: (asset,))
+    monkeypatch.setattr(audiocpp, "self_check", lambda root, gpu, cancelled: lambda n, o: None)
+
+    def too_slow(self: FakeKokoro, text: str, output: Path) -> None:
+        raise audiocpp.EngineTooSlow(
+            "the voice engine took more than 25 minutes over one piece of text, so this "
+            "computer is too busy or too slow for it just now.",
+            limit=1500,
+            on_card=False,
+        )
+
+    monkeypatch.setattr(FakeKokoro, "synthesize", too_slow)
+    root = tmp_path / "data"
+
+    assert cli.main(["convert", str(_epub(tmp_path)), "--yes"]) == 1
+
+    err = capsys.readouterr().err
+    assert "too busy or too slow" in err
+    assert UPDATE_FAILED_NOTE not in err
+    new_build = root / asset.path / asset.sha256[:12]
+    assert build_in_use(asset, root) == new_build  # not rolled back...
+    assert failure(asset, root) is None  # ...and not blamed
+
+
+def test_a_piece_too_slow_on_the_card_still_rolls_back_an_update(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # On the card a sentence takes seconds, so 5 minutes is the card hanging: as before, an
+    # unproven build that does that is rolled back.
+    asset, legacy = _engine_update(tmp_path)
+    monkeypatch.setattr(audiocpp, "required_assets", lambda use_gpu: (asset,))
+    monkeypatch.setattr(audiocpp, "self_check", lambda root, gpu, cancelled: lambda n, o: None)
+
+    def hung(self: FakeKokoro, text: str, output: Path) -> None:
+        raise audiocpp.EngineTooSlow(
+            "the card may have stopped responding", limit=300, on_card=True
+        )
+
+    monkeypatch.setattr(FakeKokoro, "synthesize", hung)
+
+    assert cli.main(["convert", str(_epub(tmp_path)), "--yes"]) == 1
+
+    assert UPDATE_FAILED_NOTE in capsys.readouterr().err
+    assert build_in_use(asset, tmp_path / "data") == legacy
+
+
 def test_a_failure_after_running_out_of_graphics_memory_doesnt_roll_back(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

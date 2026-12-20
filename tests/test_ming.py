@@ -316,7 +316,7 @@ def test_ming_on_the_cpu_restarts_after_a_request_that_runs_out_of_time(
         tmp_path / "data",
         executable=fake_server,
         startup_timeout=20,
-        request_timeout=1,
+        request_timeout=5,
         if_card_fails="cpu",
     ) as engine:
         assert engine.backend == "cpu"

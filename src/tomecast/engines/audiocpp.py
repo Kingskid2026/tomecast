@@ -39,7 +39,7 @@ import weakref
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from types import TracebackType
-from typing import Literal
+from typing import Literal, NoReturn
 
 from tomecast.audio import concatenate_wavs
 from tomecast.chunking import split_long
@@ -313,11 +313,32 @@ class EngineCrashed(EngineError):
 
 
 class EngineTooSlow(EngineCrashed):
-    """The engine was still running but didn't answer within its time limit, on a fresh
-    engine too (see :meth:`KokoroServer._request_with_recovery`): the computer is too busy or
-    too slow for it just now. Nothing was skipped. On the graphics card that's the card
-    hanging, so it's a crash there too (:mod:`tomecast.engines.ming` treats it as the card
-    failing)."""
+    """The engine was still running but didn't answer within its time limit (``limit``
+    seconds), on a fresh engine too (see :meth:`KokoroServer._request_with_recovery`).
+    Nothing was skipped. On the CPU (``on_card`` False) the computer is too busy or too slow
+    for it just now, which says nothing about the engine build: a run that ends with it never
+    rolls a build back (:func:`too_slow_on_the_cpu`). On the graphics card a sentence takes
+    seconds, so it's the card hanging: a crash there, as before (:mod:`tomecast.engines.ming`
+    treats it as the card failing)."""
+
+    def __init__(self, message: str, *, limit: float, on_card: bool) -> None:
+        super().__init__(message)
+        self.limit = limit
+        self.on_card = on_card
+
+
+def too_slow_on_the_cpu(error: BaseException) -> bool:
+    """True if ``error``, or what caused it (a conversion's
+    :class:`~tomecast.convert.MissingAudioError` keeps it as its cause), is
+    :class:`EngineTooSlow` on the CPU: a busy computer, not the engine build's fault."""
+    seen: set[int] = set()
+    link: BaseException | None = error
+    while link is not None and id(link) not in seen:
+        seen.add(id(link))
+        if isinstance(link, EngineTooSlow) and not link.on_card:
+            return True
+        link = link.__cause__
+    return False
 
 
 class _ConnectionLost(EngineCrashed):
@@ -326,6 +347,18 @@ class _ConnectionLost(EngineCrashed):
 
 class _TimedOut(_ConnectionLost):
     """The engine didn't answer within the request's time limit."""
+
+
+class _StartTimedOut(EngineCrashed):
+    """The engine was still starting when its start-up time ran out (no other reason known)."""
+
+
+# What a request that runs out of time does (KokoroServer.when_slow): "again" stops the engine,
+# starts it again and sends the same text there (a book); "restart" gives up on the text at
+# once but leaves a fresh, idle engine for what comes next (the speed test before a book);
+# "stop" gives up and only stops the engine, for one that is closed straight after (the
+# window's speed test, the self-check).
+WhenSlow = Literal["again", "restart", "stop"]
 
 
 # Requests only ever go to the engine on 127.0.0.1, so never through a proxy: with
@@ -452,9 +485,10 @@ class KokoroServer:
         self._startup_timeout = startup_timeout
         # None: the limit depends on the backend and the text (see _time_limit).
         self._request_timeout = request_timeout
-        # False: a request that runs out of time isn't sent again on a fresh engine (optional
-        # work such as the speed test, see tomecast.speed); the engine is still made fresh.
-        self.second_try_when_slow = True
+        # What a request that runs out of time does (see WhenSlow, and tomecast.speed).
+        self.when_slow: WhenSlow = "again"
+        # A restart on the CPU didn't come up (see _restart): start it before the next text.
+        self._start_again = False
         self.backend = backend
         self.device = device
         # Which builds to run: given here (a self-check runs a new one), or pinned by
@@ -591,6 +625,7 @@ class KokoroServer:
 
     def close(self) -> None:
         """Stop the server and clean up its temporary files."""
+        self._start_again = False
         self._stop_process()
         if self._tempdir is not None:
             self._tempdir.cleanup()
@@ -599,7 +634,10 @@ class KokoroServer:
     def synthesize(self, text: str, output: Path) -> None:
         """Voice ``text`` into ``output`` (24 kHz mono 16-bit WAV)."""
         if self._process is None:
-            raise EngineError("the voice engine isn't running")
+            if not self._start_again:
+                raise EngineError("the voice engine isn't running")
+            self._start_again = False
+            self._restart("didn't start")  # it gave up on a piece, then didn't start again
         if self.voice.startswith("z"):
             text = digit_by_digit(text)  # or a Chinese voice refuses the whole piece
         try:
@@ -665,9 +703,7 @@ class KokoroServer:
                 if self._process is not None and not _has_exited(self._process):
                     # It came back up, but didn't answer in time: never left busy with it.
                     self._stop_if_asked()
-                    failure = self._gave_up(text, retry_error)
-                    self._restart("stopped answering")
-                    raise failure from retry_error
+                    self._give_up(text, retry_error)
                 self._stop_if_asked()
                 self._raise_if_the_card_gave_out(retry_error)
                 raise EngineCrashed(
@@ -681,12 +717,10 @@ class KokoroServer:
         """The engine is running but didn't answer ``text`` (see
         :meth:`_request_with_recovery`): restart it, and send ``text`` again."""
         self._stop_if_asked()  # stopped on purpose, mid-request: nothing to restart
-        if not self.second_try_when_slow or self._consecutive_restarts >= _MAX_RESTARTS:
-            failure = self._gave_up(text, error)
-            self._restart("stopped answering")  # idle again, for what comes next
-            raise failure from error
+        if self.when_slow != "again" or self._consecutive_restarts >= _MAX_RESTARTS:
+            self._give_up(text, error)
         self._consecutive_restarts += 1
-        self._restart("stopped answering")
+        self._restart_after(text, error)
         try:
             data = self._request(text)
         except _ConnectionLost as retry_error:
@@ -698,11 +732,30 @@ class KokoroServer:
                     f"{_tail(self._log_path)}"
                 ) from retry_error
             self._stop_if_asked()
-            failure = self._gave_up(text, retry_error)
-            self._restart("stopped answering")  # idle again, for what comes next
-            raise failure from retry_error
+            self._give_up(text, retry_error)
         self._consecutive_restarts = 0
         return data
+
+    def _give_up(self, text: str, error: _ConnectionLost) -> NoReturn:
+        """A running engine didn't answer ``text`` (``error``), and it isn't sent again: never
+        leave it busy with it. Stop it, and (unless :attr:`when_slow` is "stop") start it again
+        so it's idle for what comes next, then raise :meth:`_gave_up`'s error."""
+        failure = self._gave_up(text, error)
+        if self.when_slow == "stop":
+            self._stop_process()  # its owner closes it straight after: no restart wasted
+            raise failure from error
+        self._restart_after(text, error)
+        raise failure from error
+
+    def _restart_after(self, text: str, error: _ConnectionLost) -> None:
+        """:meth:`_restart` after a request that went unanswered (``error``). On the CPU, a
+        computer busy enough for a request to run out of time can be too busy for the engine to
+        start within its start-up time, too: that raises :meth:`_gave_up`'s plain error, not
+        the start-up's, and the engine is started again before the next text."""
+        try:
+            self._restart("stopped answering")
+        except _StartTimedOut as start_error:
+            raise self._gave_up(text, error) from start_error
 
     def _gave_up(self, text: str, error: _ConnectionLost) -> EngineCrashed:
         """What to raise when a running engine didn't answer ``text`` (``error``), and it
@@ -711,17 +764,29 @@ class KokoroServer:
             return EngineCrashed(
                 f"the voice engine stopped answering ({error}). Its log:\n{_tail(self._log_path)}"
             )
-        took = _duration(self._time_limit(text))
+        limit = self._time_limit(text)
+        took = _duration(limit)
+        if self.backend == "vulkan":
+            return EngineTooSlow(
+                f"the voice engine took more than {took} over one piece of text on the graphics "
+                "card, so the card may have stopped responding. Nothing was skipped.",
+                limit=limit,
+                on_card=True,
+            )
         return EngineTooSlow(
             f"the voice engine took more than {took} over one piece of text, so this computer "
-            "is too busy or too slow for it just now. Nothing was skipped: run it again, best "
-            "when the computer is less busy, and it carries on from here."
+            "is too busy or too slow for it just now. Nothing was skipped: try again when the "
+            "computer is less busy.",
+            limit=limit,
+            on_card=False,
         )
 
     def _restart(self, what: str) -> None:
         """Stop the engine and start it again on the same backend and device (after it
         ``what``: "crashed", say). One that comes back up off the graphics card, or won't
-        start on the card again, raises :class:`GpuUnavailable`, as :meth:`start` does."""
+        start on the card again, raises :class:`GpuUnavailable`, as :meth:`start` does. One
+        that won't start again on the CPU is stopped, never left half-started, and is started
+        again before the next text (:meth:`synthesize`)."""
         self._stop_process()
         try:
             self._launch()
@@ -732,12 +797,13 @@ class KokoroServer:
             self._stop_process()
             raise
         except EngineError as restart_error:
+            self._stop_process()
             if self.backend != "vulkan":
+                self._start_again = True
                 raise
             # It ran on the card a moment ago and now won't start there (the card is
             # still being reset, say, without the log saying so): as start() does, that's
             # the card not working, so AutoKokoro carries on on the CPU.
-            self._stop_process()
             raise GpuUnavailable(
                 f"the voice engine {what} and didn't start on the graphics card again: "
                 f"{restart_error}"
@@ -889,7 +955,7 @@ class KokoroServer:
             raise GpuDeviceLost(
                 f"the graphics card was lost and {problem}:\n{_tail(self._log_path)}"
             )
-        raise EngineCrashed(f"{problem}:\n{_tail(self._log_path)}")
+        raise _StartTimedOut(f"{problem}:\n{_tail(self._log_path)}")
 
     def _stopped(self) -> bool:
         """The user stopped it: :meth:`abort` (closing the window), or ``cancelled``."""
@@ -1388,6 +1454,9 @@ def check_build(
                 device=device,
                 cancelled=cancelled,
             ) as running:
+                # A sentence that runs out of time fails the check at once: it's closed
+                # straight after, so no fresh engine (and no second wait) is wasted on it.
+                running.when_slow = "stop"
                 if backend == "vulkan":
                     loaded = running.loaded_device()
                     if loaded is not None and loaded != device:
@@ -1401,6 +1470,12 @@ def check_build(
                 raise Cancelled from error
             if isinstance(error, GpuOutOfMemory):
                 return Inconclusive(f"the graphics card ran out of memory: {error}")
+            if isinstance(error, EngineTooSlow):  # its own words are for a book's run
+                where = " on the graphics card" if error.on_card else ""
+                return (
+                    f"the voice engine took more than {_duration(error.limit)} to voice the "
+                    f"check's sentence{where}"
+                )
             return str(error) or type(error).__name__
         if problem := audio_problem(wav, SELF_CHECK_TEXT):
             return problem

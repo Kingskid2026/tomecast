@@ -100,6 +100,40 @@ def test_a_recogniser_that_keeps_crashing_is_an_engine_error(
         server.transcribe(_wav(tmp_path))
 
 
+def test_a_transcript_that_runs_out_of_time_restarts_the_recogniser(
+    tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # audio.cpp can't cancel a request: a recogniser left busy with one answers every later
+    # piece "busy". So it's started again, and asked again.
+    monkeypatch.setenv("FAKE_HEARD", "hello there")
+    monkeypatch.setenv("FAKE_SLOW_FIRST", "30")
+    monkeypatch.setenv("FAKE_SLOW_STARTS", "1")
+    with RecogniserServer(
+        tmp_path / "data", executable=fake_server, startup_timeout=20, request_timeout=5
+    ) as server:
+        assert server.transcribe(_wav(tmp_path)) == "hello there"
+        assert server.transcribe(_wav(tmp_path)) == "hello there"
+    assert len(_events(tmp_path, "start")) == 2
+
+
+def test_a_recogniser_too_slow_twice_says_so_plainly_and_starts_afresh(
+    tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_HEARD", "hello there")
+    monkeypatch.setenv("FAKE_SLOW_FIRST", "30")
+    monkeypatch.setenv("FAKE_SLOW_STARTS", "2")  # the first two servers are too slow
+    with RecogniserServer(
+        tmp_path / "data", executable=fake_server, startup_timeout=20, request_timeout=5
+    ) as server:
+        with pytest.raises(EngineError) as raised:
+            server.transcribe(_wav(tmp_path))
+        message = str(raised.value)
+        assert "took more than 5 seconds over one piece of audio" in message
+        assert "too busy or too slow" in message and "stopped answering" not in message
+        assert server.transcribe(_wav(tmp_path)) == "hello there"  # a fresh one, not left busy
+    assert len(_events(tmp_path, "start")) == 3
+
+
 def test_an_error_reply_is_an_engine_error(
     tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
