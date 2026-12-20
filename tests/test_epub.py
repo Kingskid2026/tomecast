@@ -1100,6 +1100,52 @@ def test_text_after_a_comment_that_never_ends_is_an_error_not_silently_lost(
         read_epub(build_epub(tmp_path / "book.epub", pages))
 
 
+_CHAPTER_TWO = (
+    '<html xmlns="http://www.w3.org/1999/xhtml"><head><title>Two</title></head><body>'
+    "<h1>Chapter Two</h1><p>Down the Rabbit-Hole she went.</p></body></html>"
+)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(
+            "<?xml version='1.0' encoding='utf-8'?>\n<!-- Created by an app\n" + _CHAPTER_TWO,
+            id="before-html",
+        ),
+        pytest.param(
+            "<?xml version='1.0' encoding='utf-8'?>\n<!DOCTYPE html>\n<!-- made by a tool\n"
+            + _CHAPTER_TWO,
+            id="after-a-doctype",
+        ),
+        pytest.param(
+            "<?xml version='1.0' encoding='utf-8'?>\n"
+            '<!DOCTYPE html [<!ENTITY rabbit "Rabbit">]>\n<!-- c\n'
+            + _CHAPTER_TWO.replace("Rabbit-Hole", "&rabbit;-Hole"),
+            id="after-a-doctype-subset",
+        ),
+        pytest.param(
+            _CHAPTER_TWO.replace("</body></html>", "")
+            + "</body></html>\n<!-- <p>Lost words here.</p>",
+            id="after-html",
+        ),
+        pytest.param(_CHAPTER_TWO + "<!- Lost words here.", id="a-bogus-one-after-html"),
+    ],
+)
+def test_a_chapter_whose_comment_outside_its_html_never_ends_is_an_error_not_dropped(
+    tmp_path: Path, source: str
+) -> None:
+    # Before <html>, the whole file was one comment, so the chapter came back empty and was left
+    # out of the book with no warning. After </html>, the text in the comment was lost.
+    pages = [
+        Page("c1.xhtml", source=xhtml("<h1>Chapter One</h1><p>Alice was tired.</p>")),
+        Page("c2.xhtml", source=source),
+    ]
+
+    with pytest.raises(InvalidEbookError, match=r"c2\.xhtml has a comment that never ends"):
+        read_epub(build_epub(tmp_path / "book.epub", pages))
+
+
 def test_an_xhtml_file_labelled_latin_1_is_read_as_windows_1252(tmp_path: Path) -> None:
     # Parsed as XML, the label used to be trusted: the quotes became control characters and the
     # ellipsis (0x85) a line break, so the pause was lost.

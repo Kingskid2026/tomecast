@@ -653,6 +653,69 @@ def test_a_comment_that_never_ends_with_only_space_after_it_loses_nothing(
     assert book.chapters[0].paragraphs == ("Alice was here.",)
 
 
+@pytest.mark.parametrize(
+    "markup",
+    [
+        pytest.param("<!-- c\n<html><body><p>Alice was here.</p></body></html>", id="before-html"),
+        pytest.param(
+            "<!DOCTYPE html>\n<!-- c\n<html><body><p>Alice was here.</p></body></html>",
+            id="after-a-doctype",
+        ),
+        pytest.param(
+            "<html><body><p>Intro.</p></body></html>\n<!-- c\n<p>More text here.</p>",
+            id="after-html",
+        ),
+        pytest.param("<html><body><p>Hi</p></body></html><!-- trailing note", id="a-note-after"),
+        pytest.param("<!-- Alice was here.", id="the-only-content"),
+    ],
+)
+def test_a_comment_that_never_ends_outside_the_html_element_is_an_error(markup: str) -> None:
+    # The check looked only inside <html>: a comment after it was lost without a word, and one
+    # before it made the whole file one comment, read as an empty page.
+    with pytest.raises(InvalidEbookError, match=r"book\.xhtml has a comment that never ends"):
+        parse_document(markup.encode(), "book.xhtml")
+
+
+@pytest.mark.parametrize(
+    "markup",
+    [
+        pytest.param("<html><body><p>Hi</p></body></html><!-- </body></html>\n", id="after-html"),
+        pytest.param("<!DOCTYPE html>\n<!-- \n", id="the-only-content"),
+    ],
+)
+def test_a_comment_that_never_ends_outside_the_html_element_with_no_text_loses_nothing(
+    markup: str,
+) -> None:
+    root = parse_document(markup.encode(), "book.xhtml")
+
+    assert "<!--" not in "".join(root.itertext())
+
+
+@pytest.mark.parametrize("start", ["<!-", "<!", "<?", "</", "</3", "<![CDATA["])
+def test_a_cut_off_file_whose_bogus_comment_never_ends_is_an_error(start: str) -> None:
+    # HTML reads "<!" without "--", "<?" and "</" before something that isn't a letter as a
+    # comment up to the next ">". With no ">" after it, the rest of the file was lost without
+    # a word: this was read as "Intro. Down" alone.
+    markup = f"<p>Intro.</p><p>Down {start} the Rabbit-Hole, and Alice was tired"
+
+    with pytest.raises(InvalidEbookError, match=r"book\.xhtml has a comment that never ends"):
+        parse_document(markup.encode(), "book.xhtml")
+
+
+@pytest.mark.parametrize(
+    "markup",
+    [
+        pytest.param("<p>Alice was here.</p><![if !supportLists]>.<![endif]>", id="word-html"),
+        pytest.param("<p>Alice was here, x < y", id="a-less-than-sign"),
+        pytest.param("<p>Alice was here.</p><? a note ?>", id="an-ended-instruction"),
+    ],
+)
+def test_a_bogus_comment_that_ends_or_a_lone_less_than_sign_is_read(markup: str) -> None:
+    root = parse_document(markup.encode(), "book.xhtml")
+
+    assert "Alice was here" in "".join(root.itertext())
+
+
 def test_xhtml_and_sloppy_html_both_parse(tmp_path: Path) -> None:
     xhtml = (
         '<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><body>'

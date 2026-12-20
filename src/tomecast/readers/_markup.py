@@ -1442,8 +1442,8 @@ def parse_document(data: bytes, name: str) -> etree._Element:
         raise InvalidEbookError(_unparsed(name, fatal))
     if _comment_takes_the_rest(source):
         raise InvalidEbookError(
-            f'{name} has a comment that never ends (a "<!--" with no "-->" after it), '
-            "so the text after it can't be read"
+            f'{name} has a comment that never ends (a "<!--" with no "-->" after it, or a '
+            '"<!" or "<?" with no ">"), so the text after it can\'t be read'
         )
     return readable_tree(root)
 
@@ -1454,23 +1454,21 @@ def _comment_takes_the_rest(source: bytes) -> bool:
 
     HTML reads everything after a "<!--" with no "-->" as one comment, and the HTML parser
     does that without a word, so "Two <!--x> and more.</p><p>Three." loses "and more. Three."
-    Such a "<!--" is the last in the file, with no "-->" after it, so a file without one isn't
-    parsed again. One with one is parsed again with its comments kept, to see whether a comment
-    really holds the rest (a "<!--" in a script or an attribute is no comment). At the end of
-    the file the parser leaves out a "-", "--" or "--!" (which could have started the comment's
-    end) from the comment, so the rest is compared without one too. A comment that holds
-    nothing but space and bare tags (like "</body></html>") loses nothing (see
-    :func:`_holds_text`).
+    A "bogus" comment (a "<!" without "--", a "<?", or a "</" before something that isn't a
+    letter) ends at the next ">", so in a cut-off file one with no ">" after it takes the rest
+    too. Such a comment starts at the last "<!--" in the file, with no "-->" after it, or after
+    the last ">", so a file with neither isn't parsed again. One with one is parsed again with
+    its comments kept, to see whether a comment really holds the rest (a "<!--" in a script or
+    an attribute is no comment). The comment may be anywhere: in the root element, before it
+    or after it (after "</html>"), or the whole file, with no element at all (see
+    :func:`_all_comments`). At the end of the file the parser leaves out a "-", "--" or "--!"
+    (which could have started the comment's end) from the comment, so the rest is compared
+    without one too. A comment that holds nothing but space and bare tags (like
+    "</body></html>") loses nothing (see :func:`_holds_text`).
     """
     last = source.rfind(b"<!--")
-    if last < 0 or source.find(b"-->", last + len(b"<!--")) >= 0:
-        return False
-    parser = lxml.html.HTMLParser(
-        encoding="utf-8", no_network=True, huge_tree=False, remove_comments=False, remove_pis=True
-    )
-    try:
-        root = lxml.html.document_fromstring(source, parser=parser)
-    except etree.ParserError:
+    unended = last >= 0 and source.find(b"-->", last + len(b"<!--")) < 0
+    if not unended and b"<" not in source[source.rfind(b">") + 1 :]:
         return False
     rest = source.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
     rests = [rest] + [
@@ -1478,8 +1476,28 @@ def _comment_takes_the_rest(source: bytes) -> bool:
     ]
     return any(
         comment.text and _holds_text(comment.text) and any(r.endswith(comment.text) for r in rests)
-        for comment in root.iter(etree.Comment)
+        for comment in _all_comments(source)
     )
+
+
+def _all_comments(source: bytes) -> Iterator[etree._Element]:
+    """Every comment the HTML parser reads in a file: in its root element, and before and after
+    it.
+
+    A file that holds nothing but comments (and its XML declaration and DOCTYPE) has no root
+    element, so there's no tree to find them in. It's parsed again inside an ``<html>``, which
+    the parser reads the comments into. That changes nothing in a comment, which ends where
+    it ended before.
+    """
+    parser = lxml.html.HTMLParser(
+        encoding="utf-8", no_network=True, huge_tree=False, remove_comments=False, remove_pis=True
+    )
+    root = etree.fromstring(source, parser)
+    if root is None:
+        root = etree.fromstring(b"<html>" + source, parser)
+    yield from root.itersiblings(etree.Comment, preceding=True)
+    yield from root.iter(etree.Comment)
+    yield from root.itersiblings(etree.Comment)
 
 
 # What the HTML parser leaves out of a comment that never ends, at the end of the file: the
