@@ -269,27 +269,53 @@ _FUNCTIONS = frozenset(
 _TRAILING_LETTERS = re.compile(r"[^\W\d_]+$")
 # Units of length that a raised 2 or 3 squares or cubes ("12 cm²", "40 in²", "3 mi²", "5 m³"):
 # there the 2 or 3 is a power, not a footnote marker, even before a word ("12 cm² in all").
-# Kept here, apart from text prep's own list of units. These are never words, so a raised 2 or
-# 3 right after one is a power whatever comes before it ("cm²", "(12 cm²)", "10-12 cm²",
-# "Ft²"), see _is_unit_power.
+# Kept here, apart from text prep's own list of units. In lowercase these are never words, so
+# a raised 2 or 3 right after one is a power whatever comes before it ("cm²", "(12 cm²)",
+# "per km²"), see _is_unit_power. So is a lone lowercase "m" ("per m²", "kg m²"): it is no
+# English word, and as a letter in algebra it takes a power anyway.
 _UNIT_ABBREVIATIONS = frozenset(
-    ("mm", "cm", "dm", "km", "ft", "yd", "mi", "nm", "\u00b5m", "\u03bcm")
+    ("mm", "cm", "dm", "km", "ft", "yd", "mi", "nm", "m", "\u00b5m", "\u03bcm")
 )
-# "in" and "m" are a word and a letter too ("believed in¹ the"): they take a power only after
-# a number ("40 in²", "3½ m²", "~40 m²", "12⏎m²" over a line's end).
-_LENGTH_UNITS = _UNIT_ABBREVIATIONS | {"in", "m"}
-# The last part of a compound unit: "g/cm³", "m/s²", "kg·m²".
-_PER_UNITS = _LENGTH_UNITS | {"s", "sec"}
-_COMPOUND_UNIT = re.compile(r"[^\W_][/\u00b7\u22c5]([^\W\d_]+)$")
+# "in" is a word too ("believed in¹ the"), and "Ft" or "Km" with a capital may be a name
+# ("Ft.¹ Worth", "Dr. Km¹"): they take a power only after a number ("40 in²", "3½ In²", "30
+# Ft²", "12⏎in²" over a line's end) or "sq", "cu" or "per" ("40 sq in²").
+_LENGTH_UNITS = _UNIT_ABBREVIATIONS | {"in"}
+_BEFORE_A_UNIT = frozenset(("sq", "cu", "per"))
+# The last part of a compound unit: "g/cm³", "m/s²", "kg·m²". What comes before the "/" or the
+# dot is a number or a short unit of up to three letters ("9.8/s", "kg", "mol"), never a
+# longer word, so "author/s¹" and "calm/m¹" keep their markers.
 _VULGAR_FRACTIONS = "\u00bc-\u00be\u2150-\u215e"
+_UNIT_LETTERS = rf"[^\W\d_{_VULGAR_FRACTIONS}]"  # letters, but not "½", which counts as one
+_PER_UNITS = _LENGTH_UNITS | {"s", "sec"}
+_COMPOUND_UNIT = re.compile(
+    rf"(?:\d|(?<!{_UNIT_LETTERS}){_UNIT_LETTERS}{{1,3}})[/\u00b7\u22c5]({_UNIT_LETTERS}+)$"
+)
 # A word that ends in a number: "12", "(12", "10-12", "~40", "$5", "3½", "½", "1/2".
 _ENDS_IN_NUMBER = re.compile(rf"[\d{_VULGAR_FRACTIONS}]$")
-# A number with its unit stuck to it, maybe by a hyphen: "12cm", "a 12-cm sheet", "3½in".
-_GLUED_UNIT = re.compile(rf"[\d{_VULGAR_FRACTIONS}][-\u2010\u2011]?([^\W\d_]+)$")
+# A number with its unit stuck to it, maybe by a hyphen or an en dash: "12cm", "a 12-cm
+# sheet", "3½in".
+_GLUED_UNIT = re.compile(rf"[\d{_VULGAR_FRACTIONS}][-\u2010\u2011\u2013]?({_UNIT_LETTERS}+)$")
+# A formula's raised number still waiting for the page (see _settle_raised), at a word's end:
+# "10³" before "m²" in "1.2 times 10³ m²" is still a number.
+_MAYBE_AT_END = re.compile(f"{_MAYBE_START}[^{_MAYBE_END}]*{_MAYBE_END}$")
+# Only a lowercase word or punctuation goes on after a unit's full stop and its power ("3 m.²
+# more", "3 m.²,"). A capital, a new sentence or the line's end after "300 ft.²" means the
+# sentence ended there, and the 2 is its footnote marker.
+_GOES_ON = frozenset(",;:)]}")
+# A unit with its power after a raised number: the number before them is a number, raised to
+# a power too ("10³ m²"), not a word with its footnote marker.
+_UNIT_POWER_AFTER = re.compile(
+    rf"\s+(?i:{'|'.join(sorted(_LENGTH_UNITS, key=len, reverse=True))})\^[23]"
+)
 # A raised 2 or 3 at a line's start, after its first word (see _powers_over_line_ends).
 _RAISED_AT_START = re.compile(
     f"^([^\\s{MARKER_START}{_MAYBE_START}]+)"
     f"(?:{MARKER_START}([23]){MARKER_END}|{_MAYBE_START}([23]){_MAYBE_END})"
+)
+# A raised 2 or 3 at a line's end, as a marker or still in doubt: "300 ft.²" or "3 m.²" before
+# a line break. The next line's start decides (see _powers_over_line_ends).
+_RAISED_AT_END = re.compile(
+    f"(?:{MARKER_START}([23]){MARKER_END}|{_MAYBE_START}([23]){_MAYBE_END})$"
 )
 # A footnote's label: a raised marker, or a plain number or symbol ("1.", "12)", "*"). A
 # number may also run straight into the note's first word, as LibreOffice sets a note's own
@@ -1433,8 +1459,8 @@ def _raised(run: str, before: str, after: str, after_spaced: bool) -> str:
     comes first. A number raised right after a number, a closing bracket or a letter is an
     exponent when a sign follows ("x² + 1", "10⁶ = 1,000,000"), when it is stuck to what
     follows ("d²y", "πr²h", "f²(x)", a number), or when no note could have its number (0,
-    "02", four digits or more). A raised 2 or 3 after a number and a unit of length is a
-    power too, whatever follows ("12 cm² in all", see :func:`_is_unit_power`). After a
+    "02", four digits or more). A raised 2 or 3 after a unit of length is a power too,
+    mostly whatever follows ("12 cm² in all", see :func:`_is_unit_power`). After a
     formula ("10", "x", "2x", "AB", "πr", "cos", "(a + b)") with words, punctuation or a
     spaced number next ("10⁶ square inches", "x² then", "1885¹ 30 years"), only the page can
     tell: the run is left for :func:`_settle_raised`.
@@ -1442,7 +1468,7 @@ def _raised(run: str, before: str, after: str, after_spaced: bool) -> str:
     """
     if not _MARKER_TEXT.match(run):
         return run
-    if run in ("2", "3") and _is_unit_power(before):
+    if run in ("2", "3") and _is_unit_power(before, after):
         return f"^{run}"
     if run.isalpha():  # a letter: a marker after a word, but not after a number ("2a")
         return run if before[-1:].isdigit() else f"{MARKER_START}{run}{MARKER_END}"
@@ -1463,50 +1489,86 @@ def _raised(run: str, before: str, after: str, after_spaced: bool) -> str:
     return f"{MARKER_START}{run}{MARKER_END}"
 
 
-def _is_unit_power(before: str) -> bool:
+def _is_unit_power(before: str, after: str = "") -> bool:
     """Whether ``before`` (a line's text up to a raised 2 or 3) ends in a unit of length, so
-    the 2 or 3 squares or cubes it (see :data:`_LENGTH_UNITS`):
+    the 2 or 3 squares or cubes it (see :data:`_LENGTH_UNITS`). ``after`` is the next
+    character, as :func:`_raised` has it:
 
-    - a unit that is never a word, in lowercase or with a capital ("cm", "(cm", "Ft", "µm"),
-      whatever comes before it;
-    - any unit after a number, written in any case and maybe with a full stop ("40 in", "3½
-      m", "~40 m", "1/2 IN", "3 m."), or stuck to it ("12cm", "a 12-in", "(3½m");
-    - a compound unit ending in one, or in seconds ("g/cm", "9.8 m/s", "kg·m").
+    - a unit in lowercase that is never a word ("cm", "(cm", "µm", "m"), whatever comes before
+      it, so "per km", "in m" and "kg m" too;
+    - any unit after a number, in any case ("40 in", "3½ m", "~40 m", "1/2 IN", "30 Ft"), or
+      stuck to it ("12cm", "a 12-in", "(3½m"), maybe by an en dash, or after "sq", "cu" or
+      "per" ("40 sq in");
+    - a compound unit ending in one, or in seconds ("g/cm", "9.8 m/s", "kg·m");
+    - with a full stop ("3 m.", "ft."), only when the sentence goes on after the power: a
+      lowercase word or punctuation next. "300 ft.² It was" ends a sentence and its marker.
 
-    "in" or "m" after anything else ("believed in¹ the") isn't one, so a number raised after
-    it is still read by :func:`_raised`'s other rules."""
+    Not "in" after anything else ("believed in¹ the"), or before a capital ("in 1905 in¹
+    London"); not "m" after money, where it means millions ("£2m¹", "$5 m¹"); and not a word
+    before "/" ("author/s¹"). A number raised after those is still read by :func:`_raised`'s
+    other rules."""
     words = before.split()
     if not words:
         return False
-    word = words[-1].removesuffix(".").lstrip("([{")
+    last = words[-1].lstrip("([{")
+    word = last.removesuffix(".")
+    if word != last and not (after.islower() or after in _GOES_ON):
+        return False
     compound = _COMPOUND_UNIT.search(word)
     if compound is not None:
         return compound.group(1).lower() in _PER_UNITS
     glued = _GLUED_UNIT.search(word)
     if glued is not None:
-        return glued.group(1).lower() in _LENGTH_UNITS
+        unit = glued.group(1).lower()
+        return unit in _LENGTH_UNITS and not (unit == "m" and _is_money(word))
     unit = word.lower()
-    if unit in _UNIT_ABBREVIATIONS and not word[1:].isupper():
-        return True  # "cm", "Cm", "Ft", "µm", but not "MM" or "DM", which may be numerals
+    if unit not in _LENGTH_UNITS:
+        return False
+    previous = _MAYBE_AT_END.sub("", words[-2]) if len(words) > 1 else ""
+    if unit == "m" and _is_money(previous):
+        return False
+    if word in _UNIT_ABBREVIATIONS:
+        return True  # "cm", "µm", "m", but not "Ft", "Km" or "MM", which may be names
+    if unit == "in" and after.isupper():
+        return False  # "in 1905 in¹ London": the word "in", a marker and a name
     return (
-        unit in _LENGTH_UNITS and len(words) > 1 and _ENDS_IN_NUMBER.search(words[-2]) is not None
+        _ENDS_IN_NUMBER.search(previous) is not None
+        or previous.lower().removesuffix(".") in _BEFORE_A_UNIT
     )
 
 
+def _is_money(word: str) -> bool:
+    """Whether a word holds a currency sign ("£2m", "$5"): an "m" after it means millions."""
+    return any(unicodedata.category(character) == "Sc" for character in word)
+
+
 def _powers_over_line_ends(page: _Page) -> None:
-    """Make a raised 2 or 3 after a line's first word a power when that word is a unit and
-    the line before it in its paragraph ends in a number (see :func:`_is_unit_power`): a
-    line may break between a number and its unit ("about 12⏎in² across"). On its own line
-    the unit had no number before it, so the run was left a marker or for
-    :func:`_settle_raised`, which would take it for a note's marker and lose the power."""
+    """Make a raised 2 or 3 a unit's power when a line breaks in it (see
+    :func:`_is_unit_power`). The line may break between a number and its unit ("about
+    12⏎in² across"): on its own line the unit had no number before it, so the run was left a
+    marker or for :func:`_settle_raised`, which would take it for a note's marker and lose the
+    power. Or it may break right after the power, where the next line shows whether the
+    sentence goes on ("3 m.²⏎more") or ended with a footnote marker ("300 ft.²⏎It was")."""
     for block in page.blocks:
         for above, line in itertools.pairwise(block.lines):
-            match = _RAISED_AT_START.match(line.text)
-            if match is None or not above.text.split():
+            above_words = above.text.split()
+            if not above_words or not line.text:
                 continue
-            if _is_unit_power(f"{above.text.split()[-1]} {match.group(1)}"):
-                run = match.group(2) or match.group(3)
-                line.text = f"{match.group(1)}^{run}{line.text[match.end() :]}"
+            match = _RAISED_AT_START.match(line.text)
+            if match is not None:
+                number = above_words[-1]
+                joined = (  # "12-⏎in²" is one word, "12⏎in²" two
+                    f"{number}{match.group(1)}"
+                    if number[-1] in "-\u2010\u2011\u2013"
+                    else f"{number} {match.group(1)}"
+                )
+                if _is_unit_power(joined, line.text[match.end() :].lstrip()[:1]):
+                    run = match.group(2) or match.group(3)
+                    line.text = f"{match.group(1)}^{run}{line.text[match.end() :]}"
+            end = _RAISED_AT_END.search(above.text)
+            if end is not None and _is_unit_power(above.text[: end.start()], line.text[:1]):
+                run = end.group(1) or end.group(2)
+                above.text = f"{above.text[: end.start()]}^{run}"
 
 
 def _is_formula(token: str) -> bool:
@@ -3613,7 +3675,9 @@ def _settle_raised(page: _Page) -> None:
 
     def settle(match: re.Match[str]) -> str:
         run = match.group(1)
-        return f"{MARKER_START}{run}{MARKER_END}" if run in labels else f"^{run}"
+        if run in labels and _UNIT_POWER_AFTER.match(match.string, match.end()) is None:
+            return f"{MARKER_START}{run}{MARKER_END}"
+        return f"^{run}"  # also before a unit and its power: "10³ m²"
 
     for block in page.blocks:
         for line in block.lines:
