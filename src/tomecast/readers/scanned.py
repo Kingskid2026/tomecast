@@ -54,11 +54,11 @@ A scanned PDF's pages are pictures. Tomecast reads them like this:
    or a list of equations a table, cleanup leaves captions and tables out, and the words the
    OCR model read can't tell a real one from text. Nor does cleanup leave out a line read by
    OCR for its words alone. A box the layout model called a footnote is a note only if it
-   starts with a note's label whose marker is in the page's text, or is set right under such a
-   note as its next paragraph (:func:`_page_notes`); the layout model calls the opening line
-   of a paragraph at a page's foot a footnote now and then. Any other is the text's, read
-   where it was printed: no box is ever moved. Every word the model returns ends up in the
-   book (tested).
+   starts with a note's label whose marker is in the page's text, written as only a note's
+   marker is (raised, or in marker brackets), or is set right under such a note
+   (:func:`_page_notes`); the layout model calls the opening line of a paragraph at a page's
+   foot a footnote now and then. Any other is the text's, read where it was printed: no box
+   is ever moved. Every word the model returns ends up in the book (tested).
 """
 
 from __future__ import annotations
@@ -80,7 +80,7 @@ from typing import Any, NamedTuple, Protocol
 import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
 
-from tomecast.book import Band, Role
+from tomecast.book import MARKER_END, MARKER_START, Band, Role
 from tomecast.cleanup import carries_on
 from tomecast.readers.errors import InvalidEbookError
 from tomecast.readers.pdf import (
@@ -2134,7 +2134,9 @@ _RAISED = rf"\^\s*\{{?\s*(\d{{1,3}}|[a-z]|{_ANY_SYMBOL})\s*\}}?"
 # A note's label at the start of a box's text, before the note's words: raised in LaTeX
 # ("\(^{1}\) See", "$^{a}$ See", "^{2} See"), a raised number ("¹ See"), a number ("1 See",
 # "12. See", "3) See", "[2] See", "(2) See", or run into a capital, "1See", as a text layer
-# writes a raised one), or a symbol ("* See", "†See", "[*] See"). The group is the label.
+# writes a raised one and the OCR LaTeX reader a raised one that starts a line), or one or
+# two symbols ("* See", "†See", "[*] See", "** See"). The group is the label. Symbols
+# spaced out or three in a row ("* * *", "***") are a break between sections, not a label.
 _LABELS = (
     re.compile(rf"^\s*(?:\\\(|\$)\s*(?:\{{\s*\}})?\s*{_RAISED}\s*(?:\\\)|\$)\s*(?=\S)"),
     re.compile(rf"^\s*{_RAISED}\s*(?=\S)"),
@@ -2142,11 +2144,21 @@ _LABELS = (
     re.compile(r"^\s*(\d{1,3})[.)]?\s+(?=\S)"),
     re.compile(r"^\s*[\[(]\s*(\d{1,3})\s*[\])]\s*(?=\S)"),
     re.compile(r"^\s*(\d{1,3})(?=[\"'\u2018\u201c]?[A-Z\u00c0-\u00d6\u00d8-\u00de])"),
-    re.compile(rf"^\s*[\[(]?\s*({_ANY_SYMBOL})(?:{_ANY_SYMBOL})*\s*[\])]?\s*(?=\S)"),
+    re.compile(
+        rf"^\s*[\[(]?\s*({_ANY_SYMBOL})(?:{_ANY_SYMBOL})?\s*[\])]?\s*(?=\S)(?!{_ANY_SYMBOL})"
+    ),
 )
 # Stars before a quotation mark are an opening quote OCR misread: "**'Tis not me foot".
 _QUOTED = re.compile(rf"^\s*(?:{_ANY_SYMBOL})+\s*['\"\u2018\u2019\u201c\u201d]")
 _AFTER_TEXT = "[.,;:!?'\"\u2018\u2019\u201c\u201d)\\]]"  # what may come between a word and a marker
+# What a raised marker comes after: a word of three letters or more, with any stops, quotes or
+# brackets after it ("asserted^1", "EPCA''),¹"), or a stop that ends any word or number, after
+# any brackets or quotes ("it.¹", "(1515).¹"). A number raised right after a letter or two, a
+# number or a bracket is a power ("x²", "12 m²", "(a + b)²").
+_BEFORE_RAISED = (
+    rf"(?<![\\\w])[^\W\d_]{{3,}}{_AFTER_TEXT}{{0,4}}"
+    rf"|[^\W_][)\]'\"\u2019\u201d]{{0,2}}[.,;:!?]{_AFTER_TEXT}{{0,3}}"
+)
 
 
 def _label(text: str) -> str | None:
@@ -2164,24 +2176,36 @@ def _label(text: str) -> str | None:
 
 def _marked(label: str, text: str) -> bool:
     """Whether ``text``, the rest of a page's text, has a marker for a note labelled
-    ``label`` (:func:`_label`): raised ("army¹"; in LaTeX as MiniCPM-OCR writes it, in a
-    group of its own, "army\\(^{1}\\)", or after a word of three letters or more,
-    "asserted^1"), or run on to a word or after its stop, quotes or brackets ("army1",
-    "said.1", "EPCA''),1", "third*", "(1515).*"). A raised number in a formula ("\\(x^{2}\\)",
-    "ax^2", "\\omega^{2}") is a power, not a marker."""
+    ``label`` (:func:`_label`), written as only a note's marker is written:
+
+    - in marker brackets (:data:`~tomecast.book.MARKER_START`, the label,
+      :data:`~tomecast.book.MARKER_END`), as Tomecast's readers mark a note's marker, and as
+      the OCR LaTeX reader writes MiniCPM-OCR's "asserted\\(^{1}\\)";
+    - raised in a LaTeX group of its own ("\\(^{1}\\)", "$^{1}$"), with nothing to raise;
+    - raised ("^1", "^{1}", "¹") after a word of three letters or more, with any stops,
+      quotes or brackets after it ("asserted^1", "army¹", "EPCA''),¹"), or after a stop
+      that ends any word or number ("it.¹", "(1515).¹");
+    - for a symbol, right after a word, a number, a stop, a quote or a bracket ("third*",
+      "(1515).*", "algebra.†"), or named in LaTeX ("\\(st^{\\ddagger}\\)").
+
+    Nothing else is proof, because a box proved a note is left out by default. A number on
+    the line, not raised ("army1", "said.1"), may be a formula's ("x2", "c1x"), a
+    chemical's ("H2O") or a misread letter ("wi1l"). A number raised right after a letter
+    or two, a number or a bracket is a power (:data:`_BEFORE_RAISED`; "\\(x^{2}\\)", "ax^2"
+    and "\\omega^{2}" too). A star after a space is a name left out ("Lady ***")."""
     forms = _SYMBOLS.get(label, (label,))
-    raised = rf"\^\s*\{{?\s*(?:{'|'.join(re.escape(form) for form in forms)})\s*\}}?(?!\w)"
+    either = "|".join(re.escape(form) for form in forms)
+    raised = rf"\^\s*(?:\{{\s*(?:{either})\s*\}}|(?:{either})(?!\w))"  # ^{1}, ^1, not ^{1-k}
+    if label.isdigit():  # "¹", but not the start of "¹²"
+        raised = rf"(?:{raised}|{label.translate(_TO_SUPERSCRIPT)}(?![{_SUPERSCRIPTS}]))"
     patterns = [
+        rf"{MARKER_START}\s*(?:{either})\s*{MARKER_END}",
         rf"(?:\\\(|\$)\s*{raised}\s*(?:\\\)|\$)",  # \(^{1}\)
-        rf"(?<![\\\w])[^\W\d_]{{3,}}{_AFTER_TEXT}{{0,4}}\s*{raised}",  # asserted^1
+        rf"(?:{_BEFORE_RAISED})\s*{raised}",  # asserted^1, army¹, it.¹
     ]
-    if label.isdigit():
-        if label.translate(_TO_SUPERSCRIPT) in text:
-            return True
-        patterns.append(rf"[^\W\d_]{_AFTER_TEXT}{{0,4}}{label}(?!\d)")  # army1, said.1
-    elif label in _SYMBOLS:
+    if label in _SYMBOLS:
         printed = "|".join(re.escape(form) for form in forms if not form.startswith("\\"))
-        patterns.append(rf"(?:[^\W_]|{_AFTER_TEXT})\s?(?:{printed})")  # third*, (1515).*
+        patterns.append(rf"(?:[^\W_]|{_AFTER_TEXT})(?:{printed})")  # third*, (1515).*
         patterns.extend(  # named in LaTeX anywhere: "\\(st^{\\ddagger}\\)"
             rf"{re.escape(form)}(?![A-Za-z])" for form in forms if form.startswith("\\")
         )
@@ -2191,9 +2215,9 @@ def _marked(label: str, text: str) -> bool:
 def _page_notes(page: ScannedPage) -> tuple[frozenset[int], frozenset[int]]:
     """Which of the boxes the layout model called footnotes on ``page`` are notes, as their
     places in the page's boxes: those that start with a note's label (:func:`_label`) whose
-    marker is in the page's other text (:func:`_marked`), and the rest of a note: a box
-    without a label set right under a note (:func:`_below`) and read after it, the note's
-    next paragraph.
+    marker is in the page's other text (:func:`_marked`), and the rest of a note: a box set
+    right under a note (:func:`_below`) and read after it, the note's next paragraph or a
+    note whose marker OCR missed.
 
     Any other is the text's. The layout model calls the opening line of a paragraph at the
     foot of a page a footnote now and then, and cleanup leaves notes out, so a box is left

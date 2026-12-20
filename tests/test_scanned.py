@@ -31,7 +31,7 @@ from pdf_factory import (
     wrap,
 )
 
-from tomecast.book import Band, Role
+from tomecast.book import MARKER_END, MARKER_START, Band, Role
 from tomecast.cleanup import CleanupOptions, clean
 from tomecast.readers.errors import InvalidEbookError, ScannedPdfError
 from tomecast.readers.pdf import read_pdf
@@ -2134,9 +2134,15 @@ def test_a_footnote_without_a_label_is_a_paragraph_s_opening_line(tmp_path: Path
         ("(3) A note on the palmist.", "\\( ^{3} \\)"),
         ("\\(^{1}\\) A note on the palmist.", "\\(^{1}\\)"),
         ("^{a} A note on the palmist.", "\\(^{a}\\)"),
-        ("1A note on the palmist.", "1"),  # run into its word and its marker, as a text layer
         ("\\( ^{\\dagger} \\) A note on the palmist.", "\\(^{\\dagger}\\)"),
         ("\u2217 A note on the palmist.", "\u2217"),  # a text layer's star
+        # In marker brackets, as the OCR LaTeX reader (#160) writes MiniCPM's "\(^{1}\)"
+        # after a word, with the note's own "\(^{1}\)" made "1", run into its first word.
+        ("1A note on the palmist.", f"{MARKER_START}1{MARKER_END}"),
+        ("1 A note on the palmist.", f"{MARKER_START}1{MARKER_END}"),
+        ("12 A note on the palmist.", f" {MARKER_START} 12 {MARKER_END}"),
+        ("* A note on the palmist.", f"{MARKER_START}*{MARKER_END}"),
+        ("\u2020 A note on the palmist.", f"{MARKER_START}\u2020{MARKER_END}"),
     ],
 )
 def test_a_footnote_with_a_label_and_its_marker_is_still_a_footnote(
@@ -2484,30 +2490,117 @@ def test_a_foot_box_carries_on_a_word_hyphenated_over_the_line_above_it(
 @pytest.mark.parametrize(
     ("text", "note"),
     [
-        ("the Act (\u2018\u2018EPCA\u2019\u2019),1 as amended.", "1 Public Law 94\u2013163."),
+        ("the Act (\u2018\u2018EPCA\u2019\u2019),\u00b9 as amended.", "1 Public Law 94\u2013163."),
         ("the Act\u2217 as amended.", "\u2217 Public Law 94\u2013163."),  # a text layer's star
         ("the Act (1515).* as amended.", "*Public Law 94\u2013163."),
+        ("the Act (1515).\u00b9 as amended.", "1 Public Law 94\u2013163."),
+        ("the Act as it was.\u00b9 It was amended.", "1 Public Law 94\u2013163."),
         ("the Act \\(st^{\\ddagger}\\) as amended.", "\u2021 Public Law 94\u2013163."),
         ("the Act, as Mill asserted^1 that it was.", "1 Public Law 94\u2013163."),
-        ("the Act as amended.1It was done.", "1 Public Law 94\u2013163."),
+        (
+            f"the Act (\u2018\u2018EPCA\u2019\u2019),{MARKER_START}1{MARKER_END} as amended.",
+            "1Public Law 94\u2013163.",
+        ),
     ],
 )
 def test_a_marker_after_quotes_and_a_text_layer_s_star_make_a_note(text: str, note: str) -> None:
-    """A note's marker after a closing quote and a bracket ("EPCA''),1"), a stop and a
-    bracket ("(1515).*"), the star a text layer writes as U+2217, a symbol MiniCPM names in
-    LaTeX ("\\ddagger"), one raised after a word without a LaTeX group ("asserted^1", as
-    MiniCPM wrote it on Science and Hypothesis), and one a text layer runs into the next
-    word ("amended.1It") are found: the box stays a note."""
+    """A note's marker after a closing quote and a bracket ("EPCA''),¹"), a stop after a
+    number or a short word ("(1515).*", "(1515).¹", "was.¹"), the star a text layer writes as
+    U+2217, a symbol MiniCPM names in LaTeX ("\\ddagger"), one raised after a word without a
+    LaTeX group ("asserted^1", as MiniCPM wrote it on Science and Hypothesis), and one in
+    marker brackets are found: the box stays a note."""
     page = _noted_page(0, (f"It was done under {text}", *_TEXT), (note, *_NOTE))
     assert page_blocks(page, PAGE_HEIGHT)[-1].role is Role.FOOTNOTE
 
 
+# A line of the text at a page's foot that the layout model called a footnote, starting with
+# what looks like a note's label, on a page whose text has something only like its marker
+# (review of the sixth fix): (the page's text, the foot line).
+_NOT_MARKERS = {
+    "a misread letter": ("It was late and the wi1l of the house was read aloud to them.",
+                         "1 was not there,\u201d says Tobin, \u201cand I never will be."),
+    "a chemical's number": ("He mixed the water, H2O, with the salt and stirred it.",
+                            "2 men came to the door and knocked, and nobody answered."),
+    "a unit's power": ("The room was 12 m\u00b2 and very cold.",
+                       "2 men came to the door and knocked, and nobody answered."),
+    "a formula's number": ("Then x2 + c1x = 4, and so x is two.",
+                           "2. Prove that the root is two, and then that it is one."),
+    "a bracket's power": ("Then (a + b)\u00b2 is four, and so a is two.",
+                          "2. Prove that the root is two, and then that it is one."),
+    "a number run on to a word": ("It was done under the Act as amended.1It was done.",
+                                  "1 man came to the door and knocked, and nobody answered."),
+    "a name left out": ("The letter was signed by Lady *** of the old house.",
+                        "* * * The next morning broke grey and cold over the town."),
+    "a break of three stars": ("The letter was signed by Lady Jane, the third* of them.",
+                               "*** The next morning broke grey and cold over the town."),
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("case", list(_NOT_MARKERS))
+def test_a_number_or_a_star_that_isn_t_written_as_a_marker_proves_no_note(
+    tmp_path: Path, case: str
+) -> None:
+    """A box proved a note is left out by default, so only a marker written as one proves
+    it: a number raised after a word or a stop, or in marker brackets, or a note's symbol
+    right after a word. A number on the line ("wi1l", "H2O", "x2", "amended.1It"), one
+    raised after a letter or a bracket ("m²", "(a + b)²") or a star after a space ("Lady
+    ***") may be anything, and a break of stars ("* * *", "***") is no label: the line is
+    read, in every footnote mode."""
+    text, foot = _NOT_MARKERS[case]
+    pages = {0: _noted_page(0, (text, *_TEXT), (foot, *_NOTE))}
+    assert page_blocks(pages[0], PAGE_HEIGHT)[-1].role is Role.BODY
+    path = build_pdf(tmp_path / "not-marker.pdf", [_scan()])
+    for options in (None, CleanupOptions(footnotes="end"), CleanupOptions.keep_everything()):
+        spoken = _spoken(path, ScannedText(pages), options)
+        assert _words(foot) == _words(spoken)[-len(_words(foot)) :], options
+
+
+def test_a_marker_in_marker_brackets_keeps_a_note_out_of_a_word_split_over_the_page(
+    tmp_path: Path,
+) -> None:
+    """The OCR LaTeX reader (#160) writes MiniCPM's "asserted\\(^{1}\\)" in marker brackets,
+    as Tomecast's readers mark a note's marker. That proves the note under the page's last
+    word, hyphenated over the page: it's left out by default and read at the chapter's end
+    on request, and the word is joined whole. (On Science and Hypothesis, page 16, with the
+    marker missed, "re-" / "1 Logic, c. viii.…" / "flections" was spoken "re-one Logic…
+    flections".)"""
+    above = (
+        f"John Stuart Mill asserted{MARKER_START}1{MARKER_END} that every definition "
+        "contains an axiom. Other definitions may give rise to no less important re-"
+    )
+    note = "1 Logic, c. viii., cf. Definitions, \u00a75\u20136.\u2014[TR.]"
+    below = "flections, such as, for example, that of the equality of two figures."
+    pages = {0: _noted_page(0, (above, *_TEXT), (note, *_NOTE)),
+             1: _noted_page(1, (below, *_TEXT))}  # fmt: skip
+    assert page_blocks(pages[0], PAGE_HEIGHT)[-1].role is Role.FOOTNOTE
+    path = build_pdf(tmp_path / "bracketed.pdf", [_scan(), _scan()])
+    text = (
+        "John Stuart Mill asserted that every definition contains an axiom. Other definitions "
+        "may give rise to no less important reflections, such as, for example, that of the "
+        "equality of two figures."
+    )
+    book = clean(read_pdf(path, scanned=ScannedText(pages))).book
+    assert [p for c in book.chapters for p in c.paragraphs] == [text]
+    book = clean(read_pdf(path, scanned=ScannedText(pages)), CleanupOptions(footnotes="end")).book
+    paragraphs = [p for c in book.chapters for p in c.paragraphs]
+    assert paragraphs[0] == text  # the note read after it, without its label
+    assert _words(paragraphs[1]) == _words(note.removeprefix("1 "))
+
+
 @pytest.mark.parametrize(
-    "formula", ["\\(x^{2} = 4\\)", "\\(ax^2 + 2bx + c\\)", "\\(\\omega^{2} = 4\\)", "x^2 = 4"]
+    "formula",
+    [
+        "\\(x^{2} = 4\\)",
+        "\\(ax^2 + 2bx + c\\)",
+        "\\(\\omega^{2} = 4\\)",
+        "x^2 = 4",
+        "\\(p^{k}-kqp^{2-k} = 4\\)",  # as MiniCPM-OCR read Dickson's "kqp^{k-2}"
+    ],
 )
 def test_a_power_in_a_formula_is_no_note_s_marker(formula: str) -> None:
-    """A raised number in a formula ("\\(x^{2}\\)", "ax^2") is a power, not a note's marker:
-    a numbered line at the foot of the page is read."""
+    """A raised number in a formula ("\\(x^{2}\\)", "ax^2") is a power, not a note's marker,
+    and so is an exponent that only starts with the label ("kqp^{2-k}"): a numbered line at
+    the foot of the page is read."""
     page = _noted_page(0, (f"Then {formula}, and so x is two.", *_TEXT),
                        ("2. Prove that the root is two.", *_NOTE))  # fmt: skip
     assert page_blocks(page, PAGE_HEIGHT)[-1].role is Role.BODY
