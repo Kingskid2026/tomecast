@@ -53,7 +53,7 @@ from tomecast.downloads import (
     mark_verified,
     waiting_check,
 )
-from tomecast.engines import ming
+from tomecast.engines import llamacpp, ming
 from tomecast.engines.audiocpp import (
     AUDIOCPP_CPU,
     AUDIOCPP_VULKAN,
@@ -71,7 +71,7 @@ from tomecast.engines.audiocpp import (
     GpuUnavailable,
     split_speed,
 )
-from tomecast.engines.llamacpp import LlamaServerError
+from tomecast.engines.llamacpp import LlamaServerError, ServerConfig
 from tomecast.gui import backend as backend_module
 from tomecast.gui import fixes as fixes_module
 from tomecast.gui import worker as worker_module
@@ -5441,8 +5441,8 @@ def _book_with_stray_lines(folder: Path, name: str = "stray.epub") -> Path:
 
 class AiModel:
     """The AI pass's model and its server, faked (a :data:`ServerFactory`). It labels every
-    line it's asked about "drop" (the guards decide), records the threads it ran on, and can
-    wait to be released or fail to start."""
+    line it's asked about "drop" (the guards decide), records the threads it ran on and the
+    configs it was started with, and can wait to be released or fail to start."""
 
     def __init__(self, *, block: bool = False, fail_to_start: Exception | None = None) -> None:
         self.block = block
@@ -5452,10 +5452,10 @@ class AiModel:
         self.threads: set[int] = set()
         self.started = 0
         self.stopped = 0
+        self.configs: list[ServerConfig] = []
 
-    def __call__(
-        self, executable: Path, model: Path, threads: int
-    ) -> contextlib.AbstractContextManager[AiModel]:
+    def __call__(self, config: ServerConfig) -> contextlib.AbstractContextManager[AiModel]:
+        self.configs.append(config)
         return self._running()
 
     @contextlib.contextmanager
@@ -5523,6 +5523,7 @@ def fake_ai_files(monkeypatch: pytest.MonkeyPatch) -> AiFiles:
     monkeypatch.setattr(downloads_module, "prepare", prepare)
     monkeypatch.setattr(backend_module, "needs_download", needs_download)
     monkeypatch.setattr(cleanup_pass, "voice_threads", lambda: 2)
+    monkeypatch.setattr(cleanup_pass, "idle_cpus", lambda: None)
     return files
 
 
@@ -5678,6 +5679,86 @@ def test_stop_unticks_the_switch_and_throws_the_pass_away(
     assert _speakable_texts(backend) == rules_alone
     backend.goTo("voice")
     assert backend.screen == "voice"
+
+
+def _ai_card(monkeypatch: pytest.MonkeyPatch, found: llamacpp.VoiceCard | str) -> list[bool]:
+    """The voice engine's card as the AI pass finds it (``found``: the card, or why it can't
+    be told), and llama.cpp seeing it as Vulkan0. Returns a record of each listing."""
+    listed: list[bool] = []
+
+    def voice_card(root: Path, cancelled: object = None) -> llamacpp.VoiceCard | str:
+        listed.append(True)
+        return found
+
+    def llama_device(
+        vulkan: Path, card: llamacpp.VoiceCard, cancelled: object = None
+    ) -> llamacpp.LlamaDevice:
+        assert card.card is not None
+        return llamacpp.LlamaDevice("Vulkan0", card.card.description, 24576, 23000)
+
+    monkeypatch.setattr(llamacpp, "voice_card", voice_card)
+    monkeypatch.setattr(llamacpp, "llama_device", llama_device)
+    return listed
+
+
+def _local(build: Asset, tmp_path: Path) -> Path:
+    """Where a llama.cpp build is used from, in make_backend's data folder."""
+    return downloads_module.local_path(build, tmp_path / "data")
+
+
+def test_the_ai_pass_runs_on_the_graphics_card_the_window_uses(
+    qtbot: QtBot,
+    make_backend: MakeBackend,
+    ai_files: AiFiles,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With "Use graphics card" on, the pass runs the whole model on the voice engine's card;
+    switched off, on the CPU, without looking for the card."""
+    ai_files.installed = True
+    card = GpuDevice(0, "Vulkan0", "NVIDIA GeForce RTX 3090", "gpu", 23 * 2**30, 24 * 2**30)
+    listed = _ai_card(monkeypatch, llamacpp.VoiceCard(card, (card,)))
+    model = AiModel()
+    backend = make_backend(gpu=True, ai_server=model)
+    _open(qtbot, backend, _book_with_stray_lines(tmp_path))
+    _tidy_up(qtbot, backend)
+    assert backend.aiStep == "done" and backend.errorMessage == ""
+    assert [(config.device, config.gpu_layers) for config in model.configs] == [("Vulkan0", 99)]
+    assert model.configs[0].executable.parent == _local(manifest.LLAMACPP_VULKAN, tmp_path)
+
+    listed.clear()
+    backend = make_backend(gpu=True, ai_server=model)
+    backend.setUseGpu(False)
+    _open(qtbot, backend, _book_with_stray_lines(tmp_path))
+    _tidy_up(qtbot, backend)
+    assert backend.aiStep == "done" and backend.errorMessage == ""
+    assert (model.configs[1].device, model.configs[1].gpu_layers) == (None, 0)
+    assert model.configs[1].executable.parent == _local(manifest.LLAMACPP_CPU, tmp_path)
+    assert listed == []  # the card is left alone
+
+
+def test_the_window_says_why_the_ai_pass_ran_on_the_cpu_when_the_card_was_wanted(
+    qtbot: QtBot,
+    make_backend: MakeBackend,
+    ai_files: AiFiles,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The pass is done (on the CPU), and the banner says why the card wasn't used."""
+    ai_files.installed = True
+    _ai_card(monkeypatch, llamacpp.NO_VOICE_BUILD)
+    model = AiModel()
+    backend = make_backend(gpu=True, ai_server=model)
+    _open(qtbot, backend, _book_with_stray_lines(tmp_path))
+    rules_alone = _speakable_texts(backend)
+    _tidy_up(qtbot, backend)
+    assert backend.aiStep == "done"
+    assert [config.device for config in model.configs] == [None]
+    assert backend.errorMessage == (
+        "The voice engine's graphics card build isn't installed, so Tomecast runs the AI pass "
+        "on the CPU."
+    )
+    assert _speakable_texts(backend) == [text for text in rules_alone if text != AI_JUNK]
 
 
 def test_a_pass_that_cant_run_cleans_by_the_rules_alone_and_says_so(

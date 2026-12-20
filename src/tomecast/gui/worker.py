@@ -79,6 +79,7 @@ from tomecast.engines.audiocpp import (
 from tomecast.engines.llamacpp import LlamaServerError
 from tomecast.gui.fixes import FixLists, ListFile
 from tomecast.hardware import GpuDevice, list_devices, pick_device
+from tomecast.manifest import LLAMACPP_ASSETS
 from tomecast.names import Name, find_book_names
 from tomecast.packaging import PackagingError, stretch_wav
 from tomecast.pronunciations import (
@@ -331,6 +332,7 @@ class AiCleanupJob:
     book: Book
     consented: bool  # the user chose "Download and tidy up": its files may be downloaded
     cancel: threading.Event  # set by Stop (and when the window closes)
+    use_gpu: bool = False  # "Use graphics card" is on: the pass runs on the card if it can
 
 
 @dataclass(frozen=True, slots=True)
@@ -729,7 +731,9 @@ class ConversionWorker(QObject):
 
         def consent(assets: Sequence[Asset], updates: bool) -> bool:
             missing[:] = assets
-            return job.consented
+            # Once its model is here, the llama.cpp build the pass needs (the card's, say) is
+            # downloaded as the voice's builds are, without asking again.
+            return job.consented or all(asset in LLAMACPP_ASSETS for asset in assets)
 
         def on_download(asset: Asset, number: int, count: int) -> ProgressCallback:
             total = sum(item.size for item in missing) or asset.size
@@ -759,6 +763,7 @@ class ConversionWorker(QObject):
                 cancelled=cancelled,
                 on_start=lambda: progress(0, len(judged_lines(job.book))),
                 server=self._ai_server,
+                use_gpu=job.use_gpu,
             )
         except Cancelled:
             result = None

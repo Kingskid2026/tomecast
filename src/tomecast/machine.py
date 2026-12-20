@@ -12,12 +12,16 @@ threads.
   Given the graphics card the engine would use, it recommends the premium voice (Ming) on a
   card with 4 GB or more and room for it (docs/architecture.md, section 5; issue #11).
 * :func:`memory_note` warns when too little memory is free to voice comfortably.
+* :func:`model_threads` gives llama.cpp (the AI cleanup pass) fewer threads when other work
+  keeps the CPUs busy (:func:`idle_cpus`), since its threads stall when they have to share.
 """
 
 from __future__ import annotations
 
 import os
 import sys
+import time
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -240,6 +244,89 @@ def premium_fits(gpu: GpuDevice | None) -> bool:
 def voice_threads() -> int:
     """The thread count the scan picks for this computer now."""
     return recommend(scan_machine()).threads
+
+
+# --- Threads for a model on a busy computer ---------------------------------------------------
+
+# The time each CPU has spent busy and idle since boot. Read when called, so tests can point it
+# at a fake file.
+PROC_STAT = Path("/proc/stat")
+# How long the CPUs are watched to see how many are idle.
+IDLE_SAMPLE_SECS = 0.5
+# llama.cpp is never given fewer threads than this: on CPUs busy with other work, 2 threads
+# held 14.6 tokens a second where 8 fell to 0.35 (LFM3-1.7B, 2026-12-20).
+MIN_MODEL_THREADS = 2
+
+
+def idle_cpus(
+    seconds: float = IDLE_SAMPLE_SECS,
+    *,
+    stat: Path | None = None,
+    cpus: Collection[int] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> float | None:
+    """How many of the CPUs this process may run on (``cpus``) sat idle over ``seconds``, on
+    average: 15.2 of 16 means nearly all of them. Read from ``/proc/stat`` (``stat``) twice,
+    ``seconds`` apart (``sleep``). ``None`` where that can't be told (not Linux, or the file
+    can't be read). Never raises."""
+    if cpus is None:
+        try:
+            cpus = os.sched_getaffinity(0)
+        except (AttributeError, OSError):
+            return None
+    before = _cpu_times(stat or PROC_STAT, cpus)
+    if not before:
+        return None
+    sleep(seconds)
+    after = _cpu_times(stat or PROC_STAT, cpus)
+    idle = 0.0
+    counted = 0
+    for cpu, (idle_after, total_after) in after.items():
+        if cpu not in before:
+            continue
+        idle_before, total_before = before[cpu]
+        spent = total_after - total_before
+        if spent > 0:
+            idle += min(1.0, max(0.0, (idle_after - idle_before) / spent))
+            counted += 1
+    return idle if counted else None
+
+
+def _cpu_times(stat: Path, cpus: Collection[int]) -> dict[int, tuple[int, int]]:
+    """Each CPU's idle time and total time since boot, in clock ticks, from ``/proc/stat``
+    (``cpuN user nice system idle iowait irq softirq steal …``): waiting for the disk counts
+    as idle. Empty if it can't be read."""
+    try:
+        text = stat.read_text(errors="replace")
+    except (OSError, ValueError):
+        return {}
+    times: dict[int, tuple[int, int]] = {}
+    for line in text.splitlines():
+        name, _, rest = line.partition(" ")
+        if not (name.startswith("cpu") and name[3:].isdigit()) or int(name[3:]) not in cpus:
+            continue
+        try:
+            ticks = [int(field) for field in rest.split()[:8]]
+        except ValueError:
+            continue
+        if len(ticks) >= 5:
+            times[int(name[3:])] = (ticks[3] + ticks[4], sum(ticks))
+    return times
+
+
+def model_threads(usual: int, idle: float | None) -> int:
+    """The threads for llama.cpp on the CPU (the AI cleanup pass), given the ``usual`` count
+    (:func:`voice_threads`) and how many CPUs are ``idle`` now (:func:`idle_cpus`).
+
+    llama.cpp's threads wait for each other many times for every word, so one that has to
+    share its CPU with other work holds all the others up: at 8 threads on CPUs that were
+    already busy, the AI pass fell from 19.6 to 0.35 tokens a second. So it gets half the idle
+    CPUs (physical cores, roughly, as :func:`usual_threads` counts them), from
+    :data:`MIN_MODEL_THREADS` up to the usual count. Unknown: the usual count. The trade-off
+    is measured in docs/architecture.md, section 2."""
+    if idle is None:
+        return usual
+    return max(min(MIN_MODEL_THREADS, usual), min(usual, int(idle + 0.5) // 2))
 
 
 def memory_note(machine: Machine) -> str | None:

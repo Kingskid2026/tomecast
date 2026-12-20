@@ -1488,13 +1488,17 @@ def _story_txt(tmp_path: Path) -> Path:
 
 
 class _DropAllServer:
-    """Stands in for llama-server: a model that labels every line it's asked about "drop"."""
+    """Stands in for the judge's model in llama-server (LlamaModel): it labels every line
+    it's asked about "drop", and keeps the configs it was started with."""
 
     started = 0
     stopped = 0
+    configs: ClassVar[list[Any]] = []
 
-    def __init__(self, executable: Path, model: Path, threads: int) -> None:
+    def __init__(self, config: Any) -> None:
+        self.config = config
         _DropAllServer.started += 1
+        _DropAllServer.configs.append(config)
 
     def __enter__(self) -> "_DropAllServer":
         return self
@@ -1525,9 +1529,11 @@ def ai_pass(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[Sequence[As
         return downloads.Prepared(builds={})
 
     monkeypatch.setattr(downloads, "prepare", prepare)
-    monkeypatch.setattr(cleanup_pass, "_llama_server", _DropAllServer)
+    monkeypatch.setattr(cleanup_pass, "LlamaModel", _DropAllServer)
     monkeypatch.setattr(cleanup_pass, "voice_threads", lambda: 2)
+    monkeypatch.setattr(cleanup_pass, "idle_cpus", lambda: None)
     _DropAllServer.started = _DropAllServer.stopped = 0
+    _DropAllServer.configs = []
     FakeKokoro.texts = []
     return asked
 
@@ -1544,9 +1550,131 @@ def test_convert_with_ai_cleanup_shows_the_licence_and_leaves_out_stray_lines(
     assert "LFM Open License v1.0" in out and "US$10 million" in out
     assert manifest.LFM3_LICENCE.url in out
     assert "The AI pass left out 2 lines." in out
+    assert "Tidying up on the CPU (2 threads)." in out
     assert _DropAllServer.started == _DropAllServer.stopped == 1
+    assert _DropAllServer.configs[0].device is None
     spoken_text = " ".join(FakeKokoro.texts)
     assert "Blank Page" not in spoken_text and "TRANSCRIBER" not in spoken_text
+    assert "It began. It went on." in spoken_text and "More of it." in spoken_text
+
+
+def _a_card_to_use(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A Vulkan driver, and a discrete card that the voice engine and llama.cpp both see."""
+    from tomecast.engines import llamacpp
+    from tomecast.hardware import GpuDevice
+
+    card = GpuDevice(0, "Vulkan0", "NVIDIA GeForce RTX 3090", "gpu", 23 * 10**9, 25 * 10**9)
+    listed = [llamacpp.LlamaDevice("Vulkan0", "NVIDIA GeForce RTX 3090", 24822, 24000)]
+    monkeypatch.setattr(cli, "vulkan_possible", lambda: True)
+    monkeypatch.setattr(llamacpp, "build_in_use", lambda asset, root: tmp_path / "audiocpp")
+    monkeypatch.setattr(llamacpp, "list_devices", lambda *args, **kwargs: [card])
+    monkeypatch.setattr(llamacpp, "llama_devices", lambda *args: listed)
+
+
+def test_convert_with_ai_cleanup_runs_the_pass_on_the_graphics_card(
+    tmp_path: Path,
+    ai_pass: list[Sequence[Asset]],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tomecast import manifest
+
+    _a_card_to_use(monkeypatch, tmp_path)
+    assert cli.main(["convert", str(_story_txt(tmp_path)), "--ai-cleanup", "--yes"]) == 0
+    out = capsys.readouterr().out
+    assert ai_pass == [(manifest.LLAMACPP_VULKAN, manifest.LFM3_QAD_Q4_0)]
+    assert "llama.cpp 1.1.1 AI engine (graphics card)" in out and "Total: 1.08 GB" in out
+    assert "Tidying up on the graphics card: NVIDIA GeForce RTX 3090." in out
+    assert "on the CPU" not in out
+    [config] = _DropAllServer.configs
+    assert (config.device, config.gpu_layers) == ("Vulkan0", 99)
+    assert "The AI pass left out 2 lines." in out
+
+
+def test_convert_with_ai_cleanup_and_no_gpu_runs_the_pass_on_the_cpu(
+    tmp_path: Path,
+    ai_pass: list[Sequence[Asset]],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tomecast import manifest
+
+    _a_card_to_use(monkeypatch, tmp_path)
+    args = ["convert", str(_story_txt(tmp_path)), "--ai-cleanup", "--yes", "--no-gpu"]
+    assert cli.main(args) == 0
+    out = capsys.readouterr().out
+    assert ai_pass == [manifest.AI_CLEANUP_ASSETS]
+    assert "Tidying up on the CPU (2 threads)." in out
+    assert [config.device for config in _DropAllServer.configs] == [None]
+
+
+def test_convert_with_ai_cleanup_on_a_busy_computer_says_it_takes_fewer_threads(
+    tmp_path: Path,
+    ai_pass: list[Sequence[Asset]],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tomecast.ai import cleanup_pass
+
+    monkeypatch.setattr(cleanup_pass, "voice_threads", lambda: 8)
+    monkeypatch.setattr(cleanup_pass, "idle_cpus", lambda: 1.5)  # of 16: a busy computer
+    assert cli.main(["convert", str(_story_txt(tmp_path)), "--ai-cleanup", "--yes"]) == 0
+    assert "Tidying up on the CPU (2 threads)." in capsys.readouterr().out
+    assert [config.threads for config in _DropAllServer.configs] == [2]
+
+
+def test_convert_with_ai_cleanup_says_why_the_card_isnt_used(
+    tmp_path: Path,
+    ai_pass: list[Sequence[Asset]],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tomecast.engines import llamacpp
+
+    _a_card_to_use(monkeypatch, tmp_path)
+    monkeypatch.setattr(llamacpp, "llama_devices", lambda *args: None)  # it can't list them
+    assert cli.main(["convert", str(_story_txt(tmp_path)), "--ai-cleanup", "--yes"]) == 0
+    captured = capsys.readouterr()
+    lines = captured.out.splitlines()
+    why = "The graphics cards couldn't be listed, so Tomecast runs the AI pass on the CPU."
+    where = lines.index(why)
+    assert lines[where + 1] == "Tidying up on the CPU (2 threads)."
+    assert why not in captured.err  # said once, before the pass
+
+
+class _LostCardServer(_DropAllServer):
+    """The judge's model on a card that stops working at its first question."""
+
+    def generate_json(
+        self, messages: object, schema: Mapping[str, Any], max_tokens: int, timeout: float
+    ) -> Any:
+        from tomecast.ai.llama import LlamaError
+
+        if self.config.gpu_layers:
+            raise LlamaError("llama-server isn't running")
+        return super().generate_json(messages, schema, max_tokens, timeout)
+
+
+def test_convert_with_ai_cleanup_carries_on_on_the_cpu_when_the_card_stops_working(
+    tmp_path: Path,
+    ai_pass: list[Sequence[Asset]],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tomecast.ai import cleanup_pass
+
+    _a_card_to_use(monkeypatch, tmp_path)
+    monkeypatch.setattr(cleanup_pass, "LlamaModel", _LostCardServer)
+    assert cli.main(["convert", str(_story_txt(tmp_path)), "--ai-cleanup", "--yes"]) == 0
+    captured = capsys.readouterr()
+    assert "Tidying up on the graphics card: NVIDIA GeForce RTX 3090." in captured.out
+    assert "The AI pass left out 2 lines." in captured.out  # every chapter was judged
+    assert (
+        "Note: The graphics card stopped working during the AI pass, so Tomecast carried on "
+        "with it on the CPU." in captured.err
+    )
+    assert [config.device for config in _DropAllServer.configs] == ["Vulkan0", None]
+    spoken_text = " ".join(FakeKokoro.texts)
     assert "It began. It went on." in spoken_text and "More of it." in spoken_text
 
 
@@ -1597,11 +1725,12 @@ def test_doctor_lists_the_ai_cleanup_add_on_without_downloading_it(
     from tomecast import manifest
 
     assert manifest.AI_CLEANUP_ADDON in manifest.ADDONS
-    assert manifest.AI_CLEANUP_ADDON.assets == manifest.AI_CLEANUP_ASSETS
+    # Its model: the llama.cpp build it also needs depends on the graphics card, as for OCR.
+    assert manifest.AI_CLEANUP_ADDON.assets == (manifest.LFM3_QAD_Q4_0,)
     assert cli.main(["doctor"]) == 0
     out = capsys.readouterr().out
     assert (
-        "  --ai-cleanup, AI cleanup (LFM3-1.7B by Liquid AI): not installed (1,065 MB, LFM Open "
+        "  --ai-cleanup, AI cleanup (LFM3-1.7B by Liquid AI): not installed (1,050 MB, LFM Open "
         "License v1.0; downloaded when first used, after asking)" in out
     )
     assert not (tmp_path / "data" / "models").exists()
