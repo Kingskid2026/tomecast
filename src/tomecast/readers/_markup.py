@@ -15,12 +15,15 @@ Books tag their own parts, and the walker uses the tags instead of guessing:
   tables, table of contents, index, landmarks or page list. A chapter that opens with such a
   section and has nothing else (the contents entry for a colophon) is dropped, so its title
   isn't read on its own.
-- **Notes:** a note reference (``epub:type="noteref"``, Gutenberg's note links) is wrapped in
-  :data:`~tomecast.book.MARKER_START` and :data:`~tomecast.book.MARKER_END`, so cleanup's
-  footnote-markers rule removes it, and note text (``epub:type`` footnote or endnote(s),
+- **Notes:** a note reference (``epub:type="noteref"``, Gutenberg's note links, and a plain
+  link into the book raised or bracketed as a note's label, see :func:`_is_noteref`) is
+  wrapped in :data:`~tomecast.book.MARKER_START` and :data:`~tomecast.book.MARKER_END`, so
+  cleanup's footnote-markers rule removes it, and note text (``epub:type`` footnote or endnote(s),
   Gutenberg's ``class="foot"``) is :attr:`~tomecast.book.Role.FOOTNOTE`, so the footnotes
   switch decides where it's read. The link from a note back to its reference ("↩",
-  Gutenberg's "(return)") is never read.
+  Gutenberg's "(return)") is never read. A raised number never runs into a number or word
+  before it ("1905<sup>1</sup>" is "1905 1", not "19051"; see
+  :meth:`DocumentWalker._ends_in_word`).
 - **Headings:** an ``<hgroup>``'s parts, and paragraphs typed title, subtitle or label, count
   as heading text when a chapter's opening headings are checked against its title.
 - **Captions:** a picture's caption (see :func:`_is_caption`) is
@@ -105,7 +108,12 @@ _NOTE_LABEL = re.compile(
     r"[\[(]?(?:\d{1,4}[a-z]?|[a-z]|[ivxlc]{1,6}|[*\u2020\u2021\u00a7\u00b6#\u2016]{1,3})[\])]?\.?",
     re.IGNORECASE,
 )
-_BACKLINK_TEXT = re.compile(r"[\u21a9\u2191\u2934\ufe0e\ufe0f\s]+|return", re.IGNORECASE)
+# A raised number's start: digits, a minus and digits ("10<sup>-6</sup>"), or a bracket and
+# digits ("1910<a>[2]</a>").
+_RAISED_NUMBER = re.compile(r"[\[(]?[-\u2212]?\d")
+_TRAILING_WORD = re.compile(r"[^\W_]+$")
+# Gutenberg's newer books put the brackets in the link: <a href="#footnote1tag">(return)</a>.
+_BACKLINK_TEXT = re.compile(r"[\u21a9\u2191\u2934\ufe0e\ufe0f\s]+|return|\(return\)", re.IGNORECASE)
 _CLOSING_BRACKETS = {"(": ")", "[": "]"}
 _STARTS_CLOSED = re.compile(r"\s*[)\]]")
 # Parts of a heading that aren't heading tags: <p epub:type="title"> in an <hgroup>.
@@ -271,10 +279,16 @@ class DocumentWalker:
         if name == "img":
             self._pieces.append(_Picture(normalize_whitespace(element.get("alt") or "")))
             return
-        if _is_noteref(element, name):
-            self._pieces.append(f"{MARKER_START}{element_text(element)}{MARKER_END}")
+        if _is_noteref(element, name, plain=self._has_text):
+            # A word break before a number that's kept (see _ends_in_word) goes
+            # inside the marker, so it's removed with the note reference.
+            label = element_text(element)
+            gap = " " if _RAISED_NUMBER.match(label) and self._ends_in_word() else ""
+            self._pieces.append(f"{MARKER_START}{gap}{label}{MARKER_END}")
             self._has_text = True
             return
+        if _starts_with_raised_number(element, name) and self._ends_in_word():
+            self._pieces.append(" ")  # "300<sup>3</sup>" is "300 3", not "3003"
         if (
             not self._caption_depth
             and (not self._heading_depth or self._heading_has_own_text)
@@ -304,6 +318,19 @@ class DocumentWalker:
                 self._after_heading.clear()
         self._note_depth -= is_note
         self._title_depth -= is_title
+
+    def _ends_in_word(self) -> bool:
+        """Return whether the paragraph so far ends in a number or word that a raised number
+        after it must be kept apart from, to be read as a number of its own: "1905<sup>1
+        </sup>" isn't "19051", and "1990s<sup>2</sup>" isn't "1990s2".
+
+        A single letter stays joined to it: Darwin's varieties "a<sup>1</sup>" and "m<sup>1
+        </sup>" are read "a one" with the letter's name, but "a 1" would be read with the word
+        "a". eSpeak reads a word and a number joined ("Paris2") as both anyway.
+        """
+        last = self._pieces[-1] if self._pieces else ""
+        word = _TRAILING_WORD.search(last) if isinstance(last, str) else None
+        return word is not None and (word[0][-1].isdigit() or len(word[0]) > 1)
 
     def _read_contents(self, element: etree._Element) -> None:
         self._add(element.text)
@@ -626,11 +653,21 @@ def _is_note(element: etree._Element) -> bool:
     )
 
 
-def _is_noteref(element: etree._Element, name: str) -> bool:
+def _is_noteref(element: etree._Element, name: str, *, plain: bool = True) -> bool:
     """Return whether an element is a note reference, like the "1" in ``stang,<a>1</a>``.
 
     Only short labels count ("1", "[12]", "iv", "*"), so a link around words is still read.
+    A reference is typed (``epub:type="noteref"``, ``role="doc-noteref"``), one of Project
+    Gutenberg's note links, or a plain link to a place in the book that's raised or bracketed
+    as a note's label is: ``<sup><a href="#fn1">1</a></sup>``, ``<a href="#fn1"><sup>1</sup>
+    </a>``, ``<a href="#fn1">[1]</a>``. A plain link that isn't (the "2" in ``see chapter <a
+    href="#ch2">2</a>``) is read, and so is a raised number without a link (``300<sup>3</sup>``):
+    either may be the book's text. Plain links count only with ``plain``, which the walker
+    gives only after text in the paragraph: one that opens a paragraph is the note's own
+    label, linking back to the reference ("[287] Or rather were…"), or a verse's number.
     """
+    if name == "sup":
+        return plain and _is_raised_note_link(element)
     if not element.attrib:
         return False
     typed = "noteref" in epub_types(element) or "doc-noteref" in tokens(element.get("role"))
@@ -638,8 +675,55 @@ def _is_noteref(element: etree._Element, name: str) -> bool:
         tokens(element.get("class")) & _NOTEREF_CLASSES
         or (element.get("id") or "").lower().startswith("linknoteref")
         or _link_target(element).startswith("linknote-")
+        or (plain and _is_plain_note_link(element))
     )
     return (typed or linked) and bool(_NOTE_LABEL.fullmatch(element_text(element)))
+
+
+def _is_raised_note_link(sup: etree._Element) -> bool:
+    """Return whether a ``<sup>`` is all a note's label and holds a link into the book, like
+    ``<sup><a href="#fn1">1</a></sup>`` or ``<sup>[<a href="#fn1">1</a>]</sup>``."""
+    return bool(_NOTE_LABEL.fullmatch(element_text(sup))) and any(
+        _is_link_within_book(link) for link in descendants(sup, "a")
+    )
+
+
+def _is_plain_note_link(link: etree._Element) -> bool:
+    """Return whether a link without a note's tags still shows itself as one: it points into
+    the book, and it's raised (in a ``<sup>``, or around one) or its label is in square
+    brackets ("[2]"). Its text is checked by the caller."""
+    if not _is_link_within_book(link):
+        return False
+    if element_text(link).startswith("["):
+        return True
+    return any(local_name(inner) == "sup" for inner in link.iterdescendants()) or any(
+        local_name(outer) == "sup"
+        for outer in takewhile(
+            lambda outer: local_name(outer) not in _BLOCK_TAGS, link.iterancestors()
+        )
+    )
+
+
+def _is_link_within_book(link: etree._Element) -> bool:
+    """Return whether a link points to a place in the book: ``#id``, or ``file.xhtml#id``
+    without a scheme or host, not a web page."""
+    path, hash_mark, fragment = (link.get("href") or "").strip().partition("#")
+    return bool(hash_mark and fragment) and ":" not in path and not path.startswith("//")
+
+
+def _starts_with_raised_number(element: etree._Element, name: str) -> bool:
+    """Return whether an element is a ``<sup>``, or a link labelled like a note, whose text
+    starts with a number ("1", "-6", "[2]"), which must not run into a number or word before
+    it."""
+    if name == "sup":
+        text = element_text(element)
+    elif name == "a" and _is_link_within_book(element):
+        text = element_text(element)
+        if not _NOTE_LABEL.fullmatch(text):
+            return False
+    else:
+        return False
+    return bool(_RAISED_NUMBER.match(text))
 
 
 def _is_backlink(element: etree._Element, name: str) -> bool:
@@ -1141,9 +1225,18 @@ def _repeats(heading: str, title: str) -> bool:
     Case, whitespace and punctuation are ignored, and roman numerals count as numbers, so the
     heading "CHAPTER 1. Loomings" repeats the title "Chapter I. Loomings", and so does
     "Loomings". Matching whole words keeps "Chapter 1" from matching "Chapter 10". Note
-    references are left out: "The Rose³" repeats "The Rose".
+    references are left out: "The Rose³" repeats "The Rose". A title that kept them, as a
+    table of contents copied from the heading may ("CHAPTER XVIII.[1] CONCERNING…"), is
+    repeated by the heading with them.
     """
-    heading_words, title_words = _comparable_words(heading), _comparable_words(title)
+    title_words = _comparable_words(title)
+    if MARKER_START in heading and _same_words(_comparable_words(_unmarked(heading)), title_words):
+        return True
+    return _same_words(_comparable_words(heading), title_words)
+
+
+def _same_words(heading_words: Sequence[str], title_words: Sequence[str]) -> bool:
+    """Return whether a heading's words are the title's, or a run of words in it."""
     if not heading_words or not title_words:
         return False
     if "".join(heading_words) == "".join(title_words):
