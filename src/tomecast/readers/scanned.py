@@ -1590,12 +1590,13 @@ def _numerals_apart(blocks: Sequence[_PageBlock], column_starts: Set[int]) -> No
     rules reader has it, not run into the text before or after it ("II The night was").
 
     Only where a section's number can be, and before a line that doesn't start in lowercase.
-    A numeral of two letters or more ("II", "IV") can be one anywhere, with text after it on
-    the page. A one-letter numeral ("I", "V", "L") must be first on the page or in its
-    column (``column_starts``, the id() of each column's first block), or come right after a
-    heading or a line that ended a sentence: a line that's only "I." or "L" in the middle of
-    a sentence ("taller by a head than / I. / We went", "designating by K / L / the
-    fraction"), even one the layout model boxed on its own, stays in it."""
+    A numeral of two letters or more made of I, V and X ("II", "IV", "XIV") can be one
+    anywhere, before a line that starts with a capital letter. Any other numeral must be
+    first on the page or in its column (``column_starts``, the id() of each column's first
+    block), or come right after a heading or a line that ended a sentence: a line that's
+    only "I." or "L" in the middle of a sentence ("taller by a head than / I. / We went",
+    "designating by K / L / the fraction"), or a figure's two letters ("three times / CD. /
+    2. ABCD is"), even one the layout model boxed on its own, stays in it."""
     flow: list[tuple[_PageBlock, bool]] = []  # the text, and whether a heading came before
     heading = False
     for block in blocks:
@@ -1613,7 +1614,11 @@ def _numerals_apart(blocks: Sequence[_PageBlock], column_starts: Set[int]) -> No
         before = flow[number - 1][0] if number > 0 else None
         after = flow[number + 1][0] if number + 1 < len(flow) else None
         starts = (
-            (len(text.rstrip(".")) > 1 and after is not None)
+            (
+                _SMALL_NUMERAL.fullmatch(text) is not None
+                and after is not None
+                and _opens(after.lines[0].text)
+            )
             or after_heading
             or id(block) in column_starts
             or before is None
@@ -1624,6 +1629,20 @@ def _numerals_apart(blocks: Sequence[_PageBlock], column_starts: Set[int]) -> No
         block.continues = False
         if after is not None:
             after.continues = False
+
+
+# A section number that a figure's letters ("CD", "DC", "CM") or the pronoun ("I") seldom are.
+_SMALL_NUMERAL = re.compile(r"[IVX]{2,}\.?")
+
+
+def _opens(text: str) -> bool:
+    """Whether ``text`` starts with a capital letter, after any quotes or brackets."""
+    for character in text:
+        if character.isalpha():
+            return character.isupper()
+        if not character.isspace() and character not in "\"'([\u2018\u201c":
+            return False
+    return False
 
 
 # A page number in square brackets run onto the first or last line: "[24] Della" or

@@ -1489,15 +1489,25 @@ def test_a_one_letter_line_in_a_sentence_stays_in_it(
         # it on the page, stays in the sentence.
         ("in the reign of\nII\nand after", ["in the reign of II and after"]),
         ("in the reign of Henry\nIV", ["in the reign of Henry IV"]),
+        # A figure's two letters before a numbered line, as in Euclid's exercises (found on
+        # Gutenberg 21076), and a numeral with C, D, L or M in it: only after a sentence's end.
+        (
+            "the arc AB is equal to three times\nCD.\n2. If two chords cut, the parts are equal.",
+            [
+                "the arc AB is equal to three times CD.",
+                "2. If two chords cut, the parts are equal.",
+            ],
+        ),
+        ("and the angle at\nDC\nIs equal to it.", ["and the angle at DC Is equal to it."]),
     ],
 )
 def test_a_numeral_of_two_letters_or_more_is_read_apart_after_unended_verse(
     tmp_path: Path, reply: str, spoken: list[str]
 ) -> None:
     """A section's number in the same box as a stanza that doesn't end in a full stop is read
-    on its own, as the rules reader has it, not run into the verse. Only one-letter numerals
-    ("I", "L") clash with the pronoun and a formula's letters, so only they need the line
-    before to end a sentence."""
+    on its own, as the rules reader has it, not run into the verse. A numeral of I, V and X
+    is seldom anything else; "I" and "L" clash with the pronoun and a formula's letters, and
+    "CD" or "DC" with a figure's, so those need the line before to end a sentence."""
     path = build_pdf(tmp_path / "verse.pdf", [_scan()])
     pages = {0: ScannedPage(0, (_block(reply, (54, 300, 378, 500)),))}
     book = clean(read_pdf(path, scanned=ScannedText(pages))).book
