@@ -1252,7 +1252,7 @@ def _join_drop_caps(segments: Sequence[_Segment]) -> list[_Segment]:
             lines = [*beside, *clear]
             limit = min(looks, DROP_CAP_LOOKS)  # the lines below it may look at
             block, looked = _set_beside(
-                cap, [segment for _, segment in lines], box, pool, baselines, now, limit
+                cap, [segment for _, segment in lines], pool, baselines, now, limit
             )
             looks -= looked
             if block:
@@ -1294,7 +1294,6 @@ def _join_drop_caps(segments: Sequence[_Segment]) -> list[_Segment]:
 def _set_beside(
     cap: _Segment,
     lines: Sequence[_Segment],
-    box: float,
     pool: Sequence[_Segment],
     baselines: Sequence[float],
     now: Mapping[int, _Segment | None],
@@ -1313,8 +1312,9 @@ def _set_beside(
     the same size, and so does the one after it. Then it's a label, read where it stands, as
     before. Anything else is the drop cap's paragraph: its next line back at the margin, or
     a new paragraph or a quote with an indent of its own, a space above it or smaller type.
-    A new paragraph whose first line happens to start where the block does is told by its
-    second line, back at the margin. When it can't be told (no line after the one that
+    A new paragraph (or a list, or verse) whose first line happens to start where the block
+    does is told by its second line, which doesn't: back at the margin, indented further, or
+    in another size. When it can't be told (no line after the one that
     lines up, a quote set like the block, too many segments to look at), the initial is read
     where it stands, as before.
     """
@@ -1328,6 +1328,7 @@ def _set_beside(
         -0.2 * size <= ordered[0].x0 - edge <= 0.75 * size
     ):
         return False, 0
+    right = max(segment.x1 for segment in ordered)  # a line below starts short of this
     step, baseline, looked = max(steps), ordered[-1].baseline, 0
     starts: list[_Segment | None] = []  # where the next line below starts, then the one after
     while len(starts) < 2:
@@ -1336,13 +1337,13 @@ def _set_beside(
         if high - low > limit - looked:
             return False, limit  # too many to look at: read the initial where it stands
         looked += high - low
-        first: _Segment | None = None  # the line's first segment under the cap's box
+        first: _Segment | None = None  # the line's first segment under the block
         for original in pool[low:high]:
             segment = now.get(id(original), original)
             if (
                 segment is not None
                 and DROP_CAP_RATIO * segment.size <= cap.size
-                and cap.x0 - segment.size <= segment.x0 <= box + segment.size
+                and cap.x0 - segment.size <= segment.x0 < right
                 and (first is None or segment.x0 < first.x0)
             ):
                 first = segment
@@ -1357,7 +1358,9 @@ def _set_beside(
     if len(starts) < 2:
         return True, looked  # nothing below, or a line that isn't the block's
     after = starts[1]
-    if after is not None and after.x0 < edge - 0.5 * after.size:
+    if after is not None and (
+        abs(after.x0 - edge) > 0.2 * after.size or abs(after.size - size) > 0.05 * size
+    ):
         return True, looked  # a new paragraph lined up with the block: its next line isn't
     return False, looked  # the block carries on below the cap: a label in the margin
 
@@ -1380,11 +1383,21 @@ def _stands_alone(
     on the page, in any case, so a name like "ADAM" ("A" + "DAM") that the page names again
     is joined. If in doubt, the letters are joined, as the page draws them: no letter is
     lost either way.
+
+    Any initial stands alone when the line's first word is a capital followed by lowercase
+    ("What", "It", "Mr"): the rest of a drop cap's word never starts that way ("he", "NE",
+    "LICE"), so it's a label in the margin ("Q" + "What is…" reads "Q What is…", not
+    "QWhat"), or a word of its own ("A" + "Christmas").
     """
     letters = "".join(char.text for char in initial if char.text.isalpha()).lower()
-    if len(letters) != 1 or not line or not line[0].text.isalpha():
+    if not letters or not line or not line[0].text.isalpha():
         return False
-    rest = next(_words(line), "").lower()
+    word = next(_words(line), "")
+    if len(word) > 1 and word[0].isupper() and word[1].islower():
+        return True
+    if len(letters) != 1:
+        return False
+    rest = word.lower()
     common = _common_words()
     return (
         letters in common
