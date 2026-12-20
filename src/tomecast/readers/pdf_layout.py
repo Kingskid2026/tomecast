@@ -520,8 +520,10 @@ def _column_blocks(
             elif role is Role.BODY:
                 flush = first.x0 <= margin + 0.8 * first.size
                 top_of_column = not blocks
-                block.continues = flush and (
-                    top_of_column or _first_letter_is_lowercase(first.text)
+                block.continues = (
+                    flush
+                    and not block.out_of_place  # a caption's block's rest: see _join_captions
+                    and (top_of_column or _first_letter_is_lowercase(first.text))
                 )
             else:
                 block.continues = False

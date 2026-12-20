@@ -376,6 +376,147 @@ def test_a_paragraph_split_by_a_page_break_is_joined_past_its_sidenotes() -> Non
     assert at_end.book.chapters[0].paragraphs == (*text, note)
 
 
+@pytest.mark.parametrize("captions", [True, False], ids=["captions-out", "captions-read"])
+def test_a_paragraph_a_figure_cut_is_joined_past_its_caption(captions: bool) -> None:
+    """A PDF marks a caption, and the lines it leaves (maybe its tail), as out of place. A
+    paragraph a figure cut is joined past them, as past a sidenote, and they're read after
+    it, so the tail isn't read inside the cut sentence. Nothing joins them either."""
+    blocks = (
+        Block(("then she looked at the sides of the well, and",), page=0),
+        Block(("Figure 3: Alice, falling down the rabbit-hole, takes",), page=1, out_of_place=True),
+        Block(("a jar from one of the shelves.",), page=1, out_of_place=True),
+        Block(("noticed that they were filled with cupboards.",), page=1, continues=True),
+    )
+    book = Book("B", (), None, (), raw=(RawChapter("One", blocks),))
+
+    result = clean(book, CleanupOptions(captions=captions))
+
+    caption = () if captions else ("Figure 3: Alice, falling down the rabbit-hole, takes",)
+    assert result.book.chapters[0].paragraphs == (
+        "then she looked at the sides of the well, and noticed that they were filled with "
+        "cupboards.",
+        *caption,
+        "a jar from one of the shelves.",
+    )
+
+
+def test_a_cut_caption_tail_is_carried_on_where_the_paragraph_before_it_ended() -> None:
+    """A caption's tail read out of place may itself be cut ("…Some grasses can" over "be
+    hard to tell apart."). Where the paragraph before the figure ended a sentence, the
+    block that carries on joins the tail, not that paragraph. Where both are cut, the
+    paragraph before the figure wins, as it's the text's own."""
+    blocks = (
+        Block(("Maps are checked against aerial photographs.",), page=0),
+        Block(("Figure 2: Invasive annual grass in a",), page=0, out_of_place=True),
+        Block(("photograph of the range. Some grasses can",), page=0, out_of_place=True),
+        Block(("be hard to tell apart.",), page=0, continues=True),
+        Block(("then she looked at the sides of the well, and",), page=1),
+        Block(("Figure 3: Alice, falling, takes",), page=1, out_of_place=True),
+        Block(("a jar from one of the shelves, as drawn by",), page=1, out_of_place=True),
+        Block(("noticed that they were filled with cupboards.",), page=1, continues=True),
+    )
+    book = Book("B", (), None, (), raw=(RawChapter("One", blocks),))
+
+    assert clean(book).book.chapters[0].paragraphs == (
+        "Maps are checked against aerial photographs.",
+        "photograph of the range. Some grasses can be hard to tell apart.",
+        "then she looked at the sides of the well, and noticed that they were filled with "
+        "cupboards.",
+        "a jar from one of the shelves, as drawn by",
+    )
+
+
+@pytest.mark.parametrize(
+    "tail", ["a jar from one of the shelves, as drawn by John Tenniel", "as drawn by"]
+)
+def test_a_caption_tail_with_no_full_stop_is_not_joined_by_a_capitalised_block(tail: str) -> None:
+    """Many captions have no full stop, and a block at the top of a page carries on just
+    by starting flush. So where the paragraph before the figure ended a sentence, a block
+    that starts with a capital isn't joined onto the caption's tail: nothing shows the tail
+    was cut. It's read as a paragraph of its own, as it was before captions were kept to
+    their own lines."""
+    blocks = (
+        Block(("Then she looked at the sides of the well.",), page=0),
+        Block(("Figure 3: Alice, falling down the rabbit-hole, takes",), page=0, out_of_place=True),
+        Block((tail,), page=0, out_of_place=True),
+        Block(("The rabbit-hole went straight on like a tunnel.",), page=1, continues=True),
+    )
+    book = Book("B", (), None, (), raw=(RawChapter("One", blocks),))
+
+    assert clean(book).book.chapters[0].paragraphs == (
+        "Then she looked at the sides of the well.",
+        tail,
+        "The rabbit-hole went straight on like a tunnel.",
+    )
+
+
+@pytest.mark.parametrize(
+    ("end", "joined"), [("Anglo-", "Anglo-Saxon"), ("Anglo\u00ad", "AngloSaxon")]
+)
+def test_a_caption_tail_ending_in_a_broken_word_is_carried_on(end: str, joined: str) -> None:
+    """A hyphen right after a letter, or a soft hyphen, at the end of a caption's tail is a
+    word broken over the line, so the block that carries on joins it even when it starts
+    with a capital."""
+    blocks = (
+        Block(("Then she looked at the sides of the well.",), page=0),
+        Block(("Figure 3: A map of the",), page=0, out_of_place=True),
+        Block((f"old {end}",), page=0, out_of_place=True),
+        Block(("Saxon kingdoms.",), page=1, continues=True),
+    )
+    book = Book("B", (), None, (), raw=(RawChapter("One", blocks),))
+
+    assert clean(book).book.chapters[0].paragraphs == (
+        "Then she looked at the sides of the well.",
+        f"old {joined} kingdoms.",
+    )
+
+
+DASHES = [" -", "--", " --", "\u2014", " \u2014", " \u2013"]
+
+
+@pytest.mark.parametrize("dash", DASHES, ids=repr)
+def test_a_caption_tail_ending_in_a_dash_keeps_off_a_capitalised_block(dash: str) -> None:
+    """A dash (set apart, two hyphens, an en or em dash) may end a caption, or a line of
+    verse set under it, as well as cut it. So where the paragraph before the figure ended a
+    sentence, a block that starts with a capital isn't joined onto a tail that ends in one:
+    it's read as a paragraph of its own. Joined, the tail ran into the next page's first
+    sentence ("…by John Tenniel - The rabbit-hole went…")."""
+    tail = f"a jar from one of the shelves, by John Tenniel{dash}"
+    blocks = (
+        Block(("Then she looked at the sides of the well.",), page=0),
+        Block(("Figure 3: Alice, falling down the rabbit-hole, takes",), page=0, out_of_place=True),
+        Block((tail,), page=0, out_of_place=True),
+        Block(("The rabbit-hole went straight on like a tunnel.",), page=1, continues=True),
+    )
+    book = Book("B", (), None, (), raw=(RawChapter("One", blocks),))
+
+    assert clean(book).book.chapters[0].paragraphs == (
+        "Then she looked at the sides of the well.",
+        tail,
+        "The rabbit-hole went straight on like a tunnel.",
+    )
+
+
+@pytest.mark.parametrize("dash", DASHES, ids=repr)
+def test_a_caption_tail_ending_in_a_dash_is_carried_on_in_lowercase(dash: str) -> None:
+    """After a dash, a block that starts in lowercase still carries the tail on, as it does
+    after any tail that stops partway through a sentence."""
+    tail = f"a map of the old Saxon kingdoms{dash}"
+    blocks = (
+        Block(("Then she looked at the sides of the well.",), page=0),
+        Block(("Figure 3: Alice, falling down the rabbit-hole, takes",), page=0, out_of_place=True),
+        Block((tail,), page=0, out_of_place=True),
+        Block(("as drawn in 1865.",), page=1, continues=True),
+    )
+    book = Book("B", (), None, (), raw=(RawChapter("One", blocks),))
+
+    paragraphs = clean(book).book.chapters[0].paragraphs
+    assert paragraphs[0] == "Then she looked at the sides of the well."
+    assert len(paragraphs) == 2
+    assert paragraphs[1].startswith("a map of the old Saxon kingdoms")
+    assert paragraphs[1].endswith("as drawn in 1865.")
+
+
 def test_a_chapter_of_only_notes_goes_whole_with_them_and_keeps_its_name_otherwise() -> None:
     notes = RawChapter("Notes", (Block(("A note.",), role=Role.FOOTNOTE),))
     story = RawChapter("One", (Block(("The story.",)),))

@@ -384,6 +384,9 @@ def find_furniture(raw: Sequence[RawChapter]) -> frozenset[tuple[int, int]]:
 
 _HYPHENS = ("-", "\u2010")
 _SOFT_HYPHEN = "\u00ad"
+# A word broken over a line: a hyphen right after a letter or digit ("Anglo-"), not a dash
+# set apart ("Wessex -") or typed as two hyphens ("Wessex--"), or a soft hyphen.
+_BROKEN_WORD = re.compile(r"(?:[^\W_][-\u2010]|\u00ad)$")
 # Words that keep their hyphen when a line breaks after it: "twenty-/one", "self-/made".
 _KEEP_HYPHEN_AFTER = frozenset(
     {
@@ -524,46 +527,100 @@ def _join_fragments(blocks: Sequence[Block]) -> list[Block]:
     halves (a PDF reads a sidenote after the paragraph it starts beside) are passed over:
     the paragraph is joined, and they're read after it. A sidenote never joins anything,
     and nothing joins one.
+
+    Text read out of place (``Block.out_of_place``: a PDF caption, and the lines under it
+    that may be its tail) is passed over the same way, and never joins anything. But where
+    the paragraph before it ended a sentence and it was plainly cut ("…Some native grasses
+    can" over "be difficult to tell apart", or a word broken by a hyphen at its end), the
+    block that carries on joins it instead. A tail with no full stop, or one that ends in a
+    dash, before a block that starts with a capital isn't joined: captions often have no
+    full stop, and may end in a dash, and that block is most likely a new sentence.
     """
     result: list[Block] = []
-    at = -1  # where the last block in result that isn't a sidenote is
+    at = -1  # where the last block in result that isn't passed over is
     for block in blocks:
-        previous = result[at] if at >= 0 else None
-        if (
-            previous is not None
-            and block.continues
-            and not block.sidenote
-            and block.role is previous.role
-            and block.role in (Role.BODY, Role.FOOTNOTE)
-            and previous.band is None
-            and block.band is None
-            and carries_on(previous.lines, block.lines)
-        ):
-            result[at] = Block(
-                (*previous.lines, *block.lines),
-                previous.role,
-                previous.page,
+        joined = _joined_by(result, at, block)
+        if joined is not None:
+            before = result[joined]
+            result[joined] = Block(
+                (*before.lines, *block.lines),
+                before.role,
+                before.page,
                 None,
-                previous.continues,
+                before.continues,
+                out_of_place=before.out_of_place,
             )
         else:
-            if not block.sidenote:
+            if not (block.sidenote or block.out_of_place):
                 at = len(result)
             result.append(block)
     return result
+
+
+def _joined_by(result: Sequence[Block], at: int, block: Block) -> int | None:
+    """Where in ``result`` the block that ``block`` carries on is, or None if it carries on
+    none (see :func:`_join_fragments`). ``at`` is where the last block in ``result`` that
+    isn't passed over is (-1 for none)."""
+    if not block.continues or block.sidenote or block.out_of_place:
+        return None
+
+    def joins(before: Block) -> bool:
+        return (
+            block.role is before.role
+            and block.role in (Role.BODY, Role.FOOTNOTE)
+            and before.band is None
+            and block.band is None
+            and carries_on(before.lines, block.lines)
+        )
+
+    previous = result[at] if at >= 0 else None
+    aside = len(result) - 1 if result and result[-1].out_of_place else None
+    if previous is not None and joins(previous) and _unfinished(previous.lines):
+        return at
+    if aside is not None and joins(result[aside]) and _cut(result[aside].lines, block.lines):
+        return aside
+    if previous is not None and joins(previous):
+        return at
+    return None
+
+
+def _cut(before: Sequence[str], after: Sequence[str]) -> bool:
+    """Whether there's a strong sign that the lines ``after`` carry on the lines ``before``
+    out of place (a caption's tail): ``before`` ends in a word broken over the line (a
+    hyphen right after a letter or digit, "Anglo-", or a soft hyphen), or it stops partway
+    through a sentence and ``after`` starts in lowercase. A caption often has no full stop,
+    and a block at the top of a page is taken to carry on just by starting flush, so a
+    missing full stop alone isn't enough. Nor is a dash: one set apart (" -"), typed as two
+    hyphens ("--"), or an en or em dash may end a caption, or a line of verse set under it,
+    as well as cut it. So after a dash, only a block that starts in lowercase joins."""
+    last = _plain(before[-1]).rstrip() if before else ""
+    first = after[0].lstrip() if after else ""
+    if not last or not first:
+        return False
+    if _BROKEN_WORD.search(last):
+        return True
+    return _unfinished(before) and _starts_lowercase(first)
+
+
+def _unfinished(lines: Sequence[str]) -> bool:
+    """Whether the last of ``lines`` stops partway through a sentence: it ends in a hyphen
+    or a dash, or doesn't end a sentence."""
+    last = _plain(lines[-1]).rstrip() if lines else ""
+    if not last:
+        return False
+    return last.endswith((*_HYPHENS, _SOFT_HYPHEN, "\u2014", "\u2013")) or not (
+        _ENDS_SENTENCE.search(last)
+    )
 
 
 def carries_on(before: Sequence[str], after: Sequence[str]) -> bool:
     """Whether the lines ``after`` may carry on the text of the lines ``before``: its last
     line ends in a hyphen or a dash, or doesn't end a sentence, or ``after`` starts in
     lowercase."""
-    last = _plain(before[-1]).rstrip() if before else ""
     first = after[0].lstrip() if after else ""
-    if not last or not first:
+    if not first or not before or not _plain(before[-1]).strip():
         return False
-    if last.endswith((*_HYPHENS, _SOFT_HYPHEN, "\u2014", "\u2013")):
-        return True
-    return _starts_lowercase(first) or not _ENDS_SENTENCE.search(last)
+    return _unfinished(before) or _starts_lowercase(first)
 
 
 # --- Paragraph text: markers, links, captions -------------------------------------------------
