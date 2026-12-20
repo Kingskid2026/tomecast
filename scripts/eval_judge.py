@@ -5,6 +5,9 @@ Not part of the app or the test suite (it runs a real model). Usage::
     uv run python scripts/eval_judge.py --server PATH/llama-server --model PATH/model.gguf \\
         --threads 4 --out results.json [tests/data/judge/NAME.tsv ...]
 
+``--device Vulkan0`` runs it on that graphics card (with llama.cpp's Vulkan build as
+``--server``), with every layer there, as the AI pass does.
+
 With no files it uses every gold file in ``tests/data/judge``. Each file is one run of lines
 from a public-domain book, as Tomecast's readers give them, with chapter titles as lines of
 their own (as an untagged book looks). Each line has a gold label (``keep``, ``drop``,
@@ -37,7 +40,7 @@ from tomecast.ai.judge import (
     judge_lines,
     looks_like_sentence,
 )
-from tomecast.ai.llama import GREEDY, LIQUID_SAMPLING, LlamaServer
+from tomecast.ai.llama import GREEDY, LIQUID_SAMPLING, LlamaModel, judge_config
 
 KEEP, DROP, START, EITHER = "keep", "drop", "chapter_start", "either"
 GOLD = Path(__file__).resolve().parent.parent / "tests" / "data" / "judge"
@@ -183,6 +186,9 @@ def main() -> None:
     parser.add_argument("--model", type=Path)
     parser.add_argument("--rescore", type=Path, help="score a saved run with the current guards")
     parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument(
+        "--device", help="a card as `llama-server --list-devices` names it (Vulkan0); CPU if none"
+    )
     parser.add_argument("--context", type=int, default=16_384)
     parser.add_argument("--window", type=int, default=JudgeOptions().window_lines)
     parser.add_argument(
@@ -209,6 +215,7 @@ def main() -> None:
     results: dict[str, object] = {
         "model": args.model.name,
         "threads": args.threads,
+        "device": args.device or "cpu",
         "window": args.window,
         "context_lines": args.context_lines,
         "example": options.example,
@@ -217,13 +224,17 @@ def main() -> None:
         "load_average_before": os.getloadavg(),
     }
     start = time.monotonic()
-    with LlamaServer(
+    config = judge_config(
         args.server,
         args.model,
         threads=args.threads,
+        device=args.device,
         context=args.context,
-        thinking=args.thinking > 0,
         reasoning_budget=args.thinking or None,
+    )
+    with LlamaModel(
+        config,
+        thinking=args.thinking > 0,
         sampling=LIQUID_SAMPLING if args.sampling == "liquid" else GREEDY,
     ) as server:
         results["load_seconds"] = round(time.monotonic() - start, 1)

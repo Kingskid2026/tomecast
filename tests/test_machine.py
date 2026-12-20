@@ -425,3 +425,88 @@ def test_cpu_count_on_windows_is_the_systems_count(monkeypatch: pytest.MonkeyPat
     assert machine.cpu_count(platform="win32") == 6  # the branch Windows takes, on any system
     monkeypatch.setattr(os, "cpu_count", lambda: None)
     assert machine.cpu_count(platform="win32") == 2
+
+
+# --- Threads for llama.cpp on a busy computer ---------------------------------------------------
+
+
+def _stat(times: Mapping[int, tuple[int, int]]) -> str:
+    """A /proc/stat with each CPU's busy and idle ticks (the rest of its fields zero)."""
+    lines = ["cpu  1 2 3 4 5 6 7 8 0 0"]
+    for cpu, (busy, idle) in times.items():
+        # user nice system idle iowait irq softirq steal guest guest_nice
+        lines.append(f"cpu{cpu} {busy} 0 0 {idle} 0 0 0 0 0 0")
+    return "\n".join([*lines, "intr 12345 0 0", "ctxt 999", "btime 1700000000"]) + "\n"
+
+
+def _idle_between(
+    tmp_path: Path,
+    before: Mapping[int, tuple[int, int]],
+    after: Mapping[int, tuple[int, int]],
+    cpus: tuple[int, ...] = (0, 1, 2, 3),
+) -> float | None:
+    stat = tmp_path / "stat"
+    stat.write_text(_stat(before))
+    slept: list[float] = []
+
+    def sleep(seconds: float) -> None:  # the CPUs work on while it waits
+        slept.append(seconds)
+        stat.write_text(_stat(after))
+
+    idle = machine.idle_cpus(0.5, stat=stat, cpus=cpus, sleep=sleep)
+    assert slept == [0.5]
+    return idle
+
+
+def test_idle_cpus_counts_the_idle_time_of_the_cpus_it_may_run_on(tmp_path: Path) -> None:
+    before = {0: (100, 900), 1: (100, 900), 2: (100, 900), 3: (100, 900), 4: (0, 0)}
+    # CPU 0 idle throughout, CPU 1 busy throughout, CPU 2 half and half, CPU 3 idle; CPU 4
+    # busy too, but this process may not run there.
+    after = {0: (100, 950), 1: (150, 900), 2: (125, 925), 3: (100, 950), 4: (50, 0)}
+    assert _idle_between(tmp_path, before, after) == 2.5
+    # Waiting for the disk counts as idle.
+    stat = tmp_path / "stat"
+    stat.write_text("cpu0 0 0 0 100 0 0 0 0 0 0\n")
+
+    def sleep(seconds: float) -> None:
+        stat.write_text("cpu0 0 0 0 120 30 0 0 0 0 0\n")
+
+    assert machine.idle_cpus(stat=stat, cpus={0}, sleep=sleep) == 1.0
+
+
+def test_idle_cpus_is_unknown_when_proc_stat_cant_be_read(tmp_path: Path) -> None:
+    missing = tmp_path / "no-stat"
+    assert machine.idle_cpus(stat=missing, cpus={0}, sleep=lambda seconds: None) is None
+    garbled = tmp_path / "stat"
+    garbled.write_text("cpu0 lots of ticks\n")
+    assert machine.idle_cpus(stat=garbled, cpus={0}, sleep=lambda seconds: None) is None
+    # Nothing counted (no time passed on any CPU): unknown, not "all busy".
+    garbled.write_text(_stat({0: (5, 5)}))
+    assert machine.idle_cpus(stat=garbled, cpus={0}, sleep=lambda seconds: None) is None
+
+
+@pytest.mark.skipif(not Path("/proc/stat").exists(), reason="Linux's /proc/stat")
+def test_idle_cpus_reads_this_computer() -> None:
+    idle = machine.idle_cpus(0.05)
+    assert idle is not None and 0 <= idle <= machine.cpu_count()
+
+
+@pytest.mark.parametrize(
+    ("usual", "idle", "threads"),
+    [
+        (8, None, 8),  # unknown: the usual count, as the scan picks it
+        (8, 31.6, 8),  # an idle 32-thread desktop: never more than the usual count
+        (8, 15.6, 8),  # 16 CPUs, nearly all idle
+        (8, 12.0, 6),  # a few busy with other work: half the idle ones
+        (8, 7.4, 3),
+        (8, 0.3, 2),  # all busy: 2, which held up where 8 stalled
+        (4, 7.8, 4),  # a laptop with 8 logical CPUs, idle
+        (4, 5.0, 2),
+        (2, 3.9, 2),
+        (1, 0.0, 1),  # one thread is all the scan allows (a 2-CPU machine on battery)
+    ],
+)
+def test_llama_cpp_gets_half_the_idle_cpus_from_2_up_to_the_usual_count(
+    usual: int, idle: float | None, threads: int
+) -> None:
+    assert machine.model_threads(usual, idle) == threads

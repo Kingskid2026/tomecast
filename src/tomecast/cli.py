@@ -100,7 +100,7 @@ from tomecast.machine import (
     recommend,
     scan_machine,
 )
-from tomecast.manifest import ADDONS, ASSETS
+from tomecast.manifest import ADDONS, ASSETS, LFM3_QAD_Q4_0
 from tomecast.names import DEFAULT_MIN_COUNT, find_book_names
 from tomecast.packaging import OutputExistsError, PackagingError, stretch_wav
 from tomecast.playback import PLAYERS, find_player, play
@@ -620,7 +620,7 @@ def _convert(args: argparse.Namespace) -> int:
     if args.language is not None:  # for the rules, routing, the voice check and the tags
         book = dataclasses.replace(book, language=args.language)
     if args.ai_cleanup:
-        book = _ai_cleanup(book, root, assume_yes=args.yes)
+        book = _ai_cleanup(book, root, assume_yes=args.yes, use_gpu=_addon_gpu(args.gpu))
     cleaned = clean(book, _cleanup_options(args))
     book = cleaned.book
     chapters = cleaned.kept
@@ -1535,9 +1535,10 @@ def _text_prep(book: Book, book_path: Path | None, root: Path) -> tuple[TextPrep
     return TextPrep.for_language(book.language, fixes), warnings
 
 
-def _ocr_gpu(requested: bool | None) -> bool:
-    """Whether OCR uses the graphics card: as ``--gpu`` / ``--no-gpu`` say, else when a Vulkan
-    driver and a graphics device are there (quietly: the voice's own check says why not)."""
+def _addon_gpu(requested: bool | None) -> bool:
+    """Whether OCR and the AI cleanup pass may use the graphics card: as ``--gpu`` /
+    ``--no-gpu`` say, else when a Vulkan driver and a graphics device are there (quietly: the
+    voice's own check says why not)."""
     return requested is not False and vulkan_possible()
 
 
@@ -1545,7 +1546,7 @@ def _ocr_hint(book_path: Path, error: ScannedPdfError) -> str:
     """How to read a refused scan: "Run again with --ocr to read its 10 pages with OCR (about
     3 min here, after a 1.9 GB download, once)."."""
     root = data_dir()
-    use_gpu = _ocr_gpu(None)
+    use_gpu = _addon_gpu(None)
     try:
         offer = ocr.make_offer(
             book_path,
@@ -1608,7 +1609,7 @@ def _read_scan(
     if (why := ocr.layout_extra_missing()) is not None:
         raise CliError(why)
     root = data_dir()
-    use_gpu = _ocr_gpu(args.gpu)
+    use_gpu = _addon_gpu(args.gpu)
     threads = recommend(scan_machine()).threads
     try:
         offer = ocr.make_offer(
@@ -1893,8 +1894,9 @@ def _voice_text(engine: VoiceEngine, text: str, output: Path) -> None:
         concatenate_wavs(parts, output, gap_seconds=0.2)
 
 
-def _ai_cleanup(book: Book, root: Path, *, assume_yes: bool) -> Book:
-    """Run the AI cleanup pass (``--ai-cleanup``) and say what it did. It never stops the
+def _ai_cleanup(book: Book, root: Path, *, assume_yes: bool, use_gpu: bool) -> Book:
+    """Run the AI cleanup pass (``--ai-cleanup``) and say what it did, and where: on the
+    graphics card when ``use_gpu`` and there's one to use, else on the CPU. It never stops the
     conversion: if it can't run, the book is cleaned by the rules alone, with a note."""
     from tomecast.ai import cleanup_pass  # only loaded when the pass is asked for
 
@@ -1908,9 +1910,10 @@ def _ai_cleanup(book: Book, root: Path, *, assume_yes: bool) -> Book:
         for asset in missing:
             print(f"  • {asset.name} ({_megabytes(asset.size)})")
         print(f"Total: {cleanup_pass.gigabytes(total)}, saved in {root}")
-        licence = cleanup_pass.LICENCE
-        print(f"Licence: {licence.name}. {licence.summary}")
-        print(f"Read it at {licence.url}")
+        if LFM3_QAD_Q4_0 in missing:  # the model's licence, before the model is downloaded
+            licence = cleanup_pass.LICENCE
+            print(f"Licence: {licence.name}. {licence.summary}")
+            print(f"Read it at {licence.url}")
         if assume_yes:
             return True
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
@@ -1930,6 +1933,17 @@ def _ai_cleanup(book: Book, root: Path, *, assume_yes: bool) -> Book:
         printer.end_line()
         print(f"Tidying up with AI ({cleanup_pass.MODEL_NAME}, on this computer)…")
 
+    said: list[str] = []
+
+    def running(where: cleanup_pass.Running) -> None:
+        if where.card:
+            print(f"Tidying up on the graphics card: {where.card}.", flush=True)
+            return
+        if where.warning is not None:  # the card was wanted: why it isn't used
+            said.append(where.warning)
+            print(where.warning)
+        print(f"Tidying up on the CPU ({_plural(where.threads, 'thread')}).", flush=True)
+
     def chapter_done(done: int, total: int) -> None:
         if stream.isatty():
             stream.write(f"\r  AI pass: chapter {done:,} of {total:,}")
@@ -1944,11 +1958,15 @@ def _ai_cleanup(book: Book, root: Path, *, assume_yes: bool) -> Book:
         on_download=printer,
         progress=chapter_done,
         on_start=started,
+        use_gpu=use_gpu,
+        on_running=running,
     )
     printer.end_line()  # a download that stopped partway: the note goes on a line of its own
     if result.judged is not None:
         left_out = result.judged.dropped
         print(f"The AI pass left out {_plural(left_out, 'line')}.")
+    if result.warning and result.warning not in said:  # the card stopped working part way
+        print(f"Note: {result.warning}", file=sys.stderr)
     if result.note:
         print(f"Note: {result.note}", file=sys.stderr)
     return result.book

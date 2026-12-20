@@ -309,7 +309,9 @@ LFM3_QAD_Q4_0 = Asset(
     opt_in=True,
 )
 
-# What the AI cleanup pass downloads: llama.cpp's CPU build and the model (1.07 GB together).
+# What the AI cleanup pass downloads on the CPU: llama.cpp's CPU build and the model (1.07 GB
+# together). On a graphics card it downloads llama.cpp's Vulkan build instead of the CPU build
+# (1.08 GB), so a computer without one never needs the Vulkan build for it.
 AI_CLEANUP_ASSETS: tuple[Asset, ...] = (LLAMACPP_CPU, LFM3_QAD_Q4_0)
 
 
@@ -339,11 +341,12 @@ LFM3_LICENCE = LicenceNotice(
 )
 
 # The AI cleanup pass as an add-on (the licence's terms are shown, in full, before it's
-# downloaded: LFM3_LICENCE).
+# downloaded: LFM3_LICENCE). Its model; it also downloads llama.cpp's build for the CPU or the
+# graphics card (16 or 29 MB), whichever it runs on.
 AI_CLEANUP_ADDON = AddOn(
     name="AI cleanup (LFM3-1.7B by Liquid AI)",
     switch="--ai-cleanup",
-    assets=AI_CLEANUP_ASSETS,
+    assets=(LFM3_QAD_Q4_0,),
     licence=LFM3_LICENCE.name,
 )
 

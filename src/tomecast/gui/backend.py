@@ -81,7 +81,13 @@ from tomecast.gui.worker import (
 )
 from tomecast.hardware import short_name, vulkan_possible
 from tomecast.machine import recommend, scan_machine
-from tomecast.manifest import AI_CLEANUP_ASSETS, AUDIOCPP_VERSION, LFM3_LICENCE
+from tomecast.manifest import (
+    AI_CLEANUP_ASSETS,
+    AUDIOCPP_VERSION,
+    LFM3_LICENCE,
+    LFM3_QAD_Q4_0,
+    LLAMACPP_ASSETS,
+)
 from tomecast.names import Name
 from tomecast.oslayer import xdg_config_home
 from tomecast.packaging import portable_name
@@ -1959,9 +1965,12 @@ class Backend(QObject):
     # --- The AI pass ------------------------------------------------------------------------
 
     def _ai_installed(self) -> bool:
-        """Whether the AI pass's files are here, so ticking it downloads nothing."""
-        return not any(
-            needs_download(asset, self._data_root, verify=False) for asset in AI_CLEANUP_ASSETS
+        """Whether the AI pass's files are here, so ticking it asks nothing: its model and a
+        llama.cpp build (on a computer with a graphics card, the card's build may still be
+        downloaded the first time, as the voice's builds are)."""
+        root = self._data_root
+        return not needs_download(LFM3_QAD_Q4_0, root, verify=False) and any(
+            not needs_download(build, root, verify=False) for build in LLAMACPP_ASSETS
         )
 
     def _refresh_ai_note(self) -> None:
@@ -1993,7 +2002,7 @@ class Backend(QObject):
         self._ai_job = next(self._jobs)
         self._ai_cancel = threading.Event()
         self._jobRequested.emit(
-            AiCleanupJob(self._ai_job, self._raw_book, consented, self._ai_cancel)
+            AiCleanupJob(self._ai_job, self._raw_book, consented, self._ai_cancel, self._using_gpu)
         )
 
     def _run_waiting_ai(self) -> None:
@@ -2114,12 +2123,16 @@ class Backend(QObject):
         self._ai_job = None
         self._ai_cancel = None
         self._refresh_ai_note()
+        # Why it ran on the CPU when the card was wanted, then why it stopped, if it did.
+        said = ""
+        if result is not None:
+            said = " ".join(text for text in (result.warning, result.note) if text)
         if result is None or result.judged is None:
             # It didn't run: the book is cleaned by the rules alone, and the banner says why.
             self._update("aiCleanup", False)
             self._update("aiStep", "off")
-            if result is not None and result.note:
-                self._update("errorMessage", result.note)
+            if said:
+                self._update("errorMessage", said)
             return
         self._judged = result.judged
         self._ai_groups = result.judged.left_out()
@@ -2127,8 +2140,8 @@ class Backend(QObject):
         self._refresh_ai_list()
         self._update("aiStep", "done")
         self._apply_cleanup(keep_selection=True)
-        if result.note:  # it stopped partway: what it did is kept, and the banner says so
-            self._update("errorMessage", result.note)
+        if said:  # it stopped partway (what it did is kept), or the card wasn't used: why
+            self._update("errorMessage", said)
 
     @Slot(int, object)
     def _on_ai_restored(self, job: int, judged: JudgedBook) -> None:

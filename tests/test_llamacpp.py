@@ -9,6 +9,11 @@ from __future__ import annotations
 
 import json
 import os
+import signal
+import subprocess
+import sys
+import tempfile
+import textwrap
 import threading
 import time
 from collections.abc import Iterator
@@ -19,7 +24,7 @@ from typing import Any
 import pytest
 from fake_llama import fake_server
 
-from tomecast import manifest
+from tomecast import manifest, oslayer
 from tomecast.engines import llamacpp
 from tomecast.engines.llamacpp import (
     LlamaDevice,
@@ -284,9 +289,200 @@ def _alive(pid: int) -> bool:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
-    # A zombie (not reaped yet) counts as stopped.
-    status = Path(f"/proc/{pid}/status")
-    return not status.exists() or "zombie" not in status.read_text()
+    # A zombie (not reaped yet) counts as stopped. The process can be reaped between the
+    # check above and this read (/proc/<pid> then vanishes, or raises ProcessLookupError on
+    # read): that counts as stopped too.
+    try:
+        status = Path(f"/proc/{pid}/status").read_text()
+    except OSError:
+        return False
+    return "zombie" not in status
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="/proc")
+def test_a_server_reaped_while_it_is_checked_counts_as_stopped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The process can be reaped between ``os.kill(pid, 0)`` and the read of its status: the
+    read then raises (ProcessLookupError), which must mean "stopped", not fail the test."""
+    real = Path.read_text
+
+    def reaped(self: Path, *args: object, **kwargs: object) -> str:
+        if self.name == "status" and self.parent.name == str(os.getpid()):
+            raise ProcessLookupError(3, "No such process")
+        return real(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    assert _alive(os.getpid())
+    monkeypatch.setattr(Path, "read_text", reaped)
+    assert not _alive(os.getpid())
+
+
+@pytest.mark.parametrize("when", ["before the process", "after the process"])
+def test_a_stop_while_the_server_starts_ends_the_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    """The window's Stop can come while the server is being started. It's known as running
+    before its process is made, so the stop is never missed: the start fails at once, without
+    loading the model, and no server is left. The next start isn't stopped by it."""
+    start_tied = oslayer.start_tied  # what the runner starts servers with
+    made: list[int] = []
+
+    def stopped_meanwhile(*args: Any, **kwargs: Any) -> Any:
+        if when == "before the process":
+            stop_all_servers()
+        process = start_tied(*args, **kwargs)
+        made.append(process.pid)
+        if when == "after the process":
+            stop_all_servers()
+        return process
+
+    monkeypatch.setattr(llamacpp, "start_tied", stopped_meanwhile)
+    server = _server(tmp_path, FAKE_LIST_DELAY="0")
+    began = time.monotonic()
+    with pytest.raises(LlamaServerError, match="was stopped"):
+        server.start()
+    assert time.monotonic() - began < 10
+    assert server.pid is None and made and not _alive(made[0])
+    monkeypatch.setattr(llamacpp, "start_tied", start_tied)
+    with server:
+        assert server.chat({"messages": []}, timeout=30)["choices"]
+
+
+def _temporary_logs(folder: Path) -> set[Path]:
+    return set(folder.glob("tomecast-llama-*"))
+
+
+def test_a_server_without_a_log_leaves_no_file_behind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    temp = tmp_path / "tmp"
+    temp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp))
+    with _server(tmp_path) as server:
+        assert server.chat({"messages": []}, timeout=30)["choices"]
+        assert len(_temporary_logs(temp)) == 1  # the output goes somewhere while it runs
+    assert _temporary_logs(temp) == set()
+    # Nor does one that fails to start: its output is in the error, and the file is gone.
+    with pytest.raises(LlamaServerError, match="out of device memory"):
+        _server(tmp_path, FAKE_FAIL_START="1").start()
+    assert _temporary_logs(temp) == set()
+    with pytest.raises(LlamaServerError, match="couldn't be started"):
+        LlamaServer(_config(executable=tmp_path / "nowhere")).start()
+    assert _temporary_logs(temp) == set()
+
+
+def test_a_start_that_is_interrupted_leaves_no_server_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Ctrl-C (or any other error) while the model loads stops the server it started: the
+    caller never got it, so nothing else would."""
+    server = _server(tmp_path)
+    started: list[int] = []
+
+    def interrupted(self: LlamaServer) -> None:
+        assert self.pid is not None
+        started.append(self.pid)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(LlamaServer, "_wait_until_ready", interrupted)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            server.start()
+        assert server.pid is None
+        assert not _alive(started[0])
+    finally:
+        if started and _alive(started[0]):
+            os.kill(started[0], signal.SIGKILL)
+
+
+# Stands in for llama-server, and notes a SIGINT (a Ctrl-C) if one ever reaches it.
+_NOTES_CTRL_C = textwrap.dedent(
+    f"""\
+    #!{sys.executable}
+    import http.server, os, signal, sys
+
+    def noted(signum, frame):
+        with open(os.environ["FAKE_SIGNALS"], "a") as notes:
+            notes.write("SIGINT\\n")
+        os._exit(0)
+
+    signal.signal(signal.SIGINT, noted)
+    port = int(sys.argv[sys.argv.index("--port") + 1])
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+
+    http.server.HTTPServer(("127.0.0.1", port), Handler).serve_forever()
+    """
+)
+
+# Tomecast, in short: starts the server and works until it's stopped.
+_RUNS_THE_SERVER = textwrap.dedent(
+    """\
+    import sys, time
+    from pathlib import Path
+    from tomecast.engines.llamacpp import LlamaServer, ServerConfig
+
+    fake, log = Path(sys.argv[1]), Path(sys.argv[2])
+    with LlamaServer(ServerConfig(fake, fake.parent / "m.gguf", threads=1, log=log)) as server:
+        print(server.pid, flush=True)
+        time.sleep(60)
+    """
+)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="process groups and PR_SET_PDEATHSIG")
+@pytest.mark.parametrize("stop", ["ctrl-c", "tomecast killed"])
+def test_the_server_never_gets_ctrl_c_and_never_outlives_tomecast(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop: str
+) -> None:
+    """Tied to Tomecast's lifetime, as the voice engine is: a Ctrl-C in the terminal reaches
+    Tomecast, which stops the server, and never the server itself (its own shutdown would end
+    a request as an error, not a stop); and if Tomecast is killed (``kill -9``, the
+    out-of-memory killer), the server dies with it."""
+    fake = tmp_path / "llama-server"
+    fake.write_text(_NOTES_CTRL_C)
+    fake.chmod(0o755)
+    notes = tmp_path / "signals.txt"
+    monkeypatch.setenv("FAKE_SIGNALS", str(notes))
+    script = tmp_path / "run_the_server.py"
+    script.write_text(_RUNS_THE_SERVER)
+    pid = 0
+    # A session of its own, like a terminal's foreground job, so the Ctrl-C below can go to its
+    # whole process group (as a terminal sends it) without reaching pytest.
+    child = subprocess.Popen(
+        [sys.executable, str(script), str(fake), str(tmp_path / "log.txt")],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        assert child.stdout is not None
+        pid = int(child.stdout.readline())  # the server is ready
+        if stop == "ctrl-c":
+            os.killpg(child.pid, signal.SIGINT)  # what a terminal does on Ctrl-C
+        else:
+            child.kill()
+        child.wait(timeout=20)
+        deadline = time.monotonic() + 10
+        while _alive(pid):
+            assert time.monotonic() < deadline, "llama-server outlived Tomecast"
+            time.sleep(0.05)
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+        if pid and _alive(pid):
+            os.kill(pid, signal.SIGKILL)
+        if child.stdout is not None:
+            child.stdout.close()
+    assert not notes.exists()  # the Ctrl-C reached Tomecast alone
 
 
 # --- Which build, and which card --------------------------------------------------------------
@@ -467,3 +663,54 @@ def test_the_listing_comes_from_the_program(
     monkeypatch.setenv("FAKE_DEVICES", "  Vulkan0: Some Card (4096 MiB, 4000 MiB free)")
     assert llamacpp.llama_devices(program) == [LlamaDevice("Vulkan0", "Some Card", 4096, 4000)]
     assert llamacpp.llama_devices(tmp_path / "missing") is None
+
+
+def test_the_voice_engine_s_card_is_found_before_any_llama_cpp_build_is_there(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The cleanup pass asks which card the voice engine would use before it downloads a
+    llama.cpp build: a computer without one never needs the Vulkan build."""
+    _builds(tmp_path, monkeypatch, cpu=False, vulkan=False)
+    built_in = _twin(0, 14, "AMD Radeon 860M Graphics", "igpu")
+    _voice_lists(monkeypatch, tmp_path, [built_in, _twin(1, 20)])
+    found = llamacpp.voice_card(tmp_path)
+    assert isinstance(found, llamacpp.VoiceCard)
+    assert found.card == _twin(1, 20) and found.listed == (built_in, _twin(1, 20))
+    _voice_lists(monkeypatch, tmp_path, [])
+    assert llamacpp.voice_card(tmp_path) == llamacpp.VoiceCard(None)
+    _voice_lists(monkeypatch, tmp_path, None)  # the listing failed at once
+    assert llamacpp.voice_card(tmp_path) == llamacpp.CARD_NOT_LISTED
+    monkeypatch.setattr(llamacpp, "build_in_use", lambda asset, root: None)
+    assert llamacpp.voice_card(tmp_path) == llamacpp.NO_VOICE_BUILD
+
+
+def test_llama_cpp_names_the_voice_engine_s_card_or_says_why_not(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    devices = [
+        LlamaDevice("Vulkan0", RTX_3090, 24822, 2000),
+        LlamaDevice("Vulkan1", RTX_3090, 24822, 22800),
+    ]
+    monkeypatch.setattr(llamacpp, "llama_devices", lambda *args: devices)
+    listed = (_twin(0, 2), _twin(1, 23))
+    vulkan = Path("vulkan/llama-server")
+    # Twin cards: by place, as the voice engine numbers them (#157).
+    assert llamacpp.llama_device(vulkan, llamacpp.VoiceCard(listed[1], listed)) == devices[1]
+    assert llamacpp.llama_device(vulkan, llamacpp.VoiceCard(listed[0], listed)) == devices[0]
+    assert llamacpp.llama_device(vulkan, llamacpp.VoiceCard(None, listed)) == llamacpp.NO_CARD
+    other = _twin(0, 7, "Intel Arc A770")
+    found = llamacpp.VoiceCard(other, (other,))
+    assert llamacpp.llama_device(vulkan, found) == llamacpp.CARD_NOT_SEEN
+    monkeypatch.setattr(llamacpp, "llama_devices", lambda *args: None)
+    assert llamacpp.llama_device(vulkan, llamacpp.VoiceCard(listed[1], listed)) == (
+        llamacpp.CARD_NOT_LISTED
+    )
+
+
+def test_each_reason_is_one_sentence_naming_what_runs_on_the_cpu() -> None:
+    assert llamacpp.CARD_NO_ANSWER_NOTE == (
+        "The graphics card didn't answer in time, so Tomecast reads the pages on the CPU."
+    )
+    assert llamacpp.on_the_cpu(llamacpp.NO_CARD, "runs the AI pass") == (
+        "There's no graphics card worth using here, so Tomecast runs the AI pass on the CPU."
+    )

@@ -1,5 +1,5 @@
-"""Run a model with llama.cpp's ``llama-server``, for the AI add-ons (OCR now, the cleanup judge
-next). One small API, shared by every add-on:
+"""Run a model with llama.cpp's ``llama-server``, for the AI add-ons (OCR and the cleanup
+pass's judge). One small API, shared by every add-on:
 
 * :class:`ServerConfig` says which program and model files to run, and how (threads, the
   graphics card, the context size, any extra options).
@@ -10,15 +10,17 @@ next). One small API, shared by every add-on:
   sees the text as it grows), which the OCR add-on's loop guard needs.
 * :func:`placement` picks the build and the card: Tomecast's own llama.cpp build (manifest
   ``LLAMACPP_*``, #90), its Vulkan build on the graphics card the voice engine would use, and
-  its CPU build otherwise.
+  its CPU build otherwise. :func:`voice_card` and :func:`llama_device` are its two steps, for
+  an add-on that must know the card before it downloads a build (the cleanup pass).
 
 **Security.** The server listens on 127.0.0.1 only, on a free port, with a new random API key
 for each run (llama.cpp's ``--api-key``, handed over in its environment variable
 ``LLAMA_API_KEY`` so other users can't read it from the process list). Every request carries
 the key, so another program on the computer can't use the server. It's started tied to
-Tomecast (:func:`tomecast.oslayer.start_tied`), so it never outlives it, and
+Tomecast (:func:`tomecast.oslayer.start_tied`), so it never outlives it, in its own process
+group, so a Ctrl-C in the terminal reaches Tomecast (which stops it) and never the server.
 :func:`stop_all_servers` stops every running one at once (the window calls it when it
-closes).
+closes), a server still starting included.
 
 **Errors are errors.** A server that doesn't start, an error reply, an error sent part way
 through a streamed reply, and a stream that ends without saying it's finished all raise
@@ -261,6 +263,10 @@ class LlamaServer:
     def start(self) -> None:
         """Start the server and wait until the model is loaded.
 
+        It's known as running before its process is made, so :func:`stop_all_servers` can't
+        miss one that's starting: a stop before the process is there stops it as soon as it
+        is, and the start fails.
+
         Raises:
             LlamaServerError: if it can't be started, exits, or isn't ready within
                 ``config.start_timeout`` seconds (it's stopped first), or if it was aborted
@@ -271,6 +277,17 @@ class LlamaServer:
             return
         if self._aborted:
             raise LlamaServerError("llama-server was stopped")
+        with _RUNNING_LOCK:
+            _RUNNING.add(self)
+        try:
+            self._start()
+        except BaseException:
+            # Not ready, stopped, or interrupted while it waited (Ctrl-C): a server that
+            # isn't handed to the caller is never left running.
+            self.stop()
+            raise
+
+    def _start(self) -> None:
         self.port = _free_port()
         self._key = secrets.token_urlsafe(32)
         if self.config.log is not None:
@@ -287,19 +304,21 @@ class LlamaServer:
                     stdout=log,
                     stderr=subprocess.STDOUT,
                     env=env,
+                    # Its own process group, as for the voice engine: a Ctrl-C in the terminal
+                    # reaches Tomecast, which stops it, and never the server itself (whose own
+                    # shutdown would end a request as an error, not a stop). Windows has no
+                    # process groups, and Popen ignores this there.
+                    process_group=0,
                 )
         except OSError as error:
-            self._forget_log()
             raise LlamaServerError(f"llama-server couldn't be started: {error}") from error
         with self._lock:
             self._process = process
-        with _RUNNING_LOCK:
-            _RUNNING.add(self)
-        try:
-            self._wait_until_ready()
-        except BaseException:
-            self.stop()
-            raise
+            aborted = self._aborted
+        if aborted:  # stopped while the process was being made: it never loads the model
+            with contextlib.suppress(OSError):
+                process.kill()
+        self._wait_until_ready()
 
     def stop(self) -> None:
         """Stop the server and wait for it to exit. Safe to call more than once. A stopped
@@ -516,25 +535,32 @@ def parse_devices(text: str) -> list[LlamaDevice]:
 # other work, llama-server took up to 76 s and audio.cpp 43 s (two RTX 3090s, load ~120).
 LISTING_TIMEOUT = 120.0
 
-# Why the card that was wanted isn't used (one sentence each, said before reading starts).
-CARD_NO_ANSWER_NOTE = (
-    "The graphics card didn't answer in time, so Tomecast reads the pages on the CPU."
-)
-CARD_NOT_LISTED_NOTE = (
-    "The graphics cards couldn't be listed, so Tomecast reads the pages on the CPU."
-)
-NO_CARD_NOTE = "There's no graphics card worth using here, so Tomecast reads the pages on the CPU."
-NO_VOICE_BUILD_NOTE = (
-    "The voice engine's graphics card build isn't installed, so Tomecast reads the pages "
-    "on the CPU."
-)
-NO_LLAMA_BUILD_NOTE = (
-    "llama.cpp's graphics card build isn't installed, so Tomecast reads the pages on the CPU."
-)
-CARD_NOT_SEEN_NOTE = (
-    "llama.cpp doesn't see the graphics card the voice uses, so Tomecast reads the pages on "
-    "the CPU."
-)
+# Why the card that was wanted isn't used: the start of one sentence each, which
+# on_the_cpu() ends with what Tomecast then does on the CPU. Said before the work starts.
+CARD_NO_ANSWER = "The graphics card didn't answer in time"
+CARD_NOT_LISTED = "The graphics cards couldn't be listed"
+NO_CARD = "There's no graphics card worth using here"
+NO_VOICE_BUILD = "The voice engine's graphics card build isn't installed"
+NO_LLAMA_BUILD = "llama.cpp's graphics card build isn't installed"
+CARD_NOT_SEEN = "llama.cpp doesn't see the graphics card the voice uses"
+
+READING_PAGES = "reads the pages"  # what OCR does
+
+
+def on_the_cpu(why: str, work: str = READING_PAGES) -> str:
+    """The sentence for the user: ``why`` the card isn't used, so Tomecast does ``work`` on
+    the CPU ("The graphics card didn't answer in time, so Tomecast reads the pages on the
+    CPU.")."""
+    return f"{why}, so Tomecast {work} on the CPU."
+
+
+# OCR's sentences.
+CARD_NO_ANSWER_NOTE = on_the_cpu(CARD_NO_ANSWER)
+CARD_NOT_LISTED_NOTE = on_the_cpu(CARD_NOT_LISTED)
+NO_CARD_NOTE = on_the_cpu(NO_CARD)
+NO_VOICE_BUILD_NOTE = on_the_cpu(NO_VOICE_BUILD)
+NO_LLAMA_BUILD_NOTE = on_the_cpu(NO_LLAMA_BUILD)
+CARD_NOT_SEEN_NOTE = on_the_cpu(CARD_NOT_SEEN)
 
 
 def llama_devices(
@@ -630,49 +656,74 @@ class Placement:
 def placement(
     root: Path, use_gpu: bool, cancelled: Callable[[], bool] | None = None
 ) -> Placement | None:
-    """Where to run: on the graphics card the voice engine would use (``pick_device`` on what
-    its own Vulkan build lists), through llama.cpp's Vulkan build, when the card is wanted and
-    that build sees it; otherwise on the CPU, with whichever build is installed (the CPU
+    """Where to run: on the graphics card the voice engine would use (:func:`voice_card`),
+    through llama.cpp's Vulkan build, when the card is wanted and that build sees it
+    (:func:`llama_device`); otherwise on the CPU, with whichever build is installed (the CPU
     build, else the Vulkan build with ``--device none``), and with the ``reason`` if the card
     was wanted. ``None`` if no llama.cpp build is installed. Each listing waits up to
     :data:`LISTING_TIMEOUT` seconds, or until ``cancelled`` says the user stopped."""
     vulkan = executable(manifest.LLAMACPP_VULKAN, root)
-    reason: str | None = None
+    why: str | None = None
     if use_gpu and vulkan is None:
-        reason = NO_LLAMA_BUILD_NOTE
+        why = NO_LLAMA_BUILD
     elif use_gpu and vulkan is not None:
-        found = _card(root, vulkan, cancelled)
-        if isinstance(found, LlamaDevice):
-            return Placement(vulkan, found.name, found.description)
-        reason = found
+        found = voice_card(root, cancelled)
+        device = found if isinstance(found, str) else llama_device(vulkan, found, cancelled)
+        if isinstance(device, LlamaDevice):
+            return Placement(vulkan, device.name, device.description)
+        why = device
     cpu = executable(manifest.LLAMACPP_CPU, root) or vulkan
-    return Placement(cpu, reason=reason) if cpu is not None else None
+    if cpu is None:
+        return None
+    return Placement(cpu, reason=None if why is None else on_the_cpu(why))
 
 
-def _card(root: Path, vulkan: Path, cancelled: Callable[[], bool] | None) -> LlamaDevice | str:
-    """The llama.cpp device for the voice engine's card, or why there's none."""
+@dataclass(frozen=True, slots=True)
+class VoiceCard:
+    """The graphics card the voice engine would use (``card``, ``None`` if there's none worth
+    using: :func:`tomecast.hardware.pick_device`), and every card its Vulkan build lists
+    (``listed``), which tells two of the same card apart (:func:`device_for`)."""
+
+    card: GpuDevice | None
+    listed: tuple[GpuDevice, ...] = ()
+
+
+def voice_card(root: Path, cancelled: Callable[[], bool] | None = None) -> VoiceCard | str:
+    """The card the voice engine would use, as the voice engine's own Vulkan build lists the
+    cards, or why that can't be told: :data:`NO_VOICE_BUILD`, :data:`CARD_NO_ANSWER` or
+    :data:`CARD_NOT_LISTED`. The listing waits up to :data:`LISTING_TIMEOUT` seconds, or until
+    ``cancelled`` says the user stopped."""
     from tomecast.engines.audiocpp import AUDIOCPP_VULKAN, EXECUTABLE
 
     folder = build_in_use(AUDIOCPP_VULKAN, root)
     if folder is None:
-        return NO_VOICE_BUILD_NOTE
+        return NO_VOICE_BUILD
     began = time.monotonic()
     cards = list_devices(folder / EXECUTABLE, timeout=LISTING_TIMEOUT, cancelled=cancelled)
     if cards is None:
         return _no_listing(began)
-    card = pick_device(cards)
-    if card is None:
-        return NO_CARD_NOTE
+    return VoiceCard(pick_device(cards), tuple(cards))
+
+
+def llama_device(
+    vulkan: Path, found: VoiceCard, cancelled: Callable[[], bool] | None = None
+) -> LlamaDevice | str:
+    """The device that llama.cpp's Vulkan build (``vulkan``, its llama-server) has for the
+    voice engine's card, or why there's none: :data:`NO_CARD`, :data:`CARD_NO_ANSWER`,
+    :data:`CARD_NOT_LISTED` or :data:`CARD_NOT_SEEN`. Its listing waits as
+    :func:`voice_card`'s does."""
+    if found.card is None:
+        return NO_CARD
     began = time.monotonic()
     devices = llama_devices(vulkan, LISTING_TIMEOUT, cancelled)
     if devices is None:
         return _no_listing(began)
-    device = device_for(card, devices, cards)
-    return device if device is not None else CARD_NOT_SEEN_NOTE
+    device = device_for(found.card, devices, found.listed)
+    return device if device is not None else CARD_NOT_SEEN
 
 
 def _no_listing(began: float) -> str:
     """Why a listing that gave no answer didn't: it ran out of time, or it failed."""
     if time.monotonic() - began >= LISTING_TIMEOUT:
-        return CARD_NO_ANSWER_NOTE
-    return CARD_NOT_LISTED_NOTE
+        return CARD_NO_ANSWER
+    return CARD_NOT_LISTED
