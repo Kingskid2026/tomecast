@@ -52,7 +52,6 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
-import itertools
 import json
 import math
 import os
@@ -162,7 +161,7 @@ CUT_THROUGH_LINES = (
 )
 INK_SHARE = 0.6  # a pixel is ink if it's darker than this share of the paper's brightness
 LIVE_AFTER = 2  # pages read before the time left comes from this machine's own timing
-PIPELINE_VERSION = "7"  # part of the cache key: bump it when reading changes
+PIPELINE_VERSION = "8"  # part of the cache key: bump it when reading changes
 # Paragraphs in a column are read as one box up to this many square points: about a million
 # pixels at 144 dpi, within the nine tiles of about 448 x 448 MiniCPM-OCR cuts a picture
 # into, so the text isn't shrunk. Measured on a 1906 book: the same accuracy as box by box,
@@ -705,9 +704,9 @@ def read_block(
     loops, or a half of one line, is cut back to one copy of what it repeats. Each half must
     hold its share of ``least`` (by its printed lines), and the two together all of it. That's
     at most :data:`MOST_READS` reads (2 whole, 2 halves, 4 quarters). A box of one line isn't
-    split, but one the line finder sees as a single "line" taller than :data:`TALLEST_LINE`
-    (a skewed or noisy paragraph) is cut through the ink, and ``problem`` names it even if
-    the halves read cleanly. If every stage fails, the most text read (a loop cut back to one
+    split. Where :func:`_split` has to cut through the ink (a skewed, noisy or faint
+    paragraph, or a few lines with no gap near the middle), ``problem`` names it even if the
+    halves read cleanly. If every stage fails, the most text read (a loop cut back to one
     copy, the halves joined in reading order) is kept and ``problem`` says why.
     """
     seconds = 0.0
@@ -876,44 +875,67 @@ def split_box(image: PageImage, box: Box) -> tuple[Box, Box] | None:
 
 
 def _split(image: PageImage, box: Box) -> Split | None:
-    """Split a box in two at its emptiest row between a third and two thirds of the way down.
+    """Split a box in two, between two printed lines near the middle if it can.
 
     The cut lies between two printed lines, as :func:`printed_lines` finds them, so no line is
     cut through its letters: a box of one line (the descenders or the dot of an i under a
     nearly empty row are part of it) isn't split, since strips of its letters could be read as
-    other words. But a "line" taller than :data:`TALLEST_LINE` is several lines the finder
-    can't tell apart (a skewed, mottled or faint scan; a box with no ink found at all counts
-    as one such line): it's cut at its emptiest row anyway, and ``through`` says so, so the
-    page is named even if both halves read cleanly. ``None`` if the box is too small to split,
-    or has no row between two lines, nor in such a tall line, in that part."""
+    other words. In order:
+
+    1. The emptiest row between two lines, a third to two thirds of the way down.
+    2. Rows the line finder can't vouch for, in that third: a "line" taller than
+       :data:`TALLEST_LINE` is several lines it can't tell apart (a skewed or mottled scan),
+       and white taller than that, around or between the lines it found, may hold text too
+       faint to count as ink (a faded scan, where a speck of dust is the only "line"; a box
+       with no ink found at all is all such white). The cut is at the emptiest such row, and
+       ``through`` says so, so the page is named even if both halves read cleanly.
+    3. The gap between two lines nearest the middle, a sixth to five sixths of the way down:
+       a box of two or three lines whose gaps miss the middle third (a skewed line merged
+       with the next).
+    4. A box of two lines or more that has none of these is cut at its emptiest row in the
+       middle third, and ``through`` says so: the finder sees more than one line, so the box
+       isn't one line whose strips could pass for other words, and keeping only a whole read
+       cut back at its loop would drop the rest.
+
+    ``None`` if the box is too small to split, or is one line no taller than
+    :data:`TALLEST_LINE` with no tall white around it."""
     x0, y0, x1, y1 = image.clamp(box)
     rows = image.ink_rows((x0, y0, x1, y1))
     if len(rows) < 24:
         return None
     lines, _ = _line_spans(rows)
-    between = {
-        row
-        for (_, end, _), (begin, _, _) in itertools.pairwise(lines)
-        for row in range(end, begin + 1)
-    }
     tallest = TALLEST_LINE * image.scale
-    if lines:
-        tall = {
-            row for begin, end, _ in lines if end - begin > tallest for row in range(begin, end)
-        }
-    else:
-        tall = set(range(len(rows))) if len(rows) > tallest else set()
+    # The white around and between the lines: (first cut row, last cut row), inner or not.
+    edges = [0, *(row for begin, end, _ in lines for row in (begin, end)), len(rows)]
+    gaps = [
+        (edges[index], edges[index + 1], 0 < index < len(edges) - 2)
+        for index in range(0, len(edges), 2)
+    ]
+    between = [(begin, end) for begin, end, inner in gaps if inner and end - begin <= tallest]
+    unsure = {
+        row for begin, end, _ in gaps if end - begin > tallest for row in range(begin, end + 1)
+    } | {row for begin, end, _ in lines if end - begin > tallest for row in range(begin, end)}
     low, high = len(rows) // 3, 2 * len(rows) // 3
     middle = len(rows) // 2
-    through = False
-    candidates = [row for row in range(low, high) if row in between]
-    if not candidates:
-        candidates = [row for row in range(low, high) if row in tall]
-        through = True
-    if not candidates:
-        return None
-    cut = min(candidates, key=lambda row: (rows[row], abs(row - middle)))
-    return Split(((x0, y0, x1, y0 + cut), (x0, y0 + cut, x1, y1)), through)
+
+    def cut_at(candidates: Iterable[int], through: bool) -> Split:
+        cut = min(candidates, key=lambda row: (rows[row], abs(row - middle)))
+        return Split(((x0, y0, x1, y0 + cut), (x0, y0 + cut, x1, y1)), through)
+
+    clean = [row for begin, end in between for row in range(begin, end + 1) if low <= row < high]
+    if clean:
+        return cut_at(clean, through=False)
+    if doubtful := [row for row in range(low, high) if row in unsure]:
+        return cut_at(doubtful, through=True)
+    wide_low, wide_high = len(rows) // 6, 5 * len(rows) // 6
+    near = [(begin, end) for begin, end in between if wide_low <= end and begin < wide_high]
+    if near:
+        begin, end = min(near, key=lambda gap: abs((gap[0] + gap[1]) / 2 - middle))
+        inside = [row for row in range(begin, end + 1) if wide_low <= row < wide_high]
+        return cut_at(inside, through=False)
+    if len(lines) >= 2:
+        return cut_at(range(low, high), through=True)
+    return None
 
 
 class Printed(NamedTuple):

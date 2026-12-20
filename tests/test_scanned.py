@@ -67,6 +67,7 @@ from tomecast.readers.scanned import (
     Survey,
     TimeLeft,
     _page_to_pixel,
+    _split,
     cache_folder,
     cache_key,
     estimate_seconds,
@@ -809,6 +810,82 @@ def test_a_faint_paragraph_with_no_ink_found_is_split_and_named() -> None:
     # A faint box no taller than a line isn't split.
     small = PageImage(0, 300, 60, 900, b"\xc8" * (300 * 60 * 3), ink=128)
     assert split_box(small, (0, 0, 300, 60)) is None
+
+
+def _faint_box(*specks: int) -> PageImage:
+    """A 300 x 400 box of faint gray text, lighter than the ink threshold, with a 2 x 2 speck
+    of dust at each of the rows ``specks``."""
+    pixels = bytearray(b"\xc8" * (300 * 400 * 3))
+    for row in specks:
+        for y in (row, row + 1):
+            pixels[(y * 300 + 150) * 3 : (y * 300 + 152) * 3] = b"\x00" * 6
+    return PageImage(0, 300, 400, 900, bytes(pixels), ink=128)
+
+
+def test_a_faint_paragraph_with_a_speck_of_dust_is_still_split_and_named() -> None:
+    # torture-scan.pdf page 7 with one speck of dust: the speck is the only "line" the finder
+    # sees, so the box wasn't split at all, and a loop dropped the rest of the paragraph. The
+    # white under it is taller than a line, so it may hold faint text: cut there, and named.
+    # With a speck near the top and one near the bottom, the white between them was taken for
+    # the gap between two lines, and a cut through the faint text went unnamed.
+    for specks in ((10,), (10, 388)):
+        image = _faint_box(*specks)
+        box = (0, 0, 300, 400)
+        assert printed_lines(image, box).lines == len(specks)
+        split = _split(image, box)
+        assert split is not None and split.through
+        assert 400 // 3 <= split.halves[0][3] < 2 * 400 // 3
+        reader = FakeReader([LOOP, LOOP, "The first half.", "The second half."])
+        text, _, attempts, problem = read_block(reader, image, box, 4000)
+        assert (text, attempts) == ("The first half.\nThe second half.", 4)
+        assert problem == CUT_THROUGH_LINES
+
+
+def _spans_image(spans: Sequence[tuple[int, int, int]], height: int) -> PageImage:
+    """A box ``height`` rows tall, with ink from row ``begin`` to ``end`` ``width`` pixels wide
+    (of 30) for each (begin, end, width) in ``spans``."""
+    rows = ["." * 30] * height
+    for begin, end, width in spans:
+        rows[begin:end] = ["#" * width + "." * (30 - width)] * (end - begin)
+    return _image(rows)
+
+
+def test_a_box_of_three_lines_with_no_gap_in_the_middle_third_is_split_between_them() -> None:
+    # skew-sweep.pdf page 18: a 78-point box of 3 found lines (two printed lines merged into
+    # the middle one, 33 points tall), its gaps at 27% and 72% of its height. No gap lay in the
+    # middle third and no line was taller than TALLEST_LINE, so it wasn't split, and a whole
+    # read that looped a third of the way in lost the other two thirds. It's cut at the gap
+    # nearer the middle, between two lines, so the page isn't named.
+    image = _spans_image([(10, 50, 26), (56, 140, 26), (146, 190, 26)], 200)
+    box = (0, 0, image.width, image.height)
+    assert printed_lines(image, box).lines == 3
+    split = _split(image, box)
+    assert split is not None and not split.through
+    cut = split.halves[0][3]
+    assert 140 <= cut <= 146 and image.ink_rows((0, cut, image.width, cut + 1)) == [0]
+    words = [f"word{number}" for number in range(48)]
+    looped = " ".join(words[:16]) + " " + LOOP
+    top, bottom = " ".join(words[:32]), " ".join(words[32:])
+    reader = FakeReader([looped, looped, top, bottom])
+    text, _, attempts, problem = read_block(reader, image, box, 4000)
+    assert attempts == 4 and _words(text) == words and problem is None
+
+
+def test_a_box_of_lines_with_gaps_only_near_its_ends_is_cut_through_and_named() -> None:
+    # Three found lines, the middle one sparse and 144 rows tall (no taller than a line can
+    # be), with its gaps in the top and bottom sixths. A box the finder sees as more than one
+    # line is cut through its middle rather than keep only a whole read cut back at its loop,
+    # and the page is named.
+    image = _spans_image([(4, 28, 26), (32, 176, 4), (180, 196, 26)], 200)
+    box = (0, 0, image.width, image.height)
+    assert printed_lines(image, box).lines == 3
+    split = _split(image, box)
+    assert split is not None and split.through
+    assert 200 // 3 <= split.halves[0][3] < 2 * 200 // 3
+    reader = FakeReader([LOOP, LOOP, "The first half.", "The second half."])
+    text, _, attempts, problem = read_block(reader, image, box, 4000)
+    assert (text, attempts) == ("The first half.\nThe second half.", 4)
+    assert problem == CUT_THROUGH_LINES
 
 
 def test_a_half_that_loops_stays_named_when_its_quarters_read_cleanly() -> None:
