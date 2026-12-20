@@ -46,6 +46,28 @@ class FakeReader:
         return ReadResult(text, 2.0, stopped=guard(text))
 
 
+class PageReader:
+    """MiniCPM-OCR's stand-in that gives every read of a page the same reply (``replies`` by
+    0-based page), with the loop guard run on each: a page that loops loops however many
+    times, or in however many parts, it's read."""
+
+    def __init__(self, replies: Sequence[str]) -> None:
+        self.replies = list(replies)
+        self.calls = 0
+
+    def read(
+        self,
+        crop: Crop,
+        *,
+        max_tokens: int,
+        temperature: float,
+        guard: Callable[[str], str | None],
+    ) -> ReadResult:
+        self.calls += 1
+        text = self.replies[crop.page]
+        return ReadResult(text, 2.0, stopped=guard(text))
+
+
 class FakeDetector:
     """The layout model's stand-in: one text box on every page."""
 

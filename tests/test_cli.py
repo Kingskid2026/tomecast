@@ -23,7 +23,7 @@ from typing import Any, ClassVar, NoReturn
 
 import pytest
 from epub_factory import NavPoint, Page, build_epub, without_file
-from fake_ocr import LOOP, FakeReader, no_real_ocr
+from fake_ocr import LOOP, FakeReader, PageReader, no_real_ocr
 from fake_speech import FakeKokoroServer, FakeRecogniserServer, skipping, write_speech
 from format_factory import book_in_format
 from machine_factory import ON_BATTERY, PLUGGED_IN, pin_machine
@@ -3860,7 +3860,7 @@ def test_ctrl_c_while_reading_pages_keeps_them_and_the_next_run_carries_on(
 def test_a_page_read_only_in_part_is_named_and_its_text_kept(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    no_real_ocr(monkeypatch, FakeReader([SCANNED[0], *[LOOP] * 4, SCANNED[2]]))
+    no_real_ocr(monkeypatch, PageReader([SCANNED[0], LOOP, SCANNED[2]]))
 
     assert cli.main(["convert", str(_scan_pdf(tmp_path)), "--ocr"]) == 0
 

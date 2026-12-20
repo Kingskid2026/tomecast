@@ -109,7 +109,7 @@ from tomecast.workdirs import work_folder
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # for epub_factory, pdf_factory
 from epub_factory import NavPoint, Page, build_epub, tiny_png
 from fake_engine import write_fake_server
-from fake_ocr import LOOP, FakeReader, no_real_ocr
+from fake_ocr import LOOP, FakeReader, PageReader, no_real_ocr
 from fake_speech import FakeKokoroServer, FakeRecogniserServer, skipping, write_speech
 from format_factory import book_in_format, zip_bomb
 from machine_factory import ON_BATTERY, PLUGGED_IN, pin_machine
@@ -5892,7 +5892,7 @@ def test_cancel_keeps_the_pages_read_and_reading_again_carries_on(
 def test_pages_read_only_in_part_are_named_on_chapters_and_on_done(
     qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    no_real_ocr(monkeypatch, FakeReader([SCANNED[0], *[LOOP] * 4, SCANNED[2]]))
+    no_real_ocr(monkeypatch, PageReader([SCANNED[0], LOOP, SCANNED[2]]))
     backend = make_backend(Engines())
     _asked(qtbot, backend, _scan_pdf(tmp_path))
     statuses: list[str] = []
