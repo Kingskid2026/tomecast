@@ -4960,6 +4960,64 @@ def test_a_caption_with_no_full_stop_keeps_off_the_next_page_s_new_sentence(
     _assert_nothing_lost(path, *MARGIN_PROSE, *lines, *NEXT_PAGE)
 
 
+DASHED_CAPTIONS = {
+    "spaced-hyphen": (
+        "Figure 3: Alice, falling down the rabbit-hole, takes",
+        "a jar from one of the shelves -",
+    ),
+    "two-hyphens": (
+        "Figure 3: Alice, falling down the rabbit-hole, takes",
+        "a jar from one of the shelves, by John Tenniel--",
+    ),
+    "em-dash": (
+        "Figure 3: Alice, falling down the rabbit-hole, takes",
+        "a jar from one of the shelves \u2014",
+    ),
+    "verse": (
+        "Figure 2: A poem by Emily Dickinson",
+        "Because I could not stop for Death --",
+        "He kindly stopped for me --",
+    ),
+}
+
+
+@pytest.mark.parametrize("captions", [True, False], ids=["captions-out", "captions-read"])
+@pytest.mark.parametrize("size", [BODY_SIZE, 9.0], ids=["body-type", "small"])
+@pytest.mark.parametrize("caption", list(DASHED_CAPTIONS))
+def test_a_caption_tail_ending_in_a_dash_keeps_off_the_next_page_s_new_sentence(
+    tmp_path: Path, caption: str, size: float, captions: bool
+) -> None:
+    """As above, but the caption's tail (or verse set flush under a caption) ends in a dash:
+    set apart, two hyphens, or an em dash. A dash may end a caption or a line of verse, so
+    it doesn't show the tail was cut, and the next page's capitalised first block isn't
+    joined onto it. Joined, the tail ran into that page's first sentence ("…the shelves -
+    Then she looked…", "…stopped for me --Then she looked…")."""
+    lines = DASHED_CAPTIONS[caption]
+    # The typeset fonts have no em dash: that caption is set in Times, as Word sets it.
+    font = "typeset" if all(text.isascii() for text in lines) else "regular"
+    first = PageBuilder()
+    first.paragraph(MARGIN_PROSE)
+    first.picture(MARGIN, first.y - 100, first.width, 100).gap(120)
+    for text in lines:
+        first.line(text, size=size, font=font)
+    second = PageBuilder()
+    second.paragraph(NEXT_PAGE, indent=0)
+    path = build_pdf(tmp_path / "dashed.pdf", [first.page, second.page])
+
+    result = clean(read_pdf(path), CleanupOptions(captions=captions))
+
+    paragraphs = result.book.chapters[0].paragraphs
+    assert paragraphs[0] == " ".join(MARGIN_PROSE)
+    assert paragraphs[-1] == " ".join(NEXT_PAGE)
+    read = () if captions else lines[:1]
+    assert paragraphs[1 : 1 + len(read)] == read
+    middle = " ".join(paragraphs[1 + len(read) : -1])
+    assert middle == join_lines(lines[1:]) or middle == " ".join(lines[1:])
+    removed = [(r.rule, r.text) for r in result.removed]
+    assert removed == ([("captions", lines[0])] if captions else [])
+    _assert_nothing_lost(path, *MARGIN_PROSE, *lines, *NEXT_PAGE)
+
+
 def test_a_caption_tail_cut_mid_sentence_is_carried_on_across_the_page(tmp_path: Path) -> None:
     """Where the next page's first block starts in lowercase, the caption's tail with no
     full stop was plainly cut, and that block carries it on, not the paragraph before the

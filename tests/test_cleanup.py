@@ -451,11 +451,12 @@ def test_a_caption_tail_with_no_full_stop_is_not_joined_by_a_capitalised_block(t
 
 
 @pytest.mark.parametrize(
-    ("end", "joined"), [("Anglo-", "Anglo-Saxon"), ("Wessex \u2014", "Wessex \u2014Saxon")]
+    ("end", "joined"), [("Anglo-", "Anglo-Saxon"), ("Anglo\u00ad", "AngloSaxon")]
 )
-def test_a_caption_tail_ending_in_a_hyphen_or_dash_is_carried_on(end: str, joined: str) -> None:
-    """A hyphen or a dash at the end of a caption's tail shows it was cut, so the block that
-    carries on joins it even when it starts with a capital."""
+def test_a_caption_tail_ending_in_a_broken_word_is_carried_on(end: str, joined: str) -> None:
+    """A hyphen right after a letter, or a soft hyphen, at the end of a caption's tail is a
+    word broken over the line, so the block that carries on joins it even when it starts
+    with a capital."""
     blocks = (
         Block(("Then she looked at the sides of the well.",), page=0),
         Block(("Figure 3: A map of the",), page=0, out_of_place=True),
@@ -468,6 +469,52 @@ def test_a_caption_tail_ending_in_a_hyphen_or_dash_is_carried_on(end: str, joine
         "Then she looked at the sides of the well.",
         f"old {joined} kingdoms.",
     )
+
+
+DASHES = [" -", "--", " --", "\u2014", " \u2014", " \u2013"]
+
+
+@pytest.mark.parametrize("dash", DASHES, ids=repr)
+def test_a_caption_tail_ending_in_a_dash_keeps_off_a_capitalised_block(dash: str) -> None:
+    """A dash (set apart, two hyphens, an en or em dash) may end a caption, or a line of
+    verse set under it, as well as cut it. So where the paragraph before the figure ended a
+    sentence, a block that starts with a capital isn't joined onto a tail that ends in one:
+    it's read as a paragraph of its own. Joined, the tail ran into the next page's first
+    sentence ("…by John Tenniel - The rabbit-hole went…")."""
+    tail = f"a jar from one of the shelves, by John Tenniel{dash}"
+    blocks = (
+        Block(("Then she looked at the sides of the well.",), page=0),
+        Block(("Figure 3: Alice, falling down the rabbit-hole, takes",), page=0, out_of_place=True),
+        Block((tail,), page=0, out_of_place=True),
+        Block(("The rabbit-hole went straight on like a tunnel.",), page=1, continues=True),
+    )
+    book = Book("B", (), None, (), raw=(RawChapter("One", blocks),))
+
+    assert clean(book).book.chapters[0].paragraphs == (
+        "Then she looked at the sides of the well.",
+        tail,
+        "The rabbit-hole went straight on like a tunnel.",
+    )
+
+
+@pytest.mark.parametrize("dash", DASHES, ids=repr)
+def test_a_caption_tail_ending_in_a_dash_is_carried_on_in_lowercase(dash: str) -> None:
+    """After a dash, a block that starts in lowercase still carries the tail on, as it does
+    after any tail that stops partway through a sentence."""
+    tail = f"a map of the old Saxon kingdoms{dash}"
+    blocks = (
+        Block(("Then she looked at the sides of the well.",), page=0),
+        Block(("Figure 3: Alice, falling down the rabbit-hole, takes",), page=0, out_of_place=True),
+        Block((tail,), page=0, out_of_place=True),
+        Block(("as drawn in 1865.",), page=1, continues=True),
+    )
+    book = Book("B", (), None, (), raw=(RawChapter("One", blocks),))
+
+    paragraphs = clean(book).book.chapters[0].paragraphs
+    assert paragraphs[0] == "Then she looked at the sides of the well."
+    assert len(paragraphs) == 2
+    assert paragraphs[1].startswith("a map of the old Saxon kingdoms")
+    assert paragraphs[1].endswith("as drawn in 1865.")
 
 
 def test_a_chapter_of_only_notes_goes_whole_with_them_and_keeps_its_name_otherwise() -> None:
