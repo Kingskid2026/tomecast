@@ -74,3 +74,24 @@ def test_every_pin_says_how_much_space_it_takes_once_installed() -> None:
             assert asset.installed_size > asset.size, f"{asset.name}: pin installed_size"
         else:
             assert asset.installed_size == asset.size, asset.name
+
+
+def test_the_engine_settings_tomecast_sets_are_ones_its_patches_compile_in() -> None:
+    """Each opt-in setting the pinned audio.cpp build is said to read (the manifest's flags)
+    is one a patch in .github/patches/audiocpp/ lists under ``Binary-contains:``, which the
+    build checks is in the server it makes. A setting no patch has would do nothing."""
+    from pathlib import Path
+
+    from tomecast.engines import audiocpp, ming
+
+    patches = Path(__file__).parents[1] / ".github" / "patches" / "audiocpp"
+    compiled_in = {
+        name
+        for patch in patches.glob("*.patch")
+        for line in patch.read_text(encoding="utf-8").splitlines()
+        if line.startswith("Binary-contains: ")
+        for name in line.split()[1:]
+    }
+    assert manifest.AUDIOCPP_STRIPS_LANGUAGE_TAGS and manifest.AUDIOCPP_MING_FLOW_STEPS
+    assert set(audiocpp._STRIP_LANGUAGE_TAGS) <= compiled_in
+    assert set(ming.FLOW_SETTINGS) <= compiled_in

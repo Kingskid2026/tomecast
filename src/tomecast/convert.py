@@ -19,7 +19,6 @@ import shutil
 import tempfile
 import threading
 import wave
-from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -277,7 +276,12 @@ def check_voice(
     With a ``voice``, a book mostly in a script the voice can't read (Chinese characters for
     an English voice) is refused too: it would come out as letter names or noise. In a book it
     can read, every word is still kept, and a warning names each chapter with stretches of
-    such a script (a Greek quotation in an English book), and the script.
+    such a script (a Greek quotation in an English book), and the script. A script whose words
+    the voice's eSpeak reads in their own language (a Korean word in an English book, an
+    English one in a Hindi book) isn't one of them (:func:`tomecast.language.garbles`), but a
+    word with one of its letters that eSpeak spells out still is ("Kṛṣṇa" in a Hindi book,
+    :func:`tomecast.language.spelled_out`), and so is one with a mark it spells out (the Vedic
+    accents of "अ॒ग्निमी॑ळे" in an English book).
     """
     reading = language.voice_language(voice) if voice is not None else None
     for chunks in plan:
@@ -291,14 +295,17 @@ def check_voice(
     if voice is None or reading is None:
         return []
 
-    counts = language.script_counts(" ".join(c.text for chunks in plan for c in chunks))
-    unreadable = Counter({s: n for s, n in counts.items() if not language.reads(reading, s)})
+    espeak = language.reads_through_espeak(voice)
+    whole = " ".join(c.text for chunks in plan for c in chunks)
+    counts = language.script_counts(whole)
+    unreadable = language.unreadable_counts(whole, reading, espeak=espeak)
     if unreadable and unreadable.total() * 2 > counts.total():
         raise UnreadableTextError(_unreadable_book(book, voice, unreadable.most_common(1)[0][0]))
 
     warnings: list[tuple[int, str]] = []  # (chapter, warning)
     for index, chunks in zip(selected, plan, strict=True):
-        runs = language.unreadable_runs(" ".join(chunk.text for chunk in chunks), reading)
+        text = " ".join(chunk.text for chunk in chunks)
+        runs = language.unreadable_runs(text, reading, espeak=espeak)
         by_script: dict[str, list[str]] = {}
         for run in runs:
             by_script.setdefault(run.script, []).append(run.text)

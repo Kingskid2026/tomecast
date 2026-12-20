@@ -799,6 +799,22 @@ def test_the_work_folder_depends_on_the_engine_build(tmp_path: Path) -> None:
     )
 
 
+def test_a_book_resumed_on_another_build_of_the_same_engine_gets_its_own_work_folder(
+    tmp_path: Path,
+) -> None:
+    """-tc1 and -tc2 of audio.cpp 0.9.8 differ in eSpeak's language tags (#132): a book begun
+    on one never takes up the other's pieces, since the build's SHA-256 is in the key."""
+    book = _epub(tmp_path)
+    root = tmp_path / "data"
+    slot = audiocpp.engine_asset(False).slot
+    folders = []
+    for build, sha256 in (("tc1", "1" * 64), ("tc2", "2" * 64)):
+        (root / build).mkdir(parents=True)
+        (root / build / ".tomecast-sha256").write_text(sha256)
+        folders.append(work_folder(root, book, "af_heart", 1.0, builds={slot: root / build}))
+    assert folders[0] != folders[1]
+
+
 def test_doctor_prints_what_a_bug_report_needs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

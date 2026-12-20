@@ -14,6 +14,7 @@ import pytest
 from epub_factory import Page, build_epub
 from test_packaging import black_png, read_metadata
 
+from tomecast import language
 from tomecast.audio import write_silence
 from tomecast.book import Book, Chapter, Cover
 from tomecast.chunking import Boundary, normalize_whitespace, verify_coverage
@@ -1185,6 +1186,244 @@ def test_stretches_the_voice_cant_read_are_kept_with_a_warning() -> None:
     ]
     assert voiced in chunks[1].text  # kept: the warning is all
     assert "α" in chunks[2].text
+
+
+# Words eSpeak reads in their own language. The Korean is article 1 of the Constitution of the
+# Republic of Korea, which isn't under copyright.
+_KOREAN = (
+    "대한민국은 민주공화국이다. 대한민국의 주권은 국민에게 있고, 모든 권력은 국민으로부터 나온다."
+)
+_SAID_AS_WORDS = (
+    "He bowed and said 안녕하세요 to the old man.",
+    "The word नमस्ते, the Tamil வணக்கம் and the Georgian გამარჯობა all mean hello.",
+)
+
+
+def test_words_espeak_reads_in_their_own_language_are_kept_without_a_warning() -> None:
+    """eSpeak reads a Korean, Hindi or Tamil word in that language, and the engine build takes
+    its language tags out, so the word is said, with the voice's accent: no warning. A Greek
+    word in the same chapter still gets one. Every word is planned either way."""
+    book = _one_chapter("en", *_SAID_AS_WORDS, "And Homer: λόγος.", title="Hello")
+    warnings: list[str] = []
+
+    (chunks,) = plan_chunks(book, 200, voice="af_heart", warn=warnings.append)
+
+    verify_coverage(["Hello", *_SAID_AS_WORDS, "And Homer: λόγος."], chunks)
+    assert warnings == [
+        "Chapter 1, “Hello”, has Greek text that the voice af_heart can't read, so it will come "
+        "out as letter names or noise: “λόγος”."
+    ]
+
+
+def test_english_words_in_a_hindi_book_are_kept_without_a_warning() -> None:
+    paragraphs = ("मैंने कहा hello world, और Shakespeare पढ़ा।", "यह NASA की कहानी है।")
+    book = _one_chapter("hi", *paragraphs, title="पहला")
+    warnings: list[str] = []
+
+    (chunks,) = plan_chunks(book, 200, voice="hf_alpha", warn=warnings.append)
+
+    verify_coverage(["पहला", *paragraphs], chunks)
+    assert warnings == []
+
+
+@pytest.mark.parametrize("voice", ["af_heart", "bf_emma", "ff_siwis", "hf_alpha"])
+def test_a_book_mostly_in_a_script_espeak_reads_as_words_is_read_whole(voice: str) -> None:
+    """A Korean book with a Kokoro voice that reads through eSpeak isn't refused: each word is
+    read as Korean, with the voice's accent (routing's note says Kokoro doesn't speak Korean)."""
+    book = _one_chapter("ko", _KOREAN, title="제1장")
+    warnings: list[str] = []
+
+    (chunks,) = plan_chunks(book, 200, voice=voice, warn=warnings.append)
+
+    verify_coverage(["제1장", _KOREAN], chunks)
+    assert warnings == []
+
+
+@pytest.mark.parametrize("voice", ["UK_George", "zf_xiaobei"])
+def test_voices_that_dont_read_through_espeak_still_refuse_a_korean_book(voice: str) -> None:
+    """A premium voice reads text itself, and what it makes of Korean isn't measured; the
+    Chinese voices' own G2P knows only Chinese characters."""
+    with pytest.raises(UnreadableTextError, match="mostly Korean Hangul"):
+        plan_chunks(_one_chapter("ko", _KOREAN), 200, voice=voice)
+
+
+def test_a_latin_word_the_hindi_voices_spell_out_still_gets_a_warning() -> None:
+    """Hindi text prep keeps transliterated Sanskrit's accents, and eSpeak's Hindi reads "ṛ"
+    out by code, so "Kṛṣṇa" isn't read as English: the chapter is named, every word kept."""
+    paragraphs = ("अर्जुन ने कृष्ण (Kṛṣṇa) से पूछा, और ऋग्वेद (Ṛgveda) की बात की।",)
+    book = _one_chapter("hi", *paragraphs, title="पहला")
+    warnings: list[str] = []
+
+    (chunks,) = plan_chunks(book, 200, voice="hf_alpha", warn=warnings.append)
+
+    verify_coverage(["पहला", *paragraphs], chunks)
+    assert warnings == [
+        "Chapter 1, “पहला”, has Latin letters that the voice hf_alpha can't read, so it will "
+        "come out as letter names or noise: “Kṛṣṇa”, and 1 more place."
+    ]
+
+
+def test_old_georgian_in_an_english_book_still_gets_a_warning() -> None:
+    paragraphs = ("The old letters ႫႺႾႤႧႠ are not the new გამარჯობა.",)
+    warnings: list[str] = []
+
+    (chunks,) = plan_chunks(
+        _one_chapter("en", *paragraphs), 200, voice="af_heart", warn=warnings.append
+    )
+
+    verify_coverage(["Chapter One", *paragraphs], chunks)
+    assert warnings == [
+        "“Chapter One” has Georgian text that the voice af_heart can't read, so it will come "
+        "out as letter names or noise: “ႫႺႾႤႧႠ”."
+    ]
+
+
+def test_a_book_mostly_in_words_espeak_spells_out_is_still_refused() -> None:
+    """Assamese writes ৰ and ৱ in most sentences, and eSpeak spells out every letter of a
+    word with one ("Bengali letter..."), though it reads other Bengali words as Bengali."""
+    book = _one_chapter("as", "গুৱাহাটী অসমৰ ৰাজধানী। ভাৰতৰ উত্তৰ-পূৱ অঞ্চলত আছে।")
+
+    with pytest.raises(UnreadableTextError, match="mostly Bengali text"):
+        plan_chunks(book, 200, voice="af_heart")
+
+
+_RIGVEDA = "अ॒ग्निमी॑ळे पु॒रोहि॑तं य॒ज्ञस्य॑ दे॒वमृ॒त्विज॑म् । होता॑रं रत्न॒धात॑मम् ॥"
+
+
+@pytest.mark.parametrize("voice", ["af_heart", "ff_siwis"])
+def test_a_word_with_a_vedic_accent_still_gets_a_warning(voice: str) -> None:
+    """eSpeak spells out a word with the Vedic accents (udatta, anudatta) letter by letter,
+    "Hindi a, Hindi anudatta, Hindi ga...", though it reads the same word without them."""
+    paragraphs = ("The Rigveda opens with अ॒ग्निमी॑ळे पु॒रोहि॑तं, praise of Agni, the priest.",)
+    warnings: list[str] = []
+
+    (chunks,) = plan_chunks(_one_chapter("en", *paragraphs), 200, voice=voice, warn=warnings.append)
+
+    verify_coverage(["Chapter One", *paragraphs], chunks)
+    assert warnings == [
+        f"“Chapter One” has Devanagari text that the voice {voice} can't read, so it will come "
+        "out as letter names or noise: “अ॒ग्निमी॑ळे पु॒रोहि॑तं”."
+    ]
+
+
+@pytest.mark.parametrize("voice", ["af_heart", "ff_siwis"])
+def test_a_book_of_accented_vedic_verse_is_still_refused(voice: str) -> None:
+    with pytest.raises(UnreadableTextError, match="mostly Devanagari text"):
+        plan_chunks(_one_chapter("sa", _RIGVEDA), 200, voice=voice)
+    # Without the accents, eSpeak reads the words as Hindi.
+    plain = "".join(c for c in _RIGVEDA if c not in "\u0951\u0952")
+    plan_chunks(_one_chapter("sa", plain), 200, voice=voice)
+
+
+@pytest.mark.parametrize(
+    ("code", "voice", "paragraph", "quoted"),
+    [
+        ("fr", "ff_siwis", "La non-violence, la notion d’अहिंसा, est au cœur du jaïnisme.",
+         "अहिंसा"),
+        ("it", "if_sara", "Il concetto dell’अहिंसा è centrale.", "अहिंसा"),
+        ("en", "af_heart", "He loved the word नमस्ते's sound.", "नमस्ते"),
+        ("en", "af_heart", "Copied from a PDF: theनमस्ते greeting.", "नमस्ते"),
+    ],
+)  # fmt: skip
+def test_a_word_that_joins_two_scripts_still_gets_a_warning(
+    code: str, voice: str, paragraph: str, quoted: str
+) -> None:
+    """eSpeak spells out "d'अहिंसा" or "theनमस्ते" letter by letter ("D, apostrophe, Hindi a,
+    Hindi ha..."), though it reads "अहिंसा" alone as Hindi: the chapter is named, every word
+    kept."""
+    warnings: list[str] = []
+
+    (chunks,) = plan_chunks(_one_chapter(code, paragraph), 200, voice=voice, warn=warnings.append)
+
+    verify_coverage(["Chapter One", paragraph], chunks)
+    assert len(warnings) == 1
+    assert f"has Devanagari text that the voice {voice} can't read" in warnings[0]
+    assert f": “{quoted}”." in warnings[0]
+
+
+@pytest.mark.parametrize(
+    ("code", "voice", "paragraph", "script", "quoted"),
+    [
+        # eSpeak keeps the ideographic zero in the word and spells it out: "Hangul giyeok...".
+        ("en", "af_heart", "The witness 김〇〇 said so.", "Hangul", "김"),
+        ("fr", "ff_siwis", "Le témoin 김〇〇 a parlé.", "Hangul", "김"),
+        ("hi", "hf_alpha", "गवाह 김〇〇 ने कहा।", "Hangul", "김"),
+        ("en", "af_heart", "Say नमस्ते𒑒 now.", "Devanagari", "नमस्ते"),
+        # A vowel syllable on its own is named ("Hangul ui"), in quotes or before "?" too.
+        ("en", "bf_emma", "The possessive particle ‘의’ marks ownership.", "Hangul", "의"),
+        ("es", "ef_dora", "La partícula '이' marca el sujeto.", "Hangul", "이"),
+        ("fr", "ff_siwis", "Est-ce 의?", "Hangul", "의"),
+        # The Hindi voices spell out "THE" in quotes too.
+        ("hi", "hf_alpha", "उसने ‘THE’ लिखा।", "Latin", "THE"),
+    ],
+)  # fmt: skip
+def test_a_word_espeak_spells_out_for_what_is_around_it_still_gets_a_warning(
+    code: str, voice: str, paragraph: str, script: str, quoted: str
+) -> None:
+    """eSpeak reads these words alone, between spaces, but not next to a character it keeps in
+    the word, nor a Hangul vowel syllable or "THE" (for the Hindi voices) with nothing else in
+    its word: the chapter is named, every word kept."""
+    warnings: list[str] = []
+
+    (chunks,) = plan_chunks(_one_chapter(code, paragraph), 200, voice=voice, warn=warnings.append)
+
+    verify_coverage(["Chapter One", paragraph], chunks)
+    assert len(warnings) == 1
+    assert f"has {language.script_text(script)} that the voice {voice} can't read" in warnings[0]
+    assert f": “{quoted}”." in warnings[0]
+
+
+def test_a_book_mostly_in_words_that_join_two_scripts_is_still_refused() -> None:
+    book = _one_chapter("fr", " ".join(["d’अहिंसा l’अहिंसा d’सत्य."] * 20))
+
+    with pytest.raises(UnreadableTextError, match="mostly Devanagari text"):
+        plan_chunks(book, 200, voice="ff_siwis")
+
+
+def test_english_words_the_hindi_voices_spell_out_in_capitals_get_a_warning() -> None:
+    """Their eSpeak reads "THE" as "T, H, E", so a chapter that opens "NOT all that..." or
+    ends "THE END" is named, every word kept. "BBC" is meant as letters: no warning."""
+    paragraphs = ("मैंने कहा कि THE END लिखा था।", "BBC और NASA की खबर।")
+    warnings: list[str] = []
+
+    (chunks,) = plan_chunks(
+        _one_chapter("hi", *paragraphs), 200, voice="hf_alpha", warn=warnings.append
+    )
+
+    verify_coverage(["Chapter One", *paragraphs], chunks)
+    assert warnings == [
+        "“Chapter One” has Latin letters that the voice hf_alpha can't read, so it will come "
+        "out as letter names or noise: “THE”."
+    ]
+
+
+def test_accented_vedic_verse_gets_a_warning_with_a_hindi_voice_but_isnt_refused() -> None:
+    """The Hindi voices read Devanagari themselves, but their eSpeak spells out a word with a
+    Vedic accent all the same ("a, anudatta, ga, halant..."). Every word is kept."""
+    warnings: list[str] = []
+
+    (chunks,) = plan_chunks(
+        _one_chapter("sa", _RIGVEDA), 200, voice="hf_alpha", warn=warnings.append
+    )
+
+    verify_coverage(["Chapter One", _RIGVEDA], chunks)
+    assert len(warnings) == 1
+    assert "has Devanagari text that the voice hf_alpha can't read" in warnings[0]
+
+
+def test_without_the_engine_builds_tag_fix_the_old_warnings_come_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A build that leaves eSpeak's language tags in says their letters around each word."""
+    monkeypatch.setattr(language, "AUDIOCPP_STRIPS_LANGUAGE_TAGS", False)
+    warnings: list[str] = []
+    plan_chunks(_one_chapter("en", _SAID_AS_WORDS[0]), 200, voice="af_heart", warn=warnings.append)
+    assert warnings == [
+        "“Chapter One” has Korean Hangul that the voice af_heart can't read, so it will come out "
+        "as letter names or noise: “안녕하세요”."
+    ]
+    with pytest.raises(UnreadableTextError, match="mostly Korean Hangul"):
+        plan_chunks(_one_chapter("ko", _KOREAN), 200, voice="af_heart")
 
 
 def test_without_a_place_to_send_them_the_warnings_are_logged(
