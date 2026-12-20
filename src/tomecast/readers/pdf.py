@@ -93,7 +93,7 @@ import struct
 import unicodedata
 import zlib
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Sequence, Set
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol
@@ -162,7 +162,7 @@ DROP_CAP_LOOKS = 50  # lines a page may look at, per segment, to find its drop c
 MARGIN_GAP_EMS = 2.0  # a line number this far from its line's text is in the margin
 LABEL_BASELINE_EMS = 0.2  # a label in the margin is this close to a line's baseline
 TABLE_WORDS = 2.5  # cells of running text hold this many words or more, on average
-PARAGRAPH_LOOKS = 8  # lines a table's cell looks past, up or down, for the next in its column
+PARAGRAPH_LOOKS = 8  # lines under a table's cell that it looks at for the next in its column
 INDENT_EMS = 5.0  # a paragraph's first line is indented less than this; text set further in
 # is set narrower (beside a figure), or a quote
 LINE_NUMBER_STEP = 5  # line numbers not on every line come every fifth line (5, 10, 15)
@@ -2891,12 +2891,19 @@ def _table_rows(lines: Sequence[_Line], lined: _Lined | None = None) -> list[lis
     tabled = (
         {id(cell) for run in runs for row in run for cell in row} if lined is not None else set()
     )
+    page = _PageLines(lines) if lined is not None and runs else None  # built once for all runs
     table: list[list[_Segment]] = []
     for run in runs:
-        prose = _running_text_cells(run)
+        # each cell's text, read once for both looks at it when looking for a paragraph's lines
+        texts = (
+            {id(cell): _segment_text(cell) for row in run for cell in row}
+            if page is not None
+            else None
+        )
+        prose = _running_text_cells(run, texts)
         if not prose:
-            if lined is not None:
-                lined.update(_paragraph_cells(run, lines, tabled))
+            if lined is not None and page is not None and texts is not None:
+                lined.update(_paragraph_cells(run, page, tabled, texts))
             table.extend(run)
             continue
         cells = [cell for row in run for cell in row if id(cell) not in prose]
@@ -2944,23 +2951,49 @@ def _table_columns(rows: Sequence[Sequence[_Segment]]) -> list[list[_Segment]]:
     return columns
 
 
-def _running_text_cells(rows: Sequence[Sequence[_Segment]]) -> set[int]:
+def _running_text_cells(
+    rows: Sequence[Sequence[_Segment]], texts: Mapping[int, str] | None = None
+) -> set[int]:
     """The cells (their ids) in the columns of ``rows`` (see :func:`_table_columns`) that
-    read as running text."""
+    read as running text. ``texts`` may hold the cells' texts, by id, already read."""
     return {
         id(cell)
         for column in _table_columns(rows)
-        if _is_running_text([_segment_text(cell) for cell in column])
+        if _is_running_text(
+            [texts[id(cell)] if texts is not None else _segment_text(cell) for cell in column]
+        )
         for cell in column
     }
 
 
+class _PageLines:
+    """A page's lines, top to bottom, indexed for :func:`_paragraph_cells` to find the
+    lines under a cell. Built once per page and shared by all its table's runs, so the cost
+    of a page grows with its lines, not with its runs times its lines."""
+
+    def __init__(self, lines: Sequence[_Line]) -> None:
+        self.lines = lines
+        self.heights = [-line.baseline for line in lines]  # going up, as lines go down the page
+        self._starts: dict[int, list[float]] = {}  # each line's segments' starts, once needed
+
+    def starts(self, at: int) -> list[float]:
+        """The starts of the segments of line ``at``, left to right."""
+        x0s = self._starts.get(at)
+        if x0s is None:
+            x0s = self._starts[at] = [segment.x0 for segment in self.lines[at].segments]
+        return x0s
+
+
 def _paragraph_cells(
-    run: Sequence[Sequence[_Segment]], lines: Sequence[_Line], tabled: Set[int]
+    run: Sequence[Sequence[_Segment]],
+    page: _PageLines,
+    tabled: Set[int],
+    texts: Mapping[int, str],
 ) -> _Lined:
     """The cells of a run's rows that are lines of a paragraph beside the table, not cells
-    of it, by id, each with the line it runs on into (see :data:`_Lined`). ``lines`` are the
-    lines around the run, top to bottom, and ``tabled`` the cells of every run among them.
+    of it, by id, each with the line it runs on into (see :data:`_Lined`). ``page`` holds
+    the lines around the run, top to bottom, ``tabled`` the cells of every run among them,
+    and ``texts`` the text of each of the run's cells, by id.
 
     Such a cell runs its sentence on into the next line under it in its column of the run,
     off the rows: the cell ends in a word a sentence can't stop at (see :data:`_RUNS_ON`:
@@ -2980,15 +3013,14 @@ def _paragraph_cells(
     columns = _table_columns(run)
     starts = [column[0].x0 for column in columns]  # its cells come sorted by x0
     ends = [max(cell.x1 for cell in column) for column in columns]
-    heights = [-line.baseline for line in lines]  # going up, as the lines go down the page
-    line_starts: dict[int, list[float]] = {}  # each line's segments' starts, once needed
+    lines = page.lines
 
     def line_under(cell: _Segment, column: int) -> _Segment | None:
         """The first segment, from the left, that reaches into ``column`` in the nearest line
         0.4 to 1.6 ems under ``cell`` with anything there. Only the nearest PARAGRAPH_LOOKS
         lines under it are looked at."""
         size = cell.size
-        first = bisect.bisect_left(heights, 0.4 * size - cell.baseline)
+        first = bisect.bisect_left(page.heights, 0.4 * size - cell.baseline)
         for at in range(first, min(len(lines), first + PARAGRAPH_LOOKS)):
             line = lines[at]
             gap = cell.baseline - line.baseline
@@ -2996,9 +3028,7 @@ def _paragraph_cells(
                 return None
             if gap <= 0.4 * size:
                 continue
-            x0s = line_starts.get(at)
-            if x0s is None:
-                x0s = line_starts[at] = [segment.x0 for segment in line.segments]
+            x0s = page.starts(at)
             begin = max(0, bisect.bisect_left(x0s, starts[column]) - 1)
             for segment in line.segments[begin : bisect.bisect_left(x0s, ends[column])]:
                 if segment.x1 > starts[column]:
@@ -3009,21 +3039,20 @@ def _paragraph_cells(
         """Whether ``cell`` runs on into ``under`` as a paragraph's lines do, where ``under``
         is off the rows and lies under ``column`` alone."""
         size = cell.size
-        text = _segment_text(cell)
         return (
             id(under) not in tabled
             and bisect.bisect_right(ends, under.x0) == column  # it reaches into no column before
             and bisect.bisect_left(starts, under.x1) == column + 1  # nor into one after
             and abs(under.size - size) <= 0.1 * size
             and abs(under.x0 - cell.x0) <= 1.5 * size
-            and len(text.split()) >= 2
             and _first_letter_is_lowercase(_segment_text(under))
         )
 
     lined: _Lined = {}
     for number, column in enumerate(columns):
         for cell in column:
-            if not _runs_on(_segment_text(cell)):
+            text = texts[id(cell)]
+            if len(text.split()) < 2 or not _runs_on(text):
                 continue
             under = line_under(cell, number)
             if under is not None and runs_on_into(cell, under, number):

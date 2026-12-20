@@ -557,7 +557,7 @@ def _read_without_paragraph_lines(path: Path, monkeypatch: pytest.MonkeyPatch) -
     looked for them. Nothing else changes, so any difference from :func:`read_pdf` is that
     rule's doing."""
     with monkeypatch.context() as patch:
-        patch.setattr(pdf_reader, "_paragraph_cells", lambda run, lines, tabled: {})
+        patch.setattr(pdf_reader, "_paragraph_cells", lambda run, page, tabled, texts: {})
         return read_pdf(path)
 
 
@@ -3315,7 +3315,7 @@ JOURNAL_NOTE = (
 @pytest.mark.parametrize("lines_above", [0, 2], ids=["starts-on-it", "runs-into-it"])
 @pytest.mark.parametrize("prose_side", ["left", "right"])
 @pytest.mark.parametrize("main_type", ["the-prose-s", "the-names-"])
-def test_a_sentence_on_a_roll_call_s_first_row_is_read_whole(
+def test_a_sentence_on_a_roll_call_s_first_row_is_read_in_its_place(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     prose_side: str,
@@ -3340,6 +3340,8 @@ def test_a_sentence_on_a_roll_call_s_first_row_is_read_whole(
     changed (see :func:`tomecast.readers.pdf._read_lined`). Then only the first line is
     read, as a paragraph of its own right before the heading it runs on into, and the rest
     read as they did: the headings are the same, and the found words are the same words.
+    Every word of the sentence is read, in order, but across a paragraph break: the voice
+    pauses after "and was", as at a paragraph's end, before "called to order".
     Starting two lines higher, its lines on the rows read as running text, and were always
     read: nothing is moved."""
     names = (*ROLL_CALL_NAMES, *MORE_NAMES)[:27]
@@ -3923,7 +3925,7 @@ def test_finding_a_paragraph_s_lines_on_a_page_of_short_cells_is_quick() -> None
     """A page of 20,000 short cells in 140 columns, a third of them ending in a word a
     sentence can't stop at ("of the"), and 284 of those with a line right under them, off
     the rows, that starts in lowercase ("river runs on"): lines of a paragraph, by their
-    look. A cell looks at no more than PARAGRAPH_LOOKS lines up and down for the next line
+    look. A cell looks at no more than PARAGRAPH_LOOKS lines down for the next line
     in its column, and the table is looked at again once, without them: well under a
     second. The table's rows are just as they are without looking for a paragraph's lines,
     and the cells over those lines are found."""
@@ -3953,6 +3955,32 @@ def test_finding_a_paragraph_s_lines_on_a_page_of_short_cells_is_quick() -> None
     assert len(table) == rows and sum(len(row) for row in table) == len(cells)
     assert set(lined) == {id(cell) for cell in under}
     assert all(lined[id(cell)][1] is line for cell, line in zip(under, lines, strict=True))
+
+
+def test_finding_a_paragraph_s_lines_on_a_page_of_many_short_tables_is_quick() -> None:
+    """A page of 60,000 rows of three short cells ("of the"), in runs of three rows, each
+    run set off from the next so they don't line up: 20,000 tables of three rows. The page's
+    lines are indexed once for all of them, not once for each, so finding a paragraph's
+    lines beside them takes well under a second, not most of a minute. Every row is still
+    a table's row, and no cell is taken for a paragraph's line."""
+    size, pitch, rows = 2.0, 2.4, 60_000
+    cells = [
+        _cell("of the", 10 + (7 * size if row // 3 % 2 else 0) + column * 20 * size, y, size)
+        for row in range(rows)
+        for y in [200_000 - row * pitch]
+        for column in range(3)
+    ]
+    lines = _group_lines(cells)
+
+    start = time.perf_counter()
+    lined: dict[int, tuple[_Segment, _Segment]] = {}
+    table = _table_rows(lines, lined)
+    elapsed = time.perf_counter() - start
+
+    assert elapsed < 5.0  # well under a second; 45 s when each table indexed the page anew
+    assert table == _table_rows(lines)
+    assert len(table) == rows and sum(len(row) for row in table) == len(cells)
+    assert lined == {}
 
 
 # A table's revision history, its changes and its levels, of our own: some of their cells
