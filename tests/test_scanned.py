@@ -1155,9 +1155,7 @@ def test_a_left_out_line_the_model_can_t_read_flags_its_page(tmp_path: Path) -> 
     box, however it's asked, so the page is named, and the paragraph is kept."""
     document = pdfium.PdfDocument(_ink_page(tmp_path))
     try:
-        page = read_page(
-            document, 0, FakeDetector([[PARAGRAPH]]), FakeReader(["", "", "", "", _TEN])
-        )
+        page = read_page(document, 0, FakeDetector([[PARAGRAPH]]), FakeReader(["", "", _TEN]))
     finally:
         document.close()
     assert page.problem == (
