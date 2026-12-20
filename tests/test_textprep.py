@@ -1878,6 +1878,48 @@ def test_22d_after_a_or_a_hash_needs_a_sign_it_is_an_ordinal(written: str, spoke
 
 
 @pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        # The repros: the full stop of an old ordinal before a small letter is an
+        # abbreviation's, so no sentence ends there and it goes.
+        ("On the 3d. he left.", "On the third he left."),
+        ("We met on the 22d. of June.", "We met on the twenty-second of June."),
+        ("It came by the 2d. post.", "It came by the second post."),
+        ("On his 3d. birthday he left.", "On his third birthday he left."),
+        ("He came 2d. in the race.", "He came second in the race."),
+        ("1st. Against the Moors. 2d. against the Turks.",
+         "first. Against the Moors. second against the Turks."),
+        # "a 3d. stamp" is threepence, like "cost 2d. a pound": things sold for a few pence.
+        ("He bought a 3d. stamp.", "He bought a threepence stamp."),
+        ("a 6d. piece and a 2d. bun", "a sixpence piece and a twopence bun"),
+        ("It cost 2d. a pound.", "It cost twopence a pound."),
+        # The full stop stays before a capital or at the end of the paragraph, where it can
+        # end a sentence.
+        ("We met on the 3d.", "We met on the third."),
+        ("the 3d. Regiment marched.", "the third. Regiment marched."),
+        ("He was in the 42d. It was hard.", "He was in the forty-second. It was hard."),
+        ("It cost 3d. He left.", "It cost threepence. He left."),
+        ("He earned £3 10s. 6d. a week.",
+         "He earned three pounds ten shillings and sixpence a week."),
+        # Still as written: no sign of an ordinal or of pence, or something three-dimensional.
+        ("We drew it in 3d. space.", "We drew it in three d. space."),
+        ("Use a 4d. hypercube.", "Use a four d. hypercube."),
+        ("a 3d. model of it", "a three d. model of it"),
+        ("He bought a 3d. Stamp.", "He bought a three d. Stamp."),
+        ("He bought a 3d stamp.", "He bought a three d stamp."),
+        ("In 1d. the wave equation is simple.", "In one d. the wave equation is simple."),
+    ],
+)  # fmt: skip
+def test_the_full_stop_of_an_old_ordinal_or_pence_goes_before_a_small_letter(
+    written: str, spoken: str
+) -> None:
+    prepared = TextPrep.for_language("en").body(written)
+    assert prepared == spoken
+    assert english.body(written) == spoken  # no safety net needed
+    assert words_lost(written, prepared, english.consumed_words) == []
+
+
+@pytest.mark.parametrize(
     "written",
     [
         # The third review's repros (Mrs Beeton): a broken "1 1/2" before the other end of a
