@@ -89,6 +89,7 @@ from tomecast.readers.scanned import (
     trim_loop,
     unboxed_text,
 )
+from tomecast.textprep import rules_for
 
 LOOP = "and the " * 40  # what a stuck model writes
 
@@ -1426,11 +1427,44 @@ def test_section_numerals_taken_for_page_headers_don_t_drop_the_rest(
         paragraphs = [p for chapter in book.book.chapters for p in chapter.paragraphs]
         assert [p for p in paragraphs if p in numerals] == numerals
         assert not any(p.isdigit() for p in paragraphs)
-    # Page numbers in a header that agree with two pages near them are still page numbers.
-    furniture = Furniture(roman={1: (2,), 2: (3,)})
-    assert furniture.is_page_number(3, "IV")
-    assert not Furniture(roman={2: (3,)}).is_page_number(3, "IV")
-    assert not Furniture(roman={1: (2,), 2: (3,)}, numbers={3: (43,)}).is_page_number(3, "IV")
+    # Numerals in the headers are no evidence, and a roman numeral is never a page number on
+    # other pages' numbers, in capitals or not. One in digits that carries on two is.
+    headers = Furniture.of(_section_pages(tuple(range(8)), footers=False).values())
+    assert headers.numbers == {}
+    numbered = Furniture(numbers={1: (2,), 2: (3,)})
+    assert numbered.is_page_number(3, "4")
+    assert not numbered.is_page_number(3, "IV") and not numbered.is_page_number(3, "iv")
+    assert not Furniture(numbers={2: (3,)}).is_page_number(3, "4")
+
+
+@pytest.mark.parametrize("mislabelled", [(), (3,), (3, 4), (2, 4), (1, 3)])
+def test_a_section_numeral_at_a_page_s_foot_is_spoken_whatever_heron_took_for_page_headers(
+    tmp_path: Path, mislabelled: tuple[int, ...]
+) -> None:
+    """Section "VI" starts at the foot of its page, under the end of the poem before it, and
+    the layout model took two other sections' numerals at the tops of their pages for page
+    headers. Those two agree with each other, and "VI" carries on their count, but a roman
+    numeral is never a page number on other pages' numerals, at the top or at the foot: it's
+    spoken, as a heading, or as the last line of the page's text. (Found in review: with
+    two numerals mislabelled, "VI" was left out as a page number.)"""
+    pages = _section_pages(mislabelled, footers=False)
+    pages[5] = ScannedPage(5, (
+        _block("the end of the poem before,\nand all of it.", (54, 400, 378, 590), lines=2),
+        _block("VI", (200, 100, 230, 112), label=Label.SECTION_HEADER, role=Role.HEADING,
+               lines=1),
+        _block("Verse 6 of the poem,", (54, 60, 378, 95), lines=1),
+    ))  # fmt: skip
+    path = build_pdf(tmp_path / "foot.pdf", [_scan() for _ in range(8)])
+    book = clean(read_pdf(path, scanned=ScannedText(pages))).book
+    paragraphs = [p for chapter in book.chapters for p in chapter.paragraphs]
+    assert [p for p in paragraphs if p in _ROMANS] == _ROMANS
+    assert paragraphs[paragraphs.index("VI") + 1] == "Verse 6 of the poem,"
+    # The same numeral as the last line of the page's text stays text.
+    foot = ScannedPage(5, (
+        _block("the end of the poem before,\nand all of it.\nVI", (54, 40, 378, 590), lines=3),
+    ))  # fmt: skip
+    blocks = page_blocks(foot, PAGE_HEIGHT, Furniture.of(pages.values()))
+    assert [(block.lines[-1].text, block.band) for block in blocks][-1] == ("VI", None)
 
 
 @pytest.mark.parametrize(
@@ -1455,6 +1489,10 @@ def test_section_numerals_taken_for_page_headers_don_t_drop_the_rest(
             "The first part ends.\nII\nThe night was cold.",
             ["The first part ends.", "II", "The night was cold."],
         ),
+        (
+            "The fourth part ends.\nV\nThe night was cold.",
+            ["The fourth part ends.", "V", "The night was cold."],
+        ),
     ],
 )
 def test_a_one_letter_line_in_a_sentence_stays_in_it(
@@ -1472,25 +1510,26 @@ def test_a_one_letter_line_in_a_sentence_stays_in_it(
 @pytest.mark.parametrize(
     ("reply", "spoken"),
     [
+        # A regnal number or a cross-reference alone on a paragraph's last line, before a
+        # paragraph that starts with a capital (found in review).
         (
-            "The wind was in the trees\nand the sea\nII\nThe night was cold\n"
-            "and the stars were out.",
-            [
-                "The wind was in the trees and the sea",
-                "II",
-                "The night was cold and the stars were out.",
-            ],
+            "He was the second son of George\nIII.\nHis brother was the Prince of Wales.",
+            ["He was the second son of George III.", "His brother was the Prince of Wales."],
         ),
         (
-            "The wind was in the trees,\nand the sea;\nIV\nThe night was cold,\nand still.",
-            ["The wind was in the trees, and the sea;", "IV", "The night was cold, and still."],
+            "and the court at Versailles under Louis\nXIV\nThe nobles came to live there.",
+            ["and the court at Versailles under Louis XIV", "The nobles came to live there."],
         ),
-        # A numeral of two letters or more over a line in lowercase, or with nothing after
-        # it on the page, stays in the sentence.
+        ("Charles\nII.\nHe returned in 1660.", ["Charles II.", "He returned in 1660."]),
+        (
+            "as we saw in chapter\nXII.\nThe next part is short.",
+            ["as we saw in chapter XII.", "The next part is short."],
+        ),
+        # Before a line in lowercase, or with nothing after it on the page, it's in the
+        # middle of the sentence.
         ("in the reign of\nII\nand after", ["in the reign of II and after"]),
         ("in the reign of Henry\nIV", ["in the reign of Henry IV"]),
-        # A figure's two letters before a numbered line, as in Euclid's exercises (found on
-        # Gutenberg 21076), and a numeral with C, D, L or M in it: only after a sentence's end.
+        # A figure's two letters, as in Euclid's exercises (found on Gutenberg 21076).
         (
             "the arc AB is equal to three times\nCD.\n2. If two chords cut, the parts are equal.",
             [
@@ -1499,19 +1538,86 @@ def test_a_one_letter_line_in_a_sentence_stays_in_it(
             ],
         ),
         ("and the angle at\nDC\nIs equal to it.", ["and the angle at DC Is equal to it."]),
+        # A formula's letters on lines of their own, as in Lagrange's lectures (Gutenberg
+        # 36640): in the middle of a sentence, a one-letter numeral isn't a section's number.
+        ("we may put L =\nM\nN .", ["we may put L = M N ."]),
+        (
+            "N 1 − N = n r\nV\nT where n is the exponent of the last term.",
+            ["N 1 − N = n r V T where n is the exponent of the last term."],
+        ),
+        # A section's number after verse that doesn't end a sentence can't be told from a
+        # numeral that ends one: it stays at the verse's end, and the section starts apart.
+        (
+            "The wind was in the trees\nand the sea\nII\nThe night was cold\n"
+            "and the stars were out.",
+            [
+                "The wind was in the trees and the sea II",
+                "The night was cold and the stars were out.",
+            ],
+        ),
+        (
+            "The wind was in the trees,\nand the sea;\nIV\nThe night was cold,\nand still.",
+            ["The wind was in the trees, and the sea; IV", "The night was cold, and still."],
+        ),
     ],
 )
-def test_a_numeral_of_two_letters_or_more_is_read_apart_after_unended_verse(
+def test_a_numeral_on_its_own_line_stays_in_the_sentence_before_it(
     tmp_path: Path, reply: str, spoken: list[str]
 ) -> None:
-    """A section's number in the same box as a stanza that doesn't end in a full stop is read
-    on its own, as the rules reader has it, not run into the verse. A numeral of I, V and X
-    is seldom anything else; "I" and "L" clash with the pronoun and a formula's letters, and
-    "CD" or "DC" with a figure's, so those need the line before to end a sentence."""
+    """A line that's only a numeral is cut from the line before it only after a sentence's
+    end or a heading (a section's number): after any other line, it may end that sentence
+    ("in the reign of Henry / VIII."), whatever letters it has and however the line before
+    ends. The line after it starts a new paragraph, unless it starts in lowercase, if the
+    numeral may be a section's number: two letters or more of I, V and X can be one
+    anywhere; a formula's "M" in the middle of a sentence isn't. Every word is spoken, in
+    order, either way."""
     path = build_pdf(tmp_path / "verse.pdf", [_scan()])
     pages = {0: ScannedPage(0, (_block(reply, (54, 300, 378, 500)),))}
     book = clean(read_pdf(path, scanned=ScannedText(pages))).book
-    assert [p for chapter in book.chapters for p in chapter.paragraphs] == spoken
+    paragraphs = [p for chapter in book.chapters for p in chapter.paragraphs]
+    assert paragraphs == spoken
+    assert _words("\n".join(paragraphs)) == _words(reply)
+
+
+@pytest.mark.parametrize("where", ["one box", "two boxes", "next page", "next column"])
+def test_a_regnal_number_ending_a_paragraph_stays_with_its_name(tmp_path: Path, where: str) -> None:
+    """A paragraph ending "in the reign of Henry / VIII." is one sentence, whether the
+    numeral's line is in the same box, ends a box, or starts the next page or column: there,
+    cleanup joins it on, as the text before didn't end a sentence. Text prep then says "Henry
+    the eighth", where a paragraph of its own would give the voice "VIII." to spell. (Found
+    in review.)"""
+    king = "The king died in 1547, and his son\nfollowed him."
+
+    def spoken(before: str) -> list[str]:
+        boxes = {
+            "one box": [[(f"{before}\nVIII.\n{king}", (54, 300, 378, 500), 1)]],
+            "two boxes": [[(f"{before}\nVIII.", (54, 400, 378, 500), 1),
+                           (king, (54, 300, 378, 390), 1)]],
+            "next page": [[(before, (54, 300, 378, 594), 1)],
+                          [(f"VIII.\n{king}", (54, 300, 378, 594), 1)]],
+            "next column": [[(before, (54, 300, 210, 594), 1),
+                             (f"VIII.\n{king}", (222, 300, 378, 594), 2)]],
+        }[where]  # fmt: skip
+        pages = {
+            index: ScannedPage(index, tuple(
+                _block(text, box, column=column) for text, box, column in page
+            ))
+            for index, page in enumerate(boxes)
+        }  # fmt: skip
+        path = build_pdf(tmp_path / "reign.pdf", [_scan() for _ in pages])
+        book = clean(read_pdf(path, scanned=ScannedText(pages))).book
+        return [p for chapter in book.chapters for p in chapter.paragraphs]
+
+    reign = "The abbeys were closed and their lands sold in the reign of Henry"
+    paragraphs = spoken(reign)
+    assert paragraphs == [f"{reign} VIII.", "The king died in 1547, and his son followed him."]
+    assert rules_for("en").body(paragraphs[0]).endswith("Henry the eighth.")
+    # After a sentence's end, a section's number there stands apart.
+    assert spoken("The abbeys were closed.") == [
+        "The abbeys were closed.",
+        "VIII.",
+        "The king died in 1547, and his son followed him.",
+    ]
 
 
 def test_a_numeral_under_a_heading_is_read_apart_after_unended_verse(tmp_path: Path) -> None:
@@ -1581,8 +1687,8 @@ def test_a_section_s_numeral_is_not_a_page_number_in_digits() -> None:
         assert blocks[0].lines[0].text == "II" and blocks[0].band is None
     page = ScannedPage(1, (_block("2\nThe night was cold.", (54, 540, 378, 594)),))
     assert page_blocks(page, PAGE_HEIGHT, numbered)[0].band is Band.TOP
-    assert Furniture(roman={0: (1,), 2: (3,)}).is_page_number(1, "ii")
-    assert not Furniture(roman={0: (1,), 2: (3,)}).is_page_number(1, "2")
+    # Nor is "ii" there: no roman numeral is a page number on other pages' numbers.
+    assert not numbered.is_page_number(1, "ii") and not numbered.is_page_number(1, "II")
 
 
 def _preface(path: Path, numerals: Sequence[str], heading: int | None) -> str:
@@ -1646,13 +1752,18 @@ def test_a_number_ending_text_in_the_middle_of_the_page_stays() -> None:
 )
 def test_page_blocks_keep_every_word_the_model_read(text: str) -> None:
     page = ScannedPage(0, (_block(text, (54, 20, 378, 640)),))
-    # Alone, and with page numbers on the pages after it that make "[24]", "[25]", "1905",
-    # "12", "xiv" and "3" this page's number.
-    numbered = Furniture(numbers={1: (25, 26, 1906, 13, 4)}, roman={1: (15,)})
+    # Alone, and with page numbers on the two pages after it that make "[24]", "[25]",
+    # "1905", "12" and "3" this page's number ("xiv" never is).
+    numbered = Furniture(numbers={1: (25, 26, 1906, 13, 4), 2: (26, 27, 1907, 14, 5)})
     for furniture in (None, numbered):
         blocks = page_blocks(page, PAGE_HEIGHT, furniture)
         kept = "\n".join(line.text for block in blocks for line in block.lines)
         assert _words(kept) == _words(text)
+    if text.startswith("[24]"):  # the page number at the foot is split off, and kept
+        split = page_blocks(page, PAGE_HEIGHT, numbered)
+        assert [(block.lines[0].text, block.band) for block in split if block.band] == [
+            ("[25]", Band.BOTTOM)
+        ]
 
 
 # Three scanned pages between two text pages, as the model read them (with its line breaks,
