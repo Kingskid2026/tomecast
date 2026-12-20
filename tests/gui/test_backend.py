@@ -91,6 +91,7 @@ from pdf_factory import (
     PageBuilder,
     Typesetter,
     build_pdf,
+    build_repeated_page,
     build_sample_book,
     plain,
 )
@@ -572,6 +573,92 @@ def test_back_to_the_drop_screen_closes_the_book(
 
     _open(qtbot, backend, _names_book(tmp_path))  # opened again, it starts afresh
     assert backend.chapters.selected_rows() == [0, 1]
+
+
+class _SlowPdf:
+    """A 100-page PDF whose read waits on its second page until ``release`` is set, recording
+    the pages read (#115 SEC-10: a PDF can take minutes to read)."""
+
+    def __init__(self, folder: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from tomecast.readers import pdf as pdf_module
+
+        self.path = build_repeated_page(folder / "long.pdf", 10)
+        self.read: list[int] = []
+        self.waiting = threading.Event()  # the read has reached the second page
+        self.release = threading.Event()
+        read_page = pdf_module._read_page
+
+        def slow(page: object, index: int, *rest: Any) -> object:
+            self.read.append(index)
+            if index == 1:
+                self.waiting.set()
+                self.release.wait(10)
+            return read_page(page, index, *rest)
+
+        monkeypatch.setattr(pdf_module, "_read_page", slow)
+
+
+@pytest.mark.parametrize("how", ["back", "another book"])
+def test_back_or_another_book_stops_a_pdf_being_read(
+    qtbot: QtBot,
+    make_backend: MakeBackend,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    how: str,
+) -> None:
+    """Back to the drop screen, or opening another book, stops a PDF that is still being read
+    before its next page, and sends nothing back, so the next book is read at once."""
+    backend = make_backend()
+    _open(qtbot, backend, _names_book(tmp_path))
+    pdf = _SlowPdf(tmp_path, monkeypatch)
+    sent: list[str] = []
+    backend._worker.bookRead.connect(lambda job, read: sent.append(read.book.title))
+    backend._worker.failed.connect(lambda job, message: sent.append(message))
+    try:
+        backend.openBook(_url(pdf.path))
+        assert backend.loading is True
+        assert pdf.waiting.wait(10)
+        if how == "back":
+            backend.goTo("drop")  # chaptersBackButton
+            assert (backend.screen, backend.loading) == ("drop", False)
+        backend.openBook(_url(_short_book(tmp_path)))
+        assert backend.loading is True
+    finally:
+        pdf.release.set()
+
+    qtbot.waitUntil(lambda: backend.bookTitle == "Short Book" and not backend.loading)
+    # The window can show the book before the test's own connection hears the worker.
+    # Anything sent about the stopped PDF would have come first, on the same thread.
+    qtbot.waitUntil(lambda: "Short Book" in sent)
+    assert backend.screen == "chapters"
+    assert pdf.read == [0, 1]  # it stopped before the third page
+    assert sent == ["Short Book"]
+    assert backend.errorMessage == ""
+
+
+def test_closing_the_window_stops_a_pdf_being_read(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Closing the window while a PDF is read stops the read before its next page, so the
+    worker's thread ends at once instead of reading the rest."""
+    backend = make_backend()
+    pdf = _SlowPdf(tmp_path, monkeypatch)
+    stop = backend._worker.stop
+
+    def stop_then_release() -> None:
+        stop()
+        pdf.release.set()  # only once shutdown() has stopped the worker
+
+    monkeypatch.setattr(backend._worker, "stop", stop_then_release)
+    backend.openBook(_url(pdf.path))
+    assert pdf.waiting.wait(10)
+    try:
+        backend.shutdown()
+    finally:
+        pdf.release.set()
+
+    assert backend.worker_thread.isFinished()
+    assert pdf.read == [0, 1]
 
 
 def test_unticking_chapters_updates_the_summary_and_preview(
