@@ -113,6 +113,7 @@ A scanned PDF is pictures of pages, with no text in them (or only a library's sm
 - **The download** is about 1.9 GB, once (the OCR model, the layout model and llama.cpp). It needs Tomecast's `layout` extra, which the command under AI page layout above adds.
 - **Speed:** about 18 seconds a page on 4 CPU threads, and about 3 seconds on a graphics card, measured on a small book page. Each page is saved as it's read, so if you stop, it carries on from there next time.
 - **Nothing is dropped silently:** a page the model couldn't read in full keeps the text it did read, and is named (on the chapter list and when the book is done).
+- **Captions and tables are read aloud** on scanned pages. The layout model sometimes takes a paragraph for a caption or a list of equations for a table, so Tomecast doesn't leave them out there, to be sure no text is lost.
 
 ### Safe engine updates
 
