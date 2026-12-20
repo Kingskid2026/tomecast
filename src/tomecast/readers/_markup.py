@@ -112,6 +112,8 @@ _NOTE_LABEL = re.compile(
 # digits ("1910<a>[2]</a>").
 _RAISED_NUMBER = re.compile(r"[\[(]?[-\u2212]?\d")
 _TRAILING_WORD = re.compile(r"[^\W_]+$")
+# A label in square brackets, but not a year ("[1905]"), which may be the book's own text.
+_BRACKETED_LABEL = re.compile(r"\[(?!\d{4}(?!\d))")
 # Gutenberg's newer books put the brackets in the link: <a href="#footnote1tag">(return)</a>.
 _BACKLINK_TEXT = re.compile(r"[\u21a9\u2191\u2934\ufe0e\ufe0f\s]+|return|\(return\)", re.IGNORECASE)
 _CLOSING_BRACKETS = {"(": ")", "[": "]"}
@@ -280,6 +282,8 @@ class DocumentWalker:
             self._pieces.append(_Picture(normalize_whitespace(element.get("alt") or "")))
             return
         if _is_noteref(element, name, plain=self._has_text):
+            # A chapter pointed at inside it (an id on a <sup>'s link) still starts here.
+            self._start_chapters_within(element)
             # A word break before a number that's kept (see _ends_in_word) goes
             # inside the marker, so it's removed with the note reference.
             label = element_text(element)
@@ -329,7 +333,16 @@ class DocumentWalker:
         "a". eSpeak reads a word and a number joined ("Paris2") as both anyway.
         """
         last = self._pieces[-1] if self._pieces else ""
-        word = _TRAILING_WORD.search(last) if isinstance(last, str) else None
+        if not isinstance(last, str):
+            return False
+        if last.endswith(MARKER_END):
+            # A note reference just before: a number after it is kept apart from both the
+            # reference, if it's read, and the number or word before it, if it isn't
+            # ("1905<sup><a>1</a></sup><sup>2</sup>" isn't "19052").
+            return True
+        # Only the last two characters matter, and searching the whole piece would take
+        # quadratic time on a long run of letters followed by anything else.
+        word = _TRAILING_WORD.search(last[-2:])
         return word is not None and (word[0][-1].isdigit() or len(word[0]) > 1)
 
     def _read_contents(self, element: etree._Element) -> None:
@@ -664,13 +677,16 @@ def _is_noteref(element: etree._Element, name: str, *, plain: bool = True) -> bo
     href="#ch2">2</a>``) is read, and so is a raised number without a link (``300<sup>3</sup>``):
     either may be the book's text. Plain links count only with ``plain``, which the walker
     gives only after text in the paragraph: one that opens a paragraph is the note's own
-    label, linking back to the reference ("[287] Or rather were…"), or a verse's number.
+    label, linking back to the reference ("[287] Or rather were…"), or a verse's number. A
+    typed reference counts wherever it is, a ``<sup>`` too.
     """
-    if name == "sup":
+    typed = bool(element.attrib) and (
+        "noteref" in epub_types(element) or "doc-noteref" in tokens(element.get("role"))
+    )
+    if name == "sup" and not typed:
         return plain and _is_raised_note_link(element)
     if not element.attrib:
         return False
-    typed = "noteref" in epub_types(element) or "doc-noteref" in tokens(element.get("role"))
     linked = name == "a" and bool(
         tokens(element.get("class")) & _NOTEREF_CLASSES
         or (element.get("id") or "").lower().startswith("linknoteref")
@@ -691,10 +707,11 @@ def _is_raised_note_link(sup: etree._Element) -> bool:
 def _is_plain_note_link(link: etree._Element) -> bool:
     """Return whether a link without a note's tags still shows itself as one: it points into
     the book, and it's raised (in a ``<sup>``, or around one) or its label is in square
-    brackets ("[2]"). Its text is checked by the caller."""
+    brackets ("[2]", but not a year: "[1905]" may be the book's text). Its text is checked by
+    the caller."""
     if not _is_link_within_book(link):
         return False
-    if element_text(link).startswith("["):
+    if _BRACKETED_LABEL.match(element_text(link)):
         return True
     return any(local_name(inner) == "sup" for inner in link.iterdescendants()) or any(
         local_name(outer) == "sup"

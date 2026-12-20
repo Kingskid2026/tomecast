@@ -626,8 +626,11 @@ def _finish(
 
     def marker(match: re.Match[str]) -> str:
         if options.footnote_markers:
-            if match.group(1):  # an empty one (a note with no label) removes nothing
-                log.append(("footnote-markers", match.group(1), page))
+            # An empty one (a note with no label) removes nothing. The HTML and EPUB readers
+            # put a word break inside a marker after a number ("1905<sup>1</sup>"), which
+            # isn't part of the label.
+            if label := match.group(1).strip():
+                log.append(("footnote-markers", label, page))
             return ""
         return match.group(1)
 

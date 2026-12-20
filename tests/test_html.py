@@ -782,6 +782,98 @@ def test_raised_numbers_and_links_that_arent_notes_are_read_as_words(
         assert _chunk_texts(cleaned.book) == ["One", heard]
 
 
+# A <sup> typed as a note reference is one wherever it is and whatever it holds, as on any
+# other element. Each case: the paragraph's markup, what cleanup leaves, the same with note
+# markers kept, and the label it removes.
+_TYPED_RAISED_NOTES = {
+    "typed-sup": (
+        '<p>The town<sup epub:type="noteref">1</sup> grew.</p>',
+        "The town grew.",
+        "The town 1 grew.",
+        "1",
+    ),
+    "role-sup-bracketed": (
+        '<p>Before<sup role="doc-noteref">[3]</sup>, after.</p>',
+        "Before, after.",
+        "Before [3], after.",
+        "[3]",
+    ),
+    "typed-sup-opening-a-paragraph": (
+        '<p><sup epub:type="noteref">1</sup> Opening note ref.</p>',
+        "Opening note ref.",
+        "1 Opening note ref.",
+        "1",
+    ),
+    "typed-sup-with-a-web-link": (
+        '<p>He said<sup epub:type="noteref"><a href="https://example.org/n">1</a></sup> that.</p>',
+        "He said that.",
+        "He said 1 that.",
+        "1",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(_TYPED_RAISED_NOTES), ids=list(_TYPED_RAISED_NOTES))
+def test_a_sup_typed_as_a_note_reference_is_one(tmp_path: Path, case: str) -> None:
+    markup, removed, kept, label = _TYPED_RAISED_NOTES[case]
+    book = read_html(_write(tmp_path, _page(f"<h1>One</h1>{markup}")))
+
+    cleaned = clean(book)
+    assert cleaned.book.chapters[0].paragraphs == (removed,)
+    assert [(r.rule, r.text) for r in cleaned.removed] == [("footnote-markers", label)]
+    without_switch = clean(book, CleanupOptions(footnote_markers=False))
+    assert without_switch.book.chapters[0].paragraphs == (kept,)
+    assert _chunk_texts(cleaned.book)[1:] == [removed]
+
+
+def test_a_raised_number_after_a_note_reference_stays_apart_from_the_number_before(
+    tmp_path: Path,
+) -> None:
+    """The word break is kept after a removed note reference too: "1905¹²" isn't "19052"."""
+    markup = (
+        '<p>In 1905<sup><a href="#fn1">1</a></sup><sup>2</sup> the war began.</p>'
+        '<p>Said<sup><a href="#n1">1</a></sup><sup>2</sup> the man.</p>'
+    )
+    book = read_html(_write(tmp_path, _page(f"<h1>One</h1>{markup}")))
+
+    cleaned = clean(book)
+    assert cleaned.book.chapters[0].paragraphs == ("In 1905 2 the war began.", "Said 2 the man.")
+    assert [r.text for r in cleaned.removed] == ["1", "1"]  # no word break in the label
+    kept = clean(book, CleanupOptions(footnote_markers=False)).book.chapters[0].paragraphs
+    assert kept == ("In 1905 1 2 the war began.", "Said 1 2 the man.")
+    assert _chunk_texts(cleaned.book)[1:] == [
+        "In nineteen oh five two the war began.",
+        "Said two the man.",
+    ]
+
+
+def test_a_bracketed_year_linked_into_the_book_is_read(tmp_path: Path) -> None:
+    """A link labelled like a year in brackets may be the book's own text (a dated reference),
+    so it isn't taken for a note's label, and it's read."""
+    markup = '<p>In <a href="#y1905">[1905]</a> it ended, by 1910<a href="#fn2">[2]</a>.</p>'
+    book = read_html(_write(tmp_path, _page(f"<h1>One</h1>{markup}")))
+
+    cleaned = clean(book)
+    assert cleaned.book.chapters[0].paragraphs == ("In [1905] it ended, by 1910.",)
+    assert [r.text for r in cleaned.removed] == ["[2]"]
+
+
+def test_a_long_word_before_a_raised_number_is_read_quickly(tmp_path: Path) -> None:
+    """Checking for a word before a raised number looks only at the end of the text before it,
+    so a long unbroken run of letters (a DNA sequence, unpunctuated Chinese) doesn't take
+    quadratic time."""
+    sequence = "ACGT" * 50_000
+    markup = f"<p>The sequence is {sequence}. It was read in 1905<sup>1</sup> by them.</p>"
+    path = _write(tmp_path, _page(f"<h1>One</h1>{markup}"))
+
+    start = time.monotonic()
+    book = read_html(path)
+    assert time.monotonic() - start < 10  # quadratic, this took hours
+    assert book.chapters[0].paragraphs == (
+        f"The sequence is {sequence}. It was read in 1905 1 by them.",
+    )
+
+
 # Old Project Gutenberg HTML puts the contents under an <h2> and the stories in <h3>. With two
 # stories or more the reader starts a chapter at each <h3> (see chapter_level), but with one it
 # files the story under "Contents", so cleanup must see that the section isn't a list. A play's

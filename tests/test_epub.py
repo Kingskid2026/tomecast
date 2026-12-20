@@ -1339,8 +1339,8 @@ def test_project_gutenberg_pginternal_note_links_are_note_references(tmp_path: P
         "PREFACE.", story[0], "CHAPTER I.", *story[1:], *footnotes, *untagged_note
     ]  # fmt: skip
     result = clean(book)
-    # (The word break kept before "3", after "1705", goes with it.)
-    removed = [r.text.strip() for r in result.removed if r.rule == "footnote-markers"]
+    # (The word break kept before "3", after "1705", goes with it, and isn't in the log.)
+    removed = [r.text for r in result.removed if r.rule == "footnote-markers"]
     assert removed == ["1", "2", "3"]
     prep = TextPrep.for_language("en")
     heard = [p for i in result.kept for p in prep.chapter(result.book.chapters[i])]
@@ -1352,6 +1352,22 @@ def test_project_gutenberg_pginternal_note_links_are_note_references(tmp_path: P
     with_markers = clean(book, CleanupOptions(footnote_markers=False)).book.chapters
     assert "these little 1 volumes" in with_markers[0].paragraphs[0]
     assert with_markers[1].paragraphs[1] == "He was born in 1705 3 in Somerset."
+
+
+def test_a_chapter_pointed_at_inside_a_raised_note_link_still_starts(tmp_path: Path) -> None:
+    """A <sup> read whole as a note reference still starts a chapter the table of contents
+    points at inside it, so no chapter title goes missing."""
+    body = (
+        '<h2 id="c1">One</h2><p>It began.</p>'
+        '<p>He said<sup><a id="c2" href="#fn1">1</a></sup> that it was so.</p>'
+        '<p id="fn1">1. A note.</p>'
+    )
+    toc = [NavPoint("One", "book.xhtml#c1"), NavPoint("Two", "book.xhtml#c2")]
+
+    book = read_epub(build_epub(tmp_path / "book.epub", [Page("book.xhtml", body)], toc=toc))
+
+    assert [chapter.title for chapter in book.chapters] == ["One", "Two"]
+    assert spoken(book) == ["One", "It began.", "He said", "Two", "that it was so.", "1. A note."]
 
 
 def test_a_heading_with_a_note_link_still_repeats_a_title_that_kept_the_label(
