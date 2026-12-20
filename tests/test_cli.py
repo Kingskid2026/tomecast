@@ -8,9 +8,11 @@ import io
 import json
 import math
 import os
+import shutil
 import signal
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 import wave
@@ -2641,7 +2643,8 @@ def test_a_book_that_cant_be_opened_gets_a_plain_message(
     [
         (PermissionError(errno.EACCES, "Permission denied"),
          "couldn't write to {data} (Tomecast's data folder): permission denied"),
-        (OSError(errno.ENOSPC, "No space left on device"), "the disk holding {data} is full"),
+        (OSError(errno.ENOSPC, "No space left on device"),
+         "the disk holding {data} is full: free some space, then run the same command again"),
     ],
 )  # fmt: skip
 def test_a_data_folder_that_cant_be_written_gets_a_plain_message(
@@ -2662,6 +2665,351 @@ def test_a_data_folder_that_cant_be_written_gets_a_plain_message(
     assert f"tomecast: error: {message.format(data=tmp_path / 'data')}\n" in err
     assert "Errno" not in err
     assert FakeKokoro.voiced == 0
+
+
+# --- A disk that fills up ---------------------------------------------------------------------
+
+# What ffmpeg printed when the audiobook's folder filled up as it wrote it (a 1 MB tmpfs).
+FFMPEG_DISK_FULL_LOG = (
+    "[aost#0:0/aac @ 0x55ba234d9b40] Error submitting a packet to the muxer: No space left "
+    "on device\n    Last message repeated 1 times\n"
+    "[out#0/ipod @ 0x55ba234dcf40] Error muxing a packet\n"
+    "[out#0/ipod @ 0x55ba234dcf40] Task finished with error code: -28 (No space left on device)\n"
+    "[out#0/ipod @ 0x55ba234dcf40] Terminating thread with return code -28 (No space left on "
+    "device)\n"
+    "[out#0/ipod @ 0x55ba234dcf40] Error writing trailer: No space left on device\n"
+    "[out#0/ipod @ 0x55ba234dcf40] Error closing file: No space left on device"
+)
+FULL = "the disk holding {folder} is full: free some space, then run the same command again"
+SAVED = " to continue (the audio made so far is saved)"
+OTHER_DISK = ". Or use -o to save the audiobook somewhere else"
+
+
+def _no_room_after(
+    monkeypatch: pytest.MonkeyPatch, pieces: int, error: int = errno.ENOSPC, *, named: bool
+) -> list[bool]:
+    """The disk fills up once ``pieces`` are voiced: the next piece fails as open() does (the
+    file ``named``) or as write() does (no file named). Clear the list to make room again."""
+    full = [True]
+    synthesize = FakeKokoro.synthesize
+
+    def write(self: FakeKokoro, text: str, output: Path) -> None:
+        if full and FakeKokoro.voiced >= pieces:
+            raise OSError(error, os.strerror(error), *((str(output),) if named else ()))
+        synthesize(self, text, output)
+
+    monkeypatch.setattr(FakeKokoro, "synthesize", write)
+    return full
+
+
+def _assert_plain(err: str) -> None:
+    """No error numbers, ffmpeg log lines or "run it again" without freeing space first."""
+    assert "Errno" not in err
+    assert "No space left" not in err and "0x" not in err
+    assert "Run the same command again" not in err
+    assert "Traceback" not in err
+
+
+@pytest.mark.parametrize(
+    ("error", "named"),
+    [(errno.ENOSPC, False), (errno.ENOSPC, True), (getattr(errno, "EDQUOT", errno.ENOSPC), False)],
+    ids=["write", "open", "quota"],
+)
+def test_a_disk_that_fills_up_while_voicing_says_so_plainly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    error: int,
+    named: bool,
+) -> None:
+    """Not "[Errno 28] No space left on device" and "Run the same command again to continue",
+    which only fails the same way until there's room."""
+    book = _epub(tmp_path)
+    full = _no_room_after(monkeypatch, 2, error, named=named)
+
+    assert cli.main(["convert", str(book)]) == 1
+
+    err = capsys.readouterr().err
+    data = tmp_path / "data"
+    assert f"tomecast: error: {FULL.format(folder=data)}{SAVED}\n" in err
+    _assert_plain(err)
+    assert not (tmp_path / "story.m4b").exists()
+
+    full.clear()  # room again: the same command picks up where it stopped
+    assert cli.main(["convert", str(book)]) == 0
+    assert "Picked up where the last run stopped (2 pieces)" in capsys.readouterr().out
+
+
+def test_a_disk_full_before_the_first_piece_doesnt_say_audio_was_saved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _no_room_after(monkeypatch, 0, named=False)
+
+    assert cli.main(["convert", str(_epub(tmp_path))]) == 1
+
+    err = capsys.readouterr().err
+    assert f"tomecast: error: {FULL.format(folder=tmp_path / 'data')}\n" in err
+    _assert_plain(err)
+
+
+@pytest.mark.parametrize("output_format", ["m4b", "mp3"])
+def test_a_disk_that_fills_up_while_packaging_says_so_plainly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    output_format: str,
+) -> None:
+    """ffmpeg writes only the audiobook, so its "No space left on device" is the audiobook's
+    folder's disk: free some space there, or save it on another disk."""
+
+    def full(*args: object, **kwargs: object) -> NoReturn:
+        raise packaging.PackagingError(
+            f"ffmpeg failed (exit code 228). Its last lines of output:\n{FFMPEG_DISK_FULL_LOG}",
+            exit_code=228,
+            log_tail=FFMPEG_DISK_FULL_LOG,
+        )
+
+    packager = "write_m4b" if output_format == "m4b" else "write_mp3s"
+    monkeypatch.setattr(f"tomecast.convert.{packager}", full)
+    book = _epub(tmp_path)
+
+    assert cli.main(["convert", str(book), "--format", output_format]) == 1
+
+    err = capsys.readouterr().err
+    assert f"tomecast: error: {FULL.format(folder=tmp_path)}{SAVED}{OTHER_DISK}\n" in err
+    _assert_plain(err)
+    assert "ffmpeg" not in err
+
+
+def test_a_full_data_disk_while_packaging_names_the_data_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Packaging's own scratch files (the chapter list, the cover) go in the work folder."""
+
+    def full(*args: object, **kwargs: object) -> NoReturn:
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    monkeypatch.setattr("tomecast.convert.write_m4b", full)
+
+    assert cli.main(["convert", str(_epub(tmp_path))]) == 1
+
+    err = capsys.readouterr().err
+    assert f"tomecast: error: {FULL.format(folder=tmp_path / 'data')}{SAVED}\n" in err
+    _assert_plain(err)
+
+
+def test_other_failures_while_packaging_keep_their_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def broken(*args: object, **kwargs: object) -> NoReturn:
+        raise packaging.PackagingError("the cover isn't a JPEG or PNG image")
+
+    monkeypatch.setattr("tomecast.convert.write_m4b", broken)
+
+    assert cli.main(["convert", str(_epub(tmp_path))]) == 1
+
+    err = capsys.readouterr().err
+    assert (
+        "tomecast: error: the cover isn't a JPEG or PNG image\n"
+        "The audio made so far is saved. Run the same command again to continue.\n"
+    ) in err
+
+
+def test_a_full_disk_is_found_under_other_errors_and_named_by_its_file(tmp_path: Path) -> None:
+    data, books = tmp_path / "data", tmp_path / "books"
+
+    def no_space(*filename: str) -> OSError:
+        return OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), *filename)
+
+    try:
+        try:
+            raise no_space(str(books / ".story.1234abcd.partial.m4b"))
+        except OSError as cause:
+            raise EngineError("the voice engine stopped") from cause
+    except EngineError as error:
+        assert cli._full_disk(error, data, books) == str(books)
+    assert cli._full_disk(no_space(str(data / "cache" / "x.wav")), data, tmp_path) == str(data)
+    elsewhere = tmp_path / "elsewhere"
+    assert cli._full_disk(no_space(str(elsewhere / "x.wav")), data, books) == str(elsewhere)
+    assert cli._full_disk(no_space(), data, books) == str(data)  # the pieces go there
+    assert cli._full_disk(EngineError("the voice engine stopped"), data, books) is None
+    assert cli._full_disk(OSError(errno.EIO, "Input/output error"), data, books) is None
+    ffmpeg_failed = packaging.PackagingError("ffmpeg failed", exit_code=1, log_tail="Bad cover")
+    assert cli._full_disk(ffmpeg_failed, data, books) is None
+
+
+def _full_data_disk(root: Path) -> Callable[..., NoReturn]:
+    def full(*args: object, **kwargs: object) -> NoReturn:
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), str(root / ".installed.json.x"))
+
+    return full
+
+
+@pytest.mark.parametrize(
+    "step",
+    ["tomecast.cli.forget_failures", "tomecast.voices.prepare_voice", "tomecast.cli.probe"],
+    ids=["forget", "prepare", "probe"],
+)
+def test_scan_on_a_full_disk_says_so_without_a_traceback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], step: str
+) -> None:
+    root = tmp_path / "data"
+    monkeypatch.setattr(step, _full_data_disk(root))
+
+    assert cli.main(["scan", "--yes"]) == 1
+
+    err = capsys.readouterr().err
+    assert f"tomecast: error: {FULL.format(folder=root)}\n" in err
+    _assert_plain(err)
+
+
+def test_scan_on_a_data_folder_it_cant_write_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = tmp_path / "data"
+
+    def locked(*args: object, **kwargs: object) -> NoReturn:
+        raise _locked(root / "installed.json")
+
+    monkeypatch.setattr(cli, "forget_failures", locked)
+
+    assert cli.main(["scan"]) == 1
+
+    err = capsys.readouterr().err
+    assert (
+        f"tomecast: error: couldn't write to {root} (Tomecast's data folder): permission denied\n"
+    ) in err
+
+
+def test_preview_on_a_full_data_disk_says_so_without_a_traceback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    played: list[Path],
+) -> None:
+    monkeypatch.setattr("tomecast.voices.prepare_voice", _full_data_disk(tmp_path / "data"))
+
+    assert cli.main(["preview", "Galadriel"]) == 1
+
+    err = capsys.readouterr().err
+    assert f"tomecast: error: {FULL.format(folder=tmp_path / 'data')}\n" in err
+    _assert_plain(err)
+    assert played == []
+
+
+def test_preview_on_a_full_temporary_folder_says_so(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], played: list[Path]
+) -> None:
+    _no_room_after(monkeypatch, 0, named=False)
+
+    assert cli.main(["preview", "Galadriel"]) == 1
+
+    err = capsys.readouterr().err
+    assert f"tomecast: error: {FULL.format(folder=Path(tempfile.gettempdir()))}\n" in err
+    _assert_plain(err)
+
+
+# --- Room for the book, said before voicing ---------------------------------------------------
+
+
+def _free_space(monkeypatch: pytest.MonkeyPatch, free: Callable[[Path], int]) -> None:
+    """``shutil.disk_usage`` says ``free(path)`` bytes are free (it's the same module in cli)."""
+    usage = shutil.disk_usage(Path.cwd())
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: usage._replace(free=free(path)))
+
+
+def test_a_disk_without_room_for_the_book_gets_a_note_and_the_run_goes_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _free_space(monkeypatch, lambda path: 0)
+
+    assert cli.main(["convert", str(_epub(tmp_path))]) == 0
+
+    out = capsys.readouterr().out
+    note = (
+        f"Note: Tomecast needs about 1 MB free in {tmp_path / 'data'} and {tmp_path} for the "
+        "voiced pieces and the audiobook, and that disk has 0 MB free. Free some space, or the "
+        "run will stop when the disk is full.\n"
+    )
+    assert note in out
+    assert out.index(note) < out.index("Using the CPU")  # before the engine starts
+    assert (tmp_path / "story.m4b").is_file()  # only a note: the estimate can be wrong
+
+
+@pytest.mark.parametrize("short", ["data", "output"])
+def test_each_disk_gets_its_own_note(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    short: str,
+) -> None:
+    """The data folder and the audiobook on two disks: only the one without room is named."""
+    data = tmp_path / "data"
+    monkeypatch.setattr(cli, "_disk_of", lambda path: 1 if path.is_relative_to(data) else 2)
+    _free_space(
+        monkeypatch,
+        lambda path: 0 if Path(path).is_relative_to(data) == (short == "data") else 10**12,
+    )
+
+    assert cli.main(["convert", str(_epub(tmp_path))]) == 0
+
+    out = capsys.readouterr().out
+    if short == "data":
+        assert (
+            f"Note: Tomecast needs about 1 MB free in {data} for the voiced pieces, and that "
+            "disk has 0 MB free. Free some space, or the run will stop when the disk is full.\n"
+        ) in out
+    else:
+        assert (
+            f"Note: Tomecast needs about 1 MB free in {tmp_path} for the audiobook, and that "
+            "disk has 0 MB free. Free some space, or use -o to save the audiobook somewhere "
+            "else.\n"
+        ) in out
+    assert out.count("Note: Tomecast needs") == 1
+
+
+def test_no_space_note_when_there_is_room_or_the_disk_cant_say(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    book = _epub(tmp_path)
+    _free_space(monkeypatch, lambda path: 10**12)
+    assert cli.main(["convert", str(book), "-o", str(tmp_path / "one.m4b")]) == 0
+    assert "Note: Tomecast needs" not in capsys.readouterr().out
+
+    def unknown(path: Path) -> NoReturn:
+        raise PermissionError(errno.EACCES, "Permission denied", str(path))
+
+    monkeypatch.setattr(shutil, "disk_usage", unknown)
+    assert cli.main(["convert", str(book), "-o", str(tmp_path / "two.m4b")]) == 0
+    assert "Note: Tomecast needs" not in capsys.readouterr().out
+
+
+def test_pieces_already_voiced_need_no_more_room(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A run that picks up where one stopped needs room only for what's left."""
+    book = _epub(tmp_path)
+    failed: list[bool] = []
+
+    def once(*args: object, **kwargs: object) -> object:
+        if not failed:
+            failed.append(True)
+            raise packaging.PackagingError("the cover isn't a JPEG or PNG image")
+        return packaging.write_m4b(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr("tomecast.convert.write_m4b", once)
+    assert cli.main(["convert", str(book)]) == 1  # every piece voiced, then it stopped
+    voiced = sum(wav.stat().st_size for wav in tmp_path.glob("data/cache/*/chunks/*.wav"))
+    # The estimate for the pieces is exactly what was voiced.
+    monkeypatch.setattr(cli, "pieces_bytes", lambda *args, **kwargs: voiced / cli._SPACE_MARGIN)
+    _free_space(monkeypatch, lambda path: 0)
+    capsys.readouterr()
+
+    assert cli.main(["convert", str(book)]) == 0
+
+    out = capsys.readouterr().out
+    assert f"Note: Tomecast needs about 1 MB free in {tmp_path} for the audiobook," in out
+    assert "voiced pieces" not in out
 
 
 def test_preview_refuses_a_folder_or_a_name_that_isnt_wav(
