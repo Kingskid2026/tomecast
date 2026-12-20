@@ -713,11 +713,13 @@ _TRAILING_NUMBER = re.compile(rf"\s({_PAGE_FIGURE})\s*$")
 # count: "THE GUTENBERG BIBLE", "My Ebook Diary", "Copyright is theft, he cried" and a play's
 # "Produced by Mr. Charles Frohman" are the book's own text, and so are the headings of a
 # book about Project Gutenberg ("PROJECT GUTENBERG'S PRACTICES", "EVOLUTION IN
-# PROOFREADING: DISTRIBUTED PROOFREADERS"): the name alone isn't a producer's note.
+# PROOFREADING: DISTRIBUTED PROOFREADERS"), and its author's byline ("CEO Project Gutenberg
+# Literary Archive Foundation"): the name alone isn't a producer's note. The licence that
+# names the Foundation is long sentences in the back matter, which cleanup leaves out.
 _PRODUCERS_NOTE = re.compile(
     r"\b(?:end|start)\s+of\s+(?:the\s+|this\s+)?project\s+gutenberg|"
     r"^\W*project\s+gutenberg['\u2019]s\s.*,\s+by\s|"
-    r"project\s+gutenberg(?:['\u2019]s)?[\s-]+(?:tm\b|licen[cs]e\b|literary\s+archive)|"
+    r"project\s+gutenberg(?:['\u2019]s)?[\s-]+(?:tm\b|licen[cs]e\b)|"
     r"project\s+gutenberg\s+(?:of\s+)?(?:australia|canada)\s+e-?(?:book|text)|"
     r"project\s+gutenberg\W*small\s+print|"
     r"\bin\s+(?:the\s+|this\s+)?project\s+gutenberg\s+(?:edition|e-?text|version)\b|"
@@ -1441,6 +1443,7 @@ class LeftOut:
 START_LOSES_TEXT = "cleanup would leave out text around it as front matter"
 START_READS_JUNK = "cleanup would read out text the rules alone leave out"
 DROP_READS_JUNK = "without it, cleanup would read out text the rules alone leave out"
+DROP_LOSES_TEXT = "without it, cleanup would leave out text the rules alone read"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1737,9 +1740,18 @@ def judge_book(
       rules alone leave it out, the edits in the chapters that text is in are taken back:
       their chapter starts (refused with :data:`START_READS_JUNK`), then their drops
       (:data:`DROP_READS_JUNK`), or every chapter's if that can't be told;
+    - if the judged book speaks a word less often than the rules alone do, beyond the words
+      of the lines it dropped, and the same book with no chapter starts does too, the drops
+      did it: leaving a line out changes the section cleanup's front matter finder judges
+      (an opening section can fall under its word count, or a book stop reading as all
+      front matter), so it can leave out real text. The drops in the chapters that held the
+      lost text are taken back (refused with :data:`DROP_LOSES_TEXT`), and then all of them
+      if that isn't enough;
     - if any word the book would have spoken without the chapter starts isn't spoken with
       them, the starts in the chapters that lost it are taken back (refused with
-      :data:`START_LOSES_TEXT`), and then all of them if that isn't enough.
+      :data:`START_LOSES_TEXT`), and then all of them if that isn't enough. So is every
+      start, if the book still speaks a word less often than the rules alone do, and that
+      can't be put down to the drops or to the starts in some chapters.
 
     With ``edges``, only the first and last ``edges`` lines of the book are judged (see
     :func:`edge_ranges`); the rest are kept as they are. Every result is checked
@@ -1915,8 +1927,9 @@ def _rebuild(
     cancelled: Callable[[], bool] | None = None,
 ) -> tuple[Book, tuple[Edit, ...]]:
     """Make the edits, taking back those that make the book, cleaned with every rule on,
-    read out what the rules alone leave out, or chapter starts that make it leave out text
-    it reads without them (see :func:`judge_book`).
+    read out what the rules alone leave out, drops that make it leave out text the rules
+    alone read, or chapter starts that make it leave out text it reads without them (see
+    :func:`judge_book`).
 
     Each round takes back a kind of edit (starts or drops) in at least one more chapter
     (:func:`_build` takes back all of them), so it ends after at most two rounds a chapter.
@@ -1942,13 +1955,24 @@ def _rebuild(
             if sign is not None
         }
     )
-    baselines: dict[frozenset[int], Counter[str]] = {}  # by the chapters with drops taken back
+    # The book with no chapter starts, by the chapters with drops taken back.
+    baselines: dict[frozenset[int], _Cleaned] = {}
+
+    def baseline() -> _Cleaned:
+        key = frozenset(drops_back)
+        if key not in baselines:
+            every = dict.fromkeys(range(len(units)), START_LOSES_TEXT)
+            made, made_edits = _build(book, units, verdicts, options, every, drops_back)
+            baselines[key] = _Cleaned.of(clean(made), made_edits, headings_alone)
+        return baselines[key]
+
     while True:
         if cancelled is not None and cancelled():
             raise JudgeStopped("The AI pass was stopped.", {})
         taken = (set(starts_back), set(drops_back))
         result = clean(judged)
-        spoken, headings = _spoken_words(result, headings_alone)
+        cleaned = _Cleaned.of(result, edits, headings_alone)
+        spoken, headings = cleaned.spoken, cleaned.headings
         if any(word in left_out_words for word in spoken - rules_spoken):
             # It reads out what the rules alone leave out: take back the edits around it.
             culprits = _junk_culprits(rules, rules_left_out, result, units, edits)
@@ -1963,13 +1987,20 @@ def _rebuild(
                 drops_back.update(dict.fromkeys(culprits, DROP_READS_JUNK))
             else:
                 raise EditCheckError("the book as read reads out what the rules leave out")
+        elif cleaned.lost(rules_spoken):
+            # It leaves out what the rules alone speak, beyond the lines it dropped: take back
+            # the drops if they do it alone, else the starts.
+            alone = baseline() if any(edit.starts for edit in edits) else cleaned
+            if alone.lost(rules_spoken):
+                culprits = _drop_culprits(alone, rules_spoken, units)
+                drops_back.update(dict.fromkeys(culprits, DROP_LOSES_TEXT))
+            else:  # the starts do it, here or with the drops
+                culprits = _culprits(result, units, edits) or [
+                    number for number, edit in enumerate(edits) if edit.starts
+                ]
+                starts_back.update(dict.fromkeys(culprits, START_LOSES_TEXT))
         elif any(edit.starts for edit in edits) and result.skipped:
-            key = frozenset(drops_back)
-            if key not in baselines:
-                every = dict.fromkeys(range(len(units)), START_LOSES_TEXT)
-                made, _ = _build(book, units, verdicts, options, every, drops_back)
-                baselines[key], _ = _spoken_words(clean(made))
-            if not baselines[key] - spoken - headings:
+            if not baseline().spoken - spoken - headings:
                 return judged, edits
             culprits = _culprits(result, units, edits) or [
                 number for number, edit in enumerate(edits) if edit.starts
@@ -1980,6 +2011,71 @@ def _rebuild(
         if (set(starts_back), set(drops_back)) == taken:
             raise EditCheckError("the AI pass's edits couldn't be settled")
         judged, edits = _build(book, units, verdicts, options, starts_back, drops_back)
+
+
+@dataclass(frozen=True, slots=True)
+class _Cleaned:
+    """A judged book, cleaned with every rule on: the words it speaks (:func:`_spoken_words`),
+    and the words of the lines it dropped."""
+
+    result: CleanupResult
+    edits: tuple[Edit, ...]
+    spoken: Counter[str]
+    headings: Counter[str]  # the words of headings left alone that may go unspoken
+    dropped: Counter[str]
+
+    @classmethod
+    def of(
+        cls, result: CleanupResult, edits: Sequence[Edit], headings_alone: frozenset[str]
+    ) -> _Cleaned:
+        spoken, headings = _spoken_words(result, headings_alone)
+        dropped = Counter(
+            word
+            for edit in edits
+            for index in edit.dropped
+            for word in edit.original[index].split()
+        )
+        return cls(result, tuple(edits), spoken, headings, dropped)
+
+    def lost(self, rules_spoken: Counter[str]) -> Counter[str]:
+        """The words the rules alone speak that this book speaks fewer times, beyond the
+        words of the lines it dropped and of headings left alone.
+
+        Cleanup can take a web address out of a line and leave the marks around it: the
+        rules alone read ".]" where a reference list's line was
+        "https://doi.org/10.1093/biosci/biz045.]". Marks with no letter or digit that are
+        part of a dropped word are that line's, so they aren't lost."""
+        lost = rules_spoken - self.spoken - self.headings - self.dropped
+        for token in [token for token in lost if not any(char.isalnum() for char in token)]:
+            pieces = sum(count for word, count in self.dropped.items() if token in word)
+            lost[token] -= min(lost[token], pieces)
+        return +lost
+
+
+def _drop_culprits(
+    cleaned: _Cleaned, rules_spoken: Counter[str], units: Sequence[_Unit]
+) -> list[int]:
+    """The chapters (as in ``cleaned.edits``) whose drops to take back when ``cleaned``
+    leaves out text the rules alone speak: those with drops whose title or lines are in a
+    section cleanup left out that holds a word lost, or every chapter with drops if none
+    is. A drop can make cleanup leave out a section other than its own (the book no longer
+    reads as all front matter), so a chapter's text may be lost when another's drop did it;
+    each round takes back the drops in at least one more chapter, so this always ends."""
+    lost = cleaned.lost(rules_spoken)
+    chapters = cleaned.result.book.chapters
+    left_out: set[str] = set()
+    for index in cleaned.result.skipped:
+        texts = [chapters[index].title, *chapters[index].paragraphs]
+        if any(word in lost for text in texts for word in text.split()):
+            left_out.update(text.strip() for text in texts)
+    with_drops = [number for number, edit in enumerate(cleaned.edits) if edit.dropped]
+    found = [
+        number
+        for number in with_drops
+        if units[number].title.strip() in left_out
+        or any(line.strip() in left_out for line in units[number].lines)
+    ]
+    return found or with_drops
 
 
 def _culprits(result: CleanupResult, units: Sequence[_Unit], edits: Sequence[Edit]) -> list[int]:

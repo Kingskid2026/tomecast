@@ -17,6 +17,7 @@ from tomecast.ai import judge as judge_module
 from tomecast.ai.judge import (
     CONTENTS_ENTRY,
     CONTENTS_HEADING,
+    DROP_LOSES_TEXT,
     DROP_READS_JUNK,
     EDITORS_NOTE,
     EXAMPLE,
@@ -53,6 +54,7 @@ from tomecast.ai.judge import (
     example_signs,
     judge_book,
     judge_lines,
+    judged_lines,
     junk_signs,
     layout_signs,
     listed_lines,
@@ -1123,6 +1125,152 @@ def test_a_signature_made_a_heading_that_cleanup_would_leave_out_is_taken_back()
     assert spoken_after_cleanup(book) - spoken_after_cleanup(judged.book) == Counter()
 
 
+ORCHARD_PROLOGUE = (
+    "Before the first frost the old orchard behind the mill was a place of wonder. The apples "
+    "hung low and red, and the children of the village came every evening to gather the "
+    "windfalls. Old Martin, who kept the mill, let them take what they wanted, so long as they "
+    "left the young trees alone. He would sit on the step with his pipe and watch them, and "
+    "tell them stories of the years when he was a boy and the orchard was new and green and "
+    "very small."
+)
+
+
+def orchard() -> Book:
+    """A Gutenberg-style text, as the TXT reader reads it: an untitled opening with the title,
+    the byline, the producers' note and an 89-word prologue, then three chapters."""
+    body = tuple(
+        f"This is paragraph {n} of the chapter, and it tells of the long summer days in the "
+        "valley when the river ran low and slow."
+        for n in range(8)
+    )
+    opening = (
+        "THE ORCHARD",
+        "By A. Writer",
+        "Produced by Jane Doe and the Online Distributed Proofreading Team",
+        ORCHARD_PROLOGUE,
+    )
+    chapters = [Chapter("", opening)]
+    for numeral in ("I", "II", "III"):
+        chapters.append(Chapter(f"CHAPTER {numeral}", ("[Illustration]", *body)))
+    return Book("The Orchard", ("A. Writer",), "en", tuple(chapters))
+
+
+def test_a_drop_that_would_make_cleanup_leave_out_text_is_taken_back() -> None:
+    """From the review of PR #63, checked with the real LFM3-1.7B: leaving out the producers'
+    note takes the untitled opening under 100 words, so cleanup would leave it out as front
+    matter, the 89-word prologue with it. The rules alone speak it. So the drop is taken
+    back (DROP_LOSES_TEXT), and only that one: the chapters' "[Illustration]" lines, whose
+    drops lose nothing, stay left out."""
+    book = orchard()
+    assert len(ORCHARD_PROLOGUE.split()) == 89
+    assert clean(book).skipped == frozenset()  # the rules alone speak the prologue
+    # The producers' note alone left out, with nothing taken back, loses the prologue.
+    opening = book.chapters[0].paragraphs
+    without = Chapter("", (*opening[:2], ORCHARD_PROLOGUE))
+    assert clean(replace(book, chapters=(without, *book.chapters[1:]))).skipped == {0}
+    judged = judge_book(book, FakeModel([DROP_EVERYTHING] * 4))
+    assert judged.edits[0].dropped == ()
+    assert [(r.line, r.reason) for r in judged.edits[0].refused if r.reason == DROP_LOSES_TEXT] == [
+        (2, DROP_LOSES_TEXT)
+    ]
+    assert [edit.dropped for edit in judged.edits[1:]] == [(0,), (0,), (0,)]
+    lost = words_after_cleanup(book) - words_after_cleanup(judged.book) - dropped_words(judged)
+    assert lost == Counter()
+    assert spoken_after_cleanup(judged.book)[ORCHARD_PROLOGUE] == 1
+
+
+def test_a_drop_that_stops_a_book_reading_as_all_front_matter_is_taken_back() -> None:
+    """From the review of PR #63 (a fuzzer's small book): a book that's all front matter has
+    none, so cleanup reads all of it. Leaving out the preface's copyright line makes the
+    preface read as text, so the sections around it become front matter and real sentences
+    go unspoken. The section that lost them doesn't hold the drop, so the drops are taken
+    back wherever they are."""
+    sentence = "The rain came down on the hills all night, and nobody slept in the house."
+    book = Book("The Orchard", ("A. Writer",), "en", (
+        Chapter("Preface", ("Copyright 1916 by Foo", sentence)),
+        Chapter("", (sentence, sentence)),
+        Chapter("Contents", ("She opened the letter slowly and read it twice before she spoke.",)),
+    ))  # fmt: skip
+    assert clean(book).skipped == frozenset()
+    without = replace(book, chapters=(Chapter("Preface", (sentence,)), *book.chapters[1:]))
+    assert clean(without).skipped == {1, 2}  # what the drop alone would do
+    judged = judge_book(book, FakeModel([DROP_EVERYTHING] * 3))
+    assert judged.dropped == 0
+    assert [(r.line, r.reason) for r in judged.edits[0].refused] == [(0, DROP_LOSES_TEXT)]
+    assert words_after_cleanup(judged.book) == words_after_cleanup(book)
+
+
+def test_marks_cleanup_leaves_of_a_dropped_web_address_are_not_text_lost() -> None:
+    """From the corpus sweep (a USGS fact sheet's reference list): cleanup takes the web
+    address out of "https://doi.org/10.1093/biosci/biz045.]" and reads the ".]" left. The
+    judged book, with the line dropped, doesn't, but those marks were the dropped line's,
+    not text lost, so the drop stays."""
+    lines = (
+        "Rivers carry sand to the sea, and the sea gives it back to the shore.",
+        "https://doi.org/10.1093/biosci/biz045.]",
+    )
+    book = Book("Sand", (), "en", (Chapter("CHAPTER I", lines),))
+    assert words_after_cleanup(book)[".]"] == 1
+    judged = judge_book(book, FakeModel([DROP_EVERYTHING]))
+    assert judged.edits[0].dropped == (1,) and judged.edits[0].refused == ()
+
+
+def test_small_books_lose_no_text_whatever_the_model_says() -> None:
+    """A fuzz of small books of front matter, chapters, junk lines and sentences, with a
+    model that labels each line at random. Cleaned, every judged book speaks every word the
+    rules alone speak, but those of the lines it dropped and of headings left alone (the
+    review of PR #63 found 49 such books in 6,000 losing real sentences to drops alone)."""
+    sentences = (
+        "The rain came down on the hills all night, and nobody slept in the house.",
+        "She opened the letter slowly and read it twice before she spoke.",
+        "It was the best of times, it was the worst of times.",
+        "He walked to the river and sat on the stone wall for an hour.",
+    )
+    junk = (
+        "Copyright 1916 by Foo", "[Illustration]", "All rights reserved", "[Pg 12]",
+        "Produced by Jane Doe and the Online Distributed Proofreading Team",
+        "Transcriber's Note", "CHAPTER I .... 1", "The Storm 14", "12", "THE ORCHARD",
+    )  # fmt: skip
+    titles = ("", "Preface", "Contents", "Introduction", "Prologue", "CHAPTER I", "CHAPTER II")
+    for seed in range(400):
+        rng = random.Random(seed)
+        chapters = []
+        for _ in range(rng.randint(1, 5)):
+            lines = []
+            for _ in range(rng.randint(0, 10)):
+                roll = rng.random()
+                if roll < 0.35:
+                    lines.append(rng.choice(junk))
+                elif roll < 0.5:
+                    lines.append(rng.choice(titles[1:]))
+                else:
+                    lines.append(" ".join(rng.sample(sentences, rng.randint(1, 3))))
+            chapters.append(Chapter(rng.choice(titles), tuple(lines)))
+        book = Book("The Orchard", ("A. Writer",), "en", tuple(chapters))
+        judged = judge_book(book, RandomModel(seed))
+        cleaned = clean(judged.book)
+        alone = {title.strip() for title, _ in judged_lines(book)} | {
+            edit.original[index].strip()
+            for edit in judged.edits
+            for index, sign in enumerate(edit.signs)
+            if sign
+        }
+        headings = Counter(
+            word
+            for index in cleaned.skipped
+            if not cleaned.book.chapters[index].paragraphs
+            and cleaned.book.chapters[index].title.strip() in alone
+            for word in cleaned.book.chapters[index].title.split()
+        )
+        lost = (
+            words_after_cleanup(book)
+            - words_after_cleanup(judged.book)
+            - dropped_words(judged)
+            - headings
+        )
+        assert lost == Counter(), (seed, lost)
+
+
 def test_left_out_lines_are_grouped_and_any_can_be_put_back() -> None:
     chapters = (
         Chapter("The Pool", ("[Illustration]", "Text one.", "[Pg 12]")),
@@ -1937,6 +2085,22 @@ def test_a_book_about_project_gutenberg_keeps_its_headings() -> None:
         "FORTY-FIVE YEARS OF DIGITIZING EBOOKS",
         "PROJECT GUTENBERG\u2019S PRACTICES",
         "EVOLUTION IN PROOFREADING: DISTRIBUTED PROOFREADERS",
+        "From 2002-2004 an important innovation was developed by Charles Franks.",
+    ]
+    assert junk_signs(lines) == (None,) * 4
+    book = Book("Forty-Five Years", (), "en", (Chapter("CHAPTER 1", tuple(lines)),))
+    judged = judge_book(book, FakeModel([DROP_EVERYTHING] * 2))
+    assert judged.dropped == 0
+
+
+def test_a_book_about_project_gutenberg_keeps_its_authors_byline() -> None:
+    """From the review of PR #63: the same book's byline names the author's job, "CEO
+    Project Gutenberg Literary Archive Foundation". It's the book's text, which the rules
+    speak, so it has no sign of junk and can't be dropped."""
+    lines = [
+        "FORTY-FIVE YEARS OF DIGITIZING EBOOKS",
+        "By Gregory B. Newby",
+        "CEO Project Gutenberg Literary Archive Foundation",
         "From 2002-2004 an important innovation was developed by Charles Franks.",
     ]
     assert junk_signs(lines) == (None,) * 4
