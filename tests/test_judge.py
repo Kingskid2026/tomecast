@@ -1087,10 +1087,15 @@ def test_judge_book_splits_chapters_and_proves_every_kept_line_is_spoken() -> No
 
 
 def test_a_chapter_start_that_would_make_cleanup_leave_out_text_is_taken_back() -> None:
-    """Cleanup leaves out a section of under 100 words before the first numbered chapter as
-    front matter. A chapter start at "CHAPTER II." would make the story's short opening such
-    a section, so it's taken back, and every line is still spoken."""
-    book = Book("The Gift of the Magi", (), "en", (Chapter("The Gift of the Magi", STORY),))
+    """Cleanup leaves out a short dedication before the first numbered chapter as front
+    matter. Under a "Dedication" heading that the story runs on from, a chapter start at
+    "CHAPTER II." would make the story's opening such a section, so it's taken back, and
+    every line is still spoken. (Since #155, a short opening titled like the book, or with
+    no title, is read when it holds text of its own, so those no longer lose it.)"""
+    book = Book("The Gift of the Magi", (), "en", (Chapter("Dedication", STORY),))
+    split = (Chapter("Dedication", STORY[:5]), Chapter("CHAPTER II.", STORY[6:]))
+    assert clean(book).skipped == frozenset()
+    assert clean(replace(book, chapters=split)).skipped == {0}  # what the start would do
     judged = judge_book(book, FakeModel([{"drop": [1, 3, 5], "chapter_start": [6]}]))
     assert judged.edits[0].starts == ()
     assert [(r.line, r.reason) for r in judged.edits[0].refused] == [(5, START_LOSES_TEXT)]
@@ -1155,48 +1160,46 @@ def orchard() -> Book:
     return Book("The Orchard", ("A. Writer",), "en", tuple(chapters))
 
 
-def test_a_drop_that_would_make_cleanup_leave_out_text_is_taken_back() -> None:
+def test_the_reviews_opening_loses_no_text_when_its_producers_note_is_dropped() -> None:
     """From the review of PR #63, checked with the real LFM3-1.7B: leaving out the producers'
-    note takes the untitled opening under 100 words, so cleanup would leave it out as front
-    matter, the 89-word prologue with it. The rules alone speak it. So the drop is taken
-    back (DROP_LOSES_TEXT), and only that one: the chapters' "[Illustration]" lines, whose
-    drops lose nothing, stay left out."""
+    note took the untitled opening under 100 words, so cleanup left it out as front matter,
+    the 89-word prologue with it. Since #155, cleanup reads a short untitled opening that
+    holds text of its own, so the prologue is spoken and the drop can stay. Whatever cleanup
+    does, the judged book loses no word the rules alone speak beyond its dropped lines (the
+    next tests are cases that still would, and take the drops back)."""
     book = orchard()
     assert len(ORCHARD_PROLOGUE.split()) == 89
     assert clean(book).skipped == frozenset()  # the rules alone speak the prologue
-    # The producers' note alone left out, with nothing taken back, loses the prologue.
-    opening = book.chapters[0].paragraphs
-    without = Chapter("", (*opening[:2], ORCHARD_PROLOGUE))
-    assert clean(replace(book, chapters=(without, *book.chapters[1:]))).skipped == {0}
     judged = judge_book(book, FakeModel([DROP_EVERYTHING] * 4))
-    assert judged.edits[0].dropped == ()
-    assert [(r.line, r.reason) for r in judged.edits[0].refused if r.reason == DROP_LOSES_TEXT] == [
-        (2, DROP_LOSES_TEXT)
-    ]
-    assert [edit.dropped for edit in judged.edits[1:]] == [(0,), (0,), (0,)]
+    assert [edit.dropped for edit in judged.edits] == [(2,), (0,), (0,), (0,)]
     lost = words_after_cleanup(book) - words_after_cleanup(judged.book) - dropped_words(judged)
     assert lost == Counter()
     assert spoken_after_cleanup(judged.book)[ORCHARD_PROLOGUE] == 1
 
 
 def test_a_drop_that_stops_a_book_reading_as_all_front_matter_is_taken_back() -> None:
-    """From the review of PR #63 (a fuzzer's small book): a book that's all front matter has
-    none, so cleanup reads all of it. Leaving out the preface's copyright line makes the
-    preface read as text, so the sections around it become front matter and real sentences
-    go unspoken. The section that lost them doesn't hold the drop, so the drops are taken
-    back wherever they are."""
-    sentence = "The rain came down on the hills all night, and nobody slept in the house."
+    """From the review of PR #63 (a fuzzer's small books): a book that's all front matter
+    has none, so cleanup reads all of it. Leaving out the preface's "All rights reserved"
+    makes the preface read as text, so the section before it, titled like the book and with
+    its own notice, becomes a copyright page, and its two real sentences go unspoken. The
+    section that lost them holds no drop, so the drops are taken back wherever they are
+    (DROP_LOSES_TEXT), and every word is spoken."""
+    rain = "The rain came down on the hills all night, and nobody slept in the house."
+    fire = "They talked of the war and of the harvest until the fire burned low."
+    preface = tuple(
+        f"Sentence {n} of the preface, which tells how the book came to be written in the old mill."
+        for n in range(8)
+    )
     book = Book("The Orchard", ("A. Writer",), "en", (
-        Chapter("Preface", ("Copyright 1916 by Foo", sentence)),
-        Chapter("", (sentence, sentence)),
-        Chapter("Contents", ("She opened the letter slowly and read it twice before she spoke.",)),
+        Chapter("THE ORCHARD", (rain, "All rights reserved", fire)),
+        Chapter("Preface", (*preface, "All rights reserved")),
     ))  # fmt: skip
     assert clean(book).skipped == frozenset()
-    without = replace(book, chapters=(Chapter("Preface", (sentence,)), *book.chapters[1:]))
-    assert clean(without).skipped == {1, 2}  # what the drop alone would do
-    judged = judge_book(book, FakeModel([DROP_EVERYTHING] * 3))
+    without = replace(book, chapters=(book.chapters[0], Chapter("Preface", preface)))
+    assert clean(without).skipped == {0}  # what the drop alone would do
+    judged = judge_book(book, FakeModel([{}, DROP_EVERYTHING]))  # the preface's notice only
     assert judged.dropped == 0
-    assert [(r.line, r.reason) for r in judged.edits[0].refused] == [(0, DROP_LOSES_TEXT)]
+    assert [(r.line, r.reason) for r in judged.edits[1].refused] == [(8, DROP_LOSES_TEXT)]
     assert words_after_cleanup(judged.book) == words_after_cleanup(book)
 
 
