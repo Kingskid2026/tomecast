@@ -245,6 +245,46 @@ def test_a_chunk_nothing_fixes_is_read_by_the_closest_kokoro_voice(
     assert not ming.kokoro_took_over(tmp_path / "work")  # this isn't a takeover
 
 
+def test_a_number_the_voice_keeps_cutting_is_read_by_kokoro(
+    tmp_path: Path,
+    fake_server: Path,
+    builds: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ming says "one miles" for "one thousand miles": one word lost, which on its own would
+    pass as the recogniser's noise, but it changed the number. The chunk is voiced again, in
+    pieces, and then Kokoro reads all of it: no word of the book is lost."""
+    road = "The old road ran for 1,000 miles across the plain."
+    pages = [
+        Page("c1.xhtml", "<p>It was a bright day. The garden was full of roses.</p>"),
+        Page("c2.xhtml", f"<p>{road}</p>"),
+    ]
+    toc = [NavPoint("Chapter 1", "c1.xhtml"), NavPoint("Chapter 2", "c2.xhtml")]
+    book = read_book(build_epub(tmp_path / "road.epub", pages, toc=toc, title="Road"))
+    sent = TextPrep.for_language("en").body(road)
+    assert "one thousand miles" in sent
+    leaves_out(monkeypatch, "thousand ", 0)  # however short the piece
+    engine = _ming(tmp_path, fake_server, builds)
+    with engine:
+        with _check(tmp_path, engine, builds) as check:
+            result = convert_book(
+                book, engine, tmp_path / "road.m4b", workdir=tmp_path / "work", checked=check
+            )
+        assert check.note == (
+            "Kokoro's George (similar British voice) read 1 piece of text that the premium "
+            "voice kept leaving words out of."
+        )
+    assert result.output.is_file()
+    tries = [text for text in _inputs(tmp_path) if "miles" in text or "road" in text]
+    assert tries[:2] == [sent, sent]  # the whole chunk, then again with a new seed
+    assert len(tries) > 2  # then in pieces
+    (kokoro,) = _voiced(tmp_path, "kokoro")
+    assert kokoro["body"]["input"] == sent  # type: ignore[index]  # every word of it
+    for text in _every_chunk(book):
+        if text != sent:
+            assert _inputs(tmp_path).count(text) == 1
+
+
 def test_with_stop_a_chunk_nothing_fixes_stops_the_book_and_isnt_retried_twice(
     tmp_path: Path,
     fake_server: Path,

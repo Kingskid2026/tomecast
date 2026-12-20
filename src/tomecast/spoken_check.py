@@ -25,11 +25,15 @@ import re
 import unicodedata
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
+from decimal import Decimal
 from difflib import SequenceMatcher
+from fractions import Fraction
+from functools import cache, lru_cache
 from itertools import pairwise
 from pathlib import Path
 from typing import Protocol
 
+from tomecast import textprep_en
 from tomecast.chunking import split_long, split_sentences
 from tomecast.convert import MissingAudioError
 
@@ -82,8 +86,9 @@ _SAME: dict[tuple[str, ...], str] = {
 }  # fmt: skip
 _SAME_LONGEST = max(len(key) for key in _SAME)
 
-# Number words. A gap where both sides are only numbers is the same number written two ways
-# ("three fifteen" heard as "315", "two point five" as "two and a half"), not a skip.
+# Number words. A gap where both sides are only numbers may be the same number written two
+# ways ("three fifteen" heard as "315", "two point five" as "two and a half"): their values
+# decide (see "Number values" below).
 _NUMBERS = frozenset(
     {
         "zero", "nought", "one", "two", "three", "four", "five", "six", "seven", "eight",
@@ -210,6 +215,321 @@ def _numbers_only(words: Sequence[str]) -> bool:
     return core
 
 
+# --- Number values ----------------------------------------------------------------------------
+# A gap where both sides are only numbers passes only when they are the same number: "eighteen
+# sixty five", "one thousand eight hundred sixty five", "1865" and "eighteen hundred and sixty
+# five" all say 1865, but "eighteen" for any of them is a skip. Each side is read as a list
+# of values (a list, because a stretch can hold several numbers: "three fifteen" is a time).
+# Every reading a voice or a recogniser may use counts: cardinal (with or without "and"),
+# year or clock style, digit by digit, "point" decimals, and "and a half".
+
+_SMALL_VALUES = {
+    word: value for value in range(100) if " " not in (word := textprep_en.cardinal(value))
+    and "-" not in word
+}  # fmt: skip
+_SMALL_VALUES.update({"nought": 0})
+_ORDINAL_VALUES = {
+    word: value for value in range(1, 100) if "-" not in (word := textprep_en.ordinal(value))
+}  # fmt: skip
+_SCALE_VALUES = {"thousand": 10**3, "million": 10**6, "billion": 10**9, "trillion": 10**12}
+_SCALE_VALUES.update({word + "th": value for word, value in list(_SCALE_VALUES.items())})
+_HUNDREDS = frozenset({"hundred", "hundredth"})
+_DIGIT_WORDS = {**{word: str(value) for word, value in _SMALL_VALUES.items() if value < 10},
+                "oh": "0", "o": "0"}  # fmt: skip
+_FRACTION_WORDS = {"half": 2, "halves": 2, "quarter": 4, "quarters": 4}
+_PLAIN_DIGITS = re.compile(r"\d+")
+_LONGEST_NUMBER = 12  # words in one number ("nine hundred ninety nine thousand nine hundred …")
+_LONGEST_RUN = 40  # longer stretches of numbers aren't compared, so they never pass as one
+
+
+def _digits_of(word: str) -> str | None:
+    """The digits of a recogniser's number ("1865", "21st", "1860s"), or None."""
+    match = _DIGITS.fullmatch(word)
+    return re.sub(r"\D", "", word) if match else None
+
+
+def _whole_value(words: Sequence[str]) -> int | None:
+    """A whole number said in words (or a recogniser's mix, "2 million"), or None if the words
+    aren't one number: "eighteen sixty five" is two."""
+    total, current, last_scale = 0, None, 10**18
+    tens_last = False  # the last word was "twenty", "thirty" …: a unit may follow
+    for index, word in enumerate(words):
+        following = words[index + 1] if index + 1 < len(words) else ""
+        digits = _digits_of(word)
+        if digits is not None and len(digits) > 18:
+            return None  # a recogniser's long string of digits is no one number
+        if word == "and":
+            if index == 0 or not following:
+                return None
+            continue
+        if word == "a":  # "a hundred", "a thousand"
+            if current is not None or not _starts_with_a(following):
+                return None
+            current, tens_last = 1, False
+        elif word in _HUNDREDS:
+            if current is None:
+                current = 100
+            elif 1 <= current < 100:
+                current *= 100
+            else:
+                return None
+            tens_last = False
+        elif word in _SCALE_VALUES:
+            scale = _SCALE_VALUES[word]
+            if scale >= last_scale:
+                return None
+            total += (1 if current is None else current) * scale
+            current, last_scale, tens_last = None, scale, False
+        else:
+            value = (
+                int(digits) if digits is not None
+                else _SMALL_VALUES.get(word, _ORDINAL_VALUES.get(word))
+            )  # fmt: skip
+            if value is None:
+                return None
+            if current is None:
+                current = value
+            elif _follows(current, value, tens_last):
+                current += value
+            else:
+                return None
+            tens_last = digits is None and value >= 20 and value % 10 == 0 and value < 100
+    if current is None and last_scale == 10**18:
+        return None
+    return total + (current or 0)
+
+
+def _starts_with_a(word: str) -> bool:
+    """Whether "a" before ``word`` means one: "a hundred", "a thousand", "a half"."""
+    return word in _HUNDREDS or word in _SCALE_VALUES or word in ("half", "quarter")
+
+
+def _follows(current: int, value: int, tens_last: bool) -> bool:
+    """Whether ``value`` can come next in a number: "sixty" after "one hundred", "five" after
+    "sixty", but not "five" after "five"."""
+    after_hundreds = value < 100 and current >= 100 and current % 100 == 0
+    return after_hundreds or (tens_last and 1 <= value <= 9)
+
+
+def _with_fraction(words: Sequence[str]) -> Fraction | None:
+    """A number with "and a half", "three quarters" or "a quarter" at the end, or a whole one."""
+    if not words or words[-1] not in _FRACTION_WORDS:
+        whole = _whole_value(words)
+        return None if whole is None else Fraction(whole)
+    denominator = _FRACTION_WORDS[words[-1]]
+    if len(words) == 1:
+        return Fraction(1, denominator) if words[-1] in ("half", "quarter") else None
+    count = 1 if words[-2] == "a" else _SMALL_VALUES.get(words[-2])
+    if count is None or not 1 <= count < denominator:
+        return None
+    rest = list(words[:-2])
+    if not rest:
+        return Fraction(count, denominator)
+    if rest[-1] != "and" or len(rest) < 2:
+        return None
+    whole = _whole_value(rest[:-1])
+    return None if whole is None else whole + Fraction(count, denominator)
+
+
+def _number(value: Fraction | Decimal) -> str:
+    """One way to write a value, so equal values compare equal: "1865", "2.5"."""
+    if isinstance(value, Fraction):
+        if value.denominator == 1:
+            return str(value.numerator)
+        value = Decimal(value.numerator) / Decimal(value.denominator)
+    return format(value.normalize(), "f")
+
+
+def _decimal(whole: str | int, fraction: str) -> str:
+    """A decimal with its digits after the point as said: "85.0" is not "85", and "5.50" is
+    not "5.5" (a spoken "zero" left out is a word lost). :func:`_value_of` compares values."""
+    return f"{int(whole)}.{fraction}"
+
+
+def _value_of(number: str) -> str:
+    """The value alone: trailing zeros after the point don't change it ("5.50" is "5.5")."""
+    if "." not in number:
+        return number
+    return number.rstrip("0").rstrip(".")
+
+
+def _point_value(words: Sequence[str]) -> str | None:
+    """ "two point five", "point five", "one point five million"."""
+    at = list(words).index("point")
+    whole = Fraction(0) if at == 0 else _with_fraction(words[:at])
+    after = list(words[at + 1 :])
+    scale = 1
+    if after and after[-1] in _SCALE_VALUES:
+        scale = _SCALE_VALUES[after.pop()]
+    digits = []
+    for word in after:
+        digit = _DIGIT_WORDS.get(word) or (word if _PLAIN_DIGITS.fullmatch(word) else None)
+        if digit is None:
+            return None
+        digits.append(digit)
+    if whole is None or whole.denominator != 1 or not digits:
+        return None
+    if scale == 1:
+        return _decimal(whole.numerator, "".join(digits))
+    return _number(Decimal(f"{whole.numerator}.{''.join(digits)}") * scale)
+
+
+def _year_values(words: Sequence[str]) -> set[str]:
+    """Year and clock style: "eighteen sixty five" is 1865 (or 18.65, a time written "18.65"),
+    "nineteen oh five" 1905, "three fifteen" 315 or 3.15."""
+    values = set()
+    for cut in (1, 2):
+        first, second = words[:cut], words[cut:]
+        lead = _whole_value(first) if "and" not in first else None
+        if lead is None or not 1 <= lead <= 99 or not second:
+            continue
+        if len(second) == 2 and second[0] in ("oh", "o", "zero", "nought"):
+            last = _SMALL_VALUES.get(second[1])
+            if last is not None and 1 <= last <= 9:
+                values |= {str(lead * 100 + last), _decimal(lead, f"0{last}")}
+        elif len(second) <= 2 and "and" not in second and second[0] not in _HUNDREDS:
+            last = _whole_value(second)
+            if last is not None and 10 <= last <= 99:
+                values |= {str(lead * 100 + last), _decimal(lead, str(last))}
+    return values
+
+
+@lru_cache(maxsize=4096)
+def _segment_values(words: tuple[str, ...]) -> frozenset[str]:
+    """Every value one stretch of number words (or digits) may stand for, as one number."""
+    values: set[str] = set()
+    if words == ("and",):
+        return frozenset({"and"})  # "five and six": the "and" must be heard too
+    digits = [_digits_of(word) for word in words]
+    if all(digit is not None for digit in digits):
+        found = [digit for digit in digits if digit is not None]
+        if len(found) == 1:
+            values.add(found[0])  # "007" stays "007": said "zero zero seven"
+        else:
+            # A recogniser's "2,500" or "3.5" comes here as two tokens: "2 500", "3 5".
+            if len(found[0]) <= 3 and all(len(part) == 3 for part in found[1:]):
+                values.add("".join(found))
+            if len(found) == 2:
+                values.add(_decimal(found[0], found[1]))
+        return frozenset(values)
+    if "point" in words:
+        value = _point_value(words)
+        return frozenset({value} if value else ())
+    amount = _with_fraction(words)
+    if amount is not None:
+        values.add(_number(amount))
+    values |= _year_values(words)
+    if len(words) >= 2 and all(word in _DIGIT_WORDS for word in words):
+        values.add("".join(_DIGIT_WORDS[word] for word in words))  # "three oh five", "007"
+    return frozenset(values)
+
+
+def _same_values(expected: Sequence[str], heard: Sequence[str], *, exact: bool = True) -> bool:
+    """Whether both stretches say the same numbers, in the same order.
+
+    ``exact``: decimals must have the same digits after the point ("eighty five point zero"
+    is not "85"). Without it only the values must match ("5.50" and "5.5").
+
+    A whole number written in words is never split in two to match: "two thousand three
+    hundred fifty eight" heard as "two thousand three fifty eight" has lost "hundred", though
+    "two thousand" and a clock-style "three fifty eight" (358) would give the same digits.
+    A clock or year reading of the whole number still counts ("four fifty" for "four hundred
+    fifty")."""
+    said = tuple(word for word in expected if word != "oclock")
+    got = tuple(word for word in heard if word != "oclock")
+    if not said or not got or len(said) > _LONGEST_RUN or len(got) > _LONGEST_RUN:
+        return False
+    key = (lambda value: value) if exact else _value_of
+
+    def alike(these: frozenset[str], those: frozenset[str]) -> bool:
+        return not {key(value) for value in these}.isdisjoint(key(value) for value in those)
+
+    @cache
+    def matches(i: int, j: int) -> bool:
+        if i == len(said) or j == len(got):
+            return i == len(said) and j == len(got)
+        for i_end in range(i + 1, min(len(said), i + _LONGEST_NUMBER) + 1):
+            these = _segment_values(said[i:i_end])
+            if not these or _cut_short(said, i, i_end):
+                continue
+            for j_end in range(j + 1, min(len(got), j + _LONGEST_NUMBER) + 1):
+                if alike(these, _segment_values(got[j:j_end])) and matches(i_end, j_end):
+                    return True
+        return False
+
+    return matches(0, 0)
+
+
+@lru_cache(maxsize=4096)
+def _cardinal(words: tuple[str, ...]) -> bool:
+    return _whole_value(words) is not None
+
+
+def _cut_short(words: tuple[str, ...], start: int, end: int) -> bool:
+    """Whether ``words[start:end]`` is a whole number that the words after it carry on:
+    "two thousand" in "two thousand three hundred fifty eight". Such a stretch is part of
+    one number, not a number of its own."""
+    if not _cardinal(words[start:end]):
+        return False
+    last = min(len(words), start + _LONGEST_NUMBER)
+    return any(_cardinal(words[start:longer]) for longer in range(end + 1, last + 1))
+
+
+def _number_word(word: str) -> bool:
+    return word in _NUMBERS or word in _NUMBER_FILLERS or _DIGITS.fullmatch(word) is not None
+
+
+def _number_run(words: Sequence[str], start: int, end: int) -> tuple[int, int]:
+    """Widen ``words[start:end]`` to the whole number it is part of: a gap is only the part
+    of a number that didn't line up ("eighteen" against "one thousand eight hundred" in
+    "… sixty five"), so its value can only be read with the rest."""
+    first, last = start, end
+    while first > 0 and _number_word(words[first - 1]):
+        first -= 1
+    while last < len(words) and _number_word(words[last]):
+        last += 1
+    # Joining words met on the way out belong to the sentence ("five and the", "oh, five").
+    while first < start and _joining(words, first):
+        first += 1
+    while last > end and words[last - 1] in ("and", "point", "a", "oh"):
+        last -= 1
+    return first, last
+
+
+def _joining(words: Sequence[str], index: int) -> bool:
+    word = words[index]
+    if word == "a":  # "a hundred", "a half" start a number
+        return not _starts_with_a(words[index + 1] if index + 1 < len(words) else "")
+    return word in ("and", "point", "oclock", "oh")
+
+
+def _spoken_count(words: Sequence[str]) -> int:
+    """How many words these take to say: a recogniser's "1865" is three ("eighteen sixty
+    five"), so "eighteen" heard for it has lost two. "3,000" comes as "3 000": two words."""
+    count, index = 0, 0
+    while index < len(words):
+        digits = _digits_of(words[index])
+        index += 1
+        if digits is None:
+            count += 1
+            continue
+        while (
+            len(digits) <= 15
+            and index < len(words)
+            and _PLAIN_DIGITS.fullmatch(words[index])
+            and len(words[index]) == 3
+        ):  # thousands written with commas
+            digits += words[index]
+            index += 1
+        if digits.startswith("0") or len(digits) > 15:
+            count += len(digits)
+        else:
+            value = int(digits)
+            said = [textprep_en.cardinal(value), textprep_en.year(value)]
+            count += min(len(_SPLITTERS.sub(" ", text).split()) for text in said)
+    return count
+
+
 # --- Aligning ---------------------------------------------------------------------------------
 
 
@@ -222,10 +542,12 @@ class Gap:
     heard: tuple[str, ...]  # what the recogniser heard in their place (may be empty)
     respelled: int = 0  # expected words that are a respelling or another script's word
     respelled_runs: int = 0  # how many separate respellings those words make up
-    # Whether numbers on both sides are the same number written another way. Off for a
-    # transcript compared as heard: its digits were never made words, so "19" in place of
-    # "nineteen sixty five" would pass.
-    numbers_alike: bool = True
+    # Numbers only on both sides: whether they are the same numbers by value, read whole
+    # (the gap widened to the numbers around it). None when either side has other words.
+    same_number: bool | None = None
+    # Words of a number are missing and its value changed, though part of it was heard
+    # ("one thousand miles" heard as "one miles"). A skip even when only one word is lost.
+    number_cut: bool = False
 
     @property
     def same_words(self) -> bool:
@@ -233,24 +555,33 @@ class Gap:
         number written differently."""
         if _joined(_letters(self.expected), _letters(self.heard)):
             return True
-        return self.numbers_alike and _numbers_only(self.expected) and _numbers_only(self.heard)
+        return bool(self.same_number)
+
+    def _counts(self) -> tuple[int, int]:
+        """How many words were written and heard. When both sides are numbers that differ,
+        a recogniser's digits count as the words they take to say ("1865" is three)."""
+        if self.same_number is False:
+            return _spoken_count(self.expected), _spoken_count(self.heard)
+        return len(self.expected), len(self.heard)
 
     @property
     def lost(self) -> int:
         """How many words are missing, net of what was heard in their place.
 
         A misheard word (``Lothlorien`` heard as ``Lothlorian``) loses nothing, and neither does
-        a joined or split spelling or a number written differently. ``to her that she ought``
-        heard as nothing loses 5. A respelled name counts as heard when *something* was heard
+        a joined or split spelling or the same number written differently. ``to her that she
+        ought`` heard as nothing loses 5, and so does ``one thousand eight hundred sixty five``
+        heard as ``eighteen``. A respelled name counts as heard when *something* was heard
         in its place (the recogniser writes the name, not the respelling), and is lost in full
         when nothing was.
         """
         if self.same_words:
             return 0
-        written = len(self.expected) - self.respelled
-        spare = max(0, len(self.heard) - self.respelled_runs)
+        expected, heard = self._counts()
+        written = expected - self.respelled
+        spare = max(0, heard - self.respelled_runs)
         lost = max(0, written - spare)
-        unheard_runs = max(0, self.respelled_runs - len(self.heard))
+        unheard_runs = max(0, self.respelled_runs - heard)
         if unheard_runs:
             lost += math.ceil(self.respelled * unheard_runs / self.respelled_runs)
         return lost
@@ -260,7 +591,7 @@ class Gap:
         """Words heard as something else entirely: two or more written words whose letters
         don't match what was heard in their place (Ming slurring *sitting by her* into
         *Sidemiver's*). Returns how many, or 0."""
-        written = len(self.expected) - self.respelled
+        written = self._counts()[0] - self.respelled
         if written < 2 or not self.heard or self.same_words:
             return 0  # nothing heard is counted by ``lost``
         return written
@@ -290,6 +621,11 @@ class Comparison:
     @property
     def nothing_heard(self) -> bool:
         return bool(self.expected) and not self.heard
+
+    @property
+    def numbers_cut(self) -> int:
+        """How many numbers lost words and changed value (see :attr:`Gap.number_cut`)."""
+        return sum(gap.number_cut and not gap.same_words for gap in self.gaps)
 
     def describe(self) -> str:
         """A short human-readable list of the missing words, for errors and logs."""
@@ -407,13 +743,13 @@ def compare(
     already words). Recognisers write numbers as digits ("1865", "$5.50"), so the transcript
     goes through ``prepare_heard`` first: pass Tomecast's own text prep for the book's language
     (``TextPrep.for_language(lang).body``), and digits come out as the same words the voice was
-    given. Numbers that still differ (``three fifteen`` and ``three hundred fifteen``) match
-    as long as both sides are only numbers. When that loses words, the transcript as heard is
-    tried too, and the closer of the two is kept: text prep may change what the voice was
-    given unchanged (a chunk sent as "V", heard as "V.", which text prep makes "five."), and
-    a word heard as written was spoken. In that comparison numbers must match word for word:
-    its digits were never made words, so "19" heard for *nineteen sixty five* still loses
-    *sixty five*.
+    given. Numbers that still differ match when their values do (``three fifteen`` and
+    ``three hundred fifteen``, ``eighteen sixty five`` and ``one thousand eight hundred sixty
+    five``); ``eighteen`` heard for either is a skip. When the prepared transcript loses
+    words, the transcript as heard is tried too, and the closer of the two is kept: text prep
+    may change what the voice was given unchanged (a chunk sent as "V", heard as "V.", which
+    text prep makes "five."), and a word heard as written was spoken. Its digits are compared
+    by value too, so "19" heard for *nineteen sixty five* still loses *sixty five*.
 
     ``respellings`` are the spoken sides of the book's pronunciation lists (``noo zee-lund``
     for *New Zealand*). The voice was given the respelling but the recogniser writes the
@@ -430,7 +766,7 @@ def compare(
     prepared = _compared(expected_text, prepare_heard(heard_text), marks)
     if not _loses_anything(prepared):
         return prepared
-    as_heard = _compared(expected_text, heard_text, marks, numbers_alike=False)
+    as_heard = _compared(expected_text, heard_text, marks)
     return min(prepared, as_heard, key=_losses)  # the prepared one when they tie
 
 
@@ -438,6 +774,7 @@ def _losses(comparison: Comparison) -> tuple[int, ...]:
     return (
         comparison.nothing_heard,
         len(comparison.missing_sentences),
+        comparison.numbers_cut,
         comparison.words_lost,
         comparison.largest_gap,
         comparison.most_unclear,
@@ -448,9 +785,38 @@ def _loses_anything(comparison: Comparison) -> bool:
     return any(_losses(comparison))
 
 
-def _compared(
-    expected_text: str, heard_text: str, marks: list[bool], *, numbers_alike: bool = True
-) -> Comparison:
+def _number_gap(
+    expected: Sequence[str], heard: Sequence[str], span: tuple[int, int, int, int]
+) -> tuple[bool | None, bool]:
+    """For a gap of number words, ``(same_number, cut)``, each read with the numbers around
+    the gap. ``same_number`` (None unless both sides are only numbers): the same values. ``cut``:
+    part of the number was heard, but words of it are missing and its value changed ("one
+    thousand miles" heard as "one miles")."""
+    a0, a1, b0, b1 = span
+    written, said = expected[a0:a1], heard[b0:b1]
+    inside = _numbers_only(written) or _joins_a_number(expected, a0, a1)
+    if not inside or (said and not _numbers_only(said)):
+        return None, False
+    whole_written = expected[slice(*_number_run(expected, a0, a1))]
+    whole_heard = heard[slice(*_number_run(heard, b0, b1))]
+    same = _same_values(whole_written, whole_heard)
+    # A cut changes the value: "five point five zero" heard as "5.5" lost a word, not a value.
+    same_value = same or _same_values(whole_written, whole_heard, exact=False)
+    cut = not same_value and bool(whole_heard) and _spoken_count(written) > _spoken_count(said)
+    return (same if said else None), cut
+
+
+def _joins_a_number(words: Sequence[str], start: int, end: int) -> bool:
+    """Whether ``words[start:end]`` is only "point" or "oh" between two number words, so part
+    of the number: "ten oh six" heard as "ten six", "two point five" as "two five"."""
+    if start == 0 or end >= len(words):
+        return False
+    if any(word not in ("point", "oh") for word in words[start:end]):
+        return False
+    return all(_numbers_only([words[index]]) for index in (start - 1, end))
+
+
+def _compared(expected_text: str, heard_text: str, marks: list[bool]) -> Comparison:
     expected_words, sentences = _words_by_sentence(expected_text)
     expected = tuple(expected_words)
     heard = tuple(
@@ -463,9 +829,11 @@ def _compared(
             heard=heard[b0:b1],
             respelled=sum(marks[a0:a1]),
             respelled_runs=_runs(marks[a0:a1]),
-            numbers_alike=numbers_alike,
+            same_number=same_number,
+            number_cut=cut,
         )
         for a0, a1, b0, b1 in _align(expected, heard)
+        for same_number, cut in [_number_gap(expected, heard, (a0, a1, b0, b1))]
         if a1 > a0  # words heard that weren't written (a repeated word, a filler) lose nothing
     )
     missing = tuple(
@@ -486,6 +854,8 @@ class SkipRule:
 
     * nothing at all was heard (always, whatever the settings),
     * a whole sentence wasn't heard, however short (``whole_sentences``): "Yes." matters,
+    * a number lost a word and so changed value, though the rest of it was heard
+      (``cut_numbers``): "one thousand miles" heard as "one miles", "ten million" as "10",
     * one gap lost ``min_gap`` words or more,
     * the chunk lost ``min_total`` words in all (single words adding up, across every piece of
       a split chunk),
@@ -500,12 +870,15 @@ class SkipRule:
     min_total: int = 3
     min_unclear: int = 2
     whole_sentences: bool = True
+    cut_numbers: bool = True
 
     def skipped(self, comparison: Comparison, already_lost: int = 0) -> bool:
         """``already_lost`` is what earlier pieces of the same chunk lost."""
         if comparison.nothing_heard:
             return True
         if self.whole_sentences and comparison.missing_sentences:
+            return True
+        if self.cut_numbers and comparison.numbers_cut:
             return True
         return (
             comparison.largest_gap >= self.min_gap

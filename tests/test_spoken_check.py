@@ -6,6 +6,7 @@ Real transcripts below come from Parakeet TDT 0.6B v3 listening to Ming-3.0-tts 
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from pathlib import Path
 
@@ -271,6 +272,228 @@ def test_the_heard_numbers_rule_still_holds_for_the_prepared_transcript() -> Non
     assert passed, comparison.describe()
 
 
+# A gap of numbers on both sides passes only when they are the same number. Before, any two
+# stretches of numbers counted as the same, so "eighteen" heard for 1865 passed.
+@pytest.mark.parametrize(
+    ("sent", "heard", "passes"),
+    [
+        ("1865", "eighteen", False),
+        ("1865", "eighteen sixty five", True),
+        ("1865", "1865", True),
+        ("1865", "one thousand eight hundred and sixty-five", True),
+        ("2,500", "two thousand five hundred", True),
+        ("2,500", "two thousand", False),
+        ("3.5", "three point five", True),
+        ("3.5", "three and a half", True),
+        ("3.5", "three", False),
+    ],
+)
+def test_numbers_must_have_the_same_value(sent: str, heard: str, passes: bool) -> None:
+    passed, comparison = check(sent, heard)
+    assert passed == passes, comparison.describe()
+
+
+# The same through text prep, as a book runs it: "The year was 1865." is sent to the voice as
+# "one thousand eight hundred sixty-five", and the recogniser writes what it heard in digits.
+@pytest.mark.parametrize(
+    ("source", "heard", "passes"),
+    [
+        ("The year was 1865.", "The year was 18.", False),
+        ("The year was 1865.", "The year was eighteen.", False),
+        ("The year was 1865.", "The year was 1865.", True),
+        ("The year was 1865.", "The year was 1,865.", True),
+        ("The year was 1865.", "The year was eighteen sixty five.", True),
+        ("The year was 1865.", "The year was eighteen hundred and sixty-five.", True),
+        ("In 1865 the war ended.", "In one thousand eight hundred sixty five the war ended.",
+         True),
+        ("There were 2,500 men.", "There were twenty-five hundred men.", True),
+        ("There were 2,500 men.", "There were 2000 men.", False),
+        ("It was built in 1905.", "It was built in nineteen oh five.", True),
+        ("She was born in 2019.", "She was born in twenty nineteen.", True),
+        ("We met at 12:05.", "We met at 12.05.", True),
+        ("We met at 12:05.", "We met at 12.", False),
+        ("It weighed 2.5 kg.", "It weighed two and a half kilograms.", True),
+        ("It cost 5.50 there.", "It cost 5.5 there.", True),
+        ("A hundred and twenty men came.", "120 men came.", True),
+        ("Agent 007 came.", "Agent 007 came.", True),
+        ("On the 21st of June.", "On the 21 of June.", True),
+    ],
+)  # fmt: skip
+def test_numbers_must_have_the_same_value_after_text_prep(
+    source: str, heard: str, passes: bool
+) -> None:
+    passed, comparison = check(PREP(source), heard, prepare_heard=PREP)
+    assert passed == passes, comparison.describe()
+
+
+# Kokoro read these, and Moonshine Streaming Tiny (the listen-back recogniser) wrote down what
+# it heard, on 2026-12-20. Kokoro reads every word, so each must pass. The "cut" ones are
+# Kokoro reading the sentence with part of the number left out, as Ming might: each must fail.
+@pytest.mark.parametrize(
+    ("source", "heard"),
+    [
+        ("The year was 1865.", "The year was 1,865."),
+        ("It was built in 1905.", "It was built in 1905."),
+        ("By 1900 the town had grown.", "By 1900, the town had grown."),
+        ("She was born in 2019.", "She was born in 2019."),
+        ("He paid 1,250 pounds for the house.", "He paid £1,250 for the house."),
+        ("It weighed 2.75 kilograms.", "It weighed 2.75 kilograms."),
+        ("The train left at 12:05.", "The train left at 12.05."),
+        ("We met at 3:15 p.m.", "We met at 3.15 p.m."),
+        ("On the 21st of June they sailed.", "On the 21st of June they sailed."),
+        ("About 10,000,000 people live there.", "About 10 million people live there."),
+        ("It cost 1.5 million dollars.", "It cost $1.5 million."),
+        ("Agent 007 was late.", "Agent 007 was late."),
+        ("Call 555 0199 now.", "Call 555-0199 now."),
+        ("Mix 2 and a half cups of flour.", "Mix 2 and a half cups of flour."),
+        ("It took 3 quarters of an hour.", "It took three quarters of an hour."),
+        ("In 1066 the battle was fought.", "In 1066, the battle was fought."),
+        ("It was 0.5 inches thick.", "It was 0.5 inches thick."),
+        ("He ran 26.2 miles.", "He ran 26.2 miles."),
+    ],
+)
+def test_real_transcripts_of_numbers_read_whole_pass(source: str, heard: str) -> None:
+    passed, comparison = check(PREP(source), heard, prepare_heard=PREP)
+    assert passed, comparison.describe()
+
+
+@pytest.mark.parametrize(
+    ("source", "heard"),
+    [
+        ("The year was 1865.", "The year was 18."),
+        ("There were 2,500 men in the camp.", "There were 2,000 men in the camp."),
+        ("He paid 1,250 pounds for the house.", "He paid £1,000 for the house."),
+        ("He lived to be 104.", "He lived to be one."),
+        ("The road ran for 1,000 miles.", "The road ran for one miles."),
+        ("About 10,000,000 people live there.", "About 10 people live there."),
+        ("It cost 1.5 million dollars.", "It cost $1 million."),
+    ],
+)
+def test_real_transcripts_of_cut_numbers_fail(source: str, heard: str) -> None:
+    passed, comparison = check(PREP(source), heard, prepare_heard=PREP)
+    assert not passed, comparison.describe()
+
+
+def test_one_lost_word_that_changes_a_number_is_a_skip() -> None:
+    """One missing word usually passes (it's mostly the recogniser), but not when it changes
+    a number that was otherwise heard: "one thousand miles" heard as "one miles"."""
+    comparison = compare("It ran for one thousand miles.", "It ran for one miles.")
+    assert comparison.words_lost == 1
+    assert comparison.numbers_cut == 1
+    assert SkipRule().skipped(comparison)
+    assert not SkipRule(cut_numbers=False).skipped(comparison)
+    # A number left out whole is any other lost word: one passes, two fail.
+    assert compare("It was the one I saw.", "It was the I saw.").numbers_cut == 0
+    # A misheard number (one word heard as one other) loses nothing and passes, as before.
+    passed, comparison = check("He was fifteen then.", "He was fifty then.")
+    assert passed, comparison.describe()
+
+
+# A lost "hundred" inside a number of a thousand or more. The heard words could be read as
+# two numbers ("two thousand" and a clock-style "three fifty-eight") with the same digits,
+# so the skip passed. A whole number written in words is never split in two to match.
+@pytest.mark.parametrize(
+    ("source", "heard"),
+    [
+        ("There were 2,358 men in the camp.",
+         "There were two thousand three fifty-eight men in the camp."),
+        ("There were 2,358 men in the camp.", "There were 2003 58 men in the camp."),
+        ("There were 12,450 men in the camp.",
+         "There were twelve thousand four fifty men in the camp."),
+        ("He walked 1,861 miles.", "He walked one thousand eight sixty-one miles."),
+        # Other numbers right after it, as in an index: still one number of its own.
+        ("The index lists 32,190, 12 and 7.",
+         "The index lists thirty-two thousand one ninety, twelve and seven."),
+    ],
+)  # fmt: skip
+def test_a_hundred_lost_inside_a_large_number_is_a_skip(source: str, heard: str) -> None:
+    passed, comparison = check(PREP(source), heard, prepare_heard=PREP)
+    assert not passed, comparison.describe()
+    assert comparison.numbers_cut == 1
+
+
+# The same numbers said whole, in any of the ways a voice or a recogniser writes them.
+@pytest.mark.parametrize(
+    ("source", "heard"),
+    [
+        ("There were 2,358 men in the camp.", "There were 2,358 men in the camp."),
+        ("There were 2,358 men in the camp.",
+         "There were two thousand three hundred and fifty-eight men in the camp."),
+        ("There were 12,450 men in the camp.", "There were 12 thousand 450 men in the camp."),
+        ("There were 450 men in the camp.", "There were four fifty men in the camp."),
+        ("He walked 1,861 miles.", "He walked 1,861 miles."),
+        ("He walked 1,861 miles.", "He walked one thousand eight hundred sixty one miles."),
+        ("In 1861 the war began.", "In 1861 the war began."),
+        ("The index lists 32,190, 12 and 7.", "The index lists 32,190, 12 and 7."),
+        ("The index lists 32,190, 12 and 7.", "The index lists 32190 12 and 7."),
+    ],
+)  # fmt: skip
+def test_a_large_number_heard_whole_passes(source: str, heard: str) -> None:
+    passed, comparison = check(PREP(source), heard, prepare_heard=PREP)
+    assert passed, comparison.describe()
+
+
+# "point" or "oh" left out from between the words of a number changes it, like any other
+# lost word of a number that was otherwise heard. On its own it isn't a number word, so it
+# passed as one lost word.
+@pytest.mark.parametrize(
+    ("source", "heard"),
+    [
+        ("It weighed 2.5 kg.", "It weighed two five kilograms."),
+        ("The train left at 10:06.", "The train left at ten six."),
+        ("It was built in 1905.", "It was built in nineteen five."),
+    ],
+)
+def test_a_point_or_oh_lost_inside_a_number_is_a_skip(source: str, heard: str) -> None:
+    passed, comparison = check(PREP(source), heard, prepare_heard=PREP)
+    assert not passed, comparison.describe()
+    assert comparison.numbers_cut == 1
+    # Heard whole, it passes.
+    passed, comparison = check(PREP(source), PREP(source), prepare_heard=PREP)
+    assert passed, comparison.describe()
+
+
+def test_a_spoken_zero_after_the_point_left_out_is_lost() -> None:
+    """ "eighty-five point zero" heard as "85" lost two words, though the value is the same.
+    The digits after the point must match, so a recogniser's "85" doesn't hide them."""
+    passed, comparison = check(PREP("It cost 85.0 dollars."), "It cost 85 dollars.",
+                               prepare_heard=PREP)  # fmt: skip
+    assert not passed
+    assert comparison.words_lost == 2
+    assert comparison.numbers_cut == 0  # the value didn't change: lost words, not a cut
+    # One trailing zero left out is one lost word, and passes like any other.
+    passed, comparison = check(PREP("It cost 5.50 there."), "It cost 5.5 there.",
+                               prepare_heard=PREP)  # fmt: skip
+    assert passed, comparison.describe()
+    assert (comparison.words_lost, comparison.numbers_cut) == (1, 0)
+
+
+def test_a_number_heard_as_another_is_voiced_again_then_read_by_the_other_voice() -> None:
+    """No text lost: the voice keeps saying "eighteen" for 1865, so the chunk is voiced again
+    (new seed, then smaller pieces) and the other voice reads all of it."""
+    text = PREP("The year was 1865, and the war was over at last.")
+    assert "one thousand eight hundred sixty-five" in text
+    # However the chunk is split, the voice says "eighteen" for the part of the number it got.
+    number = re.compile(r"one thousand( eight( hundred( sixty-five)?)?)?")
+    ming = FakeVoice(say=lambda said, call: number.sub("eighteen", said))
+    ears = FakeEars(ming, spelling=lambda said: said.replace("eighteen", "18"))
+    kokoro_calls: list[str] = []
+
+    def kokoro(said: str) -> Path:
+        kokoro_calls.append(said)
+        return Path("/fake/kokoro.wav")
+
+    result = speak_checked(
+        ID, text, ming, Listener(ears, prepare_heard=PREP), seed=42,
+        on_unfixable=UseOtherVoice(kokoro, voice="Kokoro"),
+    )  # fmt: skip
+    assert len(ming.calls) > 1  # voiced again before giving up
+    assert kokoro_calls == [text]  # the whole chunk, every word
+    assert result.pieces == [SpokenPiece(text, Path("/fake/kokoro.wav"), None, None, "Kokoro")]
+    assert isinstance(result.fallback, WordsSkippedError)
+    assert "eighteen" in str(result.fallback)
+
+
 # A chunk that is one letter kept as written ("V" in a contents list) is heard as "V.",
 # which text prep reads as a lone numeral ("five."). Found with Kokoro and Moonshine on a
 # 3090: the premium voice's chunk failed every try, and Kokoro had to read it.
@@ -373,8 +596,11 @@ def test_single_words_add_up() -> None:
     assert comparison.largest_gap == 1
     assert comparison.words_lost == 3
     assert SkipRule().skipped(comparison)
-    assert not SkipRule(min_total=4).skipped(comparison)
-    assert SkipRule(min_total=4).skipped(comparison, already_lost=1)
+    # These words are numbers, and a list of numbers missing some changes value: that rule
+    # is tested on its own below, so it's off here.
+    rule = SkipRule(min_total=4, cut_numbers=False)
+    assert not rule.skipped(comparison)
+    assert rule.skipped(comparison, already_lost=1)
 
 
 def test_nothing_heard_loses_everything() -> None:
