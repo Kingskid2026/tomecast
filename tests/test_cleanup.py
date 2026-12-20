@@ -2219,8 +2219,21 @@ def test_a_poem_or_a_scene_a_contents_heading_swallowed_is_read(
         ),
         ("PART ONE PART TWO PART THREE",),
         ("Curvature of Curves . . . . 109 XIII. Other Useful Dodges . . . . 120",),
+        # Titles run together, as the TXT reader keeps a list, with a misprinted entry.
+        (
+            "THE GOLDEN BIRD HANS IN LUCK JORINDA AND JORINDEL THE JUNIPER-TREE "
+            "the juniper-tree. THE WEDDING OF MRS FOX FIRST STORY SECOND STORY",
+        ),
     ],
-    ids=["unfound-titles", "found-titles", "synopses", "transcribers-note", "parts", "leaders"],
+    ids=[
+        "unfound-titles",
+        "found-titles",
+        "synopses",
+        "transcribers-note",
+        "parts",
+        "leaders",
+        "titles-run-together",
+    ],
 )
 def test_a_contents_list_that_ends_its_section_is_still_contents(
     contents: tuple[str, ...],

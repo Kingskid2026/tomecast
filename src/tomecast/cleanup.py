@@ -1104,18 +1104,21 @@ def _is_listed(paragraph: str, titles: Container[str]) -> bool:
 
 def _is_title_line(paragraph: str) -> bool:
     """Whether a line reads as titles in a list: not ending a clause (with a comma, a
-    semicolon, a colon, a question or exclamation mark or a dash), and every word of four
+    semicolon, a colon, a question or exclamation mark or a dash), and its words of four
     letters or more capitalised: "One Dollar and Eighty-Seven Cents", "PREFACE.", or titles run
-    together ("Economy Where I Lived, and What I Lived For Reading Sounds Solitude"). Not a
-    poem's line ("Thou still unravish'd bride of quietness,") or a play's ("HORATIO. Friends
-    to this ground.")."""
+    together ("Economy Where I Lived, and What I Lived For Reading Sounds Solitude"), where a
+    misprinted entry may be in lowercase (at most a tenth of those words: "… THE JUNIPER-TREE
+    the juniper-tree. THE WEDDING OF MRS FOX …"). Not a poem's line ("Thou still unravish'd
+    bride of quietness,") or a play's ("HORATIO. Friends to this ground.")."""
     if not paragraph.strip() or _ENDS_CLAUSE.search(paragraph):
         return False
-    return all(
-        word[:1].isupper()
+    words = [
+        word
         for word in (word.strip(_WORD_EDGES) for word in paragraph.split())
         if sum(character.isalpha() for character in word) >= 4
-    )
+    ]
+    lowercase = sum(1 for word in words if not word[:1].isupper())
+    return lowercase * 10 <= len(words)
 
 
 def _ends_with_its_list(chapter: Chapter, titles: Container[str]) -> bool:
