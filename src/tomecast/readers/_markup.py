@@ -79,15 +79,19 @@ MAX_TAGS = 2_000_000  # all the tags in a book's markup, counted by their "<"
 _EMBEDDED_FILE = re.compile(
     rb"data:[\w.+/;=-]{0,128};base64,([A-Za-z0-9+/\s]+(?:=\s*){0,2})", re.IGNORECASE
 )
-# Each "/" or whitespace character in that base64 counts as this many bytes of markup. Out of
-# place (in a tag, not in a quoted value), either one starts a new attribute. Ordinary markup
-# needs at least two bytes for one (a space and a letter), and these count twice that, which
-# leaves room for the bytes around them that aren't counted. The densest such page under the
-# limit took 530 MB to read, and one of ordinary markup, with an attribute in every two bytes,
-# 580 MB. A picture's base64 has a "/" in about every 64 characters, and wrapped, a line break
-# in every 77, so pictures count for a sixteenth to an eighth of their size.
+# Each "/" or run of whitespace in that base64 counts as this many bytes of markup. Out of
+# place (in a tag, not in a quoted value), either one starts a new attribute (a run of spaces
+# starts only one). Ordinary markup needs at least two bytes for one (a space and a letter), and
+# these count twice that, which leaves room for the bytes around them that aren't counted. The
+# densest such page under the limit took 530 MB to read, and one of ordinary markup, with an
+# attribute in every two bytes, 580 MB. A picture's base64 has a "/" in about every 64
+# characters, and wrapped, a line break in every 77 (however far its lines are indented), so
+# pictures count for a sixteenth to an eighth of their size.
 _SLASH_BYTES = 4
-_WHITESPACE = b" \t\n\r\f\v"
+_WHITESPACE_RUN = re.compile(rb"\s+")
+# A data: URI that's the value of an attribute (src="data:…"), as a picture inside a page is.
+# It only says which a book has too much of, pictures or text, when it's refused.
+_PICTURE_VALUE = re.compile(rb"=\s*[\"']?\Z")
 
 _EPUB_TYPE = "{http://www.idpf.org/2007/ops}type"
 
@@ -1710,6 +1714,7 @@ class MarkupBudget:
         self._max_bytes = max_bytes
         self._max_attributes = max_attributes
         self._bytes = 0
+        self._pictures = 0  # of those bytes, the base64 of pictures inside the pages
         self._tags = 0
         self._attributes = 0
 
@@ -1730,10 +1735,10 @@ class MarkupBudget:
         The base64 of a picture carried inside the markup (a data: URI) doesn't count toward
         the limit on one file, wherever it is. It has no "<", quote or ">", so in a quoted
         value, in text or anywhere else it's one value or text, with no tags. Only its "/" and
-        the whitespace it's wrapped with can make more: out of place, in a tag, each one ends
-        one attribute and starts another. So each counts as markup, twice as much as the
-        smallest attribute (see ``_SLASH_BYTES``), and the tree a page can make stays as
-        bounded as one of ordinary markup.
+        the whitespace it's wrapped with can make more: out of place, in a tag, each "/" and
+        each run of whitespace ends one attribute and starts another. So each counts as markup,
+        twice as much as the smallest attribute (see ``_SLASH_BYTES``), and the tree a page can
+        make stays as bounded as one of ordinary markup.
 
         Every byte counts toward the book's limit, base64 too. That limit bounds the text the
         reader keeps, and base64 in text (not in an attribute) is text that's kept. A book
@@ -1741,13 +1746,17 @@ class MarkupBudget:
         pictures still let it be read; many files of base64 can't get past it.
         """
         markup = len(data)
-        for picture in _EMBEDDED_FILE.finditer(data):
-            base64 = picture.group(1)
-            breaks = base64.count(b"/") + len(base64) - len(base64.translate(None, _WHITESPACE))
+        pictures = 0
+        for embedded in _EMBEDDED_FILE.finditer(data):
+            base64 = embedded.group(1)
+            breaks = base64.count(b"/") + sum(1 for _ in _WHITESPACE_RUN.finditer(base64))
             markup -= len(base64) - _SLASH_BYTES * breaks
+            if _PICTURE_VALUE.search(data, max(0, embedded.start() - 4), embedded.start()):
+                pictures += len(base64)
         self._check_file(name, markup)
-        self._check_book(len(data))
+        self._check_book(len(data), pictures)
         self._bytes += len(data)
+        self._pictures += pictures
         self._tags += data.count(b"<")
         if self._max_attributes is not None:
             self._attributes += data.count(b"=")
@@ -1763,10 +1772,21 @@ class MarkupBudget:
         if size > largest:
             raise InvalidEbookError(f"{name} is too large to read safely")
 
-    def _check_book(self, size: int) -> None:
+    def _check_book(self, size: int, pictures: int | None = None) -> None:
+        """Refuse a file of ``size`` bytes that takes the book past its limit. ``pictures``
+        is how many of them are the base64 of pictures inside the page, if it's been read.
+
+        The error says the book has too many pictures when they're most of what's known of
+        it (the file in hand only once it's read), and too much text otherwise."""
         limit = MAX_BOOK_MARKUP_BYTES if self._max_bytes is None else self._max_bytes
-        if self._bytes + size > limit:
-            raise TooMuchTextError(f"{self._book} has more text than Tomecast can read safely")
+        if self._bytes + size <= limit:
+            return
+        known = self._bytes + (size if pictures is not None else 0)
+        if 2 * (self._pictures + (pictures or 0)) > known > 0:
+            raise TooMuchTextError(
+                f"{self._book} has more pictures inside its pages than Tomecast can read safely"
+            )
+        raise TooMuchTextError(f"{self._book} has more text than Tomecast can read safely")
 
 
 def child_elements(element: etree._Element, name: str) -> Iterator[etree._Element]:

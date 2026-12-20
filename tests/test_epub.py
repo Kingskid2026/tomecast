@@ -2039,6 +2039,27 @@ def test_a_chapter_with_its_pictures_inside_it_is_read_completely(
         read_epub(build_epub(tmp_path / "more.epub", pages))
 
 
+def test_a_book_of_too_many_pictures_inside_its_chapters_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pictures inside the chapters count toward the book's limit, so a picture book over it is
+    refused. It has almost no text, so the message says it's the pictures."""
+    monkeypatch.setattr(_markup, "MAX_DOCUMENT_BYTES", 50_000)
+    monkeypatch.setattr(_markup, "MAX_BOOK_MARKUP_BYTES", 300_000)
+    pages = []
+    for n in range(6):
+        picture = base64.b64encode(random.Random(n).randbytes(60_000)).decode("ascii")
+        body = f"<p>{escape(ALICE_1)}</p>" + f'<img alt="" src="data:image/jpeg;base64,{picture}"/>'
+        pages.append(Page(f"c{n}.xhtml", body))
+
+    assert all_paragraphs(read_epub(build_epub(tmp_path / "one.epub", pages[:2]))) == [ALICE_1] * 2
+    with pytest.raises(
+        InvalidEbookError,
+        match=r"^book\.epub has more pictures inside its pages than Tomecast can read safely$",
+    ):
+        read_epub(build_epub(tmp_path / "book.epub", pages))
+
+
 def test_base64_in_text_counts_toward_the_limit_on_markup_in_all(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

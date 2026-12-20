@@ -1023,7 +1023,8 @@ def test_a_page_s_pictures_count_toward_the_limit_on_markup_in_all(
     assert paragraphs_of(book) == [[ALICE_1]]
 
     with pytest.raises(
-        InvalidEbookError, match=r"^book\.html has more text than Tomecast can read safely$"
+        InvalidEbookError,
+        match=r"^book\.html has more pictures inside its pages than Tomecast can read safely$",
     ):
         read_html(_write(tmp_path, _page(picture * 2 + f"<p>{ALICE_1}</p>")))
 
@@ -1063,6 +1064,31 @@ def test_a_page_with_wrapped_pictures_inside_it_is_read_completely(
         expected.extend(texts)
     path = _write(tmp_path, _page("<h1>Pictures</h1>" + "\n".join(body)))
     assert path.stat().st_size > 600_000 > 150_000
+
+    book = read_html(path)
+
+    assert [text for chapter in paragraphs_of(book) for text in chapter] == expected
+
+
+def test_a_page_with_indented_wrapped_pictures_inside_it_is_read_completely(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run of whitespace starts one attribute at most, so an indented line of base64 counts
+    as one break: a 13.8 MB page whose pictures' lines were indented 32 spaces was refused as
+    too large, though every word of it was read before."""
+    monkeypatch.setattr(_markup, "MAX_DOCUMENT_BYTES", 40_000)
+    indent = " " * 32
+    body: list[str] = []
+    expected: list[str] = []
+    for n in range(2):
+        data = base64.encodebytes(random.Random(n).randbytes(50_000)).decode("ascii")
+        lines = "".join(f"\n{indent}{line}" for line in data.splitlines())
+        texts = [f"{n}.{m}. {ALICE_1}" for m in range(3)]
+        body.extend(f"<p>{escape(text)}</p>" for text in texts)
+        body.append(f'<img alt="" src="data:image/jpeg;base64,{lines}\n{indent}"/>')
+        expected.extend(texts)
+    path = _write(tmp_path, _page("<h1>Pictures</h1>" + "\n".join(body)))
+    assert path.stat().st_size > 190_000
 
     book = read_html(path)
 

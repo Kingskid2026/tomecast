@@ -10,6 +10,7 @@ from xml.sax.saxutils import escape
 
 import pytest
 from docx import Document
+from docx.opc.constants import CONTENT_TYPE as CT
 from docx.opc.constants import RELATIONSHIP_TYPE as RT
 from docx.opc.packuri import PackURI
 from docx.opc.part import Part
@@ -883,7 +884,7 @@ def test_a_document_that_defines_xml_entities_is_refused(tmp_path: Path, doctype
         read_docx(path)
 
 
-def test_entities_in_any_xml_part_are_refused(tmp_path: Path) -> None:
+def test_entities_in_any_part_python_docx_parses_are_refused(tmp_path: Path) -> None:
     path = build_docx(tmp_path / "book.docx", [("Normal", "Text.")])
     _rewrite_part(
         path,
@@ -895,6 +896,82 @@ def test_entities_in_any_xml_part_are_refused(tmp_path: Path) -> None:
 
     with pytest.raises(InvalidEbookError, match=r"defines XML entities in word/styles\.xml"):
         read_docx(path)
+
+
+def test_entities_in_relationships_are_refused(tmp_path: Path) -> None:
+    """python-docx parses the relationships as XML whatever their type says."""
+    path = build_docx(tmp_path / "book.docx", [("Normal", "Text.")])
+    _rewrite_part(
+        path,
+        "word/_rels/document.xml.rels",
+        lambda xml: xml.replace(
+            b"<Relationships", b'<!DOCTYPE Relationships [<!ENTITY x "y">]>\n<Relationships', 1
+        ),
+    )
+
+    with pytest.raises(
+        InvalidEbookError, match=r"defines XML entities in word/_rels/document\.xml\.rels"
+    ):
+        read_docx(path)
+
+
+def test_the_parts_python_docx_parses_are_known() -> None:
+    """The DOCTYPE check goes by the types python-docx parses as XML, so the book's text and
+    the styles that make its chapters must be among them."""
+    for content_type in (CT.WML_DOCUMENT_MAIN, CT.WML_STYLES, CT.OPC_CORE_PROPERTIES):
+        assert content_type.lower() in docx._PARSED_TYPES
+
+
+def _book_with_a_part(path: Path, name: str, media_type: str, reltype: str, data: bytes) -> Path:
+    """A short book with a part python-docx keeps as bytes, related to its document."""
+    document = Document()
+    document.add_heading("Chapter 1", level=1)
+    document.add_paragraph("The river ran fast and cold under the bridge.")
+    part = Part(PackURI(f"/{name}"), media_type, data, document.part.package)
+    document.part.relate_to(part, reltype)
+    document.save(str(path))
+    return path
+
+
+_DOCTYPE_PROPERTIES = (
+    b'<?xml version="1.0"?>\n<!DOCTYPE props SYSTEM "props.dtd">\n<props><p name="x">1</p></props>'
+)
+
+
+@pytest.mark.parametrize(
+    ("name", "media_type", "reltype"),
+    [
+        ("customXml/item9.xml", "application/xml", RT.CUSTOM_XML),
+        (
+            "word/charts/chart1.xml",
+            "application/vnd.openxmlformats-officedocument.drawingml.chart+xml",
+            RT.CHART,
+        ),
+        ("word/data/extra.xml", "application/octet-stream", RT.PACKAGE),
+    ],
+    ids=["custom-xml", "chart", "untyped"],
+)
+def test_a_doctype_in_a_part_python_docx_keeps_as_bytes_is_not_refused(
+    tmp_path: Path, name: str, media_type: str, reltype: str
+) -> None:
+    """python-docx parses only the parts it knows as XML, and keeps the others (custom XML,
+    charts, anything typed as bytes) as bytes, unparsed. An entity in one can't lose text, so
+    a DOCTYPE there doesn't refuse a book that reads in full."""
+    path = _book_with_a_part(tmp_path / "book.docx", name, media_type, reltype, _DOCTYPE_PROPERTIES)
+
+    book = read_docx(path)
+
+    assert titles_of(book) == ["Chapter 1"]
+    assert paragraphs_of(book) == [["The river ran fast and cold under the bridge."]]
+
+
+def test_an_orphan_part_with_a_doctype_is_not_refused(tmp_path: Path) -> None:
+    """A part nothing relates to isn't parsed at all."""
+    path = build_docx(tmp_path / "book.docx", [("Normal", "Text.")])
+    with zipfile.ZipFile(path, "a") as archive:
+        archive.writestr("customXml/item9.xml", _DOCTYPE_PROPERTIES)
+
+    assert paragraphs_of(read_docx(path)) == [["Text."]]
 
 
 @pytest.mark.parametrize(
@@ -920,6 +997,27 @@ def test_imported_html_with_a_doctype_is_read(tmp_path: Path, html: bytes) -> No
     assert paragraphs_of(read_docx(path)) == [["Before.", "Alpha rode out at dawn.", "After."]]
 
 
+@pytest.mark.parametrize("media_type", ["application/octet-stream", "application/x-unknown"])
+def test_imported_html_named_as_html_with_a_doctype_is_read(
+    tmp_path: Path, media_type: str
+) -> None:
+    """An imported file named .htm is read as HTML whatever its type. python-docx keeps a part
+    of a type it doesn't know as bytes, so its DOCTYPE isn't refused."""
+    document = Document()
+    document.add_paragraph("Before.")
+    _import(
+        document,
+        "chunk1.htm",
+        media_type,
+        b"<!DOCTYPE html>\n<body><p>Alpha rode out at dawn.</p></body>",
+    )
+    document.add_paragraph("After.")
+    path = tmp_path / "alt-octet.docx"
+    document.save(str(path))
+
+    assert paragraphs_of(read_docx(path)) == [["Before.", "Alpha rode out at dawn.", "After."]]
+
+
 def test_imported_plain_text_that_starts_with_a_doctype_is_read(tmp_path: Path) -> None:
     """Imported plain text is read as text, never parsed as XML: a listing in a programming
     book may start with an XML prolog and a DOCTYPE."""
@@ -937,8 +1035,9 @@ def test_imported_plain_text_that_starts_with_a_doctype_is_read(tmp_path: Path) 
 def test_entities_in_notes_whose_type_says_they_are_imported_html_are_refused(
     tmp_path: Path,
 ) -> None:
-    """Imported HTML isn't checked for entities, but the notes are parsed as Word XML whatever
-    their part's type says, so notes typed as HTML are checked when they're read."""
+    """python-docx doesn't parse a part typed as HTML, so it isn't checked as the file is
+    opened. But the reader parses the notes as Word XML whatever their part's type says, so
+    notes typed as HTML are checked when they're read."""
     path = _book_with_notes(tmp_path)
     _rewrite_part(
         path,
@@ -966,9 +1065,8 @@ def test_entities_in_notes_whose_type_says_they_are_imported_html_are_refused(
 
 
 def test_a_part_typed_as_html_that_python_docx_parses_is_still_checked(tmp_path: Path) -> None:
-    """A part is left unchecked only if every type it's given is imported HTML or text.
-    python-docx takes the last of two, so styles typed as HTML and then as Word's styles are
-    parsed as XML, and are checked."""
+    """A part is checked if any type it's given is one python-docx parses. It takes the last of
+    two, so styles typed as HTML and then as Word's styles are parsed as XML, and are checked."""
     path = build_docx(tmp_path / "book.docx", [("Normal", "Text.")])
     _rewrite_part(
         path,

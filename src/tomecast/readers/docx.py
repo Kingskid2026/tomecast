@@ -45,7 +45,7 @@ from docx import Document
 from docx.document import Document as DocumentObject
 from docx.opc.constants import RELATIONSHIP_TYPE as RT
 from docx.opc.exceptions import PackageNotFoundError
-from docx.opc.part import Part, XmlPart
+from docx.opc.part import Part, PartFactory, XmlPart
 from lxml import etree
 
 from tomecast.book import MARKER_END, MARKER_START, Block, Book, Cover, RawChapter, Role
@@ -88,6 +88,15 @@ _TEXT_PART_SUFFIXES = (".xml", ".rels", ".htm", ".html", ".xhtml", ".txt")
 _MEDIA_TYPES = ("image/", "audio/", "video/", "font/")
 _READ_CHUNK = 1024 * 1024
 _PROLOG_CHUNK = 4096
+# The content types python-docx parses as XML when it opens the file: the document, its styles,
+# numbering, settings, headers, footers and comments, and the core properties. It keeps every
+# other part as bytes (pictures, imported files, custom XML, charts), and the reader parses
+# only its notes itself. The relationships and [Content_Types].xml are parsed whatever their type.
+_PARSED_TYPES = frozenset(
+    content_type.lower()
+    for content_type, part_class in PartFactory.part_type_for.items()
+    if issubclass(part_class, XmlPart)
+)
 
 _W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 _R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -191,8 +200,8 @@ class _Checked:
     source: str | io.BytesIO  # the file's path, or a copy in memory without its damaged parts
     markup: MarkupBudget  # with every part that may hold text counted once
     counted: frozenset[str]  # those parts, by their names in the zip
-    # Those of them checked for entities: all but imported HTML and plain text (see
-    # _is_imported), which aren't parsed as Word XML.
+    # Those of them checked for entities: the ones python-docx parses as XML (see
+    # _parsed_as_xml). The reader checks the notes it parses itself as it reads them.
     entities_checked: frozenset[str]
 
 
@@ -204,10 +213,12 @@ def _check_zip(path: Path) -> _Checked:
     read once, and the book is refused if:
 
     - its parts that hold text have more markup in all than is safe (see :class:`MarkupBudget`);
-    - an XML part declares a DOCTYPE, which can define XML entities. Word never writes one, and
-      python-docx doesn't expand entities, so it would silently lose the text after each one.
-      Imported HTML and plain text (see :func:`_is_imported`) aren't checked: they aren't
-      parsed as Word XML, and the markup reader expands an HTML file's entities itself;
+    - a part python-docx parses as XML (see :func:`_parsed_as_xml`) declares a DOCTYPE, which
+      can define XML entities. Word never writes one, and python-docx doesn't expand entities,
+      so it would silently lose the text after each one. Other parts aren't checked: python-docx
+      keeps them as bytes, so an entity in them can't lose text. Of those, the reader parses
+      notes as XML itself, and checks them then (:meth:`_Reader._blob`), and imported HTML,
+      whose entities the markup reader expands itself;
     - a part that holds text is damaged (it fails its checksum, say), which is named.
 
     A damaged picture (or other part that isn't text) doesn't stop the text being read: the
@@ -234,7 +245,7 @@ def _check_zip(path: Path) -> _Checked:
         )
         types = _content_types(archive, markup)
         text = {info.filename for info in members if _holds_text(info.filename, types)}
-        imported = {name for name in text if _is_imported(name, types)}
+        parsed = {name for name in text if _parsed_as_xml(name, types)}
         for info in members:
             if info.filename in text:
                 markup.check_size(info.file_size)
@@ -251,10 +262,10 @@ def _check_zip(path: Path) -> _Checked:
                 damaged.append(info.filename)
                 continue
             markup.take(info.filename, data)
-            if info.filename not in imported:
+            if info.filename in parsed:
                 _refuse_entities(path.name, info.filename, data)
     source = _without(path, damaged) if damaged else str(path)
-    return _Checked(source, markup, frozenset(text), frozenset(text - imported))
+    return _Checked(source, markup, frozenset(text), frozenset(parsed))
 
 
 def _content_types(
@@ -300,9 +311,10 @@ def _holds_text(name: str, types: dict[str, frozenset[str]] | None) -> bool:
 
     In doubt, it may: a part is a picture only if every type it's given is a picture's (or
     sound's, video's or font's), or it has none and its name doesn't end as text does. With no
-    content types to go by, every part may hold text.
+    content types to go by, every part may hold text, and the parts python-docx parses as XML
+    whatever their type (the relationships and ``[Content_Types].xml``) always do.
     """
-    if types is None:
+    if types is None or _always_parsed(name):
         return True
     declared = types.get(name, frozenset())
     if any(not kind.startswith(_MEDIA_TYPES) for kind in declared):
@@ -310,17 +322,22 @@ def _holds_text(name: str, types: dict[str, frozenset[str]] | None) -> bool:
     return not declared and _has_text_suffix(name)
 
 
-def _is_imported(name: str, types: dict[str, frozenset[str]] | None) -> bool:
-    """Whether a part is a file imported whole into the document (``w:altChunk``) as HTML or
-    plain text, which python-docx doesn't parse: every type it's given says so.
+def _parsed_as_xml(name: str, types: dict[str, frozenset[str]] | None) -> bool:
+    """Whether python-docx may parse a part as XML when it opens the file.
 
-    Only the types count, not the end of its name, since python-docx parses a part by its type.
-    Relationships (``.rels``) are always parsed as XML, whatever their type.
+    It parses the relationships (``.rels``) and ``[Content_Types].xml`` whatever their type,
+    and other parts by their type (see ``_PARSED_TYPES``): a part is parsed if any type it's
+    given is one of those, since a crafted file can give a part two. The end of its name
+    doesn't count, so an imported HTML file, custom XML or a chart isn't parsed. With no
+    content types to go by, any part may be.
     """
-    if types is None or name.lower().endswith(".rels") or name == _CONTENT_TYPES:
-        return False
-    declared = types.get(name, frozenset())
-    return bool(declared) and declared <= _HTML_TYPES | _TEXT_TYPES
+    if types is None or _always_parsed(name):
+        return True
+    return not types.get(name, frozenset()).isdisjoint(_PARSED_TYPES)
+
+
+def _always_parsed(name: str) -> bool:
+    return name == _CONTENT_TYPES or name.lower().endswith(".rels")
 
 
 def _is_text_type(content_type: str) -> bool:
@@ -365,8 +382,8 @@ def _declares_doctype(data: bytes) -> bool:
     Only the start is parsed, a little at a time, since the parser builds a tree of all it's
     given. A part that isn't XML is python-docx's to refuse. Imported HTML is read by the
     markup reader, which expands entities itself, so a part with an ``<html>`` root isn't
-    refused, whatever its type (one typed as HTML isn't checked at all; see
-    :func:`_is_imported`).
+    refused, whatever its type (one python-docx doesn't parse isn't checked at all; see
+    :func:`_parsed_as_xml`).
     """
     parser = etree.XMLPullParser(
         events=("start",), resolve_entities=False, load_dtd=False, no_network=True
@@ -581,8 +598,9 @@ class _Reader:
         that's the document itself, say), one used twice (an imported file a thousand
         ``w:altChunk`` point to would otherwise be read a thousand times for the count of one),
         or one that wasn't counted (notes in a part whose type says it's a picture). A part
-        parsed as XML that wasn't checked for entities (it wasn't counted, or its type says
-        it's an imported file) is checked here. Imported HTML expands its own entities.
+        parsed as XML that wasn't checked for entities (it wasn't counted, or python-docx
+        doesn't parse its type, as with notes) is checked here. Imported HTML expands its own
+        entities.
         """
         name = str(part.partname).lstrip("/")
         with _python_docx(self._name):
