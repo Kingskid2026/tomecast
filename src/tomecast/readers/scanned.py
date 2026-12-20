@@ -1042,8 +1042,8 @@ def unboxed_text(
         green = row * image.stride + 1
         ink = image.pixels[green : green + width * 3 : 3].translate(table)
         mask[row * width + edge_x : (row + 1) * width - edge_x] = ink[edge_x : width - edge_x]
-    for box in boxes:
-        x0, y0, x1, y1 = image.clamp(box)
+    clamped = [image.clamp(box) for box in boxes]
+    for x0, y0, x1, y1 in clamped:
         empty = bytes(x1 - x0)
         for row in range(y0, y1):
             mask[row * width + x0 : row * width + x1] = empty
@@ -1069,9 +1069,38 @@ def unboxed_text(
             area = (bottom - top) * sum(end - begin for begin, end in pieces)
             total = sum(counts[top:bottom])
             if area and total <= UNBOXED_SOLID * area:
-                box = (pieces[0][0], top, pieces[-1][1], bottom)
-                found.append(Unboxed(box, len(pieces), stroked >= UNBOXED_STROKES * total))
+                like_type = stroked >= UNBOXED_STROKES * total
+                for box, marks in _line_parts(mask, width, top, bottom, pieces, clamped):
+                    found.append(Unboxed(box, marks, like_type))
     return found
+
+
+def _line_parts(
+    mask: bytearray,
+    width: int,
+    top: int,
+    bottom: int,
+    pieces: Sequence[tuple[int, int]],
+    boxes: Sequence[tuple[int, int, int, int]],
+) -> list[tuple[tuple[int, int, int, int], int]]:
+    """A line's pieces of ink (``pieces``: columns, left to right, in rows ``top`` to
+    ``bottom`` of ``mask``) as boxes that reach into none of ``boxes``, each with how many
+    pieces it holds: a line beside a box, or above its top and beside it, is cut in two
+    there, so reading it doesn't read the box's lines again."""
+    parts: list[tuple[tuple[int, int, int, int], int]] = []
+    for begin, end in pieces:
+        rows = [
+            row for row in range(top, bottom) if 1 in mask[row * width + begin : row * width + end]
+        ]
+        box = (begin, rows[0], end, rows[-1] + 1)
+        if parts:
+            (x0, y0, _, y1), marks = parts[-1]
+            joined = (x0, min(y0, box[1]), end, max(y1, box[3]))
+            if not any(_crosses(joined, other) for other in boxes):
+                parts[-1] = (joined, marks + 1)
+                continue
+        parts.append((box, 1))
+    return parts
 
 
 _INK_RUN = re.compile(rb"\x01+")
@@ -1315,16 +1344,21 @@ def _left_out_lines(
     groups: list[tuple[tuple[int, int, int, int], bool, int]] = []  # (box, stroked, height)
     for line in found:
         x0, y0, x1, y1 = line.box
-        if groups:
-            (gx0, gy0, gx1, gy1), stroked, tallest = groups[-1]
+        for number in range(len(groups) - 1, -1, -1):
+            (gx0, gy0, gx1, gy1), stroked, tallest = groups[number]
             tallest = max(tallest, y1 - y0)
-            union = (min(gx0, x0), gy0, max(gx1, x1), y1)
+            union = (min(gx0, x0), min(gy0, y0), max(gx1, x1), max(gy1, y1))
             if y0 - gy1 <= UNBOXED_GROUP * tallest and not any(
-                _crosses(union, box) for box in boxes
+                _crosses(union, other)
+                for other in [
+                    *boxes,
+                    *(group[0] for index, group in enumerate(groups) if index != number),
+                ]
             ):
-                groups[-1] = (union, stroked or line.stroked, tallest)
-                continue
-        groups.append((line.box, line.stroked, y1 - y0))
+                groups[number] = (union, stroked or line.stroked, tallest)
+                break
+        else:
+            groups.append((line.box, line.stroked, y1 - y0))
     return [(box, stroked) for box, stroked, _ in groups]
 
 
@@ -1364,8 +1398,9 @@ def _page_region(
 
 # A word read in two overlapping boxes may come out a little different each time ("fan and
 # gloves", "fall and grove"): two words are alike if REPEAT_WORD of their letters match. A
-# repeat is at least REPEAT_WORDS words long, its first and last words alike, and at most one
-# word in REPEAT_UNLIKE unlike.
+# repeat has its first and last words alike, at most one word in REPEAT_UNLIKE unlike, and is
+# at least REPEAT_WORDS words long, or a whole line of two words or more ("vanished
+# completely." on a line of its own).
 REPEAT_WORD = 0.6
 REPEAT_WORDS = 3
 REPEAT_UNLIKE = 4
@@ -1414,22 +1449,43 @@ def _shared_strip(upper: BlockText, lower: BlockText) -> float:
 
 def _repeat_length(upper: str, lower: str, most: int) -> int:
     """How many characters at the start of ``lower`` repeat the end of ``upper``: the
-    longest run of words (:data:`REPEAT_WORDS` or more, no more than ``most`` characters)
-    that ends ``upper`` and starts ``lower``, word for word, allowing a few misread words
-    (:data:`REPEAT_WORD`, :data:`REPEAT_UNLIKE`). 0 if there's none."""
+    longest run of words that ends ``upper`` and starts ``lower``, word for word, allowing a
+    few misread words (:data:`REPEAT_WORD`, :data:`REPEAT_UNLIKE`), no more than ``most``
+    characters. 0 if there's none.
+
+    It must be :data:`REPEAT_WORDS` words or more, or ``lower``'s whole first line, and
+    start the same way, with a capital or not: "said the Mock Turtle." ending one box and
+    "The Mock Turtle sighed" starting the next aren't one line read twice. Words that repeat
+    a shorter piece ("twinkle, twinkle, twinkle"), or that ``upper`` already has just before
+    them, are the text's own repetition, which can't be told from a line read twice: they're
+    kept."""
     tail = [(_LETTERS.sub("", match.group().casefold()), match) for match in _WORD.finditer(upper)]
     head = [(_LETTERS.sub("", match.group().casefold()), match) for match in _WORD.finditer(lower)]
     tail = [item for item in tail if item[0]]
     head = [item for item in head if item[0]]
-    for count in range(min(len(tail), len(head)), REPEAT_WORDS - 1, -1):
+    for count in range(min(len(tail), len(head)), 1, -1):
         end = head[count - 1][1].end()
         if end > most:
             continue
-        alike = [_alike(a, b) for (a, _), (b, _) in zip(tail[-count:], head[:count], strict=True)]
-        unlike = alike.count(False)
-        if alike[0] and alike[-1] and unlike * REPEAT_UNLIKE <= count:
-            return end
+        line = "\n" not in lower[:end] and lower[end:].lstrip(" \t")[:1] in ("\n", "")
+        if count < REPEAT_WORDS and not line:
+            continue
+        words = [word for word, _ in head[:count]]
+        alike = [_alike(a, b) for (a, _), b in zip(tail[-count:], words, strict=True)]
+        if not (alike[0] and alike[-1] and alike.count(False) * REPEAT_UNLIKE <= count):
+            continue
+        if _capital(tail[-count][1].group()) != _capital(head[0][1].group()):
+            continue
+        before = [word for word, _ in tail[-2 * count : -count]]
+        periodic = any(words[p:] == words[:-p] for p in range(1, count // 2 + 1))
+        if periodic or before == [word for word, _ in tail[-count:]]:
+            continue
+        return end
     return 0
+
+
+def _capital(word: str) -> bool:
+    return next((char for char in word if char.isalpha()), "").isupper()
 
 
 def _alike(a: str, b: str) -> bool:

@@ -1065,6 +1065,18 @@ def test_rules_bars_shadows_and_the_scan_s_border_are_not_printed_lines() -> Non
     assert _found(image) == [((10, 5, 54, 11), 8, True)]  # only the line of marks
 
 
+def test_a_line_running_into_a_box_is_cut_where_it_meets_it() -> None:
+    """A line left out beside a box, or above its top and beside it, is cut in two there, so
+    reading it doesn't read the box's own lines again."""
+    image = _image(_printed(100, 40, [(5, 10, 14, 6)]))  # marks from column 10 to 89
+    box = (40, 8, 70, 30)  # covers the marks from column 40 to 70, below their tops
+    assert _found(image, [box]) == [
+        ((10, 5, 36, 11), 5, True),
+        ((40, 5, 65, 8), 5, True),  # the tops of the marks above the box
+        ((70, 5, 90, 11), 4, True),
+    ]
+
+
 def test_a_mottled_background_is_not_drawn_in_strokes_as_type_is() -> None:
     """Patches of a stained or mottled page, darker than the ink threshold, can make runs of
     rows as tall as type and not solid. Their ink lies in long stretches across the rows, so
@@ -1323,8 +1335,14 @@ def _read_two(tmp_path: Path, lower: Region, replies: Sequence[str]) -> list[str
         (_DAISY, "picking the daisies. " + _FAN, _FAN),
         # The second copy misread: "fan and gloves" as "fall and grove".
         (_FAN, "of the house before she had found the fall and grove. Then", "Then"),
+        # Two words, but a whole line of their own.
+        (
+            "the little door, had vanished completely.",
+            "vanished completely.\nVery soon",
+            "Very soon",
+        ),
     ],
-    ids=["line", "run-on", "misread"],
+    ids=["line", "run-on", "misread", "two-word-line"],
 )
 def test_a_line_read_in_two_overlapping_boxes_is_spoken_once(
     tmp_path: Path, upper: str, lower: str, kept: str
@@ -1349,12 +1367,32 @@ _REFRAIN = "Twinkle, twinkle, little bat! How I wonder what you're at!"
         (Region(Label.TEXT, 0.98, 54, 380, 378, 434), _REFRAIN + " Down", _REFRAIN + " Up"),
         # Overlapping boxes, but only two words alike: too few to tell from chance.
         (Region(Label.TEXT, 0.98, 54, 380, 378, 459), "ran close by her.", "by her. Then"),
+        # A paragraph that starts with the words the one before ended with.
+        (
+            Region(Label.TEXT, 0.98, 54, 380, 378, 459),
+            "said the Mock Turtle.",
+            "The Mock Turtle sighed deeply.",
+        ),
+        # The text's own repetition, which a line read twice can't be told from.
+        (
+            Region(Label.TEXT, 0.98, 54, 380, 378, 459),
+            "singing Twinkle, twinkle, twinkle,",
+            "twinkle, twinkle, twinkle, and went on",
+        ),
         # Overlapping by a point: more repeated than the shared strip could hold.
         (Region(Label.TEXT, 0.98, 54, 380, 378, 455), "Said: " + _ALICE, _ALICE + " Then"),
         # Side by side: a box in the next column.
         (Region(Label.TEXT, 0.98, 390, 454, 560, 530), "He sang. " + _REFRAIN, _REFRAIN),
     ],
-    ids=["apart", "both-start", "two-words", "longer-than-overlap", "next-column"],
+    ids=[
+        "apart",
+        "both-start",
+        "two-words",
+        "new-paragraph",
+        "the-text-s-own-repetition",
+        "longer-than-overlap",
+        "next-column",
+    ],
 )
 def test_text_repeated_where_boxes_do_not_share_a_line_is_kept(
     tmp_path: Path, lower_box: Region, upper: str, lower: str
