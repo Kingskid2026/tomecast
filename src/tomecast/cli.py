@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import dataclasses
+import datetime
 import errno
 import io
 import math
@@ -24,6 +25,7 @@ from pathlib import Path
 from typing import Literal, TextIO, cast
 
 from tomecast import __version__, layout_pass, listen_back, pronunciations, voices
+from tomecast import speed as speed_tests
 from tomecast.audio import concatenate_wavs
 from tomecast.book import Book, Chapter
 from tomecast.chunking import Chunk, CoverageError, chunk_paragraphs
@@ -38,6 +40,7 @@ from tomecast.convert import (
     plan_chunks,
 )
 from tomecast.downloads import (
+    FAILURE_DAYS,
     PROVE_WAIT,
     ROLL_BACK_WAIT,
     UPDATE_FAILED_NOTE,
@@ -641,7 +644,12 @@ def _convert(args: argparse.Namespace) -> int:
                 if speedup is not None:
                     words = words_in(book, chapters)
                     voice_speed = running.voice_speed  # the premium voice's is always 1.0
-                    print(_estimate_line(words, speed, speedup, voice_speed=voice_speed))
+                    checking = getattr(running, "listen_back", False)  # the premium voice
+                    print(
+                        _estimate_line(
+                            words, speed, speedup, voice_speed=voice_speed, listen_back=checking
+                        )
+                    )
                 # The listen-back check, for a voice that asks for it (not Kokoro): a speech
                 # recogniser on the CPU hears every piece, until the book is made.
                 check = voices.listen_back_check(
@@ -675,6 +683,7 @@ def _convert(args: argparse.Namespace) -> int:
                                 _rest_line(
                                     words, speed, known,
                                     on_cpu=on_cpu, voice_speed=running.voice_speed,
+                                    listen_back=getattr(running, "listen_back", False),
                                 )
                             )  # fmt: skip
                         progress.restart(report.chunks_done)
@@ -979,12 +988,20 @@ def _measuring() -> None:
 
 
 def _estimate_line(
-    words: int, speed: float, speedup: float, *, voice_speed: float | None = None
+    words: int,
+    speed: float,
+    speedup: float,
+    *,
+    voice_speed: float | None = None,
+    listen_back: bool = False,
 ) -> str:
     """``"About 2 h 47 min of audio, about 9 min to make here (19.8x real time)."``
-    ``voice_speed`` is the engine's own (see :func:`tomecast.speed.make_minutes`)."""
+    ``voice_speed`` is the engine's own, and ``listen_back`` whether its pieces are listened
+    back to (see :func:`tomecast.speed.make_minutes`)."""
     audio = _rough_minutes(audio_minutes(words, speed))
-    make = _rough_minutes(make_minutes(words, speed, speedup, voice_speed=voice_speed))
+    make = _rough_minutes(
+        make_minutes(words, speed, speedup, voice_speed=voice_speed, listen_back=listen_back)
+    )
     return f"{audio.capitalize()} of audio, {make} to make here ({speedup:.1f}\u00d7 real time)."
 
 
@@ -995,11 +1012,14 @@ def _rest_line(
     *,
     on_cpu: bool = True,
     voice_speed: float | None = None,
+    listen_back: bool = False,
 ) -> str:
     """``"About 25 min more to make on the CPU (3.1x real time)."``: after the graphics card
     ran out of memory partway (or Kokoro took over from the premium voice, maybe still on
     the card: "… more to make (19.4x real time)."), for the text that's left."""
-    make = _rough_minutes(make_minutes(words, speed, speedup, voice_speed=voice_speed))
+    make = _rough_minutes(
+        make_minutes(words, speed, speedup, voice_speed=voice_speed, listen_back=listen_back)
+    )
     where = " on the CPU" if on_cpu else ""
     return f"{make.capitalize()} more to make{where} ({speedup:.1f}\u00d7 real time)."
 
@@ -1047,6 +1067,7 @@ def _doctor() -> int:
     else:
         print("Vulkan devices: not checked (the graphics-card engine isn't installed yet)")
     print(f"Premium voice: {_premium_state(root, devices)}")
+    _print_speed_tests(root)
     print(f"Data folder: {root}")
     print("Installed:")
     for asset in ASSETS:
@@ -1055,6 +1076,37 @@ def _doctor() -> int:
     for addon in ADDONS:
         print(f"  {addon.switch}, {addon.name}: {_addon_state(addon, root)}")
     return 0
+
+
+def _print_speed_tests(root: Path) -> None:
+    """For ``tomecast doctor``: each speed kept in speeds.json, and each failed speed test with
+    its reason (``tomecast scan`` and the window point here when one fails). Nothing is
+    measured."""
+    kept = speed_tests.remembered(root)
+    if not kept:
+        print("Speed tests: none kept yet (a conversion or `tomecast scan` measures them)")
+        return
+    print("Speed tests:")
+    for entry in kept:
+        what = speed_tests.describe_key(entry.key)
+        what = what[:1].upper() + what[1:]
+        if entry.speedup is not None:
+            when = f", measured {entry.measured}" if entry.measured else ""
+            print(f"  {what}: {entry.speedup:.1f}\u00d7 real time{when}")
+        elif entry.failed_at is not None:
+            reason = entry.why or "no reason was kept"
+            again = (
+                f"; not tried again until {_local_time(entry.failed_at + FAILURE_DAYS * 86400)} "
+                "or `tomecast scan`"
+                if entry.held_back
+                else "; tried again next time"
+            )
+            print(f"  {what}: failed {_local_time(entry.failed_at)} ({reason}){again}")
+
+
+def _local_time(seconds: float) -> str:
+    """``"2026-12-20 14:13"`` in this computer's time zone."""
+    return datetime.datetime.fromtimestamp(seconds).strftime("%Y-%m-%d %H:%M")
 
 
 def _addon_state(addon: AddOn, root: Path) -> str:

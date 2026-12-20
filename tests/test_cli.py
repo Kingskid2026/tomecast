@@ -29,6 +29,7 @@ from machine_factory import ON_BATTERY, PLUGGED_IN, pin_machine
 from pdf_factory import Line, PageBuilder, build_pdf, spans
 
 from tomecast import __version__, cli, listen_back, machine, packaging
+from tomecast import speed as speed_module
 from tomecast.audio import wav_info
 from tomecast.convert import ConversionProgress
 from tomecast.downloads import (
@@ -1300,6 +1301,36 @@ def test_the_estimate_line_rounds_like_the_window() -> None:
     assert cli._rough_minutes(167) == "about 2 h 47 min"
 
 
+def test_the_estimate_line_counts_the_listen_back_check() -> None:
+    """The premium voice's pieces are listened back to, and some voiced again: the speed
+    test's speed alone promised Gift of the Magi in 4 min, and it took 10 min 37 s."""
+    hour = 158 * 60
+    assert cli._estimate_line(hour, 1.0, 3.0, voice_speed=1.0) == (
+        "About 1 h 00 min of audio, about 20 min to make here (3.0× real time)."
+    )
+    assert cli._estimate_line(hour, 1.0, 3.0, voice_speed=1.0, listen_back=True) == (
+        "About 1 h 00 min of audio, about 35 min to make here (3.0× real time)."
+    )
+
+
+@pytest.mark.usefixtures("listening")
+def test_a_listened_back_voices_estimate_counts_the_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(cli, "engine_speed", lambda root, engine, measuring=None: 3.0)
+    long_text = " ".join(["Alice sat by her sister on the bank, with nothing to do."] * 50)
+    words = len(long_text.split()) + 4  # with "It began." and "It ended."
+    plain = cli._estimate_line(words, 1.0, 3.0, voice_speed=1.0)
+    checked = cli._estimate_line(words, 1.0, 3.0, voice_speed=1.0, listen_back=True)
+    assert plain != checked
+
+    assert cli.main(["convert", str(_jabberwock_epub(tmp_path, long_text))]) == 0
+
+    out = capsys.readouterr().out
+    assert f"{checked}\n" in out
+    assert plain not in out
+
+
 class _Clock:
     """Stands in for the ``time`` module in ``cli``: the test moves the time on."""
 
@@ -1875,6 +1906,79 @@ def test_scan_without_a_card_says_so(
     assert cli.main(["scan"]) == 0
 
     assert "Graphics card: not usable, so Tomecast uses the CPU." in capsys.readouterr().out
+
+
+def test_doctor_names_a_failed_speed_test_and_why(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The scan's "the speed test didn't work (see `tomecast doctor`)" leads somewhere: the
+    doctor reads speeds.json (without measuring) and gives the reason it failed."""
+    root = tmp_path / "data"
+    key = "fa69068a2d37/cpu/8 threads"
+    reason = "couldn't reach the voice engine: timed out"
+
+    def failing_probe(root: Path, *, gpu: bool) -> Speeds:
+        speed_module.remember_failure(root, key, reason)  # as the real probe does
+        return Speeds()
+
+    monkeypatch.setattr(cli, "probe", failing_probe)
+    assert cli.main(["scan", "--no-gpu"]) == 0
+    assert "CPU: the speed test didn't work (see `tomecast doctor`)." in capsys.readouterr().out
+    speed_module.remember_speed(root, "15b722d269f8/vulkan/NVIDIA GeForce RTX 3090", 10.61)
+
+    assert cli.main(["doctor"]) == 0
+
+    out = capsys.readouterr().out
+    assert "Speed tests:\n" in out
+    assert ("  Kokoro on the CPU with 8 threads, engine build fa69068a2d37: failed ") in out
+    assert "(couldn't reach the voice engine: timed out); not tried again until " in out
+    assert "or `tomecast scan`\n" in out
+    assert (
+        "  Kokoro on NVIDIA GeForce RTX 3090, engine build 15b722d269f8: 10.6× real time, measured "
+    ) in out
+
+
+def test_doctor_says_why_an_engine_that_stopped_failed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An engine that stops while starting fails with one line and its log's last 20 lines.
+    The doctor gives the first line as the reason, not a piece of the log."""
+    root = tmp_path / "data"
+    log = "\n".join(
+        f"ggml_vulkan: Found 1 Vulkan devices: NVIDIA GeForce RTX 3090 ({n}). The cpu server "
+        "backend is intended for portability and testing"
+        for n in range(20)
+    )
+    speed_module.remember_failure(
+        root, "15b722d269f8/vulkan/card", f"the voice engine stopped while starting:\n{log}"
+    )
+
+    assert cli.main(["doctor"]) == 0
+
+    out = capsys.readouterr().out
+    assert "(the voice engine stopped while starting); not tried again until " in out
+    assert "ggml_vulkan" not in out and "portability" not in out
+
+
+def test_doctor_doesnt_crash_on_a_damaged_failure_time(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = tmp_path / "data"
+    root.mkdir()
+    (root / "speeds.json").write_text(
+        '{"format": 1, "speeds": {"a/cpu/8 threads": {"failed_at": NaN, "reason": "x"}, '
+        '"b/cpu/8 threads": {"failed_at": 1e20, "reason": "x"}}}'
+    )
+
+    assert cli.main(["doctor"]) == 0
+
+    assert "Speed tests: none kept yet" in capsys.readouterr().out
+
+
+def test_doctor_says_when_no_speed_is_kept(capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["doctor"]) == 0
+
+    assert "Speed tests: none kept yet" in capsys.readouterr().out
 
 
 # --- Memory and battery ----------------------------------------------------------------------

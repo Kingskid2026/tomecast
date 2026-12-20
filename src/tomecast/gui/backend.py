@@ -724,11 +724,16 @@ class Backend(QObject):
     def _get_selection_summary(self) -> dict[str, str]:
         family = voices.engine_of(self._voice)
         speedup = self._speeds.get(self._speed_key(self._device_label(), family))
+        # The premium voice's speed is a conversion's own (which includes the time its
+        # listen-back check took) or else the speed test's default, which leaves it out.
+        listen_back = family == "ming" and speedup is None
         if speedup is None:
             speedup = DEFAULT_SPEEDUP if family == "kokoro" else DEFAULT_PREMIUM_SPEEDUP
         # The premium voice always speaks at 1.0 (all of its speed is the stretch).
         voice_speed = 1.0 if family == "ming" else None
-        return self._chapters.summary(speedup, self._speed, voice_speed=voice_speed)
+        return self._chapters.summary(
+            speedup, self._speed, voice_speed=voice_speed, listen_back=listen_back
+        )
 
     selectionSummary = _property(dict, _get_selection_summary, selectionSummaryChanged)
 

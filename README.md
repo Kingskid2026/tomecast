@@ -74,7 +74,7 @@ The window never overwrites a file: it picks a free name ("book (2)").
 | `tomecast voices` | Lists the 49 Kokoro voices, by language (Japanese isn't offered: the voice model Tomecast downloads can't speak it) |
 | `tomecast names BOOK` | Lists the names and unusual words in a book, with how many times each is used (`--min-count N`, `--limit N`; `--ai-layout` and `-y` as for `convert`) |
 | `tomecast preview TEXT` | Says a word or sentence with your pronunciation fixes (`--voice`, `--speed`, `--book BOOK` for that book's list and language, `--language LANG` for a language's rules, `--raw` for none, `-o FILE.wav` to save it) |
-| `tomecast doctor` | Prints the distro, glibc, memory, power, graphics cards, installed engines and the optional add-ons (installed or not), for bug reports |
+| `tomecast doctor` | Prints the distro, glibc, memory, power, graphics cards, the measured speeds (and why a speed test failed), installed engines and the optional add-ons (installed or not), for bug reports |
 | `tomecast scan` | Checks this computer again: retries engine updates that failed here before (after installing a graphics driver, say), and measures how fast it voices on the CPU and the graphics card (`--no-gpu` skips the card) |
 | `tomecast desktop-entry install` | Adds Tomecast to your app launcher, if the installer couldn't (`uninstall` removes it) |
 

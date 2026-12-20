@@ -595,3 +595,113 @@ def test_a_failed_measurement_dated_in_the_future_has_expired(
     monkeypatch.setattr("time.time", lambda: now)  # put right
 
     assert not speed_module.failed_recently(tmp_path, "build/vulkan/card")  # measured again
+
+
+def test_a_listened_back_voice_takes_longer_than_its_speed_test_says() -> None:
+    """The premium voice's pieces are listened back to (speech recognition on the CPU, and
+    pieces with words left out voiced again), which the speed test leaves out."""
+    hour = WORDS_PER_MINUTE * 60
+    plain = make_minutes(hour, 1.0, 3.0, voice_speed=1.0)
+    assert plain == 20
+    checked = make_minutes(hour, 1.0, 3.0, voice_speed=1.0, listen_back=True)
+    assert checked == pytest.approx(20 * speed_module.LISTEN_BACK_OVERHEAD)
+    # Measured on an RTX 3090: whole books took 1.5 to 2.1 times the speed test's time.
+    assert 1.5 <= speed_module.LISTEN_BACK_OVERHEAD <= 2.1
+    # Without the check (Kokoro), nothing changes.
+    assert make_minutes(hour, 1.0, 4.0, listen_back=False) == make_minutes(hour, 1.0, 4.0) == 15
+    assert make_minutes(hour, 1.0, 0, listen_back=True) == 0
+
+
+def test_remembered_speeds_are_read_without_measuring(tmp_path: Path) -> None:
+    card = "15b722d269f8/vulkan/NVIDIA GeForce RTX 3090"
+    speed_module.remember_speed(tmp_path, f"{card}/ming/flow=5-uniform", 2.96)
+    speed_module.remember_failure(
+        tmp_path, "fa69068a2d37/cpu/8 threads", "couldn't reach the voice engine: timed out"
+    )
+    (tmp_path / "speeds.json").write_text(
+        (tmp_path / "speeds.json").read_text().replace('"speeds": {', '"speeds": {"odd": [], ')
+    )
+
+    kept = speed_module.remembered(tmp_path)
+
+    assert [entry.key for entry in kept] == [
+        f"{card}/ming/flow=5-uniform",
+        "fa69068a2d37/cpu/8 threads",
+    ]
+    assert kept[0].speedup == 2.96 and kept[0].measured and kept[0].failed_at is None
+    assert kept[1].speedup is None
+    assert kept[1].reason == "couldn't reach the voice engine: timed out"
+    assert kept[1].held_back  # just failed: not tried again for a few days
+    assert speed_module.remembered(tmp_path / "nothing-here") == []
+
+
+def test_a_long_engine_failure_keeps_what_went_wrong(tmp_path: Path) -> None:
+    """An engine's error is one line saying what went wrong, then the last 20 lines of its log.
+    Keeping only the end of it kept only the log, so the doctor showed audio.cpp's start-up
+    lines (its note that it's made for CUDA) as the reason, never "stopped while starting"."""
+    log = "\n".join(
+        f"audio.cpp is optimized for CUDA. The cpu server backend is intended for portability "
+        f"and testing ({line})"
+        for line in range(20)
+    )
+    reason = f"the voice engine stopped while starting:\n{log}"
+    assert len(reason) > 2000
+    speed_module.remember_failure(tmp_path, "build/vulkan/card", reason)
+
+    [kept] = speed_module.remembered(tmp_path)
+
+    assert kept.why == "the voice engine stopped while starting"
+    assert kept.reason.startswith("the voice engine stopped while starting:\n")
+    assert kept.reason.endswith("testing (19)")  # the log's last lines are kept too
+    assert len(kept.reason) < 1000
+
+
+def test_the_reason_drops_its_lead_in_to_the_log(tmp_path: Path) -> None:
+    for reason, why in [
+        (
+            "the voice engine keeps crashing. Its log:\nline 1\nline 2",
+            "the voice engine keeps crashing.",
+        ),
+        (
+            "the voice engine didn't start within 30s:\naudio.cpp is optimized for CUDA",
+            "the voice engine didn't start within 30s",
+        ),
+        (
+            "couldn't reach the voice engine: timed out",
+            "couldn't reach the voice engine: timed out",
+        ),
+        ("x" * 900, "x" * 300),
+        ("", ""),
+    ]:
+        speed_module.remember_failure(tmp_path, "key", reason)
+        [kept] = speed_module.remembered(tmp_path)
+        assert kept.why == why
+
+
+def test_remembered_leaves_out_a_time_it_cant_show(tmp_path: Path) -> None:
+    """A damaged or hand-edited speeds.json mustn't crash the doctor: entries it can't read
+    are left out (Tomecast only ever writes the time now)."""
+    (tmp_path / "speeds.json").write_text(
+        '{"format": 1, "speeds": {'
+        '"a/cpu/8 threads": {"failed_at": NaN, "reason": "x"}, '
+        '"b/cpu/8 threads": {"failed_at": 1e300, "reason": "x"}, '
+        '"c/cpu/8 threads": {"failed_at": 1e20, "reason": "x"}, '
+        '"d/cpu/8 threads": {"failed_at": -1e20, "reason": "x"}, '
+        '"e/cpu/8 threads": {"speedup": Infinity}, '
+        '"f/cpu/8 threads": {"speedup": NaN}, '
+        '"g/cpu/8 threads": {"failed_at": 1797758025, "reason": "timed out"}}}'
+    )
+
+    kept = speed_module.remembered(tmp_path)
+
+    assert [entry.key for entry in kept] == ["g/cpu/8 threads"]
+
+
+def test_a_speeds_key_in_plain_words() -> None:
+    describe = speed_module.describe_key
+    assert describe("fa69068a2d37/cpu/8 threads") == (
+        "Kokoro on the CPU with 8 threads, engine build fa69068a2d37"
+    )
+    assert describe("15b722d269f8/vulkan/NVIDIA GeForce RTX 3090/ming/flow=5-uniform") == (
+        "the premium voice (flow=5-uniform) on NVIDIA GeForce RTX 3090, engine build 15b722d269f8"
+    )

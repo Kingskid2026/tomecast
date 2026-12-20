@@ -114,15 +114,18 @@ def summarize(
     speedup: float,
     speed: float = 1.0,
     voice_speed: float | None = None,
+    listen_back: bool = False,
 ) -> dict[str, str]:
     """The four summary lines under the chapter list, as ready-to-show uppercase strings.
 
     ``speed`` is the chosen speaking speed. The audio ends up that much shorter. Making it
     takes as long as voicing it takes (``speedup`` is measured on the voice's own audio, so
-    the voice's speed counts), and the time-stretch on top is quick.
+    the voice's speed counts), and the time-stretch on top is quick. ``listen_back``: the
+    voice's pieces are listened back to and ``speedup`` leaves that out (see
+    :func:`tomecast.speed.make_minutes`).
     """
     listening = audio_minutes(words, speed)
-    making = make_minutes(words, speed, speedup, voice_speed=voice_speed)
+    making = make_minutes(words, speed, speedup, voice_speed=voice_speed, listen_back=listen_back)
     if words == 0:
         audio, make = "NO AUDIO", "NOTHING TO MAKE"
     else:
@@ -325,10 +328,17 @@ class ChapterModel(QAbstractListModel):
         return [row for row, section in enumerate(self._sections) if section.selected]
 
     def summary(
-        self, speedup: float, speed: float = 1.0, *, voice_speed: float | None = None
+        self,
+        speedup: float,
+        speed: float = 1.0,
+        *,
+        voice_speed: float | None = None,
+        listen_back: bool = False,
     ) -> dict[str, str]:
         """``{sections, words, audio, make}`` for the rows that are ticked. ``voice_speed`` is
-        the voice's own speed (the premium voice's is always 1.0; None: Kokoro's split)."""
+        the voice's own speed (the premium voice's is always 1.0; None: Kokoro's split), and
+        ``listen_back`` whether ``speedup`` leaves out the listen-back check (see
+        :func:`summarize`)."""
         chosen = [section for section in self._sections if section.selected]
         return summarize(
             sum(section.words for section in chosen),
@@ -337,6 +347,7 @@ class ChapterModel(QAbstractListModel):
             speedup,
             speed,
             voice_speed,
+            listen_back,
         )
 
     def meter_lit(self, row: int) -> int:

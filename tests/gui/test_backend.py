@@ -805,6 +805,15 @@ def test_the_summary_follows_the_speed() -> None:
     assert fast["make"] == summarize(26371, 12, 15, 4.7, 1.5)["make"] == "ABOUT 24 MIN TO MAKE HERE"
 
 
+def test_the_summary_counts_the_listen_back_check() -> None:
+    # 26,371 words is 2 h 47 min of audio; at 3.0x it's 56 min of voicing, and the premium
+    # voice's listen-back check (speech recognition, and pieces voiced again) takes it longer.
+    assert summarize(26371, 12, 15, 3.0, 1.0, 1.0)["make"] == "ABOUT 56 MIN TO MAKE HERE"
+    checked = summarize(26371, 12, 15, 3.0, 1.0, 1.0, listen_back=True)
+    assert checked["make"] == "ABOUT 1 H 37 MIN TO MAKE HERE"
+    assert checked["audio"] == "ABOUT 2 H 47 MIN OF AUDIO"  # the audio is as long as before
+
+
 def test_changing_the_speed_updates_the_estimates(
     qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
 ) -> None:
@@ -4130,6 +4139,9 @@ def test_the_start_up_scan_lists_the_cards_once(qtbot: QtBot, tmp_path: Path) ->
     )
     try:
         qtbot.waitUntil(lambda: bool(given))
+        # The card's name reaches the window as a queued signal, which may arrive after the
+        # worker has already called the probe (seen once at a load average of 60 to 80).
+        qtbot.waitUntil(lambda: backend.gpuName == NVIDIA)
     finally:
         backend.shutdown()  # even if the wait fails: never leave its thread running
 
@@ -4910,25 +4922,35 @@ def test_the_premium_voices_speed_is_kept_apart_from_kokoros(
     )
     _open(qtbot, backend, _short_book(tmp_path))
     qtbot.waitUntil(lambda: "NVIDIA RTX PRO 1000" in backend._speeds)
-    used: list[tuple[float, float | None]] = []
+    used: list[tuple[float, float | None, bool]] = []
     summary = backend._chapters.summary
 
-    def recording(speedup: float, speed: float = 1.0, *, voice_speed: float | None = None) -> Any:
-        used.append((speedup, voice_speed))
-        return summary(speedup, speed, voice_speed=voice_speed)
+    def recording(
+        speedup: float,
+        speed: float = 1.0,
+        *,
+        voice_speed: float | None = None,
+        listen_back: bool = False,
+    ) -> Any:
+        used.append((speedup, voice_speed, listen_back))
+        return summary(speedup, speed, voice_speed=voice_speed, listen_back=listen_back)
 
     monkeypatch.setattr(backend._chapters, "summary", recording)
     assert backend.selectionSummary
     backend.setVoice("UK_George")
     assert backend.selectionSummary
     # Kokoro's card speed for Kokoro; the premium voice's own (its default until measured),
-    # at its own voice speed of 1.0, for the premium voice.
-    assert used[0] == (19.0, None)
-    assert used[-1] == (backend_module.DEFAULT_PREMIUM_SPEEDUP, 1.0)
+    # at its own voice speed of 1.0, for the premium voice. The default is a speed test's,
+    # which leaves out the listen-back check, so the estimate adds it.
+    assert used[0] == (19.0, None, False)
+    assert used[-1] == (backend_module.DEFAULT_PREMIUM_SPEEDUP, 1.0, True)
     _convert(qtbot, backend)
     assert backend.screen == "done"
     assert backend._speeds["NVIDIA RTX PRO 1000"] == 19.0  # Kokoro's, untouched
     assert "NVIDIA RTX PRO 1000/ming" in backend._speeds
+    # A conversion's own speed already includes the time its listen-back check took.
+    assert backend.selectionSummary
+    assert used[-1] == (backend._speeds["NVIDIA RTX PRO 1000/ming"], 1.0, False)
 
 
 def test_a_premium_voice_book_routed_to_kokoro_is_measured_as_kokoro(
