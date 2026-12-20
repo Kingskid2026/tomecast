@@ -1306,6 +1306,155 @@ def test_a_left_out_heading_the_model_says_has_no_text_flags_its_page(tmp_path: 
     )
 
 
+CUT_SHORT = (
+    "a box the layout model drew cut its printed lines short, so their ends were read apart "
+    "from them and may be out of order"
+)
+
+
+def test_a_box_narrower_than_its_lines_names_the_page(tmp_path: Path) -> None:
+    """Heron's box ends part of the way along its lines (review of #161). The lines' ends
+    outside it are read as a box of their own, so no word is lost, but after the box: every
+    line's end would be spoken after all their starts. That page is named, as it was before
+    left-out lines were read, never garbled without a word."""
+    builder = PageBuilder().ink_lines(10, y=500)  # marks from x = 54 to 294
+    narrow = Region(Label.TEXT, 0.95, 50, 388, 200, 512)
+    starts = "\n".join(f"The start of line {number} of the paragraph," for number in range(1, 11))
+    ends = "\n".join(f"and the end of line {number}." for number in range(1, 11))
+    document = pdfium.PdfDocument(build_pdf(tmp_path / "narrow.pdf", [builder.page]))
+    try:
+        page = read_page(document, 0, FakeDetector([[narrow]]), FakeReader([starts, ends]))
+    finally:
+        document.close()
+    assert [block.text for block in page.blocks] == [starts, ends]  # every word kept
+    assert page.blocks[1].label is Label.ORPHAN
+    assert page.problem == CUT_SHORT
+    with pytest.raises(OcrProblem, match="out of order"):
+        ScannedText({0: page})
+
+
+def test_a_column_left_out_beside_a_box_is_not_cut_short(tmp_path: Path) -> None:
+    """A column Heron left out, a gutter from the column it boxed, isn't a box cut short:
+    it's read after it, and the page isn't named."""
+    builder = PageBuilder().ink_lines(10, y=500, x=50, marks=12)  # x 50 to 146
+    builder.ink_lines(10, y=500, x=230, marks=12)  # x 230 to 326: a gutter of 84 points
+    left = Region(Label.TEXT, 0.95, 45, 388, 150, 512)
+    left_text = "\n".join(f"Left line {number} of the page." for number in range(1, 11))
+    right_text = "\n".join(f"Right line {number} of the page." for number in range(1, 11))
+    document = pdfium.PdfDocument(build_pdf(tmp_path / "columns.pdf", [builder.page]))
+    try:
+        page = read_page(document, 0, FakeDetector([[left]]), FakeReader([left_text, right_text]))
+    finally:
+        document.close()
+    assert [block.text for block in page.blocks] == [left_text, right_text]
+    assert page.problem is None
+
+
+def test_a_stain_beside_a_box_that_reads_as_no_text_is_not_named(tmp_path: Path) -> None:
+    """Mottled ink level with a box and close to it runs on into it as a line would, but the
+    model finds no text there: nothing is out of order, so the page isn't named."""
+    builder = PageBuilder().ink_lines(10, y=500)
+    for number in range(7):  # streaks just right of the paragraph's box, on its rows
+        builder.page.rules.append(Rule(306 + 10 * number, 450 + 1.5 * (number % 3), 8, 2.0))
+    document = pdfium.PdfDocument(build_pdf(tmp_path / "stain.pdf", [builder.page]))
+    reader = FakeReader([_TEN, "[Non-Text]"])
+    try:
+        page = read_page(document, 0, FakeDetector([[PARAGRAPH]]), reader)
+    finally:
+        document.close()
+    assert len(reader.calls) == 2  # the stain was read
+    assert [block.text for block in page.blocks] == [_TEN, ""]
+    assert page.problem is None
+
+
+class _StopsEarly:
+    """A model that reads only the first 30% of whatever lines it's shown, however asked."""
+
+    LINE = "The quick brown fox jumps over the lazy dog again and again and"
+
+    def __init__(self) -> None:
+        self.calls: list[int] = []
+
+    def read(
+        self,
+        crop: Crop,
+        *,
+        max_tokens: int,
+        temperature: float,
+        guard: Callable[[str], str | None],
+    ) -> ReadResult:
+        self.calls.append(crop.height)
+        lines = max(1, round(crop.height / 24 * 0.3))  # a line every 12 points, at 2x
+        return ReadResult("\n".join([self.LINE] * lines), 0.0)
+
+
+def test_a_left_out_column_the_model_stops_early_on_names_the_page(tmp_path: Path) -> None:
+    """A page of text Heron took for a picture it isn't sure of is read as left-out lines.
+    They're held to a text box's floor (review of #161: they had a heading's, 0.35 of the
+    line, against 0.6), so a model that stops a third of the way down is asked again, and
+    the page is named when it still stops: before, the read passed and most of the page was
+    lost without a word."""
+    builder = PageBuilder().ink_lines(30, y=600, x=50, marks=40)
+    unsure = Region(Label.PICTURE, 0.6, 0, 0, PAGE_WIDTH, PAGE_HEIGHT)
+    document = pdfium.PdfDocument(build_pdf(tmp_path / "column.pdf", [builder.page]))
+    reader = _StopsEarly()
+    try:
+        page = read_page(document, 0, FakeDetector([[unsure]]), reader)
+    finally:
+        document.close()
+    assert [block.label for block in page.blocks] == [Label.ORPHAN]
+    assert len(reader.calls) == 4  # greedy, warmer, then the two halves
+    assert page.problem is not None
+    assert page.problem.startswith(
+        "printed lines the layout model left out of its boxes: it stopped early"
+    )
+    box = Region(Label.ORPHAN, 0.0, 50, 250, 370, 610)
+    assert fewest_chars(box, 30, 8.0, 30.0) == fewest_chars(
+        replace(box, label=Label.TEXT), 30, 8.0, 30.0
+    )
+
+
+def _bold_line(marks: int) -> PdfPage:
+    """:func:`_ink_page_only`'s paragraph, and over it a line of ``marks`` heavy marks: each
+    a thick bar at the top and the foot and a thin stem, so most of its ink lies in long
+    stretches across the rows, as bold type's can on a noisy scan. Not drawn in strokes."""
+    builder = PageBuilder().ink_lines(10, y=500)
+    for mark in range(marks):
+        x = 150 + 8 * mark
+        builder.page.rules.append(Rule(x, 556, 6, 1.5))  # the foot
+        builder.page.rules.append(Rule(x, 562.5, 6, 1.5))  # the top
+        builder.page.rules.append(Rule(x, 556, 1, 8))  # the stem
+    return builder.page
+
+
+@pytest.mark.parametrize(("marks", "named"), [(10, True), (7, False)], ids=["many", "few"])
+def test_heavy_ink_with_many_marks_that_reads_as_no_text_names_the_page(
+    tmp_path: Path, marks: int, named: bool
+) -> None:
+    """Ink outside the boxes that isn't drawn in strokes, as type is, but has many marks
+    (bold or worn type, a heading on a noisy scan) must read as some text: "[Non-Text]"
+    there names the page (review of #161). With few marks (a mottled background's patches)
+    it's no failure."""
+    path = build_pdf(tmp_path / "bold.pdf", [_bold_line(marks)])
+    document = pdfium.PdfDocument(path)
+    try:
+        image = render_page(document[0], 0)
+        to_pixel = _page_to_pixel(document[0], image.width, image.height)
+        heading = [
+            line for line in unboxed_text(image, [pixel_box(to_pixel, PARAGRAPH, CROP_MARGIN)], 2.0)
+        ]
+        page = read_page(document, 0, FakeDetector([[PARAGRAPH]]), FakeReader(["[Non-Text]", _TEN]))
+    finally:
+        document.close()
+    assert [(line.marks, line.stroked) for line in heading] == [(marks, False)]
+    assert [block.text for block in page.blocks] == ["", _TEN]
+    expected = (
+        "printed lines the layout model left out of its boxes: "
+        "it read nothing in a box with printed lines"
+    )
+    assert page.problem == (expected if named else None)
+
+
 def _ink_page_only() -> PdfPage:
     heading = PageBuilder().ink_lines(1, y=560, x=150, marks=10, size=12)
     return heading.ink_lines(10, y=500).page

@@ -150,7 +150,12 @@ MAX_TOKENS = 4096
 # pages left out in turn, every paragraph, heading and running head was found, and one page
 # number of the ten: "[16]", its brackets printed in pieces, is 7 marks. Ink more than
 # UNBOXED_GUTTER line heights apart on a line is in two columns (a gutter, not a word space),
-# so it's never one box: reading across the gutter would mix the columns' lines.
+# so it's never one box: reading across the gutter would mix the columns' lines. A box of
+# lines that aren't stroked with UNBOXED_DOUBTFUL_MARKS marks or more must still read as some
+# text: on the 9 test scans, mottled patches beside the text came to 1 to 3 marks a box, and
+# the one such box of real text (a "WIKISOURCE" logo) to 11. A left-out line level with a
+# box that's read, and no more than UNBOXED_GUTTER line heights from it, runs on into it:
+# that box is narrower than its lines, and the page is named if text is read there.
 UNBOXED_MARKS = 6
 UNBOXED_EDGE = 0.02
 UNBOXED_TALLEST = 72.0
@@ -160,6 +165,7 @@ UNBOXED_STROKES = 0.6
 STROKE_SHARE = 1 / 3
 UNBOXED_GROUP = 1.5
 UNBOXED_GUTTER = 2.0
+UNBOXED_DOUBTFUL_MARKS = 8
 # A box the line finder sees as one "line" taller than this (points) holds several lines it
 # can't tell apart: a skewed, mottled or faint scan, where every row has ink above the floor,
 # or none has. On the 3090s' real reads of 12 test scans, 45 boxes of 17 to 360 words
@@ -173,7 +179,7 @@ CUT_THROUGH_LINES = (
 )
 INK_SHARE = 0.6  # a pixel is ink if it's darker than this share of the paper's brightness
 LIVE_AFTER = 2  # pages read before the time left comes from this machine's own timing
-PIPELINE_VERSION = "9"  # cache key: bump it when reading changes (9: lines in no box read)
+PIPELINE_VERSION = "9"  # cache key: bump it when reading changes (9: lines in no box read, floors)
 # Paragraphs in a column are read as one box up to this many square points: about a million
 # pixels at 144 dpi, within the nine tiles of about 448 x 448 MiniCPM-OCR cuts a picture
 # into, so the text isn't shrunk. Measured on a 1906 book: the same accuracy as box by box,
@@ -194,7 +200,7 @@ class OcrUnavailable(RuntimeError):
 
 class OcrProblem(InvalidEbookError):
     """Some pages couldn't be read cleanly (the model kept repeating itself on them, or
-    stopped before the end of a box)."""
+    stopped before the end of a box, or a layout box cut its lines short)."""
 
     def __init__(self, message: str, pages: Sequence[int]) -> None:
         super().__init__(message)
@@ -591,7 +597,9 @@ def max_chars(region: Region) -> int:
 
 
 _SPARSE = frozenset({Label.TABLE, Label.DOCUMENT_INDEX, Label.FORMULA})
-_RUNNING = frozenset({Label.TEXT, Label.LIST_ITEM, Label.FOOTNOTE})
+# Printed lines the layout model left out (ORPHAN) can be a whole column (a page it took for
+# a picture), so they're held to a text box's floor.
+_RUNNING = frozenset({Label.TEXT, Label.LIST_ITEM, Label.FOOTNOTE, Label.ORPHAN})
 
 
 def fewest_chars(region: Region, lines: int, line_height: float, full: float) -> int:
@@ -1249,10 +1257,8 @@ def read_page(
     # Printed lines the layout model put in no box are read too, as boxes of their own.
     unboxed = _left_out_lines(image, to_pixel, [*regions, *drawn], planned, scale)
     to_page = _pixel_to_page(to_pixel)
-    extra = [_page_region(to_page, box) for box, _ in unboxed]
-    doubtful = {
-        id(region) for region, (_, stroked) in zip(extra, unboxed, strict=True) if not stroked
-    }
+    extra = [_page_region(to_page, group.box) for group in unboxed]
+    found = {id(region): group for region, group in zip(extra, unboxed, strict=True)}
     if extra:
         planned, left_out = plan_page([*regions, *extra], merge_area=merge_area)
     if not planned:  # nothing to read: the model never sees the page, so it can't invent text
@@ -1267,8 +1273,8 @@ def read_page(
     # The printed lines of each box (not its margin), to tell a reply that stopped early.
     printed = [printed_lines(image, pixel_box(to_pixel, item.region, 0.0)) for item in planned]
     least = [
-        0  # ink that doesn't look like type: an empty reply means there's no text in it
-        if id(item.region) in doubtful
+        _left_out_least(found[id(item.region)])
+        if id(item.region) in found and not found[id(item.region)].stroked
         else fewest_chars(item.region, lines.lines, lines.height / scale, lines.full)
         for item, lines in zip(planned, printed, strict=True)
     ]
@@ -1292,8 +1298,8 @@ def read_page(
             text, seconds, attempts, problem = read_block(
                 reader, image, pixels, max_chars(region), least[number]
             )
-        if region.label is Label.ORPHAN:
-            text, problem = _left_out_text(text, problem, least[number], id(region) in doubtful)
+        if (group := found.get(id(region))) is not None:
+            text, problem = _left_out_text(text, problem, least[number], group)
         blocks.append(
             BlockText(
                 label=region.label,
@@ -1319,23 +1325,53 @@ def read_page(
     )
 
 
+class LeftOut(NamedTuple):
+    """A box of printed lines outside every box of a page, to read (:func:`_left_out_lines`)."""
+
+    box: tuple[int, int, int, int]  # pixels (x0, y0, x1, y1, y going down)
+    stroked: bool  # any of its lines is drawn in strokes, as type is
+    marks: int  # the marks in its lines
+    cut: bool  # one of its lines runs on into a box that is read (:func:`_runs_into`)
+
+
 # What MiniCPM-OCR writes for a picture with no text in it.
 _NO_TEXT = re.compile(r"\s*\[non-text\]\s*", re.IGNORECASE)
 
 
+def _left_out_least(group: LeftOut) -> int:
+    """The fewest characters a reply should have for a box of left-out lines whose ink isn't
+    drawn in strokes, as type is (:func:`fewest_chars` holds the others to the floor of a
+    text box). A mottled background or a smudge has few marks, and the model finding no text
+    there is no failure: 0. Ink with :data:`UNBOXED_DOUBTFUL_MARKS` marks or more is too
+    like a line of letters to drop without a word (bold or worn type, a heading on a noisy
+    scan): an empty reply there fails, and names the page if no retry reads it: 1."""
+    return 1 if group.marks >= UNBOXED_DOUBTFUL_MARKS else 0
+
+
 def _left_out_text(
-    text: str, problem: str | None, least: int, doubtful: bool
+    text: str, problem: str | None, least: int, group: LeftOut
 ) -> tuple[str, str | None]:
     """The text read in a box of printed lines the layout model left out, and why it may be
     incomplete. The model's answer for no text ("[Non-Text]") is no text: for lines drawn in
     strokes, as type is, that's a failed read. In ink that isn't (a mottled background, a
     smudge), a reply with fewer than two letters or digits ("i", "-") is the model guessing
-    at the ink, and is left out too."""
-    if _NO_TEXT.fullmatch(text) or (doubtful and sum(char.isalnum() for char in text) < 2):
+    at the ink, and is left out too: a failed read too if the ink has many marks
+    (:func:`_left_out_least`).
+
+    A box whose lines run on into a box the layout model drew (:attr:`LeftOut.cut`: that box
+    is narrower than its lines) names the page when text is read in it: the lines' ends are
+    read apart from their starts, so they may be spoken out of order. (A stain beside a box
+    that reads as no text is nothing out of order.)"""
+    if _NO_TEXT.fullmatch(text) or (not group.stroked and sum(c.isalnum() for c in text) < 2):
         text = ""
         problem = problem or short_reason(text, least)
     if problem is not None:
         problem = f"printed lines the layout model left out of its boxes: {problem}"
+    elif group.cut and text:
+        problem = (
+            "a box the layout model drew cut its printed lines short, so their ends were "
+            "read apart from them and may be out of order"
+        )
     return text, problem
 
 
@@ -1359,10 +1395,10 @@ def _left_out_lines(
     regions: Sequence[Region],
     planned: Sequence[Planned],
     scale: float,
-) -> list[tuple[tuple[int, int, int, int], bool]]:
+) -> list[LeftOut]:
     """The page's printed lines outside every box (:func:`unboxed_text`), as the layout model
     leaves out a paragraph or a heading now and then, gathered into boxes to read (pixels),
-    top to bottom, each with whether any of its lines is ``stroked`` like type.
+    top to bottom.
 
     None unless they have :data:`UNBOXED_MARKS` marks or more between them: an ornament, a
     row of stars or a page number alone isn't read. Lines no more than
@@ -1380,14 +1416,17 @@ def _left_out_lines(
         for region in [*regions, *(item.region for item in planned)]
         if region.label is not Label.PICTURE or region.score >= FURNITURE_SCORE
     ]
+    read = [pixel_box(to_pixel, item.region, CROP_MARGIN) for item in planned]
     found = unboxed_text(image, boxes, scale)
     if sum(line.marks for line in found) < UNBOXED_MARKS:
         return []
-    groups: list[tuple[tuple[int, int, int, int], bool, int]] = []  # (box, stroked, height)
+    groups: list[tuple[LeftOut, int]] = []  # (the box so far, its tallest line)
     for line in found:
         x0, y0, x1, y1 = line.box
+        cut = any(_runs_into(line.box, box) for box in read)
         for number in range(len(groups) - 1, -1, -1):
-            (gx0, gy0, gx1, gy1), stroked, tallest = groups[number]
+            group, tallest = groups[number]
+            gx0, gy0, gx1, gy1 = group.box
             tallest = max(tallest, y1 - y0)
             union = (min(gx0, x0), min(gy0, y0), max(gx1, x1), max(gy1, y1))
             apart = max(x0 - gx1, gx0 - x1)  # across: under 0 if they share columns
@@ -1398,15 +1437,33 @@ def _left_out_lines(
                     _crosses(union, other)
                     for other in [
                         *boxes,
-                        *(group[0] for index, group in enumerate(groups) if index != number),
+                        *(group[0].box for index, group in enumerate(groups) if index != number),
                     ]
                 )
             ):
-                groups[number] = (union, stroked or line.stroked, tallest)
+                joined = LeftOut(
+                    union,
+                    group.stroked or line.stroked,
+                    group.marks + line.marks,
+                    group.cut or cut,
+                )
+                groups[number] = (joined, tallest)
                 break
         else:
-            groups.append((line.box, line.stroked, y1 - y0))
-    return [(box, stroked) for box, stroked, _ in groups]
+            groups.append((LeftOut(line.box, line.stroked, line.marks, cut), y1 - y0))
+    return [group for group, _ in groups]
+
+
+def _runs_into(line: tuple[int, int, int, int], box: tuple[int, int, int, int]) -> bool:
+    """Whether the ink of a line left out (pixels) runs on into ``box`` (pixels, with its crop
+    margin), as a line does when the layout model drew its box narrower than its lines: the
+    two are level (half the line's height or more on the box's rows), and no more than
+    :data:`UNBOXED_GUTTER` line heights apart across, as a line's words are. Further apart,
+    it's the next column."""
+    height = line[3] - line[1]
+    level = min(line[3], box[3]) - max(line[1], box[1])
+    apart = max(box[0] - line[2], line[0] - box[2])
+    return 2 * level >= height and apart <= UNBOXED_GUTTER * height
 
 
 def _crosses(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> bool:
@@ -1750,7 +1807,8 @@ class ScannedText:
             raise OcrProblem(
                 f"Some pages couldn't be read cleanly ({which}): the OCR model kept repeating "
                 "itself or stopped early, or couldn't read printed lines the layout model left "
-                "out, so text may be missing there",
+                "out, or read the ends of lines its box cut short apart from them, so text may "
+                "be missing or out of order there",
                 flagged,
             )
 
