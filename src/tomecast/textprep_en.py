@@ -529,7 +529,7 @@ def _is_dotted_time(text: str, start: int, end: int) -> bool:
     if at is None or _word_before(text, at.start()) in _NOT_A_TIME_AT:
         return False
     unit = _ABBREVIATED_UNIT_AFTER.match(text, end)
-    if unit and _is_unit(unit):
+    if unit and _is_unit(unit, text[start:end], start):
         return False
     words = _TWO_WORDS_AFTER.match(text, end)
     if words is None:
@@ -2875,32 +2875,39 @@ _TAKES_ST = re.compile(r"(?<!1)1$")
 _POWER_AFTER_UNIT = re.compile(r" (?:squared|cubed)\b")
 # A sign after a power: "m" before it is a letter in algebra ("9 m² = 81", "4 m² - 1").
 _SIGN_AFTER = re.compile(r"\s*[-+=<>*/\u00d7\u00f7\u2212\u2264\u2265\u2260]")
+# A sign before the amount: "+ 3 m²" in "2 m² + 3 m²" is algebra too. Not a hyphen or a dash,
+# which join a range ("10-12 m²") or set off words.
+_SIGN_BEFORE = re.compile(r"[+=<>*/\u00d7\u00f7\u2212\u2264\u2265\u2260]\s*$")
 # A year, which a unit's power can't follow: "in 1905 in² the morning" is a year and its
 # footnote marker, which the PDF reader kept as a power.
 _A_YEAR = re.compile(r"1\d{3}|20\d{2}")
 
 
-def _is_unit(match: re.Match[str]) -> bool:
-    """False for "in" written without its full stop: that is the word "in". "st" is stone
+def _is_unit(match: re.Match[str], amount: str, start: int) -> bool:
+    """Whether ``match`` (a unit right after ``amount``, which starts at ``start``) is a unit.
+
+    False for "in" written without its full stop: that is the word "in". "st" is stone
     after a space and with its full stop ("9 st."), or before a number of pounds ("9 st 4
     lbs", "12st 7lb"), and never after a number that takes "st" ("21 st.", "the 1st 4 lbs").
     "in" and "mi" need their full stop or a power after them, and "m" a power (_powers has
     said it already: "40 in squared"), a space before it and no sign after the power
     ("2m^2 + 3m" and "9 m^2 = 81" are algebra). Not after a year that follows "in", "by" and
-    the like ("in 1905 in^2 the morning")."""
+    the like ("in 1905 in^2 the morning"). Nor "m" after a sign before the amount, so both
+    powers in "2 m^2 + 3 m^2" read alike."""
     unit = match["unit"]
     if unit in ("in", "mi", "m"):
         power = _POWER_AFTER_UNIT.match(match.string, match.end())
         if power is None:
             return unit != "m" and bool(match["dot"])
         if unit == "m" and (
-            match.start("unit") == match.end("amount")
+            not match.string[match.start("unit") - 1].isspace()
             or _SIGN_AFTER.match(match.string, power.end()) is not None
+            or _SIGN_BEFORE.search(match.string, max(0, start - 3), start) is not None
         ):
             return False
         return not (
-            _A_YEAR.fullmatch(match["amount"]) is not None
-            and _word_before(match.string, match.start()) in _YEAR_BEFORE
+            _A_YEAR.fullmatch(amount) is not None
+            and _word_before(match.string, start) in _YEAR_BEFORE
         )
     if unit == "st":
         start = match.start("unit")
@@ -2909,7 +2916,7 @@ def _is_unit(match: re.Match[str]) -> bool:
             return True
         return (
             _POUNDS_AFTER.match(match.string, match.end()) is not None
-            and _TAKES_ST.search(match["amount"]) is None
+            and _TAKES_ST.search(amount) is None
         )
     return True
 
@@ -2936,7 +2943,7 @@ def _units(text: str) -> str:
         return text  # no amount, so no unit: most paragraphs
 
     def replace(match: re.Match[str]) -> str:
-        if not _is_unit(match):
+        if not _is_unit(match, match["amount"], match.start()):
             return match.group(0)
         if match["unit"] == "pt" and _next_word(match.string, match.end()) in _TYPE_WORDS:
             return f"{match['amount']} point"

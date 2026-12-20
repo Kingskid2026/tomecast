@@ -2436,6 +2436,16 @@ def test_latin_and_references(written: str, spoken: str) -> None:
         ("It was 1905 in^2 of tin.",
          "It was one thousand nine hundred five inches squared of tin."),
         ("about 40 in.^2, then", "about forty inches squared, then"),
+        # A sign before the amount makes "m" a letter too, so both powers read alike.
+        ("a 2 m^2 \u00d7 3 m^2 floor", "a two m squared \u00d7 three m squared floor"),
+        ("a 12 m^2 + 3 m^2 floor", "a twelve m squared + three m squared floor"),
+        ("a 10-12 m^2 room", "a ten to twelve metre squared room"),
+        # A clock time before a unit and its power reads as an amount, without a crash.
+        ("They met at 8.45 m^2 later.",
+         "They met at eight point four five metres squared later."),
+        ("at 8.45 in^2 of it", "at eight point four five inches squared of it"),
+        ("They met at 8.45 st 4 lbs later.",
+         "They met at eight point four five stone four pounds later."),
     ],
 )  # fmt: skip
 def test_units_after_a_number(written: str, spoken: str) -> None:

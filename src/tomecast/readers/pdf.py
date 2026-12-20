@@ -1504,7 +1504,8 @@ def _is_unit_power(before: str, after: str = "") -> bool:
       lowercase word or punctuation next. "300 ft.² It was" ends a sentence and its marker.
 
     Not "in" after anything else ("believed in¹ the"), or before a capital ("in 1905 in¹
-    London"); not "m" after money, where it means millions ("£2m¹", "$5 m¹"); and not a word
+    London"); not "m" after money, where it means millions ("£2m¹", "$5 m¹"); not a capital
+    "M", which is millions, mega or a name, never metres ("3M¹", "5 M¹"); and not a word
     before "/" ("author/s¹"). A number raised after those is still read by :func:`_raised`'s
     other rules."""
     words = before.split()
@@ -1520,9 +1521,13 @@ def _is_unit_power(before: str, after: str = "") -> bool:
     glued = _GLUED_UNIT.search(word)
     if glued is not None:
         unit = glued.group(1).lower()
-        return unit in _LENGTH_UNITS and not (unit == "m" and _is_money(word))
+        return (
+            unit in _LENGTH_UNITS
+            and glued.group(1) != "M"
+            and not (unit == "m" and _is_money(word))
+        )
     unit = word.lower()
-    if unit not in _LENGTH_UNITS:
+    if unit not in _LENGTH_UNITS or word == "M":
         return False
     previous = _MAYBE_AT_END.sub("", words[-2]) if len(words) > 1 else ""
     if unit == "m" and _is_money(previous):

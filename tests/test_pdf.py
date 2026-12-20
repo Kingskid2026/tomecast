@@ -2712,6 +2712,8 @@ def test_a_unit_power_over_a_line_break_is_kept(tmp_path: Path, unit: str) -> No
         ("The author/s", False), ("person/s", False), ("item/s", False), ("calm/m", False),
         ("\u00a32m", False), ("$5 m", False), ("\u20ac5m", False),
         ("about \u00a330 per m", True),
+        # A capital "M" is millions, mega or a name ("3M"), never metres.
+        ("shares of 3M", False), ("sold by 3M", False), ("5 M", False), ("12CM", True),
     ],
 )  # fmt: skip
 def test_is_unit_power(before: str, power: bool) -> None:
@@ -2776,6 +2778,7 @@ def test_a_unit_power_after_any_word_or_fraction_is_kept(tmp_path: Path) -> None
         ["The deal cost the firm \u00a32m^2^ and the bank more."],
         ["The author/s^2^ said so, as Della knew."],
         ["The sea was calm/m^3^ and grey that day."],
+        ["Her shares of 3M^2^ rose that year, as Della knew."],
         ["The book came out in 1905", "in^2^ London, and Della read it."],
     ],
 )
@@ -2784,9 +2787,9 @@ def test_a_marker_after_a_unit_ending_a_sentence_or_a_name_is_a_marker(
 ) -> None:
     """A footnote marker after a unit with its full stop at a sentence's end ("300 ft.² It
     was", "3 mi.³⏎Della"), after a name like a unit ("Ft.² Sumter", "Dr. Km²"), after money
-    ("£2m²"), after a word and a slash ("author/s²", "calm/m³"), or after "in" before a name
-    ("in 1905⏎in² London") is still a marker. It goes, every word stays, and nothing is said
-    as "squared" or "cubed"."""
+    ("£2m²") or a capital "M" ("3M²"), after a word and a slash ("author/s²", "calm/m³"), or
+    after "in" before a name ("in 1905⏎in² London") is still a marker. It goes, every word
+    stays, and nothing is said as "squared" or "cubed"."""
     page = PageBuilder()
     page.paragraph(lines)
     page.footnotes(["^2^ Or 13.", "^3^ Or 14."]).footer("3")
