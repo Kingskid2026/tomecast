@@ -1247,6 +1247,46 @@ def test_voices_that_dont_read_through_espeak_still_refuse_a_korean_book(voice: 
         plan_chunks(_one_chapter("ko", _KOREAN), 200, voice=voice)
 
 
+def test_a_latin_word_the_hindi_voices_spell_out_still_gets_a_warning() -> None:
+    """Hindi text prep keeps transliterated Sanskrit's accents, and eSpeak's Hindi reads "ṛ"
+    out by code, so "Kṛṣṇa" isn't read as English: the chapter is named, every word kept."""
+    paragraphs = ("अर्जुन ने कृष्ण (Kṛṣṇa) से पूछा, और ऋग्वेद (Ṛgveda) की बात की।",)
+    book = _one_chapter("hi", *paragraphs, title="पहला")
+    warnings: list[str] = []
+
+    (chunks,) = plan_chunks(book, 200, voice="hf_alpha", warn=warnings.append)
+
+    verify_coverage(["पहला", *paragraphs], chunks)
+    assert warnings == [
+        "Chapter 1, “पहला”, has Latin letters that the voice hf_alpha can't read, so it will "
+        "come out as letter names or noise: “Kṛṣṇa”, and 1 more place."
+    ]
+
+
+def test_old_georgian_in_an_english_book_still_gets_a_warning() -> None:
+    paragraphs = ("The old letters ႫႺႾႤႧႠ are not the new გამარჯობა.",)
+    warnings: list[str] = []
+
+    (chunks,) = plan_chunks(
+        _one_chapter("en", *paragraphs), 200, voice="af_heart", warn=warnings.append
+    )
+
+    verify_coverage(["Chapter One", *paragraphs], chunks)
+    assert warnings == [
+        "“Chapter One” has Georgian text that the voice af_heart can't read, so it will come "
+        "out as letter names or noise: “ႫႺႾႤႧႠ”."
+    ]
+
+
+def test_a_book_mostly_in_words_espeak_spells_out_is_still_refused() -> None:
+    """Assamese writes ৰ and ৱ in most sentences, and eSpeak spells out every letter of a
+    word with one ("Bengali letter..."), though it reads other Bengali words as Bengali."""
+    book = _one_chapter("as", "গুৱাহাটী অসমৰ ৰাজধানী। ভাৰতৰ উত্তৰ-পূৱ অঞ্চলত আছে।")
+
+    with pytest.raises(UnreadableTextError, match="mostly Bengali text"):
+        plan_chunks(book, 200, voice="af_heart")
+
+
 def test_without_the_engine_builds_tag_fix_the_old_warnings_come_back(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

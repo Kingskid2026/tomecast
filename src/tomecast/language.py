@@ -22,10 +22,11 @@ come out wrong. (Kokoro's Japanese voices, for kanji and kana, aren't offered:
 which reads Greek, Cyrillic, Hebrew, Arabic, Chinese or Thai letter by letter ("lambda
 omicron gamma", "Chinese letter"). For Hangul and most Indic scripts, and for Latin
 letters in a Hindi voice, it reads each word in its own language instead (Korean, Hindi,
-English...), so the voice says it with its own accent (:func:`garbles`). The Chinese voices
-pass Latin letters to the model as raw sounds ("iPhone" becomes "ihone"), and skip the rare
-Chinese characters outside Unicode's main CJK block (U+4E00 to U+9FFF).
-:func:`script_counts` and :func:`unreadable_runs` find what a voice can't read.
+English...), so the voice says it with its own accent (:func:`garbles`). A few of those
+scripts' letters it still spells out or drops, and the word with them (:func:`spelled_out`).
+The Chinese voices pass Latin letters to the model as raw sounds ("iPhone" becomes "ihone"),
+and skip the rare Chinese characters outside Unicode's main CJK block (U+4E00 to U+9FFF).
+:func:`unreadable_counts` and :func:`unreadable_runs` find what a voice can't read.
 
 **Letters with no sound.** eSpeak NG 1.52 says nothing at all for some letters and digits:
 Cherokee, circled numbers, digits of many scripts, the newest CJK extensions and Unicode's
@@ -201,19 +202,68 @@ _READS = {
 # eSpeak reads Latin letters as English the same way. eSpeak marks each switch with a tag
 # like "(^k^o)", which audio.cpp 0.9.8 left in, to be spoken as sounds; Tomecast's engine
 # build takes the tags out (.github/patches/audiocpp/0002-strip-language-tags.patch), while
-# manifest.AUDIOCPP_STRIPS_LANGUAGE_TAGS says the pinned build does. Measured with eSpeak NG
-# 1.52, word by word, in each Kokoro language's eSpeak voice (tests/test_language.py measures
-# it again, -m integration). Left out, because some of their words still come out letter by
-# letter: Armenian (a word with the ligature "և", which is also the word "and"), Telugu (every
-# letter, by name), and Greek and Cyrillic, which a few of the voices switch to (polytonic
-# Greek is spelled out).
+# manifest.AUDIOCPP_STRIPS_LANGUAGE_TAGS says the pinned build does. Left out, because some
+# of their words still come out letter by letter: Armenian (a word with the ligature "և",
+# which is also the word "and"), Telugu (every letter, by name), and Greek and Cyrillic,
+# which a few of the voices switch to (polytonic Greek is spelled out).
 _SAID_AS_WORDS = frozenset({
     "Hangul", "Devanagari", "Bengali", "Gujarati", "Gurmukhi", "Kannada", "Malayalam",
     "Sinhala", "Tamil", "Georgian",
 })  # fmt: skip
 _ALSO_SAID_AS_WORDS = {"hi": frozenset({LATIN})}
+
+
+def _ranges(table: str) -> list[tuple[int, int]]:
+    ranges = []
+    for item in table.split():
+        first, _, last = item.partition("-")
+        ranges.append((int(first, 16), int(last or first, 16)))
+    return sorted(ranges)
+
+
+def _within(ranges: list[tuple[int, int]], code: int) -> bool:
+    index = bisect.bisect_right(ranges, code, key=lambda r: r[0]) - 1
+    return index >= 0 and code <= ranges[index][1]
+
+
+# Not every letter of those scripts, though: these are the ones eSpeak reads that way, as code
+# point ranges (hex). Each letter was measured with eSpeak NG 1.52, in each Kokoro language's
+# eSpeak voice (en-us, en, es, fr, hi, it, pt-br; all gave the same letters): alone, and in a
+# word eSpeak reads whole (in the middle, at the start and at the end), where it had to give
+# the word one switch of language and back, and sound different from the word without it. The
+# others are spelled out ("Bengali letter...", "letter 2D00"), and the word with them, or
+# dropped without a sound: Marathi's "ॲ", Assamese's "ৰ" and "ৱ", the avagraha, old Georgian
+# (Asomtavruli and Nuskhuri), old and halfwidth Hangul jamo. A list of the letters read, so a
+# letter newer than the measurement counts as garbled. tests/test_language.py measures it
+# again, every letter (-m integration).
+_SAID_LETTERS = """
+    0905-0939 0950 0958-0961 0985-098C 098F-0990 0993-09A8 09AA-09B0 09B2 09B6-09B9 09CE
+    09DC-09DD 09DF-09E1 0A05-0A0A 0A0F-0A10 0A13-0A28 0A2A-0A30 0A32-0A33 0A35-0A36
+    0A38-0A39 0A59-0A5C 0A5E 0A72-0A73 0A85-0A8D 0A8F-0A91 0A93-0AA8 0AAA-0AB0 0AB2-0AB3
+    0AB5-0AB9 0AD0 0AE0-0AE1 0B83 0B85-0B8A 0B8E-0B90 0B92-0B95 0B99-0B9A 0B9C 0B9E-0B9F
+    0BA3-0BA4 0BA8-0BAA 0BAE-0BB9 0C85-0C8B 0C8E-0C90 0C92-0CA8 0CAA-0CB3 0CB5-0CB9 0CDE
+    0CE0 0D05-0D0B 0D0E-0D10 0D12-0D28 0D2A-0D39 0D60-0D61 0D7A-0D7F 0D85-0D96 0D9A-0DB1
+    0DB3-0DBB 0DBD 0DC0-0DC6 10D0-10F8 1100-1112 1161-1175 11A8-11C1 1C90-1CB8 3131-3163
+    AC00-D7A3
+"""
+# And the Latin letters the Hindi voices' eSpeak reads as English, measured the same way:
+# those of ASCII, Latin-1 and Latin Extended-A and most of B, but not Latin Extended
+# Additional (the "ṛ ṣ ṇ" of transliterated Sanskrit, Vietnamese "ạ ế"), most IPA letters or
+# the later extensions, which it reads out by code, in Hindi ("akshar 1E5B").
+_SAID_LETTERS_ALSO = {
+    "hi": """
+    0041-005A 0061-007A 00AA 00B5 00BA 00C0-00D6 00D8-00F6 00F8-0193 0195 0197-01B0
+    01B2-0239 023B-023D 023F-0240 0243-025D 025F-0260 0262 0264-0268 026A-026F 0271-0276
+    0279-0289 028B-0296 0299 029B-02A8 1E9E 2090-209C 2C62 2C64 2C6D-2C70 2C7E-2C7F A78D
+    A7AA-A7AB A7AD-A7AE A7B0-A7B2
+""",
+}
 # The languages whose Kokoro voices read through eSpeak.
 _ESPEAK_LANGUAGES = frozenset({"en", "es", "fr", "it", "pt", "hi"})
+_SAID = {
+    language: _ranges(f"{_SAID_LETTERS} {_SAID_LETTERS_ALSO.get(language, '')}")
+    for language in _ESPEAK_LANGUAGES
+}
 
 # Scripts in which one character is a word (or a syllable), so one on its own counts.
 _WORD_SCRIPTS = frozenset({HAN, RARE_HAN, "Hiragana", "Katakana", "Hangul"})
@@ -296,14 +346,33 @@ def garbles(language: str | None, script: str, *, espeak: bool) -> bool:
     (``espeak``, :func:`reads_through_espeak`), if eSpeak reads the script's words in their own
     language: a Korean word in an English book, said with an English accent. That holds only
     while the pinned engine build takes eSpeak's language tags out
-    (``manifest.AUDIOCPP_STRIPS_LANGUAGE_TAGS``). A premium voice doesn't read through eSpeak,
-    and what it does with other scripts isn't measured, so it counts as garbling them."""
+    (``manifest.AUDIOCPP_STRIPS_LANGUAGE_TAGS``), and only for the script's usual letters: a
+    word with one eSpeak spells out is garbled after all (:func:`spelled_out`). A premium voice
+    doesn't read through eSpeak, and what it does with other scripts isn't measured, so it
+    counts as garbling them."""
     if reads(language, script):
         return False
     if not (espeak and language in _ESPEAK_LANGUAGES and AUDIOCPP_STRIPS_LANGUAGE_TAGS):
         return True
     also = _ALSO_SAID_AS_WORDS.get(language or "", frozenset())
     return script not in _SAID_AS_WORDS and script not in also
+
+
+def spelled_out(language: str | None, character: str) -> bool:
+    """Whether an eSpeak NG voice for ``language`` spells out or drops ``character``, though
+    it reads the words of its script in their own language (:func:`garbles`): Assamese's "ৰ"
+    with an English voice, "ṛ" with a Hindi one. eSpeak then spells out the whole word it's
+    in (:func:`unreadable_runs`). ``False`` for anything else: a letter the voice reads, one
+    whose whole script it garbles, or something that isn't a letter."""
+    script = script_of(character)
+    if (
+        script is None
+        or language not in _SAID
+        or reads(language, script)
+        or garbles(language, script, espeak=True)
+    ):
+        return False
+    return not _within(_SAID[language], ord(character))
 
 
 def written_in(language: str) -> frozenset[str]:
@@ -364,16 +433,22 @@ def unreadable_runs(text: str, language: str, *, espeak: bool = False) -> list[S
     end it, so a quoted Greek phrase is one stretch. A lone letter keeps its name: "the beta
     particle" written with the Greek letter, or "x" in a formula, is read rightly as the
     letter's name, so a stretch counts only if it has a word of two letters or more, or a
-    character that is a word on its own (Chinese, Japanese kana, Korean)."""
+    character that is a word on its own (Chinese, Japanese kana, Korean).
+
+    A word eSpeak would read in its own language, but with a letter it spells out or drops
+    (:func:`spelled_out`), is spelled out as a whole: every letter of it the voice doesn't
+    read is garbled ("Kṛṣṇa" or "Ṛgveda" with a Hindi voice), and it counts even alone."""
     runs: list[ScriptRun] = []
     start = end = -1
     scripts: Counter[str] = Counter()
     longest = word = 0  # letters in the longest word of the stretch, and in the current word
+    spelled = False  # whether the stretch has a word eSpeak spells out
 
     def close() -> None:
-        if start >= 0 and (longest >= 2 or not scripts.keys().isdisjoint(_WORD_SCRIPTS)):
+        if start >= 0 and (spelled or longest >= 2 or not scripts.keys().isdisjoint(_WORD_SCRIPTS)):
             runs.append(ScriptRun(scripts.most_common(1)[0][0], text[start:end]))
 
+    spelled_words = _spelled_words(text, language, espeak)
     for index, character in enumerate(text):
         script = script_of(character)
         if script is None:
@@ -382,9 +457,14 @@ def unreadable_runs(text: str, language: str, *, espeak: bool = False) -> list[S
             elif start >= 0 and word:  # a mark is part of its word (vowel signs, accents)
                 end = index + 1
             continue
-        if not garbles(language, script, espeak=espeak):
-            close()
-            start, scripts, longest, word = -1, Counter(), 0, 0
+        in_spelled = bool(spelled_words) and _covers(spelled_words, index)
+        if not (
+            garbles(language, script, espeak=espeak) or (in_spelled and not reads(language, script))
+        ):
+            if start >= 0:
+                close()
+                start, scripts, longest, spelled = -1, Counter(), 0, False
+            word = 0
             continue
         if start < 0:
             start = index
@@ -392,8 +472,62 @@ def unreadable_runs(text: str, language: str, *, espeak: bool = False) -> list[S
         scripts[script] += 1
         word += 1
         longest = max(longest, word)
+        spelled = spelled or in_spelled
     close()
     return runs
+
+
+def unreadable_counts(text: str, language: str, *, espeak: bool = False) -> Counter[str]:
+    """How many letters of each script in ``text`` a voice for ``language`` garbles: those of
+    :func:`unreadable_runs`, a lone letter too (for whether a book is mostly unreadable)."""
+    counts: Counter[str] = Counter()
+    spelled_words = _spelled_words(text, language, espeak)
+    for index, character in enumerate(text):
+        script = script_of(character)
+        if script is None or reads(language, script):
+            continue
+        if garbles(language, script, espeak=espeak) or _covers(spelled_words, index):
+            counts[script] += 1
+    return counts
+
+
+# Characters that join a word's letters without being letters or marks: eSpeak keeps the word
+# whole across them (text prep takes them out of a word anyway, see marks.normalised).
+_JOINERS = frozenset("\u200c\u200d")
+
+
+def _spelled_words(text: str, language: str, espeak: bool) -> list[tuple[int, int]]:
+    """The words of ``text`` (as ``(start, end)``, in order) with a letter that eSpeak spells
+    out or drops although it reads its script as words: eSpeak spells the whole word out."""
+    if not (espeak and language in _ESPEAK_LANGUAGES):
+        return []
+    spelled = sorted(c for c in set(text) if spelled_out(language, c))
+    if not spelled:  # the usual case, found without going through the text letter by letter
+        return []
+    found: list[tuple[int, int]] = []
+    for letter in re.finditer(f"[{re.escape(''.join(spelled))}]", text):
+        if found and letter.start() < found[-1][1]:
+            continue  # in the word just found
+        start, end = letter.start(), letter.end()
+        while start > 0 and _in_word(text[start - 1]):
+            start -= 1
+        while end < len(text) and _in_word(text[end]):
+            end += 1
+        found.append((start, end))
+    return found
+
+
+def _in_word(character: str) -> bool:
+    return (
+        character.isalpha()
+        or character in _JOINERS
+        or unicodedata.category(character).startswith("M")
+    )
+
+
+def _covers(spans: list[tuple[int, int]], index: int) -> bool:
+    found = bisect.bisect_right(spans, index, key=lambda span: span[0]) - 1
+    return found >= 0 and index < spans[found][1]
 
 
 # --- Letters with no sound ------------------------------------------------------------------
@@ -451,14 +585,6 @@ _SILENT_ALSO = {
     "hi": f"00BE {_FULLWIDTH_DIGITS}",
     "zh": _RARE_HAN_TABLE,
 }
-
-
-def _ranges(table: str) -> list[tuple[int, int]]:
-    ranges = []
-    for item in table.split():
-        first, _, last = item.partition("-")
-        ranges.append((int(first, 16), int(last or first, 16)))
-    return sorted(ranges)
 
 
 _SILENT = _ranges(_SILENT_RANGES)

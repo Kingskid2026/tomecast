@@ -271,6 +271,96 @@ def test_without_the_engine_builds_tag_fix_every_other_script_garbles(
     assert not reads_writing_of("en", "hi") and not reads_writing_of("hi", "en")
 
 
+@pytest.mark.parametrize(
+    ("text", "code", "runs"),
+    [
+        # Assamese's ৰ and ৱ: eSpeak spells out every letter of a word with them ("Bengali
+        # letter..."), though it reads other Bengali words as Bengali.
+        ("The city of গুৱাহাটী is in অসমৰ ভাৰত.", "en",
+         [ScriptRun("Bengali", "গুৱাহাটী"), ScriptRun("Bengali", "অসমৰ ভাৰত")]),
+        ("ধন্যবাদ and গুৱাহাটী.", "fr", [ScriptRun("Bengali", "গুৱাহাটী")]),
+        # Marathi's ॲ is dropped without a sound: ॲक्शन was read "kshan".
+        ("The film ॲक्शन was नमस्ते.", "en", [ScriptRun("Devanagari", "ॲक्शन")]),
+        # Old Georgian (Asomtavruli, Nuskhuri) is read out by code, a letter at a time.
+        ("He wrote ႫႺႾႤႧႠ and ⴀⴁⴂ, not გამარჯობა.", "es",
+         [ScriptRun("Georgian", "ႫႺႾႤႧႠ"), ScriptRun("Georgian", "ⴀⴁⴂ")]),
+        # Old and halfwidth Hangul jamo too; a lone one counts, as a lone Korean syllable does.
+        ("Old ᄓ and ﾡﾢ, but 안녕.", "it", [ScriptRun("Hangul", "ᄓ"), ScriptRun("Hangul", "ﾡﾢ")]),
+        # One such letter spells out the whole word, even in a word of one letter.
+        ("The word ঀ.", "pt", [ScriptRun("Bengali", "ঀ")]),
+    ],
+)  # fmt: skip
+def test_a_word_with_a_letter_espeak_spells_out_is_still_a_stretch(
+    text: str, code: str, runs: list[ScriptRun]
+) -> None:
+    assert unreadable_runs(text, code, espeak=True) == runs
+
+
+def test_the_hindi_voices_spell_out_a_latin_word_with_a_letter_english_doesnt_know() -> None:
+    """Hindi text prep keeps transliterated Sanskrit's accents, and eSpeak's Hindi reads "ṛ"
+    out by code ("akshar 1E5B"): a word with one isn't read as English at all."""
+    text = "अर्जुन ने कृष्ण (Kṛṣṇa) से पूछा, और ऋग्वेद (Ṛgveda) की बात की, Zürich में।"
+    assert unreadable_runs(text, "hi", espeak=True) == [
+        ScriptRun("Latin", "Kṛṣṇa"),
+        ScriptRun("Latin", "Ṛgveda"),
+    ]
+    assert language.unreadable_counts(text, "hi", espeak=True) == {"Latin": 11}
+    # Vietnamese too, and some IPA letters (the gamma, but not esh).
+    assert unreadable_runs("एक Việt Nam दो ɣa ʃip", "hi", espeak=True) == [
+        ScriptRun("Latin", "Việt"),
+        ScriptRun("Latin", "ɣa"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("code", "character", "spelled"),
+    [
+        ("en", "ৰ", True), ("en", "ৱ", True), ("en", "র", False), ("en", "ॲ", True),
+        ("en", "क", False), ("en", "Ⴀ", True), ("en", "ⴀ", True), ("en", "ა", False),
+        ("en", "Ა", False), ("en", "ᄓ", True), ("en", "ㆍ", True), ("en", "ﾡ", True),
+        ("en", "ㄱ", False), ("en", "한", False), ("hi", "ṛ", True), ("hi", "ạ", True),
+        ("hi", "a", False), ("hi", "ü", False), ("hi", "क", False), ("hi", "ৰ", True),
+        # Not letters eSpeak spells out: ones the voice reads, ones of a script it garbles
+        # whole, and what isn't a letter.
+        ("en", "ṛ", False), ("en", "λ", False), ("en", "1", False), ("en", " ", False),
+        ("zh", "ৰ", False), (None, "ৰ", False), ("de", "ৰ", False),
+    ],
+)  # fmt: skip
+def test_the_letters_espeak_spells_out_in_scripts_it_reads_as_words(
+    code: str | None, character: str, spelled: bool
+) -> None:
+    assert language.spelled_out(code, character) is spelled
+
+
+def test_the_letters_espeak_reads_are_the_same_for_every_voice_but_hindis_latin() -> None:
+    """Every Kokoro language's eSpeak voice read the same letters of these scripts; only the
+    Hindi voices read Latin letters (as English)."""
+    shared = set(language._SAID["en"])
+    for code in ("es", "fr", "it", "pt"):
+        assert set(language._SAID[code]) == shared
+    latin = set(language._SAID["hi"]) - shared
+    assert latin and all(script_of(chr(first)) == "Latin" for first, _ in latin)
+
+
+def test_a_book_mostly_in_words_espeak_spells_out_counts_as_unreadable() -> None:
+    text = "গুৱাহাটী অসমৰ ৰাজধানী।"
+    assert language.unreadable_counts(text, "en", espeak=True) == {"Bengali": 12}
+    assert language.unreadable_counts("ধন্যবাদ", "en", espeak=True) == {}
+    # Without eSpeak, or with an engine build that leaves the tags in, every letter counts.
+    assert language.unreadable_counts("ধন্যবাদ", "en") == {"Bengali": 5}
+
+
+def test_without_the_engine_builds_tag_fix_no_letter_is_spelled_out_on_its_own(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With the tags left in, the whole script garbles, so the word is a stretch anyway."""
+    monkeypatch.setattr(language, "AUDIOCPP_STRIPS_LANGUAGE_TAGS", False)
+    assert not language.spelled_out("en", "ৰ")
+    assert unreadable_runs("The city of গুৱাহাটী.", "en", espeak=True) == [
+        ScriptRun("Bengali", "গুৱাহাটী")
+    ]
+
+
 def test_a_language_without_voices_here_finds_nothing() -> None:
     assert unreadable_runs("Ἀθῆναι and Москва", "de") == []
 
@@ -458,3 +548,63 @@ def test_the_scripts_said_as_words_are_what_espeak_reads_in_their_own_language(
             for code, voices in _ESPEAK_VOICES.items()
             for voice in voices
         ), script
+
+
+# A word eSpeak reads whole in each script of language._SAID_AS_WORDS (and Latin, for the Hindi
+# voices): each letter is tried in it, in the middle, at the start and at the end.
+_WORD_OF = {
+    "Hangul": "안녕하세요", "Devanagari": "नमस्ते", "Bengali": "নমস্কার", "Gujarati": "ગુજરાતી",
+    "Gurmukhi": "ਪੰਜਾਬੀ", "Kannada": "ಕನ್ನಡ", "Malayalam": "മലയാളം", "Sinhala": "සිංහල",
+    "Tamil": "தமிழ்", "Georgian": "საქართველო", "Latin": "hello",
+}  # fmt: skip
+
+
+def _said_in_a_word(phonemes: Callable[[str], str], code: str, character: str) -> bool:
+    """Whether eSpeak, in the voice set now, reads ``character`` as part of a word in its own
+    language: it has a sound alone, and each word with it is one switch of language and back
+    (not spelled out), and sounds different from the word without it (not dropped)."""
+    if not _TAG.sub("", phonemes(character)).strip():
+        return False
+    before, after = _AROUND[code]
+    word = _WORD_OF[script_of(character) or ""]
+    if character.isupper():  # in a word of capitals (Georgian Mtavruli, Latin)
+        word = word.upper()
+    plain = phonemes(f"{before} {word} {after}")
+    assert len(_TAG.findall(plain)) == 2, (code, plain)
+    middle = len(word) // 2
+    for tried in (word[:middle] + character + word[middle:], character + word, word + character):
+        said = phonemes(f"{before} {tried} {after}")
+        if len(_TAG.findall(said)) != 2 or said == plain:
+            return False
+    return True
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("code", sorted(_ESPEAK_VOICES))
+def test_the_letters_said_as_words_are_every_letter_espeak_reads_in_its_own_language(
+    code: str,
+) -> None:
+    """language.py's letter table, measured again for every letter of the scripts eSpeak reads
+    as words: the letters each voice reads in a word of its own language are exactly the ones
+    language.spelled_out doesn't flag. If the eSpeak pin moves, this says what changed."""
+    found = _espeak()
+    if found is None:
+        pytest.skip("eSpeak NG isn't installed (tomecast convert downloads it)")
+    library, phonemes = found
+    letters = [
+        chr(point)
+        for point in range(0x110000)
+        if unicodedata.category(chr(point)) not in {"Co", "Cs"}
+        and (script := script_of(chr(point))) in _WORD_OF
+        and not reads(code, script)
+        and not garbles(code, script, espeak=True)
+    ]
+    assert letters
+    for voice in _ESPEAK_VOICES[code]:
+        assert library.espeak_SetVoiceByName(voice.encode()) == 0
+        wrong = [
+            f"{ord(letter):04X}"
+            for letter in letters
+            if _said_in_a_word(phonemes, code, letter) == language.spelled_out(code, letter)
+        ]
+        assert not wrong, f"{voice}: {len(wrong)} letters differ from the table: {wrong[:40]}"
