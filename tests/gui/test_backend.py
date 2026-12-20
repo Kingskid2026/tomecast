@@ -32,7 +32,7 @@ from pytestqt.qtbot import QtBot
 
 from tomecast import convert as convert_module
 from tomecast import downloads as downloads_module
-from tomecast import listen_back, machine, manifest, ocr, packaging, pronunciations
+from tomecast import listen_back, machine, manifest, ocr, packaging, pronunciations, workdirs
 from tomecast import voices as voices_module
 from tomecast.ai import cleanup_pass, llama
 from tomecast.ai.cleanup_pass import ServerFactory
@@ -1432,6 +1432,39 @@ def test_cancelling_keeps_the_work_so_starting_again_resumes(
     assert len(engines.made) == 2
     assert (tmp_path / "Short Book.m4b").is_file()
     assert not (tmp_path / "Short Book (2).m4b").exists()
+
+
+def test_saved_audio_that_cant_be_reused_is_named_on_the_done_screen(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stopped book, then an update to the engine: the saved pieces can't be reused (the
+    work folder is keyed by the build), so the book is made from the first piece, every piece
+    voiced, and the done screen's notes say why it started again."""
+    engines = Engines()
+    engines.block_at = 3
+    backend = make_backend(engines)
+    _open(qtbot, backend, _short_book(tmp_path))
+    backend.goTo("voice")
+    backend.startConversion()
+    qtbot.waitUntil(engines.blocked.is_set)
+    backend.cancelConversion()
+    engines.release.set()
+    qtbot.waitUntil(lambda: bool(engines.made) and engines.made[0].closed)
+    assert len(engines.texts) == 3
+
+    monkeypatch.setattr(workdirs, "AUDIOCPP_VERSION", "9.9.9")  # an upgrade's new build
+    backend.startConversion()
+    qtbot.waitUntil(lambda: backend.screen == "done", timeout=CONVERSION_TIMEOUT)
+
+    book = backend._book
+    assert book is not None
+    assert len(engines.texts) == 3 + _speakable_chunks(book)  # all of it, again
+    assert engines.texts[3:6] == engines.texts[:3]
+    assert backend.warnings[0] == (
+        "This book was partly voiced before (3 pieces), but that audio was made with a "
+        "different build of the voice engine or its models and can't be reused, so the book "
+        "starts again from the first piece."
+    )
 
 
 @pytest.mark.parametrize("failure", ["start", "synthesize"])

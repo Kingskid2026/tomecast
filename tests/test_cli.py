@@ -29,7 +29,7 @@ from format_factory import book_in_format
 from machine_factory import ON_BATTERY, PLUGGED_IN, pin_machine
 from pdf_factory import MARGIN, PAGE_HEIGHT, PAGE_WIDTH, Line, PageBuilder, build_pdf, spans
 
-from tomecast import __version__, cli, listen_back, machine, manifest, ocr, packaging
+from tomecast import __version__, cli, listen_back, machine, manifest, ocr, packaging, workdirs
 from tomecast import speed as speed_module
 from tomecast.audio import wav_info
 from tomecast.convert import ConversionProgress
@@ -679,6 +679,40 @@ def test_a_failed_run_keeps_its_work_and_the_next_run_resumes(
     assert not list((tmp_path / "data" / "cache").glob("convert-*"))  # cleaned up on success
 
 
+def test_saved_audio_that_cant_be_reused_is_named_and_the_whole_book_is_voiced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """0.2.0 promised "Run the same command again to continue", but an update to the engine
+    changes the work folder's key: the next run starts from the first piece. It says so,
+    instead of starting again without a word, and still voices every sentence."""
+    book = _epub(tmp_path)
+    FakeKokoro.fail_after = 2
+    assert cli.main(["convert", str(book)]) == 1
+    assert "Run the same command again to continue" in capsys.readouterr().err
+    [old] = (tmp_path / "data" / "cache").glob("convert-*")
+    first_run = list(FakeKokoro.texts)
+    assert len(first_run) == 2
+
+    monkeypatch.setattr(workdirs, "AUDIOCPP_VERSION", "9.9.9")  # an upgrade's new build
+    FakeKokoro.fail_after = None
+    FakeKokoro.texts = []
+    assert cli.main(["convert", str(book), "--no-gpu"]) == 0
+
+    captured = capsys.readouterr()
+    assert (
+        "Note: This book was partly voiced before (2 pieces), but that audio was made with a "
+        "different build of the voice engine or its models and can't be reused, so the book "
+        "starts again from the first piece." in captured.err
+    )
+    assert "Picked up where the last run stopped" not in captured.out
+    assert FakeKokoro.texts[:2] == first_run  # from the first piece again
+    spoken = " ".join(FakeKokoro.texts)
+    for sentence in ("It began.", "It went on.", "It ended without a period"):
+        assert sentence in spoken  # the whole book, every sentence
+    assert len(list(tmp_path.glob("*.m4b"))) == 1
+    assert old.is_dir()  # the old audio isn't mixed in, nor thrown away
+
+
 def test_the_same_book_cant_be_converted_twice_at_once(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -836,10 +870,42 @@ def test_doctor_prints_what_a_bug_report_needs(
         assert expected in out
 
 
+def test_doctor_says_a_damaged_model_is_damaged_not_missing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A model that's there but fails its checksum (cut short, or a byte changed) isn't shown
+    as "no": the doctor says it's damaged and will be downloaded again."""
+    root = tmp_path / "data"
+    kokoro = root / manifest.KOKORO_Q8.path
+    kokoro.parent.mkdir(parents=True)
+    kokoro.write_bytes(b"GGUF" + bytes(1000))  # cut short
+    layout = manifest.LAYOUT_ADDON.assets[0]
+    (root / layout.path).parent.mkdir(parents=True, exist_ok=True)
+    (root / layout.path).write_bytes(b"not the model")
+
+    assert cli.main(["doctor"]) == 0
+
+    out = capsys.readouterr().out
+    assert (
+        "  Kokoro voice model (82M, 8-bit): damaged (the size or checksum is wrong), will be "
+        "downloaded again when it's next needed" in out
+    )
+    assert f"{manifest.ESPEAK_NG.name}: no" in out  # missing stays "no"
+    assert (
+        f"{manifest.LAYOUT_ADDON.switch}, {manifest.LAYOUT_ADDON.name}: damaged ({layout.name}: "
+        "the size or checksum is wrong)" in out
+    )
+    assert kokoro.read_bytes() == b"GGUF" + bytes(1000)  # the doctor changes nothing
+
+
 def test_doctor_lists_devices_when_the_vulkan_engine_is_installed(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(cli, "is_installed", lambda asset, root: "graphics" in asset.name)
+    monkeypatch.setattr(
+        cli,
+        "file_state",
+        lambda asset, root: "installed" if "graphics" in asset.name else "missing",
+    )
     monkeypatch.setattr(
         cli,
         "build_in_use",

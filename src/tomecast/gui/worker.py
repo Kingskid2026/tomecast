@@ -95,7 +95,7 @@ from tomecast.readers.scanned import OcrUnavailable, ScannedText
 from tomecast.speed import Speeds, probe
 from tomecast.spoken_check import UncheckableTextError, not_the_builds_fault
 from tomecast.textprep import TextPrep
-from tomecast.workdirs import WorkFolderBusy, exclusive, work_folder
+from tomecast.workdirs import WorkFolderBusy, exclusive, lost_progress_note, work_folder
 
 if TYPE_CHECKING:  # the AI pass is only loaded when it's turned on
     from tomecast.ai.cleanup_pass import ServerFactory
@@ -1138,6 +1138,10 @@ class ConversionWorker(QObject):
                 self._root, job.book_path, job.voice, job.speed, use_gpu=job.use_gpu,
                 builds=builds,
             )  # fmt: skip
+            # Saved pieces of this book that this run can't reuse (made by another engine
+            # build, or with the card switched the other way): the done screen's notes say so.
+            if unusable := lost_progress_note(workdir):
+                install_notes = (unusable, *install_notes)
             with exclusive(workdir):
                 self.stageChanged.emit(job.job, "starting")
                 outcome = self._voice_book(

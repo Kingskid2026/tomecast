@@ -47,6 +47,7 @@ from tomecast.downloads import (
     data_dir,
     ensure,
     failure,
+    file_state,
     forget_failures,
     installed_sha256,
     is_installed,
@@ -123,6 +124,50 @@ def test_downloads_verifies_and_installs_a_file(tmp_path: Path) -> None:
     assert installed.read_bytes() == b"model weights"
     assert is_installed(asset, root)
     assert progress[-1] == (13, 13)
+
+
+def test_a_file_that_is_there_but_wrong_is_damaged_not_missing(tmp_path: Path) -> None:
+    """``tomecast doctor`` tells a damaged model from a missing one: a file cut short, or one
+    of the pinned size whose bytes changed after it was verified, is "damaged"; is_installed
+    still says False for both, so it's downloaded again."""
+    source = tmp_path / "source.bin"
+    source.write_bytes(b"model weights")
+    asset = _file_asset(source)
+    root = tmp_path / "data"
+    assert file_state(asset, root) == "missing"
+
+    target = ensure(asset, root)
+    assert file_state(asset, root) == "installed"
+
+    target.write_bytes(b"model weigh")  # cut short
+    assert file_state(asset, root) == "damaged"
+    assert not is_installed(asset, root)
+
+    target.write_bytes(b"model weightz")  # the pinned size, one byte changed
+    os.utime(target, ns=(1, 1))  # a new modification time, so the verified mark doesn't fit
+    assert file_state(asset, root) == "damaged"
+    assert not is_installed(asset, root)
+    assert needs_download(asset, root)
+
+    ensure(asset, root)  # downloaded again
+    assert file_state(asset, root) == "installed"
+    assert target.read_bytes() == b"model weights"
+
+    target.unlink()
+    assert file_state(asset, root) == "missing"
+
+
+def test_an_archive_is_never_called_damaged(tmp_path: Path) -> None:
+    """An archive's build folder that isn't whole has no marker: it counts as not there."""
+    archive = tmp_path / "engine.tar.gz"
+    _make_tar(archive, {"bin/engine": b"engine"})
+    asset = _file_asset(archive, path="engines/thing", archive="tar.gz")
+    root = tmp_path / "data"
+    build_folder(asset, root).mkdir(parents=True)
+
+    assert file_state(asset, root) == "missing"
+    ensure(asset, root)
+    assert file_state(asset, root) == "installed"
 
 
 def test_a_checksum_mismatch_is_rejected_and_nothing_is_installed(tmp_path: Path) -> None:

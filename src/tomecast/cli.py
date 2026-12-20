@@ -54,9 +54,9 @@ from tomecast.downloads import (
     build_in_use,
     data_dir,
     failure,
+    file_state,
     forget_failures,
     installed_sha256,
-    is_installed,
     lost_card,
     mark_proven,
     needs_download,
@@ -122,7 +122,7 @@ from tomecast.speed import (
 )
 from tomecast.spoken_check import not_the_builds_fault
 from tomecast.textprep import TextPrep
-from tomecast.workdirs import WorkFolderBusy, exclusive, work_folder
+from tomecast.workdirs import WorkFolderBusy, exclusive, lost_progress_note, work_folder
 
 
 class CliError(Exception):
@@ -654,6 +654,10 @@ def _convert(args: argparse.Namespace) -> int:
         workdir = work_folder(root, book_path, voice, speed, use_gpu=use_gpu, builds=builds)
     except OSError as error:
         raise CliError(_os_problem(error, root, "write to", "Tomecast's data folder")) from error
+    # "Run the same command again to continue" can't keep its promise after an update, a
+    # rollback or the card switched the other way (the audio is keyed by them): say so.
+    if unusable := lost_progress_note(workdir):
+        print(f"Note: {unusable}", file=sys.stderr)
 
     plan = [chunk for chapter in chunked for chunk in chapter]
     print(
@@ -1184,12 +1188,20 @@ def _local_time(seconds: float) -> str:
 def _addon_state(addon: AddOn, root: Path) -> str:
     """For ``tomecast doctor``: ``"installed"``, or what an add-on still needs: its files
     (``"not installed (171 MB, Apache 2.0; …)"``) and its Python extra, if any."""
-    missing = [asset for asset in addon.assets if not is_installed(asset, root)]
+    states = {asset: file_state(asset, root) for asset in addon.assets}
+    missing = [asset for asset, state in states.items() if state != "installed"]
     needs_extra = f"the {addon.extra} extra: {addon.install_extra}"
     if not missing:
         return "installed" if addon.extra_installed() else f"downloaded, but needs {needs_extra}"
     size = _megabytes(sum(asset.size for asset in missing))
-    state = f"not installed ({size}, {addon.licence}; downloaded when first used, after asking)"
+    damaged = [asset.name for asset, state in states.items() if state == "damaged"]
+    if damaged:
+        state = (
+            f"damaged ({', '.join(damaged)}: the size or checksum is wrong), so {size} will be "
+            "downloaded again when it's next used, after asking"
+        )
+    else:
+        state = f"not installed ({size}, {addon.licence}; downloaded when first used, after asking)"
     return state if addon.extra_installed() else f"{state}; also needs {needs_extra}"
 
 
@@ -1224,10 +1236,21 @@ def _premium_state(root: Path, devices: list[GpuDevice] | None) -> str:
     )
 
 
+# A pinned file that's there but whose size or SHA-256 is wrong (changed on disk, or cut
+# short): it isn't used, and it's downloaded again the next time it's needed.
+DAMAGED_STATE = (
+    "damaged (the size or checksum is wrong), will be downloaded again when it's next needed"
+)
+
+
 def _install_state(asset: Asset, root: Path) -> str:
-    """``yes``, ``no``, or which older build is in use and why."""
-    if is_installed(asset, root):
+    """``yes``, ``no``, damaged (a file that's there but isn't the pinned one), or which older
+    build is in use and why."""
+    state = file_state(asset, root)
+    if state == "installed":
         return "yes"
+    if state == "damaged":
+        return DAMAGED_STATE
     if not asset.archive or build_in_use(asset, root) is None:
         return "no"
     older = f"an older build ({(installed_sha256(asset, root) or '?')[:12]})"
