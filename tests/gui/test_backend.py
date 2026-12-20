@@ -5811,6 +5811,23 @@ def test_a_scan_is_asked_about_on_the_drop_screen_before_anything_downloads(
     assert (backend.scanState, backend.scanTitle) == ("", "")
 
 
+def test_a_scan_opened_over_a_book_replaces_it(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
+) -> None:
+    """A scan dropped on an open book's chapters closes that book, as opening any book does:
+    the question shows with no book behind it, and Choose another book leaves none."""
+    backend = make_backend()
+    _open(qtbot, backend, _short_book(tmp_path))
+    assert (backend.bookLoaded, backend.bookTitle) == (True, "Short Book")
+
+    _asked(qtbot, backend, _scan_pdf(tmp_path))
+    assert (backend.screen, backend.bookLoaded, backend.bookTitle) == ("drop", False, "")
+    assert backend._book is None and backend._chapters.rowCount() == 0
+
+    backend.dismissScan()  # Choose another book
+    assert (backend.screen, backend.bookLoaded, backend.scanState) == ("drop", False, "")
+
+
 def test_read_the_pages_shows_the_grid_then_the_chapters_with_every_word(
     qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

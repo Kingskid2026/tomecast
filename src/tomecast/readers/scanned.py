@@ -21,8 +21,9 @@ A scanned PDF's pages are pictures. Tomecast reads them like this:
    outside every box (:func:`unboxed_text`: a paragraph or heading the layout model missed,
    or text it took for a picture it isn't sure of) aren't read, so their page is flagged.
 4. **One block at a time.** Each box is cut from the page drawn at 144 dpi (as MiniCPM-OCR's
-   own tools draw PDF pages), with a little margin, and read by the OCR model (MiniCPM-OCR 1.0
-   on llama.cpp: :mod:`tomecast.llama_ocr`) behind the small :class:`BlockReader` interface.
+   own tools draw PDF pages; a huge page is drawn smaller, :data:`MAX_PAGE_PIXELS`), with a
+   little margin, and read by the OCR model (MiniCPM-OCR 1.0 on llama.cpp:
+   :mod:`tomecast.llama_ocr`) behind the small :class:`BlockReader` interface.
 5. **Loop guard.** The reply is checked as it streams in (:func:`loop_reason`). If the model
    starts repeating itself, or writes more than the box could hold, it's stopped. A reply far
    shorter than the box's printed lines (:func:`fewest_chars`) means the model stopped early:
@@ -39,8 +40,12 @@ A scanned PDF's pages are pictures. Tomecast reads them like this:
    (``read_pdf(path, scanned=...)``) the way the layout pass hands over a text page, so
    headings, chapters, footnotes and words or paragraphs split across lines, columns and pages
    are handled by the same rules as any PDF. A page number the layout model drew inside the
-   first or last paragraph becomes a header or footer line, as on a text page. Every word the
-   model returns ends up in the book (tested).
+   first or last paragraph becomes a header or footer line, as on a text page, if it carries
+   on the page numbers of the pages near it; any other number there (a citation, a section's
+   "II") is text. A heading the layout model drew where the running heads go is a header line
+   only if other pages have it as a header at that height (:class:`Furniture`): a story's
+   title, set lower on its opening page, is spoken. Every word the model returns ends up in
+   the book (tested).
 """
 
 from __future__ import annotations
@@ -62,10 +67,11 @@ import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
 
 from tomecast.book import Band, Role
-from tomecast.cleanup import is_page_number
+from tomecast.cleanup import _furniture_key
 from tomecast.readers.errors import InvalidEbookError
 from tomecast.readers.pdf import (
     _NOTE_START,
+    _SECTION_NUMBER,
     BAND_SHARE,
     _first_letter_is_lowercase,
     _Line,
@@ -81,8 +87,13 @@ from tomecast.readers.pdf_layout import (
     label_role,
     reading_order,
 )
+from tomecast.textprep_en import ROMAN_PATTERN, roman_value
 
 RENDER_SCALE = 2.0  # pixels per point (144 dpi), as MiniCPM-OCR's own tools draw PDF pages
+# A page is drawn no bigger than this many pixels (48 MB of RGB): a bigger page (a poster, a
+# scan saved with a page size of 72 points an inch, or a crafted PDF's 200-inch page) is drawn
+# at a lower scale to fit. At 144 dpi this is about A1 paper; a book page is about 2 million.
+MAX_PAGE_PIXELS = 16_000_000
 CROP_MARGIN = 3.0  # points of page kept around each box: layout boxes are often drawn tight
 PICTURE_SHARE = 0.5  # a page is a picture if pictures cover this much of it
 NESTED_SHARE = 0.7  # a box this much inside a bigger box to read is read with that one
@@ -248,6 +259,7 @@ class PageImage:
     stride: int
     pixels: bytes
     ink: int = 128  # a green value below this is ink
+    scale: float = RENDER_SCALE  # pixels per point
 
     def crop(self, box: tuple[int, int, int, int]) -> Crop:
         """The pixels in ``box`` (x0, y0, x1, y1, y going down) as a PNG."""
@@ -281,14 +293,31 @@ def _ink_table(threshold: int) -> bytes:
     return bytes(1 if value < threshold else 0 for value in range(256))
 
 
+def page_scale(width: float, height: float, scale: float = RENDER_SCALE) -> float:
+    """The scale (pixels per point) to draw a page ``width`` x ``height`` points at: ``scale``,
+    or less for a page that would take more than :data:`MAX_PAGE_PIXELS`."""
+    area = width * height
+    if not area > 0:
+        return scale
+    return min(scale, math.sqrt(MAX_PAGE_PIXELS / area))
+
+
 def render_page(page: Any, index: int, scale: float = RENDER_SCALE) -> PageImage:
-    """Draw an open page at ``scale`` pixels per point, as RGB."""
+    """Draw an open page at ``scale`` pixels per point (less for a huge page, see
+    :func:`page_scale`: the image's ``scale`` says), as RGB."""
+    width, height = (float(value) for value in page.get_size())
+    scale = page_scale(width, height, scale)
     bitmap = page.render(
         scale=scale, force_bitmap_format=pdfium_c.FPDFBitmap_BGR, rev_byteorder=True
     )
     try:
         image = PageImage(
-            index, int(bitmap.width), int(bitmap.height), int(bitmap.stride), bytes(bitmap.buffer)
+            index,
+            int(bitmap.width),
+            int(bitmap.height),
+            int(bitmap.stride),
+            bytes(bitmap.buffer),
+            scale=scale,
         )
     finally:
         bitmap.close()
@@ -1009,6 +1038,7 @@ def read_page(
         drawn = _drawn_text(page)
     finally:
         page.close()
+    scale = image.scale  # lower than asked on a huge page
 
     missed = _left_out_lines(image, to_pixel, [*regions, *drawn], planned, scale)
     if not planned:  # nothing to read: the model never sees the page, so it can't invent text
@@ -1291,6 +1321,7 @@ class ScannedText:
 
     def __init__(self, pages: Mapping[int, ScannedPage], *, accept_problems: bool = False) -> None:
         self.pages = dict(pages)
+        self._furniture: Furniture | None = None
         flagged = sorted(index for index, page in self.pages.items() if page.problem)
         if flagged and not accept_problems:
             numbers = ", ".join(str(index + 1) for index in flagged[:10])
@@ -1308,19 +1339,123 @@ class ScannedText:
 
     def page_blocks(self, index: int, width: float, height: float) -> list[_PageBlock] | None:
         page = self.pages.get(index)
-        return None if page is None else page_blocks(page, height)
+        if page is None:
+            return None
+        if self._furniture is None:  # once, from every page
+            self._furniture = Furniture.of(self.pages.values())
+        return page_blocks(page, height, self._furniture)
 
 
-def page_blocks(page: ScannedPage, height: float) -> list[_PageBlock]:
+# A number at the edge of a page is its page number only if it carries on the page numbers
+# read in the headers and footers of the pages up to this many pages before or after it.
+PAGE_NUMBER_REACH = 10
+
+
+@dataclass(frozen=True, slots=True)
+class Furniture:
+    """The header and footer lines the layout model marked across a scanned book (its page
+    headers and footers that were read), for telling page furniture on one page from text
+    that looks like it (:func:`page_blocks`). Pages are 0-based.
+
+    ``lines`` maps a band and a line's words (numbers aside, as cleanup compares running
+    heads) to where those lines are: (page, y0, y1) in points. ``numbers`` maps a page to the
+    page numbers in its header and footer lines in digits ("24", "[24]"), and ``roman`` to
+    those in roman numerals ("xiv"): a page number carries on numbers written the same way.
+    """
+
+    lines: Mapping[tuple[Band, str], tuple[tuple[int, float, float], ...]] = field(
+        default_factory=dict
+    )
+    numbers: Mapping[int, tuple[int, ...]] = field(default_factory=dict)
+    roman: Mapping[int, tuple[int, ...]] = field(default_factory=dict)
+
+    @classmethod
+    def of(cls, pages: Iterable[ScannedPage]) -> Furniture:
+        lines: dict[tuple[Band, str], list[tuple[int, float, float]]] = {}
+        numbers: tuple[dict[int, list[int]], dict[int, list[int]]] = ({}, {})
+        for page in pages:
+            for block in page.blocks:
+                text = block.text.strip()
+                if block.band is None or not text or "\n" in text:
+                    continue
+                if (found := _page_value(text)) is not None:
+                    value, in_roman = found
+                    numbers[in_roman].setdefault(page.page, []).append(value)
+                elif key := _furniture_key(text):
+                    where = (page.page, block.box[1], block.box[3])
+                    lines.setdefault((block.band, key), []).append(where)
+        digits, roman = ({page: tuple(found) for page, found in kind.items()} for kind in numbers)
+        return cls({where: tuple(spots) for where, spots in lines.items()}, digits, roman)
+
+    def is_page_number(self, page: int, text: str) -> bool:
+        """Whether ``text`` on ``page`` is that page's number: a number ("24", "[24]", "xiv")
+        that carries on the page numbers written the same way (digits or roman) on the pages
+        near it (within :data:`PAGE_NUMBER_REACH`): the printed number less the page's index
+        is the same. A section's "II" on a page whose neighbours are numbered in digits isn't
+        its page number, even on the book's second page."""
+        found = _page_value(text)
+        if found is None:
+            return False
+        value, roman = found
+        table = self.roman if roman else self.numbers
+        return any(
+            number - other == value - page
+            for other in range(page - PAGE_NUMBER_REACH, page + PAGE_NUMBER_REACH + 1)
+            if other != page
+            for number in table.get(other, ())
+        )
+
+    def runs_at(self, band: Band, text: str, page: int, y0: float, y1: float, slack: float) -> bool:
+        """Whether a line with ``text``'s words (numbers aside) was marked a header or footer
+        line in ``band`` on another page, at this height (y0 to y1, give or take ``slack``
+        points): then it's that running head, not text."""
+        key = _furniture_key(text)
+        return bool(key) and any(
+            other != page and low - slack <= y1 and y0 <= high + slack
+            for other, low, high in self.lines.get((band, key), ())
+        )
+
+
+_PAGE_VALUE = re.compile(
+    r"^[\s\-\u2013\u2014(\[|]*(?:page\s+)?(?:(\d{1,5})|([ivxlcdm]{1,8}))(?:\s+of\s+\d{1,5})?"
+    r"[\s\-\u2013\u2014)\]|]*$",
+    re.IGNORECASE,
+)
+_ROMAN = re.compile(ROMAN_PATTERN)
+
+
+def _page_value(text: str) -> tuple[int, bool] | None:
+    """The number a line that's only a page number gives ("[24]" is 24, "xiv" 14, "Page 3 of
+    9" 3), and whether it's in roman numerals, or ``None`` if the line is more than a number
+    (as cleanup's ``is_page_number``)."""
+    match = _PAGE_VALUE.match(text.strip())
+    if match is None:
+        return None
+    digits, roman = match.groups()
+    if digits:
+        return int(digits), False
+    return (roman_value(roman.upper()), True) if _ROMAN.fullmatch(roman.upper()) else None
+
+
+def page_blocks(
+    page: ScannedPage, height: float, furniture: Furniture | None = None
+) -> list[_PageBlock]:
     """A scanned page's blocks as the PDF reader builds them from a text layer.
 
     Each box's text becomes one block per paragraph (lines as the model wrote them; blank
     lines split paragraphs). Every paragraph after a box's first ``continues``, so cleanup
     joins it to the one before unless that ended a sentence: a model that kept the printed
     line breaks loses nothing. A box's first paragraph continues if it starts a column or in
-    lowercase. A heading set no bigger than the text, alone on one line in the top or bottom
-    fifth of the page, is a running header or footer line (cleanup removes it if it repeats).
+    lowercase.
+
+    ``furniture`` is what the book's other pages say (:class:`Furniture`; without it, only
+    this page). A heading set no bigger than the text, alone on one line in the top or bottom
+    fifth of the page, is a running header or footer line only if it's that page's number or
+    the words of header or footer lines on other pages at the same height (cleanup removes
+    those). Otherwise it stays a heading: a story's title its running heads repeat, set lower
+    on its opening page, is the story's.
     """
+    furniture = furniture or Furniture.of((page,))
     body = statistics.median(
         [
             b.line_height
@@ -1338,7 +1473,7 @@ def page_blocks(page: ScannedPage, height: float) -> list[_PageBlock]:
         role, band, size = block.role, block.band, 1.0
         if role is Role.HEADING:
             ratio = block.line_height / body if body > 0 and block.line_height > 0 else 1.0
-            band = _heading_band(block, ratio, height)
+            band = _heading_band(block, ratio, height, page.page, furniture)
             if band is not None:
                 role = Role.BODY
             else:
@@ -1364,8 +1499,20 @@ def page_blocks(page: ScannedPage, height: float) -> list[_PageBlock]:
                     paragraph_index > 0 or top_of_column or _first_letter_is_lowercase(first)
                 )
             blocks.append(built)
-    _split_page_numbers(blocks, height)
+    _split_page_numbers(blocks, height, page.page, furniture)
+    _numerals_apart(blocks)
     return blocks
+
+
+def _numerals_apart(blocks: Sequence[_PageBlock]) -> None:
+    """A section's number on a line of its own in the text ("II") is read on its own, as the
+    rules reader has it, not run into the text before or after it ("II The night was")."""
+    flow = [block for block in blocks if block.band is None and block.role is Role.BODY]
+    for number, block in enumerate(flow):
+        if len(block.lines) == 1 and _SECTION_NUMBER.fullmatch(block.lines[0].text.strip()):
+            block.continues = False
+            if number + 1 < len(flow):
+                flow[number + 1].continues = False
 
 
 # A page number in square brackets run onto the first or last line: "[24] Della" or
@@ -1374,11 +1521,18 @@ _RUN_ON_FIRST = re.compile(r"^\s*(\[\d{1,4}\])\s+(\S.*)$")
 _RUN_ON_LAST = re.compile(r"^(.*\S)\s+(\[\d{1,4}\])\s*$")
 
 
-def _split_page_numbers(blocks: list[_PageBlock], height: float) -> None:
+def _split_page_numbers(
+    blocks: list[_PageBlock], height: float, page: int, furniture: Furniture
+) -> None:
     """Make a page number a header or footer line when the layout model drew it inside the
     first or last box of text, so cleanup removes it as it would any page number. Only body
     text: a heading "IV" at the top of a page is a chapter number. A number in square
-    brackets run onto the first or last line ("pres- [24]") is split off too."""
+    brackets run onto the first or last line ("pres- [24]") is split off too.
+
+    Only the page's own number is split off: one that carries on the page numbers of the
+    pages near it (:meth:`Furniture.is_page_number`). Any other number there is text, and
+    stays: a citation ending a page ("in their paper [12]"), a reference list's label ("[12]
+    Smith, J."), or a section's number ("II")."""
     flow = [block for block in blocks if block.band is None]
     if not flow:
         return
@@ -1386,44 +1540,64 @@ def _split_page_numbers(blocks: list[_PageBlock], height: float) -> None:
     line = first.lines[0]
     top = line.baseline >= (1 - BAND_SHARE) * height
     if first.role is Role.BODY and top:
+        number, rest = line.text, None
         if (run_on := _RUN_ON_FIRST.match(line.text)) is not None:
             number, rest = run_on.groups()
-            first.lines[0] = replace(line, text=rest)
-            line = replace(line, text=number)
-            first.lines.insert(0, line)
-        if is_page_number(line.text):
-            if len(first.lines) == 1:
+        if furniture.is_page_number(page, number):
+            header = _PageBlock([replace(line, text=number)], first.page, 0, Band.TOP)
+            if rest is not None:
+                first.lines[0] = replace(line, text=rest)
+                blocks.insert(blocks.index(first), header)
+            elif len(first.lines) == 1:
                 first.band, first.continues = Band.TOP, False
             else:
                 first.lines.pop(0)
-                blocks.insert(blocks.index(first), _PageBlock([line], first.page, 0, Band.TOP))
+                blocks.insert(blocks.index(first), header)
     line = last.lines[-1]
     bottom = line.baseline <= BAND_SHARE * height
     if last.band is None and last.role is Role.BODY and bottom:
+        number, rest = line.text, None
         if (run_on := _RUN_ON_LAST.match(line.text)) is not None:
             rest, number = run_on.groups()
-            last.lines[-1] = replace(line, text=rest)
-            line = replace(line, text=number)
-            last.lines.append(line)
-        if is_page_number(line.text):
-            if len(last.lines) == 1:
+        if furniture.is_page_number(page, number):
+            footer = _PageBlock([replace(line, text=number)], last.page, last.unit + 1, Band.BOTTOM)
+            if rest is not None:
+                last.lines[-1] = replace(line, text=rest)
+                blocks.insert(blocks.index(last) + 1, footer)
+            elif len(last.lines) == 1:
                 last.band, last.continues = Band.BOTTOM, False
             else:
                 last.lines.pop()
-                footer = _PageBlock([line], last.page, last.unit + 1, Band.BOTTOM)
                 blocks.insert(blocks.index(last) + 1, footer)
 
 
-def _heading_band(block: BlockText, ratio: float, height: float) -> Band | None:
-    """The band a heading box is really a running header or footer in, if it is one."""
-    if block.lines > 1 or ratio > 1.1 or "\n" in block.text.strip():
+def _heading_band(
+    block: BlockText, ratio: float, height: float, page: int, furniture: Furniture
+) -> Band | None:
+    """The band a heading box is really a running header or footer line in, if it is one.
+
+    It must be one line, set no bigger than the text, in the top or bottom fifth of the page
+    (as the rules reader's bands are), and then the page's own number, or the words of
+    header or footer lines the layout model marked on other pages, at the same height give
+    or take a line (:class:`Furniture`). The layout model sometimes calls a running head a
+    section header, but the ink is no fair test of size: a title in capitals has no
+    ascenders or descenders, so it measures about as tall as lowercase text set smaller. A
+    story's title set lower than its running heads, on its opening page, or a section's
+    number ("II"), stays a heading."""
+    text = block.text.strip()
+    if block.lines > 1 or ratio > 1.1 or "\n" in text:
         return None
     _, y0, _, y1 = block.box
     if y0 >= (1 - BAND_SHARE) * height:
-        return Band.TOP
-    if y1 <= BAND_SHARE * height:
-        return Band.BOTTOM
-    return None
+        band = Band.TOP
+    elif y1 <= BAND_SHARE * height:
+        band = Band.BOTTOM
+    else:
+        return None
+    if _page_value(text) is not None:
+        return band if furniture.is_page_number(page, text) else None
+    slack = block.line_height if block.line_height > 0 else y1 - y0
+    return band if furniture.runs_at(band, text, page, y0, y1, slack) else None
 
 
 def _paragraphs(text: str) -> list[list[str]]:
