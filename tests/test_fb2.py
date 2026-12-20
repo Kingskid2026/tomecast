@@ -970,7 +970,7 @@ def test_a_file_too_large_to_read_safely_is_refused(
 def test_a_book_with_more_tags_than_is_safe_is_refused_before_it_is_parsed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # A 60 MB FB2 of "<p>a<emphasis>b</emphasis></p>" took 15 s and 1.7 GB to read, as two
+    # A 60 MB FB2 of "<p>a<emphasis>b</emphasis></p>" took 20 s and 1.7 GB to read, as two
     # million paragraphs. Its tags are now counted first, and such a book is refused quickly.
     data = fb2_document("<section>" + "<p>a<emphasis>b</emphasis></p>" * 500_001 + "</section>")
     assert data.count(b"<") > MAX_TAGS
