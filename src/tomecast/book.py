@@ -78,6 +78,11 @@ class Block:
     # paragraph of its own after the paragraph it starts beside, so cleanup joins a
     # paragraph that a page or column break split past it (see cleanup._join_fragments).
     sidenote: bool = False
+    # Read by OCR from a page picture (the OCR add-on), not from a text layer. Each line the
+    # model wrote is a block of its own, so a block of body text may be one line from the
+    # middle of a paragraph, and cleanup never leaves one out for its words alone: a line
+    # can start "Fig. 3." in the middle of a sentence ("…is shown in / Fig. 3. It consists").
+    scanned: bool = False
     # Text read where it was found but out of place in the text around it: the lines a PDF
     # caption's block held past the caption's own (see readers/pdf._join_captions), which may
     # be the caption's tail. Like a sidenote, it never joins anything and nothing joins it,

@@ -260,8 +260,13 @@ def _clean_chapter(
         if block.role is Role.TABLE and options.tables:
             log.append(("tables", _plain(" / ".join(block.lines)), block.page))
             continue
+        # On a page read by OCR, a block is a caption only if the OCR reader made it one (a
+        # caption box of one line that's a caption by its words too: readers.scanned's
+        # _sure_caption). A block there is one line the model wrote, and a line in the middle
+        # of a paragraph can start like a caption ("…as magnified in / Fig. 21. So, draw the
+        # line"). A caption taken for text is spoken: noise, never a line of the text lost.
         is_figure_text = block.role is Role.CAPTION or (
-            block.role is Role.BODY and is_caption(text)
+            block.role is Role.BODY and not block.scanned and is_caption(text)
         )
         if is_figure_text and options.captions:
             log.append(("captions", _plain(text), block.page))

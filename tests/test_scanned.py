@@ -2984,6 +2984,105 @@ def test_a_number_in_round_brackets_ending_a_page_is_spoken(tmp_path: Path) -> N
         assert ("[16]" in _spoken(path, ScannedText(pages))) is (index == 1)
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "The apparatus that we used for the trials is shown in\n"
+        "Fig. 3. It consists of a lever and a weight,\nwhich we hung from the beam.",
+        "The results of the trials are given in\n"
+        "Table 4. They show that the lever was right,\nas we had thought.",
+        "The whole frame is given on\nPlate\nXII.\nThe beam is oak.",
+        # Calculus Made Easy (Gutenberg 33283), page 83, with its printed line breaks.
+        "Then we must give it such a slope that\nit ascends 1 in 3; or dx will be 3 times as"
+        " great as dy; as magnified in\nFig. 21. So, draw the line in Fig. 20 at this slope.",
+        # After a sentence's end, the line starts a paragraph of its own.
+        "The beam is oak.\nFig. 3. It consists of a lever and a weight.",
+    ],
+)
+def test_a_line_that_starts_like_a_caption_in_a_paragraph_is_spoken(
+    tmp_path: Path, text: str
+) -> None:
+    """On a scanned page each line the model wrote is a block of its own, so a line in the
+    middle of a paragraph can start like a caption. Cleanup never leaves one out for its words
+    (only a box the layout model calls a caption can be one): every word is spoken. (Found in
+    review: cleanup left out "Fig. 3. It consists of a lever and a weight," and, on Calculus
+    Made Easy, "Fig. 21. So, draw the line in Fig. 20 at this slope.")"""
+    path = build_pdf(tmp_path / "trials.pdf", [_scan()])
+    pages = {0: ScannedPage(0, (_block(text, (54, 300, 378, 500), lines=text.count("\n") + 1),))}
+    assert _words(_spoken(path, ScannedText(pages))) == _words(text)
+
+
+def test_a_box_the_layout_model_calls_a_caption_is_left_out_only_if_its_words_agree(
+    tmp_path: Path,
+) -> None:
+    """The layout model calls whole paragraphs captions: a proof's "Dem.—…" in Euclid
+    (Gutenberg 21076), a paragraph or its last line in Calculus Made Easy and Dickson's
+    algebra. A box it calls a caption is left out only if it's one printed line that's a
+    caption by its words too ("Fig. 21."), and no box under it overlaps it (the line both
+    read is kept only in the upper box's text). Any other is read as text, where it stands:
+    a caption spoken is noise, a paragraph left out is text lost. With captions on, all of
+    it is spoken."""
+    path = build_pdf(tmp_path / "figures.pdf", [_scan()])
+
+    def caption(text: str, box: tuple[float, float, float, float], lines: int) -> BlockText:
+        return _block(text, box, label=Label.CAPTION, role=Role.CAPTION, lines=lines)
+
+    proof = (
+        "Dem.—Join AD. Since the line BF cuts the sides of the triangle ACE,\n"
+        "we have AF : FC :: AD : DE."
+    )
+    texts = [
+        _block("The line rises to the right, and its slope is constant.", (54, 560, 378, 590)),
+        caption("Fig. 21.", (200, 530, 240, 540), 1),
+        caption(proof, (54, 440, 378, 520), 2),
+        caption("These values we tabulate as follows:", (54, 410, 378, 422), 1),
+        caption("PROP. XII.—Problem.", (150, 380, 280, 392), 1),
+        caption("Fig. 22. So, draw the line at this slope.", (54, 300, 378, 320), 1),
+        _block("and the line is straight.", (54, 200, 378, 305)),  # under the box above it
+    ]
+    blocks = tuple(texts)
+    spoken = _spoken(path, ScannedText({0: ScannedPage(0, blocks)}))
+    read = [block.text for block in blocks]
+    assert _words(spoken) == _words("\n".join(text for text in read if text != "Fig. 21."))
+    kept = _spoken(path, ScannedText({0: ScannedPage(0, blocks)}), CleanupOptions(captions=False))
+    assert _words(kept) == _words("\n".join(read))
+    # On its own, the caption that a box under it overlaps is a caption.
+    alone = (blocks[0], blocks[5])
+    assert "Fig. 22" not in _spoken(path, ScannedText({0: ScannedPage(0, alone)}))
+
+
+def test_a_box_the_layout_model_calls_a_table_is_left_out_only_if_it_is_numbers(
+    tmp_path: Path,
+) -> None:
+    """The layout model called a play's dialogue a table, and a notice, and a proof's lines.
+    A box it calls a table is left out only if it's a table of numbers and symbols: no word
+    in it ends a sentence or clause, and fewer than half of what's in it are words. Any other
+    is read as text, where it stands (a list of abbreviations too): a table spoken is noise,
+    a speech left out is text lost. With tables on, all of it is spoken."""
+    path = build_pdf(tmp_path / "tables.pdf", [_scan()])
+
+    def table(text: str, box: tuple[float, float, float, float]) -> BlockText:
+        return _block(text, box, label=Label.TABLE, role=Role.TABLE, lines=len(text.split("\n")))
+
+    dialogue = (
+        "MARCELLUS. Peace, break thee off; look where it comes\nagain!\n"
+        "BERNARDO. In the same figure, like the King that's dead."
+    )
+    numbers = "x 0 1 2 3 4 5\ny 7 4 3 4 7 12"
+    abbreviations = "ABAC Attribute Based Access Control\nAAL Authenticator Assurance Level"
+    blocks = (
+        _block("Enter the Ghost.", (54, 560, 378, 590)),
+        table(dialogue, (54, 450, 378, 550)),
+        table(numbers, (100, 380, 330, 440)),
+        table(abbreviations, (54, 300, 378, 370)),
+    )
+    spoken = _spoken(path, ScannedText({0: ScannedPage(0, blocks)}))
+    assert _words(spoken) == _words("\n".join(b.text for b in blocks if b.text != numbers))
+    assert "MARCELLUS. Peace, break thee off; look where it comes again!" in spoken
+    kept = _spoken(path, ScannedText({0: ScannedPage(0, blocks)}), CleanupOptions(tables=False))
+    assert _words(kept) == _words("\n".join(block.text for block in blocks))
+
+
 def test_a_contents_list_is_marked_for_cleanup() -> None:
     contents = _block("Contents\nThe Gift of the Magi 15", label=Label.DOCUMENT_INDEX)
     blocks = page_blocks(ScannedPage(2, (contents, _block("Della."))), PAGE_HEIGHT)

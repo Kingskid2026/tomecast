@@ -49,7 +49,12 @@ A scanned PDF's pages are pictures. Tomecast reads them like this:
    header or footer box the layout model wasn't sure of: it may be a section's number. A
    heading the layout model drew where the running heads go is a header line only if other
    pages have it as a header at that height (:class:`Furniture`): a story's title, set lower
-   on its opening page, is spoken. Every word the model returns ends up in the book (tested).
+   on its opening page, is spoken. A box the layout model calls a caption or a table is one
+   only when its words agree (a caption of one line, "Fig. 21."; a table of numbers with no
+   sentence in it): the model calls whole paragraphs captions and a play's dialogue a table,
+   and cleanup leaves captions and tables out. Any other is read as text, and cleanup never
+   leaves out a line read by OCR for its words alone. Every word the model returns ends up in
+   the book (tested).
 """
 
 from __future__ import annotations
@@ -72,9 +77,10 @@ import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
 
 from tomecast.book import Band, Role
-from tomecast.cleanup import carries_on
+from tomecast.cleanup import carries_on, is_caption
 from tomecast.readers.errors import InvalidEbookError
 from tomecast.readers.pdf import (
+    _CLAUSE_END,
     _NOTE_START,
     _SECTION_NUMBER,
     BAND_SHARE,
@@ -1990,6 +1996,56 @@ def _page_value(text: str) -> tuple[int, bool] | None:
     return (roman_value(roman.upper()), True) if _ROMAN.fullmatch(roman.upper()) else None
 
 
+# The layout model calls whole paragraphs captions ("Dem.—Join AD. Since the line BF cuts the
+# sides…" in a proof, "If a curve has the form of Fig. 18, …") and tables (a play's dialogue,
+# a notice), and cleanup leaves captions and tables out by default. So a box it calls a
+# caption or a table is one only when its words agree (_sure_caption, _sure_table): any other
+# is read as text. A caption or a table spoken is noise; a paragraph left out is text lost.
+_WORDLIKE = re.compile(r"[^\W\d_]{2,}")  # a word: not a number, a symbol or a letter ("x2")
+
+
+def _sure_caption(block: BlockText, paragraphs: list[list[str]], page: ScannedPage) -> bool:
+    """Whether a box the layout model calls a caption is one for sure: one printed line, read
+    as one line, that is a caption by its words too (cleanup's
+    :func:`~tomecast.cleanup.is_caption`: "Fig. 21.", "Table I.—Hyperbolic Functions."), in a
+    box no other box under it overlaps (:func:`_over_another`).
+
+    The words alone don't make a caption: a line of a paragraph can start "Fig. 21." ("…as
+    magnified in / Fig. 21. So, draw the line"). Nor does one printed line: the layout model
+    takes a paragraph's last line, or a heading ("PROP. XII.—Problem."), for a caption."""
+    return (
+        block.lines == 1
+        and len(paragraphs) == 1
+        and len(paragraphs[0]) == 1
+        and is_caption(paragraphs[0][0])
+        and not _over_another(block, page)
+    )
+
+
+def _sure_table(block: BlockText, paragraphs: list[list[str]], page: ScannedPage) -> bool:
+    """Whether a box the layout model calls a table is one for sure: a table of numbers and
+    symbols, with no sentence in it. No word in it ends a sentence or clause ("pennies."
+    "Peace," as in a play's dialogue, or "manner," in a proof), fewer than half of what's in
+    it are words of two letters or more ("0.4343", "x" and "x2" aren't), and no other box
+    under it overlaps it (:func:`_over_another`). A table of words (a list of abbreviations)
+    is read as text."""
+    lines = [line for paragraph in paragraphs for line in paragraph]
+    tokens = [token for line in lines for token in line.split()]
+    words = sum(1 for token in tokens if _WORDLIKE.search(token))
+    return (
+        not any(_CLAUSE_END.search(line) for line in lines)
+        and 2 * words < len(tokens)
+        and not _over_another(block, page)
+    )
+
+
+def _over_another(block: BlockText, page: ScannedPage) -> bool:
+    """Whether another box under ``block`` in its column overlaps it. A line on the boundary
+    that both boxes read is kept only in ``block``'s text (:func:`_without_repeats`), so if
+    ``block`` were left out, so would that line be."""
+    return any(other is not block and _shared_strip(block, other) > 0 for other in page.blocks)
+
+
 def page_blocks(
     page: ScannedPage, height: float, furniture: Furniture | None = None
 ) -> list[_PageBlock]:
@@ -2000,6 +2056,11 @@ def page_blocks(
     joins it to the one before unless that ended a sentence: a model that kept the printed
     line breaks loses nothing. A box's first paragraph continues if it starts a column or in
     lowercase.
+
+    A box the layout model calls a caption or a table keeps that role only if its words agree
+    (:func:`_sure_caption`, :func:`_sure_table`). Any other is read as text, as a paragraph's
+    box is: cleanup leaves captions and tables out, so a paragraph the model took for one
+    would be lost.
 
     ``furniture`` is what the book's other pages say (:class:`Furniture`; without it, only
     this page). A heading set no bigger than the text, alone on one line in the top or bottom
@@ -2039,6 +2100,10 @@ def page_blocks(
         if not paragraphs:
             continue
         role, band, size = block.role, block.band, 1.0
+        if (role is Role.CAPTION and not _sure_caption(block, paragraphs, page)) or (
+            role is Role.TABLE and not _sure_table(block, paragraphs, page)
+        ):
+            role = Role.BODY  # read as text, as if it were a paragraph's box
         if role is Role.HEADING:
             ratio = block.line_height / body if body > 0 and block.line_height > 0 else 1.0
             band = _heading_band(block, ratio, height, page.page, furniture)

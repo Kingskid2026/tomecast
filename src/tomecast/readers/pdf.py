@@ -1421,6 +1421,7 @@ class _PageBlock:
     section: bool = False  # a bare numeral that numbers a section (see _number_sections)
     centred: bool = False  # a short centred title over flush text (see _unit_blocks)
     sidenote: bool = False  # a note from the margin, read after its paragraph (see _margin)
+    scanned: bool = False  # a line read by OCR (``ScannedPages``), see Block.scanned
     out_of_place: bool = False  # lines a caption's block held past it (see _join_captions)
 
     @property
@@ -1482,6 +1483,8 @@ def _read_page(
     drawn = (height, width) if rotation in (90, 270) else (width, height)
     ocr = scanned.page_blocks(index, width, height) if scanned is not None else None
     if ocr is not None:  # read by OCR, from the page as it's shown
+        for block in ocr:  # each a line the model wrote, never judged by its words alone
+            block.scanned = True
         return _Page(
             index=index,
             width=width,
@@ -3895,6 +3898,7 @@ def _block(block: _PageBlock) -> Block:
         furniture=block.furniture,
         document_index=block.document_index,
         sidenote=block.sidenote,
+        scanned=block.scanned,
         out_of_place=block.out_of_place,
     )
 
