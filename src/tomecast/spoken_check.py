@@ -340,6 +340,19 @@ def _number(value: Fraction | Decimal) -> str:
     return format(value.normalize(), "f")
 
 
+def _decimal(whole: str | int, fraction: str) -> str:
+    """A decimal with its digits after the point as said: "85.0" is not "85", and "5.50" is
+    not "5.5" (a spoken "zero" left out is a word lost). :func:`_value_of` compares values."""
+    return f"{int(whole)}.{fraction}"
+
+
+def _value_of(number: str) -> str:
+    """The value alone: trailing zeros after the point don't change it ("5.50" is "5.5")."""
+    if "." not in number:
+        return number
+    return number.rstrip("0").rstrip(".")
+
+
 def _point_value(words: Sequence[str]) -> str | None:
     """ "two point five", "point five", "one point five million"."""
     at = list(words).index("point")
@@ -356,6 +369,8 @@ def _point_value(words: Sequence[str]) -> str | None:
         digits.append(digit)
     if whole is None or whole.denominator != 1 or not digits:
         return None
+    if scale == 1:
+        return _decimal(whole.numerator, "".join(digits))
     return _number(Decimal(f"{whole.numerator}.{''.join(digits)}") * scale)
 
 
@@ -371,11 +386,11 @@ def _year_values(words: Sequence[str]) -> set[str]:
         if len(second) == 2 and second[0] in ("oh", "o", "zero", "nought"):
             last = _SMALL_VALUES.get(second[1])
             if last is not None and 1 <= last <= 9:
-                values |= {str(lead * 100 + last), _number(Decimal(f"{lead}.0{last}"))}
+                values |= {str(lead * 100 + last), _decimal(lead, f"0{last}")}
         elif len(second) <= 2 and "and" not in second and second[0] not in _HUNDREDS:
             last = _whole_value(second)
             if last is not None and 10 <= last <= 99:
-                values |= {str(lead * 100 + last), _number(Decimal(f"{lead}.{last}"))}
+                values |= {str(lead * 100 + last), _decimal(lead, str(last))}
     return values
 
 
@@ -395,7 +410,7 @@ def _segment_values(words: tuple[str, ...]) -> frozenset[str]:
             if len(found[0]) <= 3 and all(len(part) == 3 for part in found[1:]):
                 values.add("".join(found))
             if len(found) == 2:
-                values.add(_number(Decimal(f"{found[0]}.{found[1]}")))
+                values.add(_decimal(found[0], found[1]))
         return frozenset(values)
     if "point" in words:
         value = _point_value(words)
@@ -409,12 +424,25 @@ def _segment_values(words: tuple[str, ...]) -> frozenset[str]:
     return frozenset(values)
 
 
-def _same_values(expected: Sequence[str], heard: Sequence[str]) -> bool:
-    """Whether both stretches say the same numbers, in the same order."""
+def _same_values(expected: Sequence[str], heard: Sequence[str], *, exact: bool = True) -> bool:
+    """Whether both stretches say the same numbers, in the same order.
+
+    ``exact``: decimals must have the same digits after the point ("eighty five point zero"
+    is not "85"). Without it only the values must match ("5.50" and "5.5").
+
+    A whole number written in words is never split in two to match: "two thousand three
+    hundred fifty eight" heard as "two thousand three fifty eight" has lost "hundred", though
+    "two thousand" and a clock-style "three fifty eight" (358) would give the same digits.
+    A clock or year reading of the whole number still counts ("four fifty" for "four hundred
+    fifty")."""
     said = tuple(word for word in expected if word != "oclock")
     got = tuple(word for word in heard if word != "oclock")
     if not said or not got or len(said) > _LONGEST_RUN or len(got) > _LONGEST_RUN:
         return False
+    key = (lambda value: value) if exact else _value_of
+
+    def alike(these: frozenset[str], those: frozenset[str]) -> bool:
+        return not {key(value) for value in these}.isdisjoint(key(value) for value in those)
 
     @cache
     def matches(i: int, j: int) -> bool:
@@ -422,14 +450,29 @@ def _same_values(expected: Sequence[str], heard: Sequence[str]) -> bool:
             return i == len(said) and j == len(got)
         for i_end in range(i + 1, min(len(said), i + _LONGEST_NUMBER) + 1):
             these = _segment_values(said[i:i_end])
-            if not these:
+            if not these or _cut_short(said, i, i_end):
                 continue
             for j_end in range(j + 1, min(len(got), j + _LONGEST_NUMBER) + 1):
-                if these & _segment_values(got[j:j_end]) and matches(i_end, j_end):
+                if alike(these, _segment_values(got[j:j_end])) and matches(i_end, j_end):
                     return True
         return False
 
     return matches(0, 0)
+
+
+@lru_cache(maxsize=4096)
+def _cardinal(words: tuple[str, ...]) -> bool:
+    return _whole_value(words) is not None
+
+
+def _cut_short(words: tuple[str, ...], start: int, end: int) -> bool:
+    """Whether ``words[start:end]`` is a whole number that the words after it carry on:
+    "two thousand" in "two thousand three hundred fifty eight". Such a stretch is part of
+    one number, not a number of its own."""
+    if not _cardinal(words[start:end]):
+        return False
+    last = min(len(words), start + _LONGEST_NUMBER)
+    return any(_cardinal(words[start:longer]) for longer in range(end + 1, last + 1))
 
 
 def _number_word(word: str) -> bool:
@@ -751,13 +794,26 @@ def _number_gap(
     thousand miles" heard as "one miles")."""
     a0, a1, b0, b1 = span
     written, said = expected[a0:a1], heard[b0:b1]
-    if not _numbers_only(written) or (said and not _numbers_only(said)):
+    inside = _numbers_only(written) or _joins_a_number(expected, a0, a1)
+    if not inside or (said and not _numbers_only(said)):
         return None, False
     whole_written = expected[slice(*_number_run(expected, a0, a1))]
     whole_heard = heard[slice(*_number_run(heard, b0, b1))]
     same = _same_values(whole_written, whole_heard)
-    cut = not same and bool(whole_heard) and _spoken_count(written) > _spoken_count(said)
+    # A cut changes the value: "five point five zero" heard as "5.5" lost a word, not a value.
+    same_value = same or _same_values(whole_written, whole_heard, exact=False)
+    cut = not same_value and bool(whole_heard) and _spoken_count(written) > _spoken_count(said)
     return (same if said else None), cut
+
+
+def _joins_a_number(words: Sequence[str], start: int, end: int) -> bool:
+    """Whether ``words[start:end]`` is only "point" or "oh" between two number words, so part
+    of the number: "ten oh six" heard as "ten six", "two point five" as "two five"."""
+    if start == 0 or end >= len(words):
+        return False
+    if any(word not in ("point", "oh") for word in words[start:end]):
+        return False
+    return all(_numbers_only([words[index]]) for index in (start - 1, end))
 
 
 def _compared(expected_text: str, heard_text: str, marks: list[bool]) -> Comparison:
