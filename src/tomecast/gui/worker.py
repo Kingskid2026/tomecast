@@ -815,14 +815,22 @@ class ConversionWorker(QObject):
                 else load_for_book(self._root, job.book_path)
             )
             prep = TextPrep.for_language(job.book.language, fixes)
-            plan = plan_chunks(job.book, engine.max_chars, job.chapters, prep)
+            # Checked against the voice that reads the book (the routed one) before anything
+            # is downloaded or voiced: a book mostly in a script it can't read is refused (an
+            # UnreadableTextError, so the banner), and the chapters with stretches of one are
+            # named in the done screen's notes, after routing's (as the command line has them).
+            script_notes: list[str] = []
+            plan = plan_chunks(
+                job.book, engine.max_chars, job.chapters, prep,
+                voice=job.voice, warn=script_notes.append,
+            )  # fmt: skip
             chunks = [chunk for chapter in plan for chunk in chapter]
             first_chapter = next((position for position, c in enumerate(plan) if c), 0)
             self.progressed.emit(
                 job.job, ConvertUpdate(0, len(chunks), first_chapter, "", "starting", None, None)
             )
             install_notes, builds = self._prepare(job)
-            install_notes = (*route_notes, *install_notes)
+            install_notes = (*route_notes, *script_notes, *install_notes)
             if job.control.cancelled:
                 raise ConversionCancelled
             # The work folder and the engine use exactly the builds prepare() chose, so a

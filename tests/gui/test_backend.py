@@ -1523,6 +1523,142 @@ def test_text_the_voice_has_no_sound_for_is_refused_before_voicing(
     assert not list(tmp_path.glob("*.m4b"))
 
 
+# The voice check (architecture §4) runs in the window too, with the voice that reads the
+# book once it's routed.
+
+_ANALECTS = (  # 論語 (the Analects), public domain
+    "子曰：學而時習之，不亦說乎？有朋自遠方來，不亦樂乎？人不知而不慍，不亦君子乎？",
+    "子曰：巧言令色，鮮矣仁！",
+)
+
+
+@pytest.mark.parametrize(
+    ("chosen", "reads"),
+    [
+        ("af_heart", "af_heart reads American English"),  # the window's default voice
+        # The premium voice gives a Chinese book to the closest Kokoro voice, which is
+        # refused before the premium voice's 1.8 GB download.
+        ("UK_George", "bm_george reads British English"),
+    ],
+)
+def test_a_book_the_voice_cant_read_is_refused_before_anything_is_downloaded(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, chosen: str, reads: str
+) -> None:
+    """A Chinese book with an English voice would be voiced for hours as letter names or
+    noise. The banner says why, and names the voices that read it."""
+    pages = [Page("c1.xhtml", "".join(f"<p>{line}</p>" for line in _ANALECTS))]
+    book = build_epub(tmp_path / "lunyu.epub", pages, toc=[NavPoint("學而第一", "c1.xhtml")],
+                      title="論語", language="zh")  # fmt: skip
+    asset = _test_asset(tmp_path, "voice.bin", b"a voice")
+    engines = Engines()
+    backend = make_backend(engines, assets=(asset,), gpu=True)
+    _open(qtbot, backend, book)
+    backend.setVoice(chosen)
+    stages: list[str] = []
+    backend.stageChanged.connect(lambda: stages.append(backend.stage))
+
+    _convert(qtbot, backend)
+
+    assert backend.screen == "voice"
+    assert backend.errorMessage == (
+        f"This book (Chinese, zh) is mostly Chinese characters (Han), but the voice {reads}, "
+        "so it can't read the words: they'd come out as letter names or noise. The Mandarin "
+        "Chinese voices read it (see `tomecast voices`)."
+    )
+    assert engines.texts == []
+    assert not any(engine.started for engine in engines.made)
+    assert "downloading" not in stages
+    assert not is_installed(asset, tmp_path / "data")
+    assert not list((tmp_path / "data" / "cache").glob("convert-*"))  # no work folder either
+    assert not list(tmp_path.glob("*.m4b"))
+
+
+def test_a_greek_quotation_is_voiced_and_named_in_the_done_notes(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
+) -> None:
+    pages = [Page("c1.xhtml", "<p>As Homer wrote, ἐπὶ οἴνοπα πόντον, the sea was dark.</p>"
+                              "<p>The ship sailed on.</p>")]  # fmt: skip
+    book = build_epub(tmp_path / "homer.epub", pages, toc=[NavPoint("The Sea", "c1.xhtml")])
+    engines = Engines()
+    backend = make_backend(engines)
+    _open(qtbot, backend, book)
+
+    _convert(qtbot, backend)
+
+    assert backend.screen == "done", backend.errorMessage
+    assert backend.warnings == [
+        "Chapter 1, “The Sea”, has Greek text that the voice af_heart can't read, so it will "
+        "come out as letter names or noise: “επι οινοπα πόντον”."
+    ]
+    # Kept, every word: the warning is all. (The English rules make polytonic Greek plain.)
+    assert engines.texts == _speakable_texts(backend)
+    assert "As Homer wrote, επι οινοπα πόντον, the sea was dark." in engines.texts
+
+
+def test_the_voice_check_notes_come_after_the_language_note(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
+) -> None:
+    """A French book with a Hebrew word, read by the default English voice: routing's note on
+    the language first, then the chapter's, as the command line prints them."""
+    pages = [Page("c1.xhtml", "<p>Il a écrit « שָׁלוֹם עֲלֵיכֶם » sur le mur, et il est parti.</p>")]
+    book = build_epub(tmp_path / "mur.epub", pages, toc=[NavPoint("Le mur", "c1.xhtml")],
+                      title="Le mur", language="fr")  # fmt: skip
+    engines = Engines()
+    backend = make_backend(engines)
+    _open(qtbot, backend, book)
+
+    _convert(qtbot, backend)
+
+    assert backend.screen == "done", backend.errorMessage
+    language, script = backend.warnings
+    assert language.startswith("This book's language is French (fr), but the voice af_heart ")
+    assert script.startswith("Chapter 1, “Le mur”, has Hebrew text that the voice af_heart ")
+    assert engines.texts == _speakable_texts(backend)
+
+
+def test_a_piece_the_voice_has_no_sound_for_is_found_by_the_voices_language(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
+) -> None:
+    """The Hindi voices say Devanagari digits, the English ones say nothing. In a French book
+    (no rules turn them into words yet) read by af_heart, the piece would have stopped the
+    book when its turn came."""
+    pages = [Page("c1.xhtml", "<p>Il commença.</p><p>१९४७</p><p>Il finit.</p>")]
+    book = build_epub(tmp_path / "an.epub", pages, toc=[NavPoint("Un", "c1.xhtml")],
+                      title="Un an", language="fr")  # fmt: skip
+    engines = Engines()
+    backend = make_backend(engines)
+    _open(qtbot, backend, book)
+
+    _convert(qtbot, backend)
+
+    assert backend.screen == "voice"
+    assert re.fullmatch(
+        r"The voice has nothing to say for c\d{3}-p0002-s000-k00 \('१९४७'\): it has no sound "
+        r"for any of its letters\. .*",
+        backend.errorMessage,
+    )
+    assert engines.texts == []
+
+
+def test_an_english_book_is_voiced_as_before_the_voice_check(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
+) -> None:
+    """Accents, a French phrase and a lone Greek letter (said by its name) are no stretch of a
+    script the voice can't read: no note, and the same pieces as without the check."""
+    pages = [Page("c1.xhtml", "<p>The café was naïve, à la mode. The letter α was small.</p>"
+                              "<p>Then it stopped, and the stars came out.</p>")]  # fmt: skip
+    book = build_epub(tmp_path / "cafe.epub", pages, toc=[NavPoint("The Café", "c1.xhtml")])
+    engines = Engines()
+    backend = make_backend(engines)
+    _open(qtbot, backend, book)
+
+    _convert(qtbot, backend)
+
+    assert backend.screen == "done", backend.errorMessage
+    assert backend.warnings == []
+    assert engines.texts == _speakable_texts(backend)
+
+
 def test_an_unsupported_system_is_reported(
     qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
 ) -> None:
@@ -3949,13 +4085,21 @@ def test_the_done_screen_says_what_kokoro_read_for_a_voice_that_kept_skipping(
     assert recogniser.started and recogniser.closed  # started and stopped with the book
 
 
+# Mostly English, so the voice can read the book (one that is mostly Russian is refused sooner,
+# by the voice check, as the voice can't read it at all), but the check can't hear the Russian.
+RUSSIAN = (
+    "The rain kept falling on the old grey roofs of the town, and nobody went out. "
+    "Она сказала, что никогда не вернётся домой."
+)
+
+
 @pytest.mark.usefixtures("listening")
 def test_a_book_the_check_cant_read_is_refused_in_the_window(
     qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
 ) -> None:
     engines = ListeningEngines()
     backend = make_backend(engines)
-    _open(qtbot, backend, _jabberwock_book(tmp_path, "Она сказала, что никогда не вернётся."))
+    _open(qtbot, backend, _jabberwock_book(tmp_path, RUSSIAN))
 
     _convert(qtbot, backend)
 
@@ -3969,7 +4113,7 @@ def test_a_book_the_check_cant_read_is_refused_in_the_window(
 @pytest.mark.parametrize(
     ("text", "language", "reason"),
     [
-        ("Она сказала, что никогда не вернётся.", "en", "only reads Latin-script text"),
+        (RUSSIAN, "en", "only reads Latin-script text"),
         ("Il faisait beau ce jour-là.", "fr", "only hears English"),
     ],
     ids=["another script", "another language"],
