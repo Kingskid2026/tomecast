@@ -389,15 +389,28 @@ def _note_as_read(note: str) -> tuple[tuple[str, ...], list[str]]:
         "3, 4 and 5 are the pages he means.",
         "1 + cosh u sinh u cosh u + 1",  # McMahon, "Hyperbolic Functions", a formula as a note
         "2 = 1 + 1, as the first proof shows.",
+        "1\u202f000 men came home that summer.",  # thousands set with a narrow no-break space
+        "10\u2009000 copies were sold.",  # and with a thin space
+        "2\u2007500 copies were sent back.",  # and with a figure space
+        "10\u00a0000 copies were sold.",  # and with a no-break space
+        "1 000 men came home that summer.",  # and with a plain one
+        "1 000 000 copies were sold.",
+        "3\u202f5 is how the table sets it.",
+        "3 \u00bd miles from the town.",
+        "3\u00bd miles from the town.",
+        "2 \u2153 of the first printing was lost.",
     ],
 )
 def test_a_note_that_opens_with_a_number_keeps_all_its_digits(note: str) -> None:
     """A note's own label can be a number of up to three digits, but a number that goes on
-    (more digits, ",000", ".5", "th", ":16", "%") or starts a formula ("1 + cosh u") is the
-    note's first word, not its label. Every word of the note is read, every digit included."""
+    (more digits, ",000", ".5", "th", ":16", "%", a thousands group after a narrow or thin
+    space, a fraction) or starts a formula ("1 + cosh u") is the note's first word, not its
+    label. Every word of the note is read, every digit included. Cleanup sets every space as
+    a plain one."""
     spoken, logged = _note_as_read(note)
 
-    assert spoken == (note,)
+    read = " ".join(note.split())
+    assert spoken == (read,)
     assert logged == [note]
 
 
@@ -409,6 +422,7 @@ def test_a_note_that_opens_with_a_number_keeps_all_its_digits(note: str) -> None
         ("4) ", "Cf. the first edition, which leaves the line out."),
         ("3.", "Ibid., p. 12."),
         ("12\u00a0", "See Smith."),
+        ("12\u202f", "See Smith."),
         (_marked("^5^ "), "Ibid., p. 9."),
         (_marked("^12^ "), "1865 was the year the war ended."),
         ("1", "The White Rabbit is thought to be modelled on Henry Liddell."),
@@ -430,24 +444,54 @@ def test_a_notes_own_label_is_all_of_it_that_goes(label: str, text: str) -> None
     assert logged == [text]
 
 
+@pytest.mark.parametrize(
+    ("note", "read"),
+    [
+        ("12 250 men came over the hill.", "12 250 men came over the hill."),
+        ("3 \u00bd of the ships came back.", "3 \u00bd of the ships came back."),
+        ("4. 100 men came over the hill.", "100 men came over the hill."),
+        ("5) 250 men came over the hill.", "250 men came over the hill."),
+    ],
+)
+def test_a_label_that_could_start_a_number_is_read(note: str, read: str) -> None:
+    """A plain label before a three-digit number or a fraction can't be told from the first
+    digits of one number ("1 000", "3 ½"), so it is read with them: a doubtful label is
+    spoken rather than real digits lost. A label with "." or ")" after it still goes."""
+    spoken, _ = _note_as_read(note)
+
+    assert spoken == (read,)
+
+
 def test_a_note_in_an_html_book_that_opens_with_a_number_is_read_whole(tmp_path: Path) -> None:
     """The bug sweep's case, from a reader: notes that open with a year or a number of
-    thousands lost their first digits ("1865 was" read "5 was", "1,000 men" read ",000 men")."""
-    notes = ("1865 was the year the war ended.", "1,000 men came home that summer.")
+    thousands lost their first digits ("1865 was" read "5 was", "1,000 men" read ",000 men",
+    and "1 000 men", set with a narrow no-break space, read "000 men")."""
+    notes = (
+        "1865 was the year the war ended.",
+        "1,000 men came home that summer.",
+        "1\u202f000 men came home that summer.",
+    )
     path = tmp_path / "notes.html"
     path.write_text(
         "<!DOCTYPE html><html lang='en'><head><title>Notes</title></head><body>"
         "<h1>Chapter 1</h1><p>The war went on for four long years"
         "<a epub:type='noteref' href='#n1'>1</a>, and then it stopped.</p>"
         f"<aside epub:type='footnote' id='n1'><p>{notes[0]}</p></aside>"
-        f"<p class='foot'>{notes[1]}</p></body></html>",
+        f"<p class='foot'>{notes[1]}</p>"
+        f"<aside epub:type='footnote' id='n2'><p>{notes[2]}</p></aside></body></html>",
         encoding="utf-8",
     )
 
     result = clean(read_html(path), CleanupOptions(footnotes="end"))
 
     assert result.book.chapters == (
-        Chapter("Chapter 1", ("The war went on for four long years, and then it stopped.", *notes)),
+        Chapter(
+            "Chapter 1",
+            (
+                "The war went on for four long years, and then it stopped.",
+                *(" ".join(note.split()) for note in notes),
+            ),
+        ),
     )
 
 
