@@ -1419,6 +1419,7 @@ def test_every_word_around_a_date_is_said_once() -> None:
         "Maths: "
         + " ".join(f"x > {n} and y<{n} <- a >> b; \u221a(x) cosh x" for n in range(3_000)),
         "Signs: " + "<" * 20_000 + " 5 " + ">" * 20_000 + " x" + " <" * 10_000,
+        "Chained signs: " + "1<" * 40_000 + "1",
         "Areas: " + " ".join(f"{n} m\u00b2, {n} sq. ft. and {n} in.\u00b3," for n in range(3_000)),
         "Titles: " + " ".join(f"Mme. Roland and Mlle Dupont {n}," for n in range(3_000)),
     ],
@@ -1448,6 +1449,7 @@ def test_every_word_around_a_date_is_said_once() -> None:
         "dotted numbers",
         "comparisons and roots",
         "runs of signs",
+        "chained signs",
         "squared units",
         "french titles",
     ],
@@ -2567,6 +2569,19 @@ _TITLES_MATHS_AND_UNITS = [
     ("the Mlles. Bennet", "the Mesdemoiselles Bennet"),
     ("Mme Bovary and Mlle Reuss", "Madame Bovary and Mademoiselle Reuss"),
     ("MME. BOVARY", "MADAME BOVARY"),
+    # Before a particle, as English translations of French novels have them, and on their
+    # own: "Madame" never loses a word, and "M M E" always garbles.
+    ("Mme. de Staël wrote.", "Madame de Staël wrote."),
+    ("To Mme. de Chevreuse.", "To Madame de Chevreuse."),
+    ("Mlle. de Scudéry and Mme. d\u2019Aiguillon", "Mademoiselle de Scudéry and Madame "
+     "d\u2019Aiguillon"),
+    ("Mme. d'Épinay and Mme. la marquise", "Madame d'Épinay and Madame la marquise"),
+    ("Messrs. de Montmorency", "Messieurs de Montmorency"),
+    ("Mme de Staël", "Madame de Staël"),
+    ("the Mme. said", "the Madame said"),
+    ("the Mme said", "the Madame said"),
+    ("He bowed to the Mme.", "He bowed to the Madame."),  # its full stop ends the sentence
+    ("\u201cMme.,\u201d he said", "\u201cMadame,\u201d he said"),
     ("Mr. and Mrs. Jones", "Mister and Missus Jones"),  # as before
     # Comparisons between operands.
     ("x > 5 and y < 3", "x greater than five and y less than three"),
@@ -2575,6 +2590,17 @@ _TITLES_MATHS_AND_UNITS = [
     ("(a + b) > c", "(a + b) greater than c"),
     ("x < \u22122 or x>-1", "x less than minus two or x greater than minus one"),
     ("if 2x > 3y", "if two x greater than three y"),
+    # A minus with a hyphen and a decimal with no leading zero, on either sign.
+    ("x > -1 and x < -2", "x greater than minus one and x less than minus two"),
+    ("(p < .05) and (p > .5)", "(p less than point zero five) and (p greater than point five)"),
+    # A function's name on the right: the second sign of a chain.
+    ("sinh u > u > tanh u.", "hyperbolic sine u greater than u greater than hyperbolic tangent "
+     "u."),
+    # A sign right before a number, with no operand before it.
+    ("a dose of <5 mg", "a dose of less than five milligrams"),
+    ("temperature >30 degrees (>30)", "temperature greater than thirty degrees (greater than "
+     "thirty)"),
+    ("the <=5 mg dose", "the less than or equal to five milligrams dose"),
     # Roots before a bracket, and the fourth root, which eSpeak doesn't say.
     ("\u221a(x + 1)", "the square root of (x + one)"),
     ("\u221b(x + 1)", "the cube root of (x + one)"),
@@ -2587,6 +2613,7 @@ _TITLES_MATHS_AND_UNITS = [
     ("cosh x and cosh(2t)", "hyperbolic cosine x and hyperbolic cosine (two t)"),
     ("sinh^2 x + cosh^2 x", "hyperbolic sine squared x + hyperbolic cosine squared x"),
     ("the nth time, to the Nth degree", "the enth time, to the Enth degree"),
+    ("cosh x\u2032 and sech o", "hyperbolic cosine x prime and hyperbolic secant o"),
     # A unit of length before a power, and "sq." before one.
     ("5 cm\u00b3 of water", "five centimetres cubed of water"),
     ("an area of 12 m\u00b2", "an area of twelve metres squared"),
@@ -2602,6 +2629,7 @@ _TITLES_MATHS_AND_UNITS = [
     ("3 sq. ft. of it", "three square feet of it"),
     ("100 sq ft and 5 sq. m of land", "one hundred square feet and five square metres of land"),
     ("1 sq. mi.", "one square mile."),
+    ("100 sq in, or 3 sq. in. of it", "one hundred square inches, or three square inches of it"),
     ("at $5 per sq. ft. and a sq. mi. of land", "at five dollars per square foot and a square "
      "mile of land"),
 ]  # fmt: skip
@@ -2633,8 +2661,22 @@ _NOT_TITLES_MATHS_OR_UNITS = [
     ("5 m away", "five m away"),  # minutes, a million or metres: eSpeak's "M"
     ("so 2m\u00b2 + 3m = 0", "so two m squared + three m = zero"),  # a variable in a formula
     ("(4m\u00b2)", "(four m squared)"),
-    ("the Mme. said", "the Mme. said"),
-    ("the Mme said", "the Mme said"),
+    # "sq." is also "sequens" in scholarly books: "in" before a word is the word.
+    (
+        "See p. 120 sq. in the second edition.",
+        "See page one hundred twenty sq. in the second edition.",
+    ),
+    ("Cf. sq. in the notes.", "Cf. sq. in the notes."),
+    ("100 sq in of board", "one hundred sq in of board"),
+    # A note's mark after the word "in", which a year comes before.
+    ("He was born in 1859 in\u00b3 London.", "He was born in eighteen fifty-nine in\u00b3 London."),
+    # Dialect elisions after "sech" and "cosh", and "Nth" for North.
+    ("I never see sech o' them", "I never see sech o' them"),
+    ("a cosh o\u2019 lead", "a cosh o\u2019 lead"),
+    ("Nth Wales and Nth Yorkshire", "Nth Wales and Nth Yorkshire"),
+    # A heart, and an arrow with no space.
+    ("I <3 you (<3)", "I <three you (<three)"),
+    ("x<-2", "x<minus two"),
     ("\u221a2 and \u221a\u22122", "\u221atwo and \u221aminus two"),  # eSpeak says "square root"
     ("the sq. of it", "the sq. of it"),
 ]
@@ -2659,6 +2701,27 @@ def test_no_word_is_lost_from_french_titles_maths_words_or_squared_units(written
     prepared = say(written)
     assert words_lost(written, prepared, english.consumed_words, english.bare_abbreviations) == []
     assert TextPrep.for_language("en").body(written) == prepared  # the safety net kept it all
+
+
+@pytest.mark.parametrize(
+    ("written", "garbled"),
+    [
+        # "sq." as "sequens": a rule that read "in" there as inches would lose the word.
+        ("See p. 120 sq. in the second edition.", "See page one hundred twenty square inches "
+         "the second edition."),
+        ("Cf. sq. in the notes.", "Cf. square inches the notes."),
+    ],
+)  # fmt: skip
+def test_the_safety_net_counts_the_word_in_after_sq(written: str, garbled: str) -> None:
+    assert words_lost(written, garbled, english.consumed_words, english.bare_abbreviations) == [
+        "in"
+    ]
+
+
+def test_the_safety_net_lets_inches_after_sq_go() -> None:
+    written = "100 sq in, or 3 sq. in. of it"
+    spoken = "one hundred square inches, or three square inches of it"
+    assert words_lost(written, spoken, english.consumed_words, english.bare_abbreviations) == []
 
 
 # --- Roman numerals ---------------------------------------------------------------------------

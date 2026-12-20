@@ -1388,9 +1388,11 @@ _TITLES = {
     "Messrs": "Messieurs",
 }  # fmt: skip
 _ALWAYS_TITLES = frozenset({"Mr", "Mrs", "Ms", "Dr"})  # read as titles even before a lowercase word
-# French titles, which English books often write without a full stop ("Mme Bovary"). No English
-# word is spelled like one, so before a name they are titles with a full stop or without one.
-# eSpeak spells them out ("M M E Bovary", "Emle Dupont").
+# French titles, which English books often write without a full stop ("Mme Bovary"). eSpeak
+# spells them out ("M M E Bovary", "Emle Dupont"). No English word is spelled like one, so they
+# are said in full wherever they stand, with a full stop or without one: before a name, before
+# a particle ("Mme. de Staël", "Mme. d'Aiguillon", "Mme. la marquise") or on their own ("the
+# Mme. said").
 _FRENCH_TITLES = frozenset({"Mme", "Mmes", "Mlle", "Mlles", "Messrs"})
 _TITLE = re.compile(rf"\b(?P<abbr>{'|'.join(_TITLES)}|{'|'.join(a.upper() for a in _TITLES)})\.")
 _FRENCH_TITLE_WITHOUT_STOP = re.compile(rf"\b(?P<abbr>{'|'.join(sorted(_FRENCH_TITLES))})(?=\s)")
@@ -1498,13 +1500,16 @@ def _titles(text: str) -> str:
                 # Without "the" or "my" before it, it is a title before a name, even one that
                 # starts sentences ("Dr. So-and-so", "Dr. Now").
                 return _match_case(abbr, "Doctor") + _sentence_end_period(match.string, match.end())
+        if key in _FRENCH_TITLES and not following_capital:
+            # "Mme. de Staël", "the Mme. said": said in full, and the full stop is kept where
+            # it also ends the sentence ("He bowed to the Mme.").
+            ending = _sentence_end_period(match.string, match.end())
+            return _match_case(abbr, _TITLES[key]) + ending
         if key not in _ALWAYS_TITLES and not following_capital:
             return match.group(0)
         return _match_case(abbr, _TITLES[key])
 
     def french(match: re.Match[str]) -> str:
-        if not _after_is_capital(match.string, match.end()):
-            return match.group(0)
         return _TITLES[match["abbr"]]
 
     text = _TITLE.sub(replace, text)
@@ -1609,11 +1614,22 @@ _FOOTNOTE_STAR = re.compile(
 
 # A comparison between two operands, with the same space on both sides of its sign or none:
 # "x > 5", "y<3", "(a + b) <= c". eSpeak says nothing for "<" and ">" ("x > 5" was "x five"),
-# and "less or equal" for "<=". Each side is checked in _comparison: a number, a bracket or a
-# letter on its own. So a quote mark at a line's start ("> quoted"), an arrow ("<-", "->",
-# "=>"), "<<", a heart ("I <3 you", whose spaces differ) and a tag ("<b>bold") stay as they
-# are.
+# and "less or equal" for "<=". Each side is checked in _comparison: a number (".05", "-2"), a
+# bracket, a letter on its own or a function's name. So a quote mark at a line's start ("> quoted"),
+# an arrow ("<-", "->", "=>"), "<<", a tag ("<b>bold") and a menu path ("File > Open") stay as
+# they are.
 _COMPARISON = re.compile(r"(?P<gap>[ \u00a0]?)(?P<sign><=|>=|<|>)(?P=gap)")
+# A sign right before a number, with a space or an opening bracket before it: "a dose of <5
+# mg", "(>30)". It reads "less than five", so the sign can't be dropped. "<3" on its own is a
+# heart ("I <3 you") and stays as written.
+_SIGN_BEFORE_A_NUMBER = re.compile(r"(?<=[ \u00a0(\[{])(?P<sign><=|>=|<|>)(?=\.?\d)")
+_HEART = re.compile(r"<3(?![\d.,]?\d)")
+# A number on the right of a sign: "5", ".05", "-2", "\u2212.5".
+_NUMBER_AFTER_A_SIGN = re.compile(r"[-\u2212]?\.?\d")
+# Function names that may stand on the right of a sign: "sinh u > u > tanh u".
+_FUNCTION_AFTER_A_SIGN = re.compile(
+    r"(?:sinh|cosh|tanh|sech|csch|cosech|coth|sin|cos|tan|sec|csc|cot|log|ln|exp)\b"
+)
 _COMPARISON_WORDS = {
     "<": "less than", ">": "greater than",
     "<=": "less than or equal to", ">=": "greater than or equal to",
@@ -1646,7 +1662,8 @@ def _inside_angle_brackets(text: str, start: int, end: int, sign: str) -> bool:
     a tag ("<i>x</i>") or a stamp ("VerDate Sep<11>2014"), or a ">" closing a "<" glued to a
     word ("Sep<1 1>2014")."""
     if sign[0] == "<":
-        after = _TO_SPACE_AFTER.match(text, end)
+        # Capped, like the look back, so a long run of signs with no space takes linear time.
+        after = _TO_SPACE_AFTER.match(text, end, end + 80)
         return after is not None and ">" in after.group()
     before = _TO_SPACE_BEFORE.search(text, max(0, start - 80), start)
     if before is not None and "<" in before.group():
@@ -1661,18 +1678,29 @@ def _comparison(match: re.Match[str]) -> str:
         return match.group(0)
     left, right = text[start - 1], text[end]
     left_ok = left.isdecimal() or left in ")]}" or _letter_alone(text, start - 1)
+    # A number, with a minus or a decimal point before it ("x < -2", "p < .05"). Without a
+    # space, "<-" is an arrow, so "x<-2" stays.
+    number = _NUMBER_AFTER_A_SIGN.match(text, end)
     right_ok = (
-        right.isdecimal()
+        (number is not None and not (right == "-" and sign == "<" and not match["gap"]))
         or right in "([{"
         or _letter_alone(text, end)
         or (right == "\u2212" and end + 1 < len(text) and text[end + 1].isalnum())
-        or (right == "-" and sign[0] == ">" and text[end + 1 : end + 2].isdecimal())
+        or _FUNCTION_AFTER_A_SIGN.match(text, end) is not None
     )
     if not (left_ok and right_ok) or _inside_angle_brackets(text, start, end, sign):
         return match.group(0)
     if sign == "<" and left == "I" and text[end : end + 1] == "3":
         return match.group(0)  # "I<3 you", a heart
     return f" {_COMPARISON_WORDS[sign]} "
+
+
+def _sign_before_a_number(match: re.Match[str]) -> str:
+    text, start, end = match.string, match.start(), match.end()
+    sign = match["sign"]
+    if _HEART.match(text, start) is not None or _inside_angle_brackets(text, start, end, sign):
+        return match.group(0)
+    return f"{_COMPARISON_WORDS[sign]} "
 
 
 # A root sign before a bracket, which eSpeak doesn't say as a root: "\u221a(x + 1)" was
@@ -1706,10 +1734,11 @@ _HYPERBOLIC_NAMES = {
 _HYPERBOLIC = re.compile(
     r"\b(?P<f>sinh|tanh|csch|cosech|coth)\b"
     r"|\b(?P<cosh>cosh|sech)\b"
-    r"(?=\s?[(\[{\d\u2212]|\s?(?![aAI]\b)[^\W\d_]\b|\s(?:squared|cubed|to the)\b)"
+    r"(?=\s?[(\[{\d\u2212]|\s?(?![aAI]\b)[^\W\d_]\b(?!['\u2019])|\s(?:squared|cubed|to the)\b)"
 )
-# "nth", which eSpeak spells out ("N T H"): "the nth time" is "the enth time".
-_NTH = re.compile(r"(?<![\w'\u2019])(?P<n>[nN])th\b")  # not "sev'nth"
+# "nth", which eSpeak spells out ("N T H"): "the nth time" is "the enth time". Not "sev'nth",
+# and not "Nth" before a capitalised word, which may be "North" ("Nth Wales").
+_NTH = re.compile(r"(?<![\w'\u2019])(?P<n>[nN])th\b")
 # The words above said as other words, wherever they stand (BARE_ABBREVIATIONS).
 _MATHS_WORDS = frozenset({*_HYPERBOLIC_NAMES, "nth"})
 
@@ -1720,15 +1749,24 @@ def _hyperbolic(match: re.Match[str]) -> str:
     return f"hyperbolic {_HYPERBOLIC_NAMES[match['f'] or match['cosh']]}{space}"
 
 
+def _nth(match: re.Match[str]) -> str:
+    if match["n"] == "n":
+        return "enth"
+    if _after_is_capital(match.string, match.end()):
+        return match.group(0)  # "Nth Wales": North, or a title in capitals
+    return "Enth"
+
+
 def _maths_words(text: str) -> str:
     """Comparisons, roots, hyperbolic functions and "nth" in words."""
     if "<" in text or ">" in text:
         text = _COMPARISON.sub(_comparison, text)
+        text = _SIGN_BEFORE_A_NUMBER.sub(_sign_before_a_number, text)
     if "\u221a" in text or "\u221b" in text or "\u221c" in text:
         text = _ROOT_SIGN.sub(_root, text)
     if "h" in text:
         text = _HYPERBOLIC.sub(_hyperbolic, text)
-        text = _NTH.sub(lambda m: "Enth" if m["n"] == "N" else "enth", text)
+        text = _NTH.sub(_nth, text)
     return text
 
 
@@ -3071,6 +3109,13 @@ def _unit_power(match: re.Match[str]) -> str:
     """ "5 cm\u00b3" -> "5 centimetres cubed", "12 m\u00b2" -> "12 metres squared"."""
     if match["unit"] == "m" and match.start("unit") == match.end("amount") and _in_a_formula(match):
         return match.group(0)  # "2m\u00b2 + 3m": a variable, squared by the power rule
+    if (
+        match["unit"] == "in"
+        and match["raised"]
+        and match.string[match.end("unit") : match.end("unit") + 1] != "."
+        and _after_is_capital(match.string, match.end())
+    ):
+        return match.group(0)  # "born in 1859 in\u00b3 London": the word "in" and a note's mark
     one, many = _LENGTH_UNITS[match["unit"]]
     power = _SQUARE[match["caret"] or match["raised"]]
     following = match.string[match.end() : match.end() + 1]
@@ -3078,8 +3123,19 @@ def _unit_power(match: re.Match[str]) -> str:
     return f"{match['amount']} {one if _one_unit(match) else many} {power}{space}"
 
 
+def _unit_in_after_sq(text: str, end: int) -> bool:
+    """Whether an "in" after "sq" with no full stop, which ends at ``end``, is inches: only
+    before punctuation or the end ("100 sq in, or"), never before a space and a word. "sq."
+    is also "sequens" ("p. 120 sq. in the second edition"), and then "in" is the word."""
+    following = text[end : end + 1]
+    return not following or not (following.isspace() or following.isalnum())
+
+
 def _square_unit(match: re.Match[str]) -> str:
     """ "3 sq. ft." -> "3 square feet", "per sq. mi." -> "per square mile"."""
+    in_as_a_word = not _unit_in_after_sq(match.string, match.end())
+    if match["unit"] == "in" and not match["dot"] and in_as_a_word:
+        return match.group(0)  # "p. 120 sq. in the second edition": "sq." is sequens
     one, many = _LENGTH_UNITS[match["unit"]]
     if match["amount"] is not None:
         singular = _one_unit(match)

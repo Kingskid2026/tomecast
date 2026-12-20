@@ -33,6 +33,10 @@ def phonemes() -> Callable[[str], str]:
         ("He met Mme. Sofronie.", "He met Madame Sofronie."),
         ("Messrs. Smith and Mlle. Dupont", "Messieurs Smith and Mademoiselle Dupont"),
         ("Mme Bovary", "Madame Bovary"),
+        ("Mme. de Staël wrote.", "Madame de Staël wrote."),
+        ("x > -1 and x < -2", "x greater than minus one and x less than minus two"),
+        ("(p < .05)", "p less than point zero five"),
+        ("a dose of <5 mg", "a dose of less than five milligrams"),
         ("x > 5 and y < 3", "x greater than five and y less than three"),
         ("if x<5 then", "if x less than five then"),
         ("a <= b", "a less than or equal to b"),
@@ -58,6 +62,7 @@ def test_espeak_says_the_words_text_prep_means(
     ("written", "garbled"),
     [
         ("He met Mme. Sofronie.", "ˌɛmˌɛmˈiː"),  # "M M E"
+        ("Mme. de Staël wrote.", "ˌɛmˌɛmˈiː"),
         ("x > 5 and y < 3", "ˈɛks fˈaɪv"),  # "x five": the sign was silent
         ("sinh x", "sˈɪn ˈɛks"),  # "sin x"
         ("the nth time", "ˌɛntˌiːˈeɪtʃ"),  # "N T H"
