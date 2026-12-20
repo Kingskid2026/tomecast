@@ -567,8 +567,10 @@ class KokoroServer:
 
     def abort(self) -> None:
         """Stop the engine now, from any thread: a start-up or request in progress fails at
-        once, and it isn't restarted (closing the window does this). Like every stop, it's
-        SIGKILL (see :meth:`_stop_process`)."""
+        once with :class:`~tomecast.downloads.Cancelled`, and it isn't restarted or moved to
+        the CPU (the window's Cancel and closing the window do this). It stays stopped: every
+        later start or request raises ``Cancelled`` too. Like every stop, it's SIGKILL (see
+        :meth:`_stop_process`)."""
         self._aborted.set()
         process = self._process
         if process is not None:
@@ -616,12 +618,12 @@ class KokoroServer:
         self._tempdir = tempfile.TemporaryDirectory(prefix="tomecast-audiocpp-")
         try:
             self._launch()
-        except GpuUnavailable:
-            self.close()
-            raise
         except EngineError as error:
             self.close()
-            if self.backend == "vulkan":
+            # Stopped on purpose (Cancel) while it started: not the card or the build failing.
+            if self._stopped():
+                raise Cancelled from error
+            if self.backend == "vulkan" and not isinstance(error, GpuUnavailable):
                 raise GpuUnavailable(str(error)) from error
             raise
         except BaseException:  # including Ctrl-C while the model loads
@@ -1418,16 +1420,19 @@ class AutoKokoro(KokoroServer):
         try:
             super().synthesize(text, output)
         except GpuOutOfMemory:
+            self._stop_if_asked()  # stopped on purpose (Cancel): not the card failing
             self.out_of_memory = True  # before the CPU start, which could fail for its own reasons
             self._carry_on_on_cpu(RAN_OUT_OF_MEMORY_NOTE)
             super().synthesize(text, output)  # the same text again: nothing is skipped
         except GpuDeviceLost:  # before GpuUnavailable, which it is too
+            self._stop_if_asked()
             self.device_lost = True  # likewise
             self._carry_on_on_cpu(DEVICE_LOST_NOTE)
             super().synthesize(text, output)  # the same text again: nothing is skipped
         except GpuUnavailable:
             # It crashed, and came back up on another backend or wouldn't start on the card
             # again (a driver reset, say).
+            self._stop_if_asked()
             self._carry_on_on_cpu(CPU_FALLBACK_NOTE)
             super().synthesize(text, output)
 

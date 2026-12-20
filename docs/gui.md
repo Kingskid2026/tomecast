@@ -242,7 +242,7 @@ The Names step (design.md, "Screens") comes after Voice for books where the name
 |---|---|
 | `pauseConversion()` | pauses before the next piece. **Only while `stage == "voicing"`**: during the download, the start-up and packaging it does nothing. |
 | `resumeConversion()` | |
-| `cancelConversion()` | stops after the current sentence; the work is kept, so starting the same book again resumes. **Not available while `stage == "packaging"`**: it does nothing then, because the audiobook is written regardless. |
+| `cancelConversion()` | stops at once: the engine's request in flight is stopped too (`ConversionControl.abort_on_cancel`), and the piece it was voicing is voiced again next time. The work is kept, so starting the same book again resumes. **Not available while `stage == "packaging"`**: it does nothing then, because the audiobook is written regardless. |
 
 Availability by stage (`ConvertingScreen.qml` disables the buttons to match; a paused conversion can always be resumed):
 

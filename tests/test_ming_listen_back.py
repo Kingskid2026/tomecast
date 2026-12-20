@@ -22,6 +22,7 @@ from tomecast.convert import (
     convert_book,
     plan_chunks,
 )
+from tomecast.downloads import Cancelled
 from tomecast.engines import ming, recogniser
 from tomecast.engines.audiocpp import AUDIOCPP_VULKAN, ESPEAK_NG, KokoroServer
 from tomecast.engines.ming import AutoMing, MingServer
@@ -388,6 +389,76 @@ def test_when_the_card_fails_inside_a_checked_chunk_kokoro_reads_all_of_that_chu
     assert _inputs(tmp_path) == before + premium_tries  # the premium voice never came back
     assert _inputs(tmp_path, "kokoro") == kokoro_tries + after
     assert result.output.is_file()
+
+
+# --- Cancel while the check listens ---------------------------------------------------------------
+
+
+def test_cancel_stops_the_recogniser_in_flight_and_the_book_resumes(
+    tmp_path: Path,
+    fake_server: Path,
+    builds: dict[str, Path],
+    book: Book,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A transcript can take up to 2 minutes on a busy CPU (twice over, with its retry). Cancel
+    stops the recogniser at once, the run ends as cancelled, and starting again voices the
+    rest: nothing is lost."""
+    import threading
+    import time
+
+    monkeypatch.setenv("FAKE_ONLY_MODEL", "asr")
+    monkeypatch.setenv("FAKE_HANG_AT", "3")  # the third transcript hangs for 10 minutes
+    workdir, output = tmp_path / "work", tmp_path / "alice.m4b"
+    control = ConversionControl()
+    engine = AutoMing(tmp_path / "data", executable=fake_server, builds=builds, startup_timeout=20)
+    raised: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            with engine, _check(tmp_path, engine, builds) as check:
+                convert_book(book, engine, output, workdir=workdir, checked=check, control=control)
+        except BaseException as error:
+            raised.append(error)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 20
+    while not ((tmp_path / "fake.log").exists() and _events(tmp_path, "hang")) and not raised:
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+    started = time.monotonic()
+    control.cancel()
+    thread.join(timeout=5)
+
+    assert not thread.is_alive(), "Cancel waited for the recogniser"
+    assert time.monotonic() - started < 5
+    assert [type(error) for error in raised] == [ConversionCancelled]
+    assert not _events(tmp_path, "signal")
+    assert len(_starts(tmp_path, "asr")) == 1  # not restarted as if it had crashed
+    assert engine.switched_to is None and not engine.fell_back
+    every = _every_chunk(book)
+    assert _inputs(tmp_path) == every[:3]  # the third was voiced; its transcript was cut off
+    assert len(list((workdir / "chunks").glob("*.wav"))) == 2
+
+    monkeypatch.delenv("FAKE_HANG_AT")
+    again = AutoMing(tmp_path / "data", executable=fake_server, builds=builds, startup_timeout=20)
+    with again, _check(tmp_path, again, builds) as check:
+        result = convert_book(book, again, output, workdir=workdir, checked=check)
+    assert result.reused_chunks == 2
+    assert _inputs(tmp_path) == every[:3] + every[2:]  # the cut-off piece again, then the rest
+    assert result.output.is_file()
+
+
+def test_a_stopped_kokoro_fallback_never_starts(tmp_path: Path, fake_server: Path) -> None:
+    fallback = listen_back.KokoroFallback(
+        tmp_path / "data", voice="bm_george", sample_rate=44_100, executable=fake_server
+    )
+    fallback.abort()
+    with pytest.raises(Cancelled):
+        fallback("Everyone bowed low.")
+    fallback.close()
+    assert not (tmp_path / "fake.log").exists() or not _events(tmp_path, "start")
 
 
 # --- Which voice finishes a book that's started again -------------------------------------------

@@ -603,6 +603,161 @@ def test_a_paused_conversion_waits_until_resumed(tmp_path: Path) -> None:
     assert (tmp_path / "b.m4b").is_file()
 
 
+# --- Cancel stops the piece being voiced ------------------------------------------------------
+
+
+class StuckEngine(FakeEngine):
+    """Like audio.cpp on a slow CPU: the ``stuck_at``-th request runs until the engine is
+    stopped (``abort``, from another thread), and then fails the way a killed engine's request
+    does, with an engine error (which convert would otherwise retry)."""
+
+    def __init__(self, stuck_at: int) -> None:
+        super().__init__()
+        self.stuck_at = stuck_at
+        self.stuck = threading.Event()  # set while the stuck request runs
+        self.aborted = threading.Event()
+        self.aborts = 0
+
+    def abort(self) -> None:
+        self.aborts += 1
+        self.aborted.set()
+
+    def synthesize(self, text: str, output: Path) -> None:
+        self.texts.append(text)
+        if self.aborted.is_set():
+            raise RuntimeError("the voice engine isn't running")
+        if len(self.texts) == self.stuck_at:
+            output.write_bytes(b"RIFF")  # half a file, as a request cut off leaves
+            self.stuck.set()
+            if not self.aborted.wait(timeout=60):  # the real one: up to 25 or 55 minutes
+                raise AssertionError("never stopped")
+            raise RuntimeError("couldn't reach the voice engine: Connection reset by peer")
+        _write_speech_like(output, text)
+
+
+def _voice_in_thread(
+    engine: FakeEngine, control: ConversionControl, workdir: Path, output: Path
+) -> tuple[threading.Thread, list[BaseException]]:
+    raised: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            convert_book(_book(), engine, output, workdir=workdir, control=control)
+        except BaseException as error:
+            raised.append(error)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread, raised
+
+
+def test_cancel_stops_the_piece_being_voiced_at_once(tmp_path: Path) -> None:
+    """A request stuck on a slow CPU can run for 25 minutes (Kokoro) or 55 (the premium
+    voice). Cancel stops it at once through the engine's abort, the run ends as cancelled (not
+    as an engine failure, and with no retry), every finished piece is kept, and starting again
+    voices the rest: no text is lost."""
+    workdir, output = tmp_path / "w", tmp_path / "b.m4b"
+    every_piece = [c.text for chunks in plan_chunks(_book(), FakeEngine.max_chars) for c in chunks]
+    control = ConversionControl()
+    engine = StuckEngine(stuck_at=3)
+    thread, raised = _voice_in_thread(engine, control, workdir, output)
+    assert engine.stuck.wait(timeout=10)
+
+    started = time.monotonic()
+    assert control.cancel() is True
+    cancelled_in = time.monotonic() - started
+    thread.join(timeout=5)
+    stopped_in = time.monotonic() - started
+
+    assert not thread.is_alive(), "Cancel waited for the stuck piece"
+    assert cancelled_in < 1 and stopped_in < 5
+    assert engine.aborts == 1
+    assert len(raised) == 1 and isinstance(raised[0], ConversionCancelled)
+    assert isinstance(raised[0].__cause__, RuntimeError)  # the engine's error, kept as the cause
+    assert engine.texts == every_piece[:3]  # the stuck piece wasn't tried again after Cancel
+    kept = sorted(p.name for p in (workdir / "chunks").iterdir())
+    assert len(kept) == 2 and all(name.endswith(".wav") for name in kept)  # no half file
+    assert not output.exists()
+
+    again = FakeEngine()
+    result = convert_book(_book(), again, output, workdir=workdir)
+    assert result.reused_chunks == 2
+    assert engine.texts[:2] + again.texts == every_piece  # each piece, once, in order
+    assert output.is_file()
+
+
+def test_a_cancel_while_paused_stops_without_voicing_more(tmp_path: Path) -> None:
+    """Pause still lets the piece being voiced finish and holds before the next one; a Cancel
+    then stops there, and the engine is stopped too (it may be busy with nothing)."""
+    control = ConversionControl()
+    engine = StuckEngine(stuck_at=100)  # never stuck
+    seen: list[int] = []
+
+    def pause_after_two(p: ConversionProgress) -> None:
+        seen.append(p.chunks_done)
+        if p.chunks_done == 2:
+            control.pause()
+
+    def run() -> None:
+        with pytest.raises(ConversionCancelled):
+            convert_book(_book(), engine, tmp_path / "b.m4b", workdir=tmp_path / "w",
+                         progress=pause_after_two, control=control)  # fmt: skip
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while seen[-1:] != [2] and time.monotonic() < deadline:
+        time.sleep(0.01)
+    time.sleep(0.2)
+    assert len(engine.texts) == 2  # held at the checkpoint, not aborted
+    assert engine.aborts == 0
+    control.cancel()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert len(engine.texts) == 2 and engine.aborts == 1
+
+
+def test_an_abort_hook_is_called_on_cancel_and_only_while_registered() -> None:
+    control = ConversionControl()
+    calls: list[str] = []
+    # None: an engine that can't be stopped that way.
+    with control.abort_on_cancel(lambda: calls.append("engine")), control.abort_on_cancel(None):
+        pass
+    control.pause()
+    control.resume()
+    assert calls == []  # pause doesn't abort, and the hook is gone after its block
+
+    with control.abort_on_cancel(lambda: calls.append("engine")):
+        assert control.cancel() is True
+    assert calls == ["engine"]
+
+    with control.abort_on_cancel(lambda: calls.append("late")):
+        pass  # already cancelled: called at once
+    assert calls == ["engine", "late"]
+
+
+def test_no_abort_once_packaging_has_begun() -> None:
+    control = ConversionControl()
+    calls: list[str] = []
+    with control.abort_on_cancel(lambda: calls.append("engine")):
+        control.commit()
+        assert control.cancel() is False
+    assert calls == []
+
+
+def test_a_failing_abort_hook_still_cancels() -> None:
+    """The hook runs on the window's thread: it must never break Cancel itself."""
+    control = ConversionControl()
+
+    def broken() -> None:
+        raise OSError("no such process")
+
+    with control.abort_on_cancel(broken):
+        assert control.cancel() is True
+    with pytest.raises(ConversionCancelled):
+        control.checkpoint()
+
+
 # --- Cancelling at the last moment ---------------------------------------------------------
 
 

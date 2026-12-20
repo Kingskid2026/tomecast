@@ -173,7 +173,7 @@ Not done yet:
 - **Previews** (the voice screen, the Names step's listen button, the command line's preview) aren't checked, so a preview can play a skip the conversion would have fixed.
 - **The note after a resume.** A book stopped and started again reuses the chunks Kokoro read, but the second run doesn't know about them, so its note leaves them out.
 - **Other languages.** The recogniser is English-only; a book in another language is refused for a voice that needs the check. Ming speaks English and Chinese.
-- **Cancel** is checked between chunks, so it waits for one chunk's retry plan (at most a few syntheses).
+- **Cancel** doesn't wait for the chunk: `convert_book` registers `SpokenTextCheck.abort` with the run's `ConversionControl`, so Cancel stops the recogniser and the Kokoro fallback at once (as it stops the voice), and the run ends as cancelled. The chunk that was cut off is voiced and checked again on the next Start.
 
 ## How it was measured
 
