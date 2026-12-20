@@ -1856,14 +1856,20 @@ def test_a_stop_while_the_edits_are_checked_keeps_none() -> None:
     is asked: the pass ends with the book as it was read."""
     title_page = Chapter(TOM_SAWYER, ("BY MARK TWAIN", "CONTENTS", *ENTRIES))
     book = tom_sawyer(title_page)
-    asked = 0
+    built = 0
+    build = judge_module._build
 
-    def cancelled() -> bool:
-        nonlocal asked
-        asked += 1
-        return asked > 1  # not while the model is asked: once the edits are made
+    def counted(*args: object, **kwargs: object) -> object:
+        nonlocal built
+        built += 1
+        return build(*args, **kwargs)  # type: ignore[arg-type]
 
-    judged = judge_book(book, FakeModel([START_EVERYTHING] * 2), cancelled=cancelled)
+    model = FakeModel([START_EVERYTHING] * 2)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(judge_module, "_build", counted)
+        # Stopped once the model has answered and the edits are made, before they're checked.
+        judged = judge_book(book, model, cancelled=lambda: built > 0)
+    assert model.prompts and built == 2  # the edits, then the book as it was read
     assert judged.stopped == "The AI pass was stopped."
     assert all(edit.starts == () and edit.dropped == () for edit in judged.edits)
     assert spoken_after_cleanup(judged.book) == spoken_after_cleanup(book)
