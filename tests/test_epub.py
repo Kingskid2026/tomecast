@@ -19,8 +19,11 @@ from epub_factory import (
 from format_factory import ALICE_1, ALICE_2, ALICE_3, ISHMAEL, sentences_of
 
 from tomecast.book import Book, Chapter, Cover
+from tomecast.chunking import verify_coverage
 from tomecast.cleanup import CleanupOptions, Footnotes, clean
+from tomecast.convert import plan_chunks
 from tomecast.readers import InvalidEbookError, epub, read_epub
+from tomecast.textprep import TextPrep
 
 
 def spoken_text(book: Book) -> list[str]:
@@ -1276,6 +1279,132 @@ def test_links_that_merely_look_like_notes_are_still_read(tmp_path: Path) -> Non
         "On his return he wrote it down.",
         "The arrow ↩ points nowhere in the book.",
     ]
+
+
+def test_project_gutenberg_pginternal_note_links_are_note_references(tmp_path: Path) -> None:
+    """Gutenberg's newer EPUBs (Joseph Andrews, pg9611) link a raised number to the note, with
+    only the class "pginternal" that every link in the book has. The number is a note
+    reference, so it's not read into the sentence ("these little one volumes"). The link
+    back from the note, "(return)", isn't read either."""
+    preface = (
+        "<p>As it is possible the mere English reader may have a different idea of romance"
+        ' from the author of these little <a id="footnote1tag"/><a href="book.xhtml#footnote1"'
+        ' class="pginternal"><sup>1</sup></a> volumes, and may consequently expect a kind of'
+        " entertainment not to be found.</p>"
+    )
+    chapter = (
+        '<p>Would not this autokopros <a id="footnote2tag"/><a href="book.xhtml#footnote2"'
+        ' class="pginternal"><sup>2</sup></a> have been justly entitled to all the praise?</p>'
+        '<p>He was born in 1705<a href="notes.xhtml#n3"><sup>3</sup></a> in Somerset.</p>'
+        '<p>See chapter <a href="book.xhtml#c1" class="pginternal">1</a> again.</p>'
+    )
+    notes = (
+        '<p class="footnote"><a id="footnote1"/><b>Footnote 1</b>: <em>Joseph Andrews</em> was'
+        ' originally published in 2 vols. duodecimo.<a href="book.xhtml#footnote1tag"'
+        ' class="pginternal">(return)</a></p>'
+        '<p class="footnote"><a id="footnote2"/><b>Footnote 2</b>: In English, sprung from a'
+        ' dunghill. <a href="book.xhtml#footnote2tag" class="pginternal">(return)</a></p>'
+    )
+    pages = [
+        Page(
+            "book.xhtml",
+            f'<h2 id="c1">PREFACE.</h2>{preface}<h2 id="c2">CHAPTER I.</h2>{chapter}{notes}',
+        ),
+        Page("notes.xhtml", '<h2>NOTES.</h2><p id="n3">3. The year is uncertain.</p>'),
+    ]
+    toc = [
+        NavPoint("PREFACE.", "book.xhtml#c1"),
+        NavPoint("CHAPTER I.", "book.xhtml#c2"),
+        NavPoint("NOTES.", "notes.xhtml"),
+    ]
+
+    book = read_epub(build_epub(tmp_path / "book.epub", pages, toc=toc))
+
+    story = [
+        "As it is possible the mere English reader may have a different idea of romance from"
+        " the author of these little volumes, and may consequently expect a kind of"
+        " entertainment not to be found.",
+        "Would not this autokopros have been justly entitled to all the praise?",
+        "He was born in 1705 in Somerset.",
+        "See chapter 1 again.",
+    ]
+    footnotes = [
+        "Footnote 1: Joseph Andrews was originally published in 2 vols. duodecimo.",
+        "Footnote 2: In English, sprung from a dunghill.",
+    ]
+    # The note the third link points to isn't tagged as a note, so it's read where it is.
+    untagged_note = ["NOTES.", "3. The year is uncertain."]
+    assert spoken(book) == ["PREFACE.", story[0], "CHAPTER I.", *story[1:], *untagged_note]
+    assert spoken(book, "end") == [
+        "PREFACE.", story[0], "CHAPTER I.", *story[1:], *footnotes, *untagged_note
+    ]  # fmt: skip
+    result = clean(book)
+    # (The word break kept before "3", after "1705", goes with it, and isn't in the log.)
+    removed = [r.text for r in result.removed if r.rule == "footnote-markers"]
+    assert removed == ["1", "2", "3"]
+    prep = TextPrep.for_language("en")
+    heard = [p for i in result.kept for p in prep.chapter(result.book.chapters[i])]
+    assert "these little volumes" in heard[1]
+    assert "born in seventeen oh five in Somerset" in heard[4]
+    plan = plan_chunks(result.book, 200)
+    for index, chunks in zip(result.kept, plan, strict=True):
+        verify_coverage(prep.chapter(result.book.chapters[index]), chunks)
+    with_markers = clean(book, CleanupOptions(footnote_markers=False)).book.chapters
+    assert "these little 1 volumes" in with_markers[0].paragraphs[0]
+    assert with_markers[1].paragraphs[1] == "He was born in 1705 3 in Somerset."
+
+
+def test_a_chapter_pointed_at_inside_a_raised_note_link_still_starts(tmp_path: Path) -> None:
+    """A <sup> read whole as a note reference still starts a chapter the table of contents
+    points at inside it, so no chapter title goes missing."""
+    body = (
+        '<h2 id="c1">One</h2><p>It began.</p>'
+        '<p>He said<sup><a id="c2" href="#fn1">1</a></sup> that it was so.</p>'
+        '<p id="fn1">1. A note.</p>'
+    )
+    toc = [NavPoint("One", "book.xhtml#c1"), NavPoint("Two", "book.xhtml#c2")]
+
+    book = read_epub(build_epub(tmp_path / "book.epub", [Page("book.xhtml", body)], toc=toc))
+
+    assert [chapter.title for chapter in book.chapters] == ["One", "Two"]
+    assert spoken(book) == ["One", "It began.", "He said", "Two", "that it was so.", "1. A note."]
+
+
+def test_a_heading_with_a_note_link_still_repeats_a_title_that_kept_the_label(
+    tmp_path: Path,
+) -> None:
+    """Gutenberg's The Prince (pg1232) has a note link in a chapter's heading, and its table
+    of contents copies the label into the title. The heading is the title, so it isn't read a
+    second time."""
+    heading = (
+        '<h2><a id="chap18"/>CHAPTER XVIII.<a href="book.xhtml#fn-18.1" id="fnref-18.1"'
+        ' class="pginternal"><sup>[1]</sup></a><br/>CONCERNING THE WAY IN WHICH PRINCES SHOULD'
+        " KEEP FAITH</h2>"
+    )
+    body = f"{heading}<p>Every one admits how praiseworthy it is.</p>"
+    title = "CHAPTER XVIII.[1] CONCERNING THE WAY IN WHICH PRINCES SHOULD KEEP FAITH"
+    toc = [NavPoint(title, "book.xhtml#chap18")]
+
+    book = read_epub(build_epub(tmp_path / "book.epub", [Page("book.xhtml", body)], toc=toc))
+
+    assert spoken(book) == [title, "Every one admits how praiseworthy it is."]
+
+
+def test_a_note_reference_glued_to_a_word_leaves_no_gap_when_removed(tmp_path: Path) -> None:
+    """Standard Ebooks set a word joiner before a dash: the word break kept before a note's
+    number goes with the reference, so nothing is left between the word and the dash."""
+    body = (
+        '<p>He walked in the streets<a href="#note-1" id="noteref-1" epub:type="noteref">1</a>'
+        "\u2060\u2014though as to this fact one may doubt.</p>"
+    )
+
+    book = read_epub(build_epub(tmp_path / "book.epub", [Page("book.xhtml", body)]))
+
+    assert spoken(book) == [
+        "He walked in the streets\u2060\u2014though as to this fact one may doubt."
+    ]
+    kept = clean(book, CleanupOptions(footnote_markers=False)).book.chapters[0].paragraphs
+    assert kept == ("He walked in the streets 1\u2060\u2014though as to this fact one may doubt.",)
 
 
 @pytest.mark.parametrize("fragment", ["", "#section"], ids=["whole-file", "section-id"])

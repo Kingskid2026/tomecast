@@ -19,9 +19,12 @@ from format_factory import (
 )
 
 from tomecast.book import Book, Chapter
+from tomecast.chunking import verify_coverage
 from tomecast.cleanup import CleanupOptions, CleanupResult, Matter, clean
+from tomecast.convert import plan_chunks
 from tomecast.readers import InvalidEbookError, read_html
 from tomecast.readers._markup import Block, DocumentWalker, parse_document
+from tomecast.textprep import TextPrep
 
 
 def _page(body: str, *, head: str = "<title>Alice</title>", lang: str = "en") -> str:
@@ -651,6 +654,224 @@ def test_standard_ebooks_back_matter_and_notes_in_a_single_page(tmp_path: Path) 
     at_end = clean(book, CleanupOptions(footnotes="end")).book.chapters
     assert at_end[1].title == "Endnotes"
     assert at_end[1].paragraphs == ("Written for Alice Liddell.",)
+
+
+# Note links without a note's tags, as Project Gutenberg and converters write them. Each case:
+# the paragraph's markup, what cleanup leaves to read, the same with note markers kept, and
+# the words a listener hears (with markers removed).
+_PLAIN_NOTE_LINKS = {
+    "sup-around-link": (
+        'In 1905<sup><a href="#fn1">1</a></sup> the war began.',
+        "In 1905 the war began.",
+        "In 1905 1 the war began.",
+        "In nineteen oh five the war began.",
+    ),
+    "bracketed-link": (
+        'By 1910<a href="#fn2">[2]</a> it was over.',
+        "By 1910 it was over.",
+        "By 1910 [2] it was over.",
+        "By nineteen ten it was over.",
+    ),
+    "link-around-sup": (
+        'These little <a id="footnote1tag"/><a href="book.html#footnote1" class="pginternal">'
+        "<sup>1</sup></a> volumes sold.",
+        "These little volumes sold.",
+        "These little 1 volumes sold.",
+        "These little volumes sold.",
+    ),
+    "sup-around-bracketed-link": (
+        'The town grew<sup>[<a href="#fn3">3</a>]</sup>.',
+        "The town grew.",
+        "The town grew [3].",
+        "The town grew.",
+    ),
+}
+# Raised numbers and links that aren't notes, read as their own words.
+_NOT_NOTE_LINKS = {
+    "raised-number-without-link": (
+        "They won 300<sup>3</sup> prizes.",
+        "They won 300 3 prizes.",
+        "They won three hundred three prizes.",
+    ),
+    "raised-minus": ("It was 10<sup>-6</sup> metres.", "It was 10 -6 metres.", None),
+    "link-around-words": (
+        'See <a href="#ch2">the second chapter</a> for more.',
+        "See the second chapter for more.",
+        "See the second chapter for more.",
+    ),
+    "chapter-cross-reference": (
+        'As we saw in chapter <a href="#ch2">2</a>, the war ended.',
+        "As we saw in chapter 2, the war ended.",
+        "As we saw in chapter two, the war ended.",
+    ),
+    "link-label-after-a-word": (
+        'Read chapter<a href="#ch2">2</a> next.',
+        "Read chapter 2 next.",
+        None,
+    ),
+    "web-link-in-sup": (
+        'Sold 40<sup><a href="https://example.org/#fn1">1</a></sup> copies.',
+        "Sold 40 1 copies.",
+        "Sold forty one copies.",
+    ),
+    "ordinal": ("On the 1<sup>st</sup> of May.", "On the 1st of May.", None),
+    # eSpeak says "a1" with the letter's name, and "a 1" with the word "a".
+    "after-a-single-letter": (
+        "Namely a<sup>1</sup> and m<sup>1</sup>.",
+        "Namely a1 and m1.",
+        None,
+    ),
+    "after-a-decade": (
+        "In the 1990s<sup>2</sup> it grew.",
+        "In the 1990s 2 it grew.",
+        "In the nineteen nineties two it grew.",
+    ),
+}
+_NOTES = (
+    '<p id="fn1">1. The war began in the spring.</p>'
+    # A note that opens with its own label, linking back: the label stays (it's no reference).
+    '<p id="fn2"><a href="#ref2">[2]</a> It was over by the winter.</p>'
+    '<p id="fn3"><sup><a href="#ref3">3</a></sup>. A small town by the sea.</p>'
+    '<p class="footnote"><a id="footnote1"/>Footnote 1: Two volumes in all.</p>'
+)
+
+
+def _chunk_texts(book: Book) -> list[str]:
+    """The text of every chunk planned for the first chapter, checked to hold every word of
+    its paragraphs after text prep."""
+    chunks = plan_chunks(book, 200)[0]
+    verify_coverage(TextPrep.for_language("en").chapter(book.chapters[0]), chunks)
+    return [chunk.text for chunk in chunks]
+
+
+@pytest.mark.parametrize("case", list(_PLAIN_NOTE_LINKS), ids=list(_PLAIN_NOTE_LINKS))
+def test_plain_note_links_are_note_references(tmp_path: Path, case: str) -> None:
+    """A link into the book, raised or bracketed like a note's label, is a note reference even
+    without a note's tags: cleanup removes it, the switch keeps it, and its number never runs
+    into the number before it ("In 1905¹" is not "19051"). The notes it points to that aren't
+    tagged as notes are still read where they are."""
+    markup, removed, kept, heard = _PLAIN_NOTE_LINKS[case]
+    book = read_html(_write(tmp_path, _page(f"<h1>One</h1><p>{markup}</p>{_NOTES}")))
+
+    cleaned = clean(book)
+    assert cleaned.book.chapters[0].paragraphs == (
+        removed,
+        "1. The war began in the spring.",
+        "[2] It was over by the winter.",
+        "3. A small town by the sea.",
+    )  # the tagged note ("Footnote 1") is dropped, as --footnotes drop says
+    assert [r.rule for r in cleaned.removed].count("footnote-markers") == 1
+    without_switch = clean(book, CleanupOptions(footnote_markers=False))
+    assert without_switch.book.chapters[0].paragraphs[0] == kept
+    texts = _chunk_texts(cleaned.book)
+    assert heard in texts
+    assert "The war began in the spring." in texts and "A small town by the sea." in texts
+
+
+@pytest.mark.parametrize("case", list(_NOT_NOTE_LINKS), ids=list(_NOT_NOTE_LINKS))
+def test_raised_numbers_and_links_that_arent_notes_are_read_as_words(
+    tmp_path: Path, case: str
+) -> None:
+    markup, read, heard = _NOT_NOTE_LINKS[case]
+    book = read_html(_write(tmp_path, _page(f"<h1>One</h1><p>{markup}</p>")))
+
+    cleaned = clean(book)
+    assert cleaned.book.chapters[0].paragraphs == (read,)
+    assert not cleaned.removed
+    if heard is not None:
+        assert _chunk_texts(cleaned.book) == ["One", heard]
+
+
+# A <sup> typed as a note reference is one wherever it is and whatever it holds, as on any
+# other element. Each case: the paragraph's markup, what cleanup leaves, the same with note
+# markers kept, and the label it removes.
+_TYPED_RAISED_NOTES = {
+    "typed-sup": (
+        '<p>The town<sup epub:type="noteref">1</sup> grew.</p>',
+        "The town grew.",
+        "The town 1 grew.",
+        "1",
+    ),
+    "role-sup-bracketed": (
+        '<p>Before<sup role="doc-noteref">[3]</sup>, after.</p>',
+        "Before, after.",
+        "Before [3], after.",
+        "[3]",
+    ),
+    "typed-sup-opening-a-paragraph": (
+        '<p><sup epub:type="noteref">1</sup> Opening note ref.</p>',
+        "Opening note ref.",
+        "1 Opening note ref.",
+        "1",
+    ),
+    "typed-sup-with-a-web-link": (
+        '<p>He said<sup epub:type="noteref"><a href="https://example.org/n">1</a></sup> that.</p>',
+        "He said that.",
+        "He said 1 that.",
+        "1",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(_TYPED_RAISED_NOTES), ids=list(_TYPED_RAISED_NOTES))
+def test_a_sup_typed_as_a_note_reference_is_one(tmp_path: Path, case: str) -> None:
+    markup, removed, kept, label = _TYPED_RAISED_NOTES[case]
+    book = read_html(_write(tmp_path, _page(f"<h1>One</h1>{markup}")))
+
+    cleaned = clean(book)
+    assert cleaned.book.chapters[0].paragraphs == (removed,)
+    assert [(r.rule, r.text) for r in cleaned.removed] == [("footnote-markers", label)]
+    without_switch = clean(book, CleanupOptions(footnote_markers=False))
+    assert without_switch.book.chapters[0].paragraphs == (kept,)
+    assert _chunk_texts(cleaned.book)[1:] == [removed]
+
+
+def test_a_raised_number_after_a_note_reference_stays_apart_from_the_number_before(
+    tmp_path: Path,
+) -> None:
+    """The word break is kept after a removed note reference too: "1905¹²" isn't "19052"."""
+    markup = (
+        '<p>In 1905<sup><a href="#fn1">1</a></sup><sup>2</sup> the war began.</p>'
+        '<p>Said<sup><a href="#n1">1</a></sup><sup>2</sup> the man.</p>'
+    )
+    book = read_html(_write(tmp_path, _page(f"<h1>One</h1>{markup}")))
+
+    cleaned = clean(book)
+    assert cleaned.book.chapters[0].paragraphs == ("In 1905 2 the war began.", "Said 2 the man.")
+    assert [r.text for r in cleaned.removed] == ["1", "1"]  # no word break in the label
+    kept = clean(book, CleanupOptions(footnote_markers=False)).book.chapters[0].paragraphs
+    assert kept == ("In 1905 1 2 the war began.", "Said 1 2 the man.")
+    assert _chunk_texts(cleaned.book)[1:] == [
+        "In nineteen oh five two the war began.",
+        "Said two the man.",
+    ]
+
+
+def test_a_bracketed_year_linked_into_the_book_is_read(tmp_path: Path) -> None:
+    """A link labelled like a year in brackets may be the book's own text (a dated reference),
+    so it isn't taken for a note's label, and it's read."""
+    markup = '<p>In <a href="#y1905">[1905]</a> it ended, by 1910<a href="#fn2">[2]</a>.</p>'
+    book = read_html(_write(tmp_path, _page(f"<h1>One</h1>{markup}")))
+
+    cleaned = clean(book)
+    assert cleaned.book.chapters[0].paragraphs == ("In [1905] it ended, by 1910.",)
+    assert [r.text for r in cleaned.removed] == ["[2]"]
+
+
+def test_a_long_word_before_a_raised_number_is_read_quickly(tmp_path: Path) -> None:
+    """Checking for a word before a raised number looks only at the end of the text before it,
+    so a long unbroken run of letters (a DNA sequence, unpunctuated Chinese) doesn't take
+    quadratic time."""
+    sequence = "ACGT" * 50_000
+    markup = f"<p>The sequence is {sequence}. It was read in 1905<sup>1</sup> by them.</p>"
+    path = _write(tmp_path, _page(f"<h1>One</h1>{markup}"))
+
+    start = time.monotonic()
+    book = read_html(path)
+    assert time.monotonic() - start < 10  # quadratic, this took hours
+    assert book.chapters[0].paragraphs == (
+        f"The sequence is {sequence}. It was read in 1905 1 by them.",
+    )
 
 
 # Old Project Gutenberg HTML puts the contents under an <h2> and the stories in <h3>. With two
