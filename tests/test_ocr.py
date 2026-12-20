@@ -220,6 +220,35 @@ def test_a_scan_with_a_text_stamp_is_refused_and_read_whole_with_ocr(tmp_path: P
     assert _words(_spoken(result.book)) == _words(" ".join(PAGES))
 
 
+def test_a_one_page_stamped_scan_is_named_and_offered_for_ocr_then_read_whole(
+    tmp_path: Path,
+) -> None:
+    """A scan of one page (HathiTrust hands those out) has its stamp on no other page, so it
+    isn't refused as a scan (#134). Its stamp is all the PDF's text, so the page is named, the
+    cover too, and it's in ``Book.picture_pages``, so OCR is offered for it. Read with OCR,
+    the page's own text is spoken and nothing is named any more."""
+    path = build_pdf(tmp_path / "one.pdf", [_stamped()])
+    book = read_book(path)
+    assert book.cover is not None
+    assert book.picture_pages == (0,)
+    assert book.warnings == (
+        "Page 1 is a picture with only a few lines of text at the edge. It may need OCR.",
+    )
+    assert _words(_spoken(book)) == _words(STAMP)  # the stamp is read, not dropped
+
+    result = ocr.read_scan(
+        path,
+        book.picture_pages,
+        root=tmp_path / "data",
+        detector=FakeDetector(),
+        reader=opens(FakeReader(PAGES[:1])),
+    )
+
+    assert result.book is not None
+    assert (result.book.warnings, result.book.picture_pages) == ((), ())
+    assert _words(_spoken(result.book)) == _words(PAGES[0])
+
+
 def test_picture_pages_beside_a_picture_cover_are_named_then_read_in_page_order(
     tmp_path: Path,
 ) -> None:
