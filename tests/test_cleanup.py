@@ -22,6 +22,7 @@ from tomecast.cleanup import (
     FRONT_MATTER_WORDS,
     SHORT_SECTION_WORDS,
     CleanupOptions,
+    CleanupResult,
     Footnotes,
     Matter,
     clean,
@@ -32,6 +33,7 @@ from tomecast.cleanup import (
     is_page_number,
     join_lines,
 )
+from tomecast.convert import plan_chunks
 from tomecast.gui.models import display_title
 from tomecast.readers import read_book, read_html
 
@@ -667,8 +669,9 @@ def test_a_short_preface_or_prologue_is_read() -> None:
     """The rule that sections under 100 words are front matter is for title pages and
     epigraphs: a preface, foreword, introduction or prologue is read however short (if it has
     any text), and the front matter after it is still found."""
+    title = "The Gift of the Magi"
     opening = (
-        ("", ("The Gift of the Magi",)),
+        ("", (title,)),  # the title page, without a heading
         ("Author's Preface", ("Written in a hurry, at Christmas.",)),
         ("Contents", ("One Dollar and Eighty-Seven Cents", "The Pier-Glass")),
     )
@@ -680,8 +683,9 @@ def test_a_short_preface_or_prologue_is_read() -> None:
         ("Epigraph", ("The magi were wise men.",)),
         ("Introduction", ()),  # only a heading over the sections after it: nothing to read
         ("Chapter 1", (WORDS_200,)),
+        title=title,
     )
-    unnumbered = _book(*opening, ("The Story", (WORDS_200,)))
+    unnumbered = _book(*opening, ("The Story", (WORDS_200,)), title=title)
 
     assert find_matter(book) == (
         Matter.FRONT, None, Matter.CONTENTS, None, None, None, Matter.FRONT, Matter.FRONT, None,
@@ -716,12 +720,46 @@ def test_back_matter_after_the_last_numbered_chapter() -> None:
     assert find_matter(book) == (None, None, None, Matter.ALSO_BY, Matter.INDEX, Matter.INDEX)
 
 
+# Standard Ebooks' "Uncopyright" (CC0): its paragraphs before the longest (SE_UNCOPYRIGHT).
+SE_UNCOPYRIGHT_OPENING = (
+    "May you do good and not evil. May you find forgiveness for yourself and forgive others. "
+    "May you share freely, never taking more than you give.",
+    "Copyright pages exist to tell you that you can\u2019t do something. Unlike them, this "
+    "Uncopyright page exists to tell you that the writing and artwork in this ebook are "
+    "believed to be in the United States public domain; that is, they are believed to be free "
+    "of copyright restrictions in the United States. The United States public domain "
+    "represents our collective cultural heritage, and items in it are free for anyone in the "
+    "United States to do almost anything at all with, without having to get permission.",
+    "Copyright laws are different all over the world, and the source text or artwork in this "
+    "ebook may still be copyrighted in other countries. If you\u2019re not located in the "
+    "United States, you must check your local laws before using this ebook. Standard Ebooks "
+    "makes no representations regarding the copyright status of the source text or artwork in "
+    "this ebook in any country other than the United States.",
+)
+
+# Standard Ebooks' "Uncopyright" (CC0), its longest paragraph.
+SE_UNCOPYRIGHT = (
+    "Non-authorship activities performed on items that are in the public domain\u2014so-called "
+    "\u201csweat of the brow\u201d work\u2014don\u2019t create a new copyright. That means that "
+    "nobody can claim a new copyright on an item that is in the public domain for, among other "
+    "things, work like digitization, markup, or typography. Regardless, the contributors to "
+    "this ebook release their contributions under the terms in the CC0 1.0 Universal Public "
+    "Domain Dedication, thus dedicating to the worldwide public domain all of the work "
+    "they\u2019ve done on this ebook, including but not limited to metadata, the titlepage, "
+    "imprint, colophon, this Uncopyright, and any changes or enhancements to, or markup on, "
+    "the original text and artwork. This dedication doesn\u2019t change the copyright status "
+    "of the source text or artwork. We make this dedication in the interest of enriching our "
+    "global cultural heritage, to promote free and libre culture around the world, and to give "
+    "back to the unrestricted culture that has given all of us so much."
+)
+
+
 def test_an_uncopyright_is_a_copyright_page() -> None:
     """Standard Ebooks call their public-domain dedication "Uncopyright". Theirs is 345
     words, with no copyright notice to find it by its text."""
     book = _book(
         ("Chapter 1", (WORDS_200,)),
-        ("Uncopyright", (WORDS_200, " ".join(["word"] * 144) + " end.")),
+        ("Uncopyright", (*SE_UNCOPYRIGHT_OPENING, SE_UNCOPYRIGHT)),
     )
 
     assert find_matter(book) == (None, Matter.COPYRIGHT)
@@ -1635,3 +1673,489 @@ def test_cleaning_never_loses_a_body_sentence_of_an_ordinary_book() -> None:
     for paragraph in paragraphs:
         for sentence in split_sentences(paragraph):
             assert sentence in text
+
+
+# --- Front matter never swallows real text (#111) ---------------------------------------------
+
+# Hamlet's cast (Shakespeare): a short section without a title, before the first act.
+HAMLET_CAST = (
+    "HAMLET, Prince of Denmark.",
+    "CLAUDIUS, King of Denmark, Hamlet’s uncle.",
+    "The GHOST of the late king, Hamlet’s father.",
+    "GERTRUDE, the Queen, Hamlet’s mother, now wife of Claudius.",
+    "POLONIUS, Lord Chamberlain.",
+    "HORATIO, Friend to Hamlet.",
+)
+# Walden's epigraph (Thoreau, 1854): 31 words.
+WALDEN_EPIGRAPH = (
+    "I do not propose to write an ode to dejection, but to brag as lustily as chanticleer in "
+    "the morning, standing on his roost, if only to wake my neighbors up."
+)
+WALDEN = "Walden, and On The Duty Of Civil Disobedience"
+# The Scarlet Letter's "Preface to the Second Edition" (Hawthorne, 1850): its first sentence.
+SCARLET_PREFACE = (
+    "Much to the author’s surprise, and (if he may say so without additional offence) "
+    "considerably to his amusement, he finds that his sketch of official life, introductory "
+    "to THE SCARLET LETTER, has created an unprecedented excitement in the respectable "
+    "community immediately around him."
+)
+# Romeo and Juliet's prologue (Shakespeare): its first lines.
+VERONA = (
+    "Two households, both alike in dignity, In fair Verona, where we lay our scene, From "
+    "ancient grudge break to new mutiny, Where civil blood makes civil hands unclean."
+)
+# Keats (1819): the openings of three odes.
+GRECIAN_URN = (
+    "Thou still unravish’d bride of quietness,",
+    "Thou foster-child of silence and slow time,",
+    "Sylvan historian, who canst thus express",
+    "A flowery tale more sweetly than our rhyme:",
+)
+TO_AUTUMN = (
+    "Season of mists and mellow fruitfulness,",
+    "Close bosom-friend of the maturing sun;",
+    "Conspiring with him how to load and bless",
+    "With fruit the vines that round the thatch-eves run;",
+)
+NIGHTINGALE = (
+    "My heart aches, and a drowsy numbness pains",
+    "My sense, as though of hemlock I had drunk,",
+    "Or emptied some dull opiate to the drains",
+    "One minute past, and Lethe-wards had sunk:",
+)
+# The opening of The Importance of Being Earnest (Wilde, 1895).
+EARNEST = (
+    "ALGERNON. Did you hear what I was playing, Lane?",
+    "LANE. I didn’t think it polite to listen, sir.",
+    "ALGERNON. I’m sorry for that, for your sake. I don’t play accurately—any one "
+    "can play accurately—but I play with wonderful expression.",
+)
+
+
+def _letters(text: str) -> str:
+    return "".join(character for character in text.casefold() if character.isalpha())
+
+
+def _assert_planned(result: CleanupResult, *paragraphs: str) -> None:
+    """Every word of ``paragraphs`` reaches the voice: it's in the chunks planned for the
+    sections cleanup keeps. (Text prep spells numbers out, so these paragraphs have none.)"""
+    plan = plan_chunks(result.book, 200, chapters=result.kept)
+    planned = _letters(" ".join(chunk.text for chunks in plan for chunk in chunks))
+    for paragraph in paragraphs:
+        assert _letters(paragraph) in planned
+
+
+def _kept_titles(result: CleanupResult) -> list[str]:
+    return [result.book.chapters[index].title for index in result.kept]
+
+
+@pytest.mark.parametrize(
+    "sections",
+    [
+        (
+            ("Act I", ()),
+            ("Scene 1", _prose("Horatio", 2)),
+            ("Scene 2", _prose("Marcellus", 2)),
+            ("Act II", ()),
+            ("Scene 1", _prose("Ophelia", 2)),
+        ),
+        # As in Standard Ebooks' Hamlet, each scene with its place.
+        (
+            ("ACT I", ()),
+            ("SCENE I. Elsinore. A platform before the Castle.", _prose("Horatio", 2)),
+            ("SCENE II. A room of state in the Castle.", _prose("Claudius", 2)),
+            ("ACT II", ()),
+            ("SCENE I. A room in Polonius’s house.", _prose("Ophelia", 2)),
+        ),
+        # Siddhartha's parts, numbered with an ordinal first.
+        (
+            ("FIRST PART", ()),
+            ("THE SON OF THE BRAHMAN", _prose("Siddhartha", 2)),
+            ("WITH THE SAMANAS", _prose("Govinda", 2)),
+            ("SECOND PART", ()),
+            ("KAMALA", _prose("Kamala", 2)),
+        ),
+        # Romeo and Juliet: a short prologue before the first act.
+        (
+            ("Prologue", (VERONA,)),
+            ("ACT I", ()),
+            ("SCENE I. Verona. A public place.", _prose("Sampson", 2)),
+            ("ACT II", ()),
+            ("SCENE I. A lane by the wall of Capulet’s orchard.", _prose("Romeo", 2)),
+        ),
+        # A cast without a title before the first act.
+        (
+            ("", HAMLET_CAST),
+            ("ACT I", ()),
+            ("SCENE I. Elsinore. A platform before the Castle.", _prose("Horatio", 2)),
+            ("ACT II", ()),
+            ("SCENE I. A room in Polonius’s house.", _prose("Ophelia", 2)),
+        ),
+    ],
+    ids=["acts", "acts-and-placed-scenes", "ordinal-parts", "prologue-and-acts", "cast-and-acts"],
+)
+def test_the_first_parts_heading_is_read_like_the_others(
+    sections: tuple[tuple[str, tuple[str, ...]], ...],
+) -> None:
+    """#111: a title with no text before the first numbered chapter was front matter, so
+    the first act's or part's heading was skipped and the later ones were read."""
+    result = clean(_book(*sections, title="Hamlet"))
+
+    assert result.matter == (None,) * len(sections)
+    assert _kept_titles(result) == [title for title, _ in sections]
+    _assert_planned(result, *(paragraph for _, text in sections for paragraph in text))
+
+
+def test_a_named_parts_heading_after_the_title_page_is_read() -> None:
+    sections = (
+        ("", ("THE TWO WORLDS", "by A. Writer")),
+        ("The Old World", ()),
+        ("Chapter 1", _prose("Ada", 2)),
+        ("Chapter 2", _prose("Bea", 2)),
+        ("The New World", ()),
+        ("Chapter 3", _prose("Cal", 2)),
+    )
+    result = clean(_book(*sections, title="The Two Worlds"))
+
+    assert result.matter == (Matter.FRONT, *(None,) * 5)
+    assert _kept_titles(result) == [title for title, _ in sections[1:]]
+    _assert_planned(result, *(paragraph for _, text in sections[1:] for paragraph in text))
+
+
+@pytest.mark.parametrize(
+    ("heading", "title"),
+    [
+        ("WALDEN", WALDEN),  # the book's main title
+        ("Walden; or, Life in the Woods", "Walden"),  # the book's title with more
+        ("Henry David Thoreau", WALDEN),  # the author
+        ("Illustrated by Henry Holiday", WALDEN),  # a credit
+        ("Dedication", WALDEN),
+        ("Epigraph", WALDEN),
+        ("Introduction", WALDEN),  # only a heading over the sections after it
+        ("Produced by volunteers", WALDEN),
+        ("BY", WALDEN),  # a credit line's first piece, over the author's name
+    ],
+)
+def test_a_title_alone_that_isnt_a_parts_heading_is_still_front_matter(
+    heading: str, title: str
+) -> None:
+    book = Book(
+        title,
+        ("Henry David Thoreau",),
+        "en",
+        (
+            Chapter("Contents", ("Economy", "Where I Lived, and What I Lived For")),
+            Chapter(heading, ()),
+            Chapter("Economy", _prose("Thoreau", 2)),
+            Chapter("Where I Lived, and What I Lived For", _prose("Thoreau", 2)),
+        ),
+    )
+    assert find_matter(book) == (Matter.CONTENTS, Matter.FRONT, None, None)
+
+
+def test_the_books_own_heading_over_its_sections_is_still_front_matter() -> None:
+    """The first section is a part's heading only if it's numbered as one: "<h1>The
+    Book</h1>" over the chapters is the book's own heading."""
+    book = _book(("The Book", ()), ("Chapter 1", _prose("Ada", 2)), ("Chapter 2", _prose("Bea", 2)))
+    assert find_matter(book) == (Matter.FRONT, None, None)
+
+
+def test_a_short_preface_to_an_edition_is_read() -> None:
+    """finish #95: "Preface to the Second Edition" was skipped by the "edition" title rule."""
+    result = clean(
+        _book(
+            ("Preface to the Second Edition", (SCARLET_PREFACE,)),
+            ("The Custom-House", _prose("Hester", 2)),
+            ("Chapter I. The Prison-Door", _prose("Pearl", 2)),
+        )
+    )
+
+    assert result.matter == (None, None, None)
+    _assert_planned(result, SCARLET_PREFACE)
+
+
+@pytest.mark.parametrize("title", ["Note on this Edition", "About This Edition", "Epigraph"])
+def test_a_short_note_on_the_edition_is_still_front_matter(title: str) -> None:
+    book = _book(
+        (title, ("This edition follows the text of the first, with its spelling.",)),
+        ("Chapter I. The Prison-Door", _prose("Pearl", 2)),
+        ("Chapter II. The Market-Place", _prose("Hester", 2)),
+    )
+    assert find_matter(book) == (Matter.FRONT, None, None)
+
+
+# The Scarlet Letter's "Preface to the Second Edition" (Hawthorne, 1850): its first sentences,
+# one paragraph of more than 100 words that says nothing of rights.
+SCARLET_PREFACE_LONG = (
+    f"{SCARLET_PREFACE} It could hardly have been more violent, indeed, had he burned down the "
+    "Custom-House, and quenched its last smoking ember in the blood of a certain venerable "
+    "personage, against whom he is supposed to cherish a peculiar malevolence. As the public "
+    "disapprobation would weigh very heavily on him, were he conscious of deserving it, the "
+    "author begs leave to say, that he has carefully read over the introductory pages, with a "
+    "purpose to alter or expunge whatever might be found amiss, and to make the best "
+    "reparation in his power for the atrocities of which he has been adjudged guilty."
+)
+# A copyright page's notice, one long paragraph.
+LONG_NOTICE = (
+    "Copyright 1998 by the Estate of the Author. All rights reserved. No part of this "
+    "publication may be reproduced, stored in a retrieval system, or transmitted, in any form "
+    "or by any means, electronic, mechanical, photocopying, recording or otherwise, without "
+    "the prior written permission of the publisher. This book is sold subject to the condition "
+    "that it shall not, by way of trade or otherwise, be lent, resold, hired out, or otherwise "
+    "circulated without the publisher's prior consent in any form of binding or cover other "
+    "than that in which it is published and without a similar condition including this "
+    "condition being imposed on the subsequent purchaser."
+)
+
+
+@pytest.mark.parametrize("title", ["Copyright", "Imprint"])
+def test_prose_a_copyright_heading_swallowed_is_read(title: str) -> None:
+    """A section titled "Copyright" under 400 words was skipped whatever it held. A preface
+    or an afterword the heading swallowed is read, with the publisher's line before it. (A
+    notice in its text, "Copyright 1850", is the text rule's to weigh: see _says_copyright.)"""
+    copyright_lines = ("Published by Ticknor, Reed, and Fields, Boston.",)
+    front = _book(
+        (title, (*copyright_lines, SCARLET_PREFACE_LONG)),
+        ("Chapter I. The Prison-Door", _prose("Pearl", 2)),
+        ("Chapter II. The Market-Place", _prose("Hester", 2)),
+    )
+    back = _book(
+        ("Chapter I. The Prison-Door", _prose("Pearl", 2)),
+        ("Chapter II. The Market-Place", _prose("Hester", 2)),
+        (title, (*copyright_lines, SCARLET_PREFACE_LONG)),
+    )
+
+    for book in (front, back):
+        result = clean(book)
+        assert result.matter == (None, None, None)
+        _assert_planned(result, SCARLET_PREFACE_LONG)
+
+
+@pytest.mark.parametrize(
+    "paragraphs",
+    [
+        (LONG_NOTICE,),
+        (SE_UNCOPYRIGHT,),
+        (
+            "This ebook is based on a transcription produced for Project Gutenberg, and was "
+            "proofread by volunteers against the first edition. "
+            + " ".join(["The volunteers read each page again, line by line."] * 10),
+        ),
+    ],
+    ids=["notice", "uncopyright", "producer"],
+)
+def test_a_copyright_page_with_long_paragraphs_is_still_skipped(
+    paragraphs: tuple[str, ...],
+) -> None:
+    for title in ("Copyright", "Uncopyright"):
+        front = _book(
+            (title, paragraphs),
+            ("Chapter 1", _prose("Ada", 2)),
+            ("Chapter 2", _prose("Bea", 2)),
+        )
+        back = _book(
+            ("Chapter 1", _prose("Ada", 2)),
+            ("Chapter 2", _prose("Bea", 2)),
+            (title, paragraphs),
+        )
+        assert find_matter(front) == (Matter.COPYRIGHT, None, None)
+        assert find_matter(back) == (None, None, Matter.COPYRIGHT)
+
+
+@pytest.mark.parametrize(
+    ("opening", "title"),
+    [
+        ((WALDEN_EPIGRAPH,), WALDEN),
+        # Its first line is the book's title, as a title page's would be.
+        (HAMLET_CAST, "Hamlet, Prince of Denmark"),
+        (
+            (
+                "The rain had not stopped for three days when the letter came.",
+                "Nobody in the house would touch it.",
+            ),
+            "A Book",
+        ),
+        (("To my wife, who made this possible.",), "A Book"),
+    ],
+    ids=["epigraph", "cast", "prose", "dedication"],
+)
+def test_short_text_without_a_title_before_the_first_title_is_read(
+    opening: tuple[str, ...], title: str
+) -> None:
+    """fix #129 #1 and #2: a short section without a title (Walden's 31-word epigraph,
+    Hamlet's cast) was front matter by its size alone."""
+    result = clean(
+        _book(
+            ("", opening),
+            ("Economy", _prose("Thoreau", 2)),
+            ("Where I Lived, and What I Lived For", _prose("Thoreau", 2)),
+            title=title,
+        )
+    )
+
+    assert result.matter == (None, None, None)
+    _assert_planned(result, *opening)
+
+
+@pytest.mark.parametrize(
+    ("opening", "kind"),
+    [
+        (("WALDEN", "by Henry David Thoreau"), Matter.FRONT),  # a title page
+        (("WALDEN", "OR", "LIFE IN THE WOODS", "BY", "HENRY D. THOREAU"), Matter.FRONT),
+        ((WALDEN,), Matter.FRONT),  # a half-title
+        (("Henry David Thoreau",), Matter.FRONT),
+        (("Illustrated by Henry Holiday",), Matter.FRONT),
+        (("Produced by volunteers.",), Matter.FRONT),
+        (("(Additional editing by Jose Menendez)",), Matter.FRONT),
+        # A title and its credit on one line, naming another book than the file says.
+        (
+            (
+                "THE ADVENTURES OF SHERLOCK HOLMES by ARTHUR CONAN DOYLE",
+                "A Scandal in Bohemia The Red-headed League The Man with the Twisted Lip",
+                "ADVENTURE I. A SCANDAL IN BOHEMIA",
+            ),
+            Matter.FRONT,
+        ),
+        (("This eBook is for the use of anyone anywhere at no cost.",), Matter.FRONT),
+        ((), Matter.FRONT),
+        # A contents list that lost its heading.
+        (("Economy", "Where I Lived, and What I Lived For", "Reading", "Sounds"), Matter.CONTENTS),
+        (("CONTENTS", "Economy", "Where I Lived, and What I Lived For"), Matter.CONTENTS),
+        (("Economy ..... 1", "Reading ..... 74", "Sounds ..... 85"), Matter.CONTENTS),
+        (("I. Economy", "II. Where I Lived", "III. Reading", "IV. Sounds"), Matter.CONTENTS),
+    ],
+)
+def test_a_title_page_without_a_title_is_still_front_matter(
+    opening: tuple[str, ...], kind: Matter
+) -> None:
+    book = Book(
+        WALDEN,
+        ("Henry David Thoreau",),
+        "en",
+        (
+            Chapter("", opening),
+            Chapter("Economy", _prose("Thoreau", 2)),
+            Chapter("Where I Lived, and What I Lived For", _prose("Thoreau", 2)),
+            Chapter("Reading", _prose("Thoreau", 2)),
+            Chapter("Sounds", _prose("Thoreau", 2)),
+        ),
+    )
+    assert find_matter(book)[0] is kind
+
+
+def test_a_short_untitled_piece_doesnt_end_the_opening_run() -> None:
+    """An epigraph before the title page is read, and the title page and contents after it
+    are still found, as they were when the epigraph was skipped (an old Project Gutenberg
+    HTML file sets its title page as headings, with no author to match)."""
+    sections = (
+        ("", (WALDEN_EPIGRAPH,)),
+        ("WALDEN", ()),
+        ("BY", ()),
+        ("HENRY DAVID THOREAU", ()),
+        ("CONTENTS", ("Economy", "Where I Lived, and What I Lived For")),
+        ("Economy", _prose("Thoreau", 2)),
+        ("Where I Lived, and What I Lived For", _prose("Thoreau", 2)),
+    )
+    result = clean(_book(*sections, title=WALDEN))
+
+    assert result.matter == (
+        None, Matter.FRONT, Matter.FRONT, Matter.FRONT, Matter.CONTENTS, None, None,
+    )  # fmt: skip
+    _assert_planned(result, WALDEN_EPIGRAPH, *(p for _, text in sections[5:] for p in text))
+
+
+def test_a_title_page_with_the_preface_on_it_is_read() -> None:
+    """A Christmas Carol (Project Gutenberg's text): the title page and the preface come as
+    one short section without a title. The preface is read, and the title page with it."""
+    preface = (
+        "I have endeavoured in this Ghostly little book, to raise the Ghost of an Idea, which "
+        "shall not put my readers out of humour with themselves, with each other, with the "
+        "season, or with me. May it haunt their houses pleasantly, and no one wish to lay it."
+    )
+    opening = ("A CHRISTMAS CAROL", "IN PROSE", "BEING A GHOST STORY OF CHRISTMAS", preface)
+    result = clean(
+        Book(
+            "A Christmas Carol",
+            ("Charles Dickens",),
+            "en",
+            (
+                Chapter("", opening),
+                Chapter("STAVE I. MARLEY’S GHOST", _prose("Scrooge", 2)),
+                Chapter("STAVE II. THE FIRST OF THE THREE SPIRITS", _prose("Scrooge", 2)),
+            ),
+        )
+    )
+
+    assert result.matter == (None, None, None)
+    _assert_planned(result, *opening)
+
+
+_ODES = (("To Autumn", TO_AUTUMN), ("Ode to a Nightingale", NIGHTINGALE))
+_ACTS = (("SECOND ACT", _prose("Algernon", 2)), ("THIRD ACT", _prose("Lane", 2)))
+
+
+@pytest.mark.parametrize(
+    ("contents", "swallowed", "after"),
+    [
+        # A poem's heading the reader missed: the poem is filed under "Contents".
+        (("Ode on a Grecian Urn", "To Autumn", "Ode to a Nightingale"), GRECIAN_URN, _ODES),
+        (
+            ("ODE ON A GRECIAN URN ..... 1", "TO AUTUMN ..... 3", "ODE TO A NIGHTINGALE ..... 5"),
+            GRECIAN_URN,
+            _ODES,
+        ),
+        # The first act of a play.
+        (("FIRST ACT", "SECOND ACT", "THIRD ACT"), EARNEST, _ACTS),
+    ],
+    ids=["poem", "poem-after-page-numbers", "scene"],
+)
+@pytest.mark.parametrize("heading", ["Contents", ""], ids=["titled", "untitled"])
+def test_a_poem_or_a_scene_a_contents_heading_swallowed_is_read(
+    contents: tuple[str, ...],
+    swallowed: tuple[str, ...],
+    after: tuple[tuple[str, tuple[str, ...]], ...],
+    heading: str,
+) -> None:
+    """finish #98: a contents list with a short poem or scene after it was skipped, the poem
+    or scene with it. A heading swallows what comes after it, so the list doesn't end its
+    section."""
+    result = clean(_book((heading, (*contents, *swallowed)), *after, ("Notes", _prose("Keats", 2))))
+
+    assert result.matter == (None,) * (len(after) + 2)
+    _assert_planned(result, *swallowed, *(line for _, text in after for line in text))
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [
+        ("The Ode", "The Sonnet", "The Elegy"),  # titles of sections not found
+        ("To Autumn", "Ode to a Nightingale", "Lines Written in the Highlands"),
+        # A synopsis under each entry.
+        (
+            "CHAPTER I. Down the Rabbit-Hole",
+            "Alice is bored, and follows a white rabbit down a hole into a hall of doors.",
+            "CHAPTER II. The Pool of Tears",
+            "Alice grows and shrinks, and swims in a pool of her own tears.",
+            "CHAPTER III. A Caucus-Race and a Long Tale",
+        ),
+        (
+            "Down the Rabbit-Hole . . . . . 1",
+            "The Pool of Tears . . . . . 12",
+            "A Caucus-Race and a Long Tale . . . . . 21",
+            "[Transcriber’s note: the page numbers are those of the first edition.]",
+        ),
+        ("PART ONE PART TWO PART THREE",),
+        ("Curvature of Curves . . . . 109 XIII. Other Useful Dodges . . . . 120",),
+    ],
+    ids=["unfound-titles", "found-titles", "synopses", "transcribers-note", "parts", "leaders"],
+)
+def test_a_contents_list_that_ends_its_section_is_still_contents(
+    contents: tuple[str, ...],
+) -> None:
+    book = _book(
+        ("Preface", _prose("Keats", 2)),
+        ("Contents", contents),
+        ("To Autumn", TO_AUTUMN),
+        ("Ode to a Nightingale", NIGHTINGALE),
+    )
+    assert find_matter(book)[1] is Matter.CONTENTS

@@ -999,6 +999,41 @@ def test_chapters_in_parts_start_chapters(
     assert paragraphs_of(book) == [[], *texts[:4], [], *texts[4:]]
 
 
+@pytest.mark.parametrize(
+    ("parts", "chapters"),
+    [
+        (("Act I", "Act II"), [f"Scene {n}" for n in (1, 2, 3, 4, 1, 2, 3, 4)]),
+        (("ACT I", "ACT II"), [f"SCENE {n}. The {name}." for n, name in enumerate(_NAMES[:8])]),
+        (("The First Part", "The Second Part"), list(_NAMES[:8])),
+        (("FIRST PART", "SECOND PART"), list(_NAMES[:8])),
+        (("Part One", "Part Two"), list(_NAMES[:8])),
+        (("Book the First", "Book the Second"), list(_NAMES[:8])),
+    ],
+    ids=["acts", "acts-in-capitals", "the-first-part", "first-part", "part-one", "book-the-first"],
+)
+def test_the_first_parts_heading_is_read(
+    tmp_path: Path, parts: tuple[str, str], chapters: list[str]
+) -> None:
+    """#111: cleanup skipped the first part's heading ("Act I") as front matter, and read
+    the others."""
+    body = "".join(
+        f"<h2>{escape(part)}</h2>"
+        + "".join(
+            f"<h3>{escape(title)}</h3><p>{escape(ALICE_1)}</p><p>{escape(ALICE_2)}</p>"
+            for title in chapters[4 * i : 4 * i + 4]
+        )
+        for i, part in enumerate(parts)
+    )
+    book = read_html(_write(tmp_path, _page(body)))
+
+    result = clean(book)
+
+    titles = [parts[0], *chapters[:4], parts[1], *chapters[4:]]
+    assert titles_of(book) == titles
+    assert [book.chapters[index].title for index in result.kept] == titles
+    assert not set(sentences_of([*titles, ALICE_1, ALICE_2])) - _voiced(book)
+
+
 def test_an_interlude_between_parts_does_not_stop_their_chapters(tmp_path: Path) -> None:
     body = (
         "<h2>Part One</h2>"

@@ -353,8 +353,9 @@ def test_a_short_section_titled_with_a_credit_line(title: str, front: bool) -> N
 
 
 def test_short_sections_are_front_matter_only_in_the_first_few_sections() -> None:
+    # Short untitled pages that look like a title page's (a credit line).
     book = _book(
-        *[("", ("A short untitled page.",))] * 12,
+        *[("", ("by A. Writer",))] * 12,
         ("Chapter 1", (LONG,)),
     )
 
@@ -508,7 +509,8 @@ def test_untitled_fb2_sections_under_the_books_title_are_voiced(tmp_path: Path) 
 
 def test_a_title_page_with_a_list_of_chapters_is_contents() -> None:
     """Moby-Dick (Project Gutenberg): the section named like the book is its title page and
-    a list of its chapters, too long for a title page."""
+    a list of its chapters, too long for a title page. The "ETYMOLOGY." heading right before
+    the book is read, as a part's heading would be."""
     chapters = [f"CHAPTER {n}. The Chapter Called Number {n}." for n in range(1, 101)]
     book = _book(
         ("MOBY-DICK; or, THE WHALE.", ("By Herman Melville", "CONTENTS", *chapters)),
@@ -522,7 +524,7 @@ def test_a_title_page_with_a_list_of_chapters_is_contents() -> None:
         ("Chapter I", (LONG,)),
     )
 
-    assert find_matter(book) == (Matter.CONTENTS, Matter.FRONT, None)
+    assert find_matter(book) == (Matter.CONTENTS, None, None)
     assert find_matter(preface) == (None, None)
 
 
