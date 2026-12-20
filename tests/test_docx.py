@@ -1689,20 +1689,32 @@ def test_a_word_book_past_two_million_tags_is_read_completely(tmp_path: Path) ->
     assert paragraphs_of(read_docx(word)) == paragraphs_of(read_docx(plain)) == [paragraphs]
 
 
-def test_an_imported_file_s_end_tags_count(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("name", "content_type"),
+    [
+        ("chunk.htm", "text/html"),
+        ("chunk.bin", "text/html"),
+        ("chunk.htm", "application/octet-stream"),
+    ],
+)
+def test_an_imported_file_s_end_tags_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, content_type: str
+) -> None:
     """Imported HTML is parsed as HTML, whose parser may make an element of an end tag, so
-    all of its tags count."""
+    all of its tags count. A file is read as HTML by its type or by its name, so either one
+    makes every "<" count."""
     html = "<html><body>" + "<p>a</p>" * 2_000 + "</body></html>"
     document = Document()
-    part = Part(PackURI("/word/chunk.htm"), "text/html", html.encode(), document.part.package)
+    part = Part(PackURI(f"/word/{name}"), content_type, html.encode(), document.part.package)
     rid = document.part.relate_to(part, RT.A_F_CHUNK)
     _add_to_body(document, f"<w:altChunk {nsdecls('w', 'r')} r:id='{rid}'/>")
     path = tmp_path / "book.docx"
     document.save(str(path))
-    monkeypatch.setattr(_markup, "MAX_TAGS", _tags(path))
+    tags = _tags(path, imported=f"word/{name}")
+    monkeypatch.setattr(_markup, "MAX_TAGS", tags)
     assert paragraphs_of(read_docx(path)) == [["a"] * 2_000]
 
-    monkeypatch.setattr(_markup, "MAX_TAGS", _tags(path) - 1)
+    monkeypatch.setattr(_markup, "MAX_TAGS", tags - 1)
     with pytest.raises(InvalidEbookError, match="has more text than Tomecast can read safely"):
         read_docx(path)
 
@@ -1733,15 +1745,17 @@ def test_base64_in_text_counts_toward_the_limit_on_markup_in_all(
         read_docx(path)
 
 
-def _tags(path: Path, *, leave_out: str = "") -> int:
+def _tags(path: Path, *, leave_out: str = "", imported: str = "") -> int:
     """The tags in every part of a DOCX but its pictures and ``leave_out``, counted as the
-    reader counts them: by their "<", but an XML part's end tags ("</") don't count."""
+    reader counts them: by their "<", but an XML part's end tags ("</") don't count. A part
+    named ``.htm``, or ``imported``, is imported HTML, whose every "<" counts."""
     tags = 0
     with zipfile.ZipFile(path) as archive:
         for info in archive.infolist():
             if _is_picture(info.filename) or info.filename == leave_out:
                 continue
-            tags += _xml_tags(archive.read(info), imported=info.filename.endswith(".htm"))
+            html = info.filename.endswith(".htm") or info.filename == imported
+            tags += _xml_tags(archive.read(info), imported=html)
     return tags
 
 
