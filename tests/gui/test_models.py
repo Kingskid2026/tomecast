@@ -251,8 +251,21 @@ NUMBERED_TITLES = [
     ("CHAPTER VII THE SEAS", "THE SEAS"),
     ("chapter vii seas", "seas"),
     ("CHAPTER I. Down the Rabbit-Hole", "Down the Rabbit-Hole"),
+    ("Chapter 12 Rain", "Rain"),
+    ("Chapter I Remember", "Remember"),  # may be chapter one or "I Remember": kept as before
     # A word of Roman letters that isn't a numeral stays.
     ("Chapter Mild Day", "Chapter Mild Day"),
+    ("Chapter Mild Days", "Chapter Mild Days"),
+    # A word in mixed case that only looks like a numeral stays: "Mix" spells MIX (1009), but
+    # a numeral is written all in capitals or all in small letters.
+    ("Chapter Mix Tape", "Chapter Mix Tape"),
+    ("Chapter Did It", "Chapter Did It"),
+    ("Chapter Civil War", "Chapter Civil War"),
+    ("Chapter Dim Light", "Chapter Dim Light"),
+    ("Chap. Mix Tape", "Chap. Mix Tape"),
+    # In one case it reads as a numeral, as before.
+    ("Chapter vii seas", "seas"),
+    ("CHAPTER MIX TAPE", "TAPE"),
     # Only the number: there's no title to show instead.
     ("Chapter Seven", "Chapter Seven"),
     ("Chapter VII", "Chapter VII"),
