@@ -68,6 +68,7 @@ from tomecast.readers.scanned import (
     cache_key,
     estimate_seconds,
     fewest_chars,
+    head_key,
     loop_reason,
     max_chars,
     ocr_pages,
@@ -1131,11 +1132,11 @@ def _running_heads(*pages: int, text: str = "THE FOUR MILLION") -> dict[int, Sca
 def test_a_heading_keeps_its_size_and_a_running_head_called_a_heading_is_a_header() -> None:
     """The layout model sometimes calls a running head a section header. One set no bigger than
     the text, at the top of the page, is a header line if other pages have it as a header at
-    that height."""
+    that height, and a page before it has it already."""
     small = _block("THE FOUR MILLION", (100, 610, 330, 622), label=Label.SECTION_HEADER,
                    role=Role.HEADING, lines=1, line_height=11.0)  # fmt: skip
     page = ScannedPage(
-        0,
+        4,
         (
             small,
             _block(
@@ -1156,8 +1157,13 @@ def test_a_heading_keeps_its_size_and_a_running_head_called_a_heading_is_a_heade
         (Role.HEADING, None, 2.0),
         (Role.BODY, None, 1.0),
     ]
-    # Alone, or with other words in the headers, it's a heading: the page's own text.
-    for alone in (Furniture(), Furniture.of(_running_heads(1, 2, text="TOBIN'S PALM").values())):
+    # Alone, or with other words in the headers, or with those words only on later pages (it
+    # opens the run of them), it's a heading: the page's own text.
+    for alone in (
+        Furniture(),
+        Furniture.of(_running_heads(1, 2, text="TOBIN'S PALM").values()),
+        Furniture.of([page, *_running_heads(5, 6, 7).values()]),
+    ):
         assert page_blocks(page, PAGE_HEIGHT, alone)[0].role is Role.HEADING
 
 
@@ -1206,7 +1212,10 @@ def test_a_page_number_read_into_a_paragraph_becomes_a_footer() -> None:
         (["[24]"], Band.BOTTOM),
     ]
     alone = ScannedPage(8, (_block("17", (200, 30, 230, 42)),))
-    assert page_blocks(alone, PAGE_HEIGHT, Furniture(numbers={2: (11,)}))[0].band is Band.BOTTOM
+    two = Furniture(numbers={2: (11,), 4: (13,)})
+    assert page_blocks(alone, PAGE_HEIGHT, two)[0].band is Band.BOTTOM
+    # One page near it isn't enough to tell: the number is spoken.
+    assert page_blocks(alone, PAGE_HEIGHT, Furniture(numbers={2: (11,)}))[0].band is None
     # A number that isn't the page's own (no page numbers near, or others) is text.
     for furniture in (None, Furniture(numbers={7: (40,), 9: (42,)})):
         kept = page_blocks(page, PAGE_HEIGHT, furniture)
@@ -1305,6 +1314,185 @@ def test_section_numbers_at_the_top_of_scanned_pages_are_spoken(
         after = paragraphs[paragraphs.index(numeral) + 1]
         assert after.startswith("The night was cold")
     assert not any(paragraph.isdigit() for paragraph in paragraphs)  # the page numbers
+
+
+@pytest.mark.parametrize("title_y", [598.0, 603.0, 612.0])
+def test_a_story_s_title_at_its_running_heads_height_is_spoken(
+    tmp_path: Path, title_y: float
+) -> None:
+    """A story's title set at the top of its opening page, as high as (or just under) the
+    running heads that repeat it on the pages after: it comes first, so it's the title. A
+    story that opens in the middle of the book, after another story's pages, is the same.
+    The running heads after it, even one the layout model called a section header, are left
+    out."""
+    pages = _running_heads(1, 2, 3, text="THE GIFT OF THE MAGI")
+    pages |= _running_heads(5, 6, 7, text="TOBIN'S PALM")
+    for opening, title in ((0, "THE GIFT OF THE MAGI"), (4, "TOBIN'S PALM")):
+        pages[opening] = ScannedPage(opening, (
+            _block(title, (100, title_y, 300, title_y + 9), label=Label.SECTION_HEADER,
+                   role=Role.HEADING, lines=1, line_height=7.5),
+            _block(f"The story of {title.lower()} starts here.", (54, 80, 378, 590), lines=20,
+                   line_height=8.0),
+        ))  # fmt: skip
+    for later in (2, 6):  # a running head called a section header
+        pages[later] = replace(pages[later], blocks=(
+            replace(pages[later].blocks[0], label=Label.SECTION_HEADER, role=Role.HEADING,
+                    band=None),
+            pages[later].blocks[1],
+        ))  # fmt: skip
+    path = build_pdf(tmp_path / "stories.pdf", [_scan() for _ in range(8)])
+    spoken = _spoken(path, ScannedText(pages))
+    for title in ("THE GIFT OF THE MAGI", "TOBIN'S PALM"):
+        assert spoken.count(title) == 1
+        assert spoken.index(title) < spoken.index(f"The story of {title.lower()}")
+
+
+_ROMANS = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII"]
+
+
+def test_numbered_headings_at_the_tops_of_pages_aren_t_one_running_head(tmp_path: Path) -> None:
+    """A book's numbered headings at the tops of pages ("PROP. XII.—Theorem.") differ only
+    in their numbers, as running heads differ only in their page numbers. One the layout
+    model took for a page header doesn't make the others running heads: they're all spoken.
+    (Found on a scan of Euclid's Elements: 5 propositions' headings were dropped.)"""
+    path = build_pdf(tmp_path / "euclid.pdf", [_scan() for _ in range(6)])
+    pages = {}
+    for index in range(6):
+        heading = _block(f"PROP. {_ROMANS[index]}.—Theorem.", (240, 610, 370, 619),
+                         label=Label.SECTION_HEADER, role=Role.HEADING, lines=1,
+                         line_height=8.0)  # fmt: skip
+        if index == 2:
+            heading = replace(heading, label=Label.PAGE_HEADER, role=Role.BODY, band=Band.TOP)
+        body = _block(f"The angles of figure {index + 1} are equal.", (54, 80, 378, 600),
+                      lines=20, line_height=8.0)  # fmt: skip
+        pages[index] = ScannedPage(index, (heading, body))
+    spoken = _spoken(path, ScannedText(pages))
+    for index in range(6):
+        assert f"PROP. {_ROMANS[index]}.—Theorem." in spoken
+
+
+def test_a_running_head_with_its_page_number_is_still_a_running_head() -> None:
+    """A running head read with its page number in the same box ("CALCULUS MADE EASY 116")
+    matches the others when the number carries on theirs; a heading whose number doesn't
+    ("CHAPTER 12" under running heads "CHAPTER 11") is the page's own text."""
+    assert head_key("CALCULUS MADE EASY 116") == ("calculus made easy", 116)
+    assert head_key("[Ch. II") == ("ch ii", None)
+    assert head_key("PROP. XII.—Theorem.") == ("prop xii theorem", None)
+    heads = {
+        page: ScannedPage(page, (_block(f"CHAPTER 11 {page + 40}", (100, 612, 330, 621),
+                                        label=Label.PAGE_HEADER, band=Band.TOP),))
+        for page in (1, 2, 3)
+    }  # fmt: skip
+    furniture = Furniture.of(heads.values())
+    assert furniture.runs_at(Band.TOP, "CHAPTER 11 45", 5, 612, 621, 9)
+    assert not furniture.runs_at(Band.TOP, "CHAPTER 11 46", 5, 612, 621, 9)  # not page 5's
+    assert not furniture.runs_at(Band.TOP, "CHAPTER 12", 5, 612, 621, 9)
+    assert not furniture.runs_at(Band.TOP, "CHAPTER 11", 5, 612, 621, 9)
+
+
+def _section_pages(mislabelled: int | None, footers: bool) -> dict[int, ScannedPage]:
+    """Eight pages, each a section numbered "I" to "VIII" at its top over a short poem. The
+    layout model called one numeral (``mislabelled``) a page header it wasn't sure of."""
+    pages = {}
+    for index in range(8):
+        numeral = _ROMANS[index]
+        head = _block(numeral, (200, 600, 230, 612), label=Label.SECTION_HEADER,
+                      role=Role.HEADING, lines=1)  # fmt: skip
+        if index == mislabelled:
+            head = replace(head, label=Label.PAGE_HEADER, role=Role.BODY, band=Band.TOP)
+        blocks = [head, _block(f"Verse {index + 1} of the poem,\nand the end of it.",
+                               (54, 300, 378, 590), lines=2)]  # fmt: skip
+        if footers:
+            blocks.append(_block(str(index + 40), (200, 30, 230, 42), label=Label.PAGE_FOOTER,
+                                 band=Band.BOTTOM))  # fmt: skip
+        pages[index] = ScannedPage(index, tuple(blocks))
+    return pages
+
+
+@pytest.mark.parametrize("footers", [False, True])
+def test_one_section_numeral_taken_for_a_page_header_doesn_t_drop_the_rest(
+    tmp_path: Path, footers: bool
+) -> None:
+    """Sections numbered one a page fit a page count by construction: one numeral the layout
+    model took for a page header ("IV") is no proof that the others are page numbers. They
+    are all spoken, the page header too when it counts on with them, and the page numbers
+    in the footers are left out."""
+    path = build_pdf(tmp_path / "poems.pdf", [_scan() for _ in range(8)])
+    numerals = [_ROMANS[index] for index in range(8)]
+    for mislabelled in (None, 3):
+        book = clean(read_pdf(path, scanned=ScannedText(_section_pages(mislabelled, footers))))
+        paragraphs = [p for chapter in book.book.chapters for p in chapter.paragraphs]
+        assert [p for p in paragraphs if p in numerals] == numerals
+        assert not any(p.isdigit() for p in paragraphs)
+    # Page numbers in a header that agree with two pages near them are still page numbers.
+    furniture = Furniture(roman={1: (2,), 2: (3,)})
+    assert furniture.is_page_number(3, "IV")
+    assert not Furniture(roman={2: (3,)}).is_page_number(3, "IV")
+    assert not Furniture(roman={1: (2,), 2: (3,)}, numbers={3: (43,)}).is_page_number(3, "IV")
+
+
+@pytest.mark.parametrize(
+    ("reply", "spoken"),
+    [
+        (
+            "Tobin was a big man, and taller by a head than\nI.\nWe went down to Coney.",
+            ["Tobin was a big man, and taller by a head than I.", "We went down to Coney."],
+        ),
+        (
+            "Everybody in the house knew who it was, in the end, was\nI.\nThe next morning "
+            "nobody spoke of it, and designating by K\nL\nthe fraction which comes before "
+            "it, we have the rule.",
+            [
+                "Everybody in the house knew who it was, in the end, was I.",
+                "The next morning nobody spoke of it, and designating by K L the fraction "
+                "which comes before it, we have the rule.",
+            ],
+        ),
+        ("It was far away\nI\nwandered alone.", ["It was far away I wandered alone."]),
+        (
+            "The first part ends.\nII\nThe night was cold.",
+            ["The first part ends.", "II", "The night was cold."],
+        ),
+    ],
+)
+def test_a_one_letter_line_in_a_sentence_stays_in_it(
+    tmp_path: Path, reply: str, spoken: list[str]
+) -> None:
+    """A line that's only "I." or "L" in the middle of a sentence (the pronoun, a letter in a
+    formula) isn't a section's number: the sentence is spoken whole, as the rules reader
+    reads it. A numeral after a sentence's end, over new text, is a section's number."""
+    path = build_pdf(tmp_path / "one.pdf", [_scan()])
+    pages = {0: ScannedPage(0, (_block(reply, (54, 300, 378, 500)),))}
+    book = clean(read_pdf(path, scanned=ScannedText(pages))).book
+    assert [p for chapter in book.chapters for p in chapter.paragraphs] == spoken
+
+
+@pytest.mark.parametrize(
+    ("boxes", "spoken"),
+    [
+        (
+            ["and designating by K", "L", "the fraction before it, we have the rule."],
+            ["and designating by K", "L the fraction before it, we have the rule."],
+        ),
+        (
+            ["The first part ends.", "II", "The night was cold."],
+            ["The first part ends.", "II", "The night was cold."],
+        ),
+    ],
+)
+def test_a_one_letter_box_in_a_sentence_stays_in_it(
+    tmp_path: Path, boxes: list[str], spoken: list[str]
+) -> None:
+    """The layout model may box a formula's letter on its own: in the middle of a sentence
+    it isn't stood apart (a box that starts in capitals starts a paragraph, as before). A
+    section's number boxed on its own after a sentence's end is read apart."""
+    path = build_pdf(tmp_path / "boxes.pdf", [_scan()])
+    blocks = tuple(
+        _block(text, (54, 500 - 60 * number, 378, 540 - 60 * number))
+        for number, text in enumerate(boxes)
+    )
+    book = clean(read_pdf(path, scanned=ScannedText({0: ScannedPage(0, blocks)}))).book
+    assert [p for chapter in book.chapters for p in chapter.paragraphs] == spoken
 
 
 def test_a_section_s_numeral_is_not_a_page_number_in_digits() -> None:
@@ -1489,19 +1677,23 @@ def test_scanned_pages_the_ocr_did_not_read_are_refused_not_skipped(tmp_path: Pa
 
 
 def test_a_number_in_round_brackets_ending_a_page_is_spoken(tmp_path: Path) -> None:
-    path = build_pdf(tmp_path / "year.pdf", [_scan(), _scan()])
+    path = build_pdf(tmp_path / "year.pdf", [_scan(), _scan(), _scan()])
     last_line = (54, 40, 378, 120)  # in the page's bottom fifth
     pages = {
         0: ScannedPage(0, (_block("Her mother was born in the year (1906)", last_line),)),
         1: ScannedPage(1, (_block("and she lived to see ninety.", (54, 400, 378, 594)),)),
+        2: ScannedPage(2, (_block("She never said so.", (54, 400, 378, 594)),)),
     }
     spoken = _spoken(path, ScannedText(pages))
     assert "(1906)" in spoken and "ninety" in spoken
     pages[0] = ScannedPage(0, (_block("Her mother was born in the year [16]", last_line),))
     assert "[16]" in _spoken(path, ScannedText(pages))  # no page numbers near: maybe a citation
-    footer = _block("[17]", (200, 30, 230, 42), label=Label.PAGE_FOOTER, band=Band.BOTTOM)
-    pages[1] = replace(pages[1], blocks=(*pages[1].blocks, footer))
-    assert "[16]" not in _spoken(path, ScannedText(pages))  # the page's number, in brackets
+    for index in (1, 2):
+        footer = _block(f"[{16 + index}]", (200, 30, 230, 42), label=Label.PAGE_FOOTER,
+                        band=Band.BOTTOM)  # fmt: skip
+        pages[index] = replace(pages[index], blocks=(*pages[index].blocks, footer))
+        # One page's number isn't enough to tell; two that agree are.
+        assert ("[16]" in _spoken(path, ScannedText(pages))) is (index == 1)
 
 
 def test_a_contents_list_is_marked_for_cleanup() -> None:
