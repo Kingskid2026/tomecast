@@ -243,6 +243,34 @@ def test_a_skip_inside_a_number_is_still_caught() -> None:
     assert "sixty five" in comparison.describe()
 
 
+# Recognisers usually write the part of a number they heard as digits. The transcript as
+# heard is also compared (for a letter kept as written), and there "19" must not count as
+# the same number as "nineteen sixty five": that hid the skip until review.
+@pytest.mark.parametrize(
+    ("source", "heard", "lost"),
+    [
+        ("In 1965 it rained.", "In 19 it rained.", "sixty five"),
+        ("At 8:45 he left.", "At 8 he left.", "forty five"),
+        ("It was in 1965 that he came.", "It was in 19 that he came.", "sixty five"),
+        ("The year was eighteen sixty-five.", "The year was 18.", "sixty five"),
+        ("It cost 325 pounds.", "It cost 3 pounds.", "twenty five"),
+        ("There were 3,500 men.", "There were 3,000 men.", "five hundred"),
+    ],
+)
+def test_a_skip_inside_a_number_written_in_digits_is_still_caught(
+    source: str, heard: str, lost: str
+) -> None:
+    passed, comparison = check(PREP(source), heard, prepare_heard=PREP)
+    assert not passed, comparison.describe()
+    assert comparison.words_lost >= 2
+    assert lost in comparison.describe()
+
+
+def test_the_heard_numbers_rule_still_holds_for_the_prepared_transcript() -> None:
+    passed, comparison = check(PREP("In 1965 it rained."), "In 1965 it rained.", prepare_heard=PREP)
+    assert passed, comparison.describe()
+
+
 # A chunk that is one letter kept as written ("V" in a contents list) is heard as "V.",
 # which text prep reads as a lone numeral ("five."). Found with Kokoro and Moonshine on a
 # 3090: the premium voice's chunk failed every try, and Kokoro had to read it.
@@ -272,6 +300,7 @@ def test_a_numeral_said_as_a_number_still_matches_its_digits() -> None:
         ("V. It was a fine day.", "V."),  # the sentence after the letter is lost
         ("five. It was a fine day.", "V."),
         ("V", ""),
+        (PREP("V. In 1965 it rained."), "V. In 19 it rained."),  # a letter and a cut number
     ],
 )
 def test_the_transcript_as_heard_never_hides_a_skip(sent: str, heard: str) -> None:
