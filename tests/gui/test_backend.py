@@ -4139,6 +4139,9 @@ def test_the_start_up_scan_lists_the_cards_once(qtbot: QtBot, tmp_path: Path) ->
     )
     try:
         qtbot.waitUntil(lambda: bool(given))
+        # The card's name reaches the window as a queued signal, which may arrive after the
+        # worker has already called the probe (seen once at a load average of 60 to 80).
+        qtbot.waitUntil(lambda: backend.gpuName == NVIDIA)
     finally:
         backend.shutdown()  # even if the wait fails: never leave its thread running
 

@@ -14,6 +14,7 @@ window's chapter summary, its drop screen, and the command line before convertin
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import tempfile
@@ -21,7 +22,7 @@ import time
 import wave
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Literal, Protocol
 
@@ -29,6 +30,7 @@ from tomecast import __version__
 from tomecast.audio import wav_info
 from tomecast.book import Book, Chapter
 from tomecast.downloads import (
+    FAILURE_DAYS,
     Cancelled,
     IsCancelled,
     build_in_use,
@@ -130,9 +132,11 @@ def audio_minutes(words: int, speed: float = 1.0) -> float:
 # 3.0x, at a load average of 50 to 100 (2026-12-20): The Gift of the Magi's 155 pieces took
 # 524 s for 748 s of audio (1.43x, 2.1 times the speed test's time) in one run and 389 s
 # (1.92x, 1.56 times) in another, and two Sherlock Holmes stories' 1,231 pieces took 3,302 s
-# for 6,554 s (1.98x, 1.5 times). 1.75 is between them, on the long side. Without it the
-# estimates promised 4 and 40 min, and the books took 7 to 10.6 min and 58 min; with it, 8
-# and 71 min. (Start-up and packaging, under a minute here, are in no estimate.)
+# for 6,554 s (1.98x, 1.5 times). 1.75 is a middle value, not an upper bound: the slower Magi
+# run's pieces took longer than it allows. Without it the estimates promised 4 and 40 min, and
+# the books took 7 to 10.6 min and 58 min; with it, 8 and 71 min, so a book can still take
+# longer than promised. (Start-up and packaging, about 2 min for that slower Magi run, are in
+# no estimate.)
 LISTEN_BACK_OVERHEAD = 1.75
 
 
@@ -277,6 +281,10 @@ def failed_recently(root: Path, key: str) -> bool:
     return isinstance(when, int | float) and recent(when)  # a future time counts as expired
 
 
+# How an engine's error leads in to its log lines (see :class:`Remembered`'s ``why``).
+_LOG_LEAD_INS = ("Its log:", "Its last lines of output:")
+
+
 @dataclass(frozen=True, slots=True)
 class Remembered:
     """A speed (or a failed speed test) kept in ``speeds.json``: see :func:`remembered`."""
@@ -292,6 +300,18 @@ class Remembered:
         """The speed test failed recently, so it isn't tried again yet."""
         return self.failed_at is not None and recent(self.failed_at)
 
+    @property
+    def why(self) -> str:
+        """Why the speed test failed, in one line: the reason's first line, without the lead-in
+        to the engine's log after it ("Its log:", or a closing colon). The log lines are left
+        in ``speeds.json``: they're the engine's last words, which may have nothing to do with
+        what went wrong (audio.cpp's note that it's made for CUDA, say)."""
+        first = self.reason.strip().partition("\n")[0].strip()
+        shown = first
+        for lead_in in _LOG_LEAD_INS:
+            shown = shown.removesuffix(lead_in).rstrip()
+        return shown.removesuffix(":").rstrip() or first
+
 
 def remembered(root: Path) -> list[Remembered]:
     """Every speed and failed speed test kept in ``speeds.json``, sorted by key, read without
@@ -301,20 +321,33 @@ def remembered(root: Path) -> list[Remembered]:
         if not isinstance(entry, dict):
             continue
         speedup, when, reason = entry.get("speedup"), entry.get("failed_at"), entry.get("reason")
-        if isinstance(speedup, int | float) and speedup > 0:
+        if isinstance(speedup, int | float) and math.isfinite(speedup) and speedup > 0:
             measured = entry.get("measured")
             found.append(
                 Remembered(
                     key, float(speedup), measured=measured if isinstance(measured, str) else ""
                 )
             )
-        elif isinstance(when, int | float):
+        elif isinstance(when, int | float) and _a_time(when):
             found.append(
                 Remembered(
                     key, failed_at=float(when), reason=reason if isinstance(reason, str) else ""
                 )
             )
     return found
+
+
+def _a_time(when: float) -> bool:
+    """``when`` (seconds since 1970, from ``speeds.json``) is a time this computer can show as
+    a date, and so is :data:`~tomecast.downloads.FAILURE_DAYS` days later. Tomecast only
+    writes the time now; a damaged or hand-edited file may hold NaN or 1e300, and the doctor
+    must not crash on it."""
+    try:
+        datetime.fromtimestamp(when)
+        datetime.fromtimestamp(when + FAILURE_DAYS * 86400)
+    except (OverflowError, ValueError, OSError):
+        return False
+    return True
 
 
 def describe_key(key: str) -> str:
@@ -347,14 +380,32 @@ def remember_speed(root: Path, key: str, speedup: float) -> None:
 
 
 def remember_failure(root: Path, key: str, reason: str) -> None:
-    """The speed test for ``key`` failed: don't try it again for a few days."""
+    """The speed test for ``key`` failed: don't try it again for a few days. The reason is
+    kept as :func:`_kept_reason` shortens it: its first line, which says what went wrong, and
+    the end of the engine's log after it."""
     speeds = _load(root)
     speeds[key] = {
         "failed_at": round(time.time()),
-        "reason": reason[-500:],
+        "reason": _kept_reason(reason),
         "tomecast": __version__,
     }
     _save(root, speeds)
+
+
+# How much of a failed speed test's reason is kept: the first line (what went wrong, "the voice
+# engine stopped while starting:") and the end of what follows it (the engine's log).
+_REASON_FIRST_LINE = 300
+_REASON_LOG = 500
+
+
+def _kept_reason(reason: str) -> str:
+    """``reason`` short enough to keep, never losing its first line. An engine's error is one
+    line saying what went wrong, then the last 20 lines of its log; keeping only the end of
+    the whole would keep only the log, and ``tomecast doctor`` would show that as the reason."""
+    first, newline, rest = reason.strip().partition("\n")
+    first = first.strip()[:_REASON_FIRST_LINE]
+    rest = rest.strip()[-_REASON_LOG:]
+    return f"{first}\n{rest}" if newline and rest else first
 
 
 def forget_speeds(root: Path) -> None:

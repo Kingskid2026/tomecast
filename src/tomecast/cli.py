@@ -1094,7 +1094,7 @@ def _print_speed_tests(root: Path) -> None:
             when = f", measured {entry.measured}" if entry.measured else ""
             print(f"  {what}: {entry.speedup:.1f}\u00d7 real time{when}")
         elif entry.failed_at is not None:
-            reason = " ".join(entry.reason.split()) or "no reason was kept"
+            reason = entry.why or "no reason was kept"
             again = (
                 f"; not tried again until {_local_time(entry.failed_at + FAILURE_DAYS * 86400)} "
                 "or `tomecast scan`"

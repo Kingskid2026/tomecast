@@ -1915,7 +1915,7 @@ def test_doctor_names_a_failed_speed_test_and_why(
     doctor reads speeds.json (without measuring) and gives the reason it failed."""
     root = tmp_path / "data"
     key = "fa69068a2d37/cpu/8 threads"
-    reason = "couldn't reach the voice engine:\ntimed out"
+    reason = "couldn't reach the voice engine: timed out"
 
     def failing_probe(root: Path, *, gpu: bool) -> Speeds:
         speed_module.remember_failure(root, key, reason)  # as the real probe does
@@ -1936,6 +1936,43 @@ def test_doctor_names_a_failed_speed_test_and_why(
     assert (
         "  Kokoro on NVIDIA GeForce RTX 3090, engine build 15b722d269f8: 10.6× real time, measured "
     ) in out
+
+
+def test_doctor_says_why_an_engine_that_stopped_failed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An engine that stops while starting fails with one line and its log's last 20 lines.
+    The doctor gives the first line as the reason, not a piece of the log."""
+    root = tmp_path / "data"
+    log = "\n".join(
+        f"ggml_vulkan: Found 1 Vulkan devices: NVIDIA GeForce RTX 3090 ({n}). The cpu server "
+        "backend is intended for portability and testing"
+        for n in range(20)
+    )
+    speed_module.remember_failure(
+        root, "15b722d269f8/vulkan/card", f"the voice engine stopped while starting:\n{log}"
+    )
+
+    assert cli.main(["doctor"]) == 0
+
+    out = capsys.readouterr().out
+    assert "(the voice engine stopped while starting); not tried again until " in out
+    assert "ggml_vulkan" not in out and "portability" not in out
+
+
+def test_doctor_doesnt_crash_on_a_damaged_failure_time(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = tmp_path / "data"
+    root.mkdir()
+    (root / "speeds.json").write_text(
+        '{"format": 1, "speeds": {"a/cpu/8 threads": {"failed_at": NaN, "reason": "x"}, '
+        '"b/cpu/8 threads": {"failed_at": 1e20, "reason": "x"}}}'
+    )
+
+    assert cli.main(["doctor"]) == 0
+
+    assert "Speed tests: none kept yet" in capsys.readouterr().out
 
 
 def test_doctor_says_when_no_speed_is_kept(capsys: pytest.CaptureFixture[str]) -> None:
