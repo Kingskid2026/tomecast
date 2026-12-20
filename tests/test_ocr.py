@@ -669,7 +669,11 @@ def test_without_the_layout_extra_nothing_downloads(
     monkeypatch.setattr(
         importlib.util, "find_spec", lambda name: None if name == "onnxruntime" else real(name)
     )
-    assert ocr.layout_extra_missing() == ocr.LAYOUT_EXTRA_MISSING
+    why = ocr.layout_extra_missing()
+    assert why == ocr.LAYOUT_EXTRA_MISSING.format(command=manifest.OCR_ADDON.install_extra)
+    # The command that keeps uv's Python and this release, as the layout pass gives it.
+    assert "uv tool install --managed-python --python 3." in why
+    assert "'tomecast[layout]>=" in why
 
     def never(*args: object, **kwargs: object) -> bool:
         raise AssertionError("asked to download")
