@@ -1,0 +1,73 @@
+"""What eSpeak NG says for text prep's French titles, maths words and squared units.
+
+Opt-in, like tests/test_espeak_marks.py (whose eSpeak it uses): run with ``uv run pytest -m
+integration``. Phonemes only, through eSpeak's own C library: no audio, no network, no
+graphics card. Before these rules eSpeak spelled "Mme." out ("M M E"), said nothing for "<"
+and ">", read "sinh" as "sin", spelled "nth" ("N T H") and "cm³" ("C M three"). Each
+prepared text must now sound exactly like the plain words it stands for.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+import pytest
+from test_espeak_marks import _espeak
+
+from tomecast.textprep import TextPrep
+
+pytestmark = pytest.mark.integration
+
+
+@pytest.fixture
+def phonemes() -> Callable[[str], str]:
+    found = _espeak()
+    if found is None:
+        pytest.skip("Tomecast's eSpeak NG isn't installed (convert a book once to get it)")
+    return found
+
+
+@pytest.mark.parametrize(
+    ("written", "words"),
+    [
+        ("He met Mme. Sofronie.", "He met Madame Sofronie."),
+        ("Messrs. Smith and Mlle. Dupont", "Messieurs Smith and Mademoiselle Dupont"),
+        ("Mme Bovary", "Madame Bovary"),
+        ("x > 5 and y < 3", "x greater than five and y less than three"),
+        ("if x<5 then", "if x less than five then"),
+        ("a <= b", "a less than or equal to b"),
+        ("\u221a(x + 1)", "the square root of x plus one"),
+        ("\u221c16", "the fourth root of sixteen"),
+        ("sinh x and tanh x", "hyperbolic sine x and hyperbolic tangent x"),
+        ("cosh x", "hyperbolic cosine x"),
+        ("the nth time", "the enth time"),
+        ("5 cm\u00b3 of water", "five centimetres cubed of water"),
+        ("an area of 12 m\u00b2", "an area of twelve metres squared"),
+        ("6 in.\u00b2 of board", "six inches squared of board"),
+        ("3 sq. ft.", "three square feet"),
+    ],
+)
+def test_espeak_says_the_words_text_prep_means(
+    phonemes: Callable[[str], str], written: str, words: str
+) -> None:
+    prepared = TextPrep.for_language("en").body(written)
+    assert phonemes(prepared) == phonemes(words), prepared
+
+
+@pytest.mark.parametrize(
+    ("written", "garbled"),
+    [
+        ("He met Mme. Sofronie.", "ˌɛmˌɛmˈiː"),  # "M M E"
+        ("x > 5 and y < 3", "ˈɛks fˈaɪv"),  # "x five": the sign was silent
+        ("sinh x", "sˈɪn ˈɛks"),  # "sin x"
+        ("the nth time", "ˌɛntˌiːˈeɪtʃ"),  # "N T H"
+        ("5 cm\u00b3 of water", "sˌiːˈɛm"),  # "C M"
+        ("3 sq. ft.", "ˌɛskjˈuː"),  # "S Q"
+    ],
+)
+def test_espeak_garbles_these_as_written(
+    phonemes: Callable[[str], str], written: str, garbled: str
+) -> None:
+    """The measurements behind the rules: as written, eSpeak garbles each one."""
+    assert garbled in phonemes(written)
+    assert garbled not in phonemes(TextPrep.for_language("en").body(written))

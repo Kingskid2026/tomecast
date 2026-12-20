@@ -330,7 +330,8 @@ def test_ellipses_nested_quotes_and_abbreviations_stay_in_their_sentences(
         "\u2026 He paused . . . and then spoke.",
         "\u201cTell me about this new science you call \u2018strategy.\u2019\u200a\u201d",
         "\u201cOh, my bower\u200a\u2026\u200a!\u201d Then she wept.",
-        "Messrs. Smith and Jones met Mme. Bovary in the U.S. Army camp; Smith v. Jones.",
+        # Text prep says "Messrs." and "Mme." in full before a name now, so these two stand in.
+        "MM. Smith and Jones met Wm. Bovary in the U.S. Army camp; Smith v. Jones.",
     ]
     body = "".join(f"<p>{paragraph}</p>" for paragraph in paragraphs)
     book = read_epub(build_epub(tmp_path / "book.epub", [Page("book.xhtml", body)]))
@@ -346,7 +347,7 @@ def test_ellipses_nested_quotes_and_abbreviations_stay_in_their_sentences(
         "\u201cTell me about this new science you call \u2018strategy.\u2019 \u201d",
         "\u201cOh, my bower \u2026 !\u201d",
         "Then she wept.",
-        "Messrs. Smith and Jones met Mme. Bovary in the U.S. Army camp; Smith v. Jones.",
+        "MM. Smith and Jones met Wm. Bovary in the U.S. Army camp; Smith v. Jones.",
     ]
     assert all(chunk.speakable for chunk in plan)
 

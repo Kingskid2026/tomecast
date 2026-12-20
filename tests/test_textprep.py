@@ -406,7 +406,7 @@ def test_mixed_fractions_written_with_a_hyphen(written: str, spoken: str) -> Non
         # ...but not an inverse cosine, an exponent, money, a number grouped with spaces, or
         # before a letter the fraction is stuck to.
         ("cos\u22121 11\u204416", "cos\u2212one eleven sixteenths"),
-        ("sinh^2 1\u20442u", "sinh squared one half u"),
+        ("sinh^2 1\u20442u", "hyperbolic sine squared one half u"),
         ("$3 1\u20442", "three dollars one half"),
         ("10 000 1\u20442", "ten thousand one half"),
         ("dx 27 1\u20442x^3 + 1\u20444x^6.", "dx twenty-seven one half x cubed + one quarter x "
@@ -457,7 +457,8 @@ def _prepared_and_kept(written: str) -> str:
     [
         ("Let x^2 be large.", "Let x squared be large."),
         ("It covers 10^6 square inches.", "It covers ten to the power of six square inches."),
-        ("cos^2 u + sinh^3 u and f^2(x)", "cos squared u + sinh cubed u and f squared (x)"),
+        ("cos^2 u + sinh^3 u and f^2(x)", "cos squared u + hyperbolic sine cubed u and f "
+         "squared (x)"),
         ("(x + iy)^4 and (x − x^2)^1 dx", "(x + iy) to the power of four and (x − x "
          "squared) to the power of one dx"),
         ("For h = 2^0, 2^1, 2^10", "For h = two to the power of zero, two to the power of one, "
@@ -1414,6 +1415,12 @@ def test_every_word_around_a_date_is_said_once() -> None:
         "Years: " + " ".join(f"the {n % 1000 + 1000} election of" for n in range(10_000)),
         "Pages: " + " ".join(f"Copyright, {n % 1000 + 1000} Zest," for n in range(10_000)),
         "Versions: " + " ".join(f"{n % 9}.{n % 7}.{n % 5}" for n in range(10_000)),
+        # Comparisons, roots, hyperbolic functions, squared units and French titles.
+        "Maths: "
+        + " ".join(f"x > {n} and y<{n} <- a >> b; \u221a(x) cosh x" for n in range(3_000)),
+        "Signs: " + "<" * 20_000 + " 5 " + ">" * 20_000 + " x" + " <" * 10_000,
+        "Areas: " + " ".join(f"{n} m\u00b2, {n} sq. ft. and {n} in.\u00b3," for n in range(3_000)),
+        "Titles: " + " ".join(f"Mme. Roland and Mlle Dupont {n}," for n in range(3_000)),
     ],
     ids=[
         "commas",
@@ -1439,6 +1446,10 @@ def test_every_word_around_a_date_is_said_once() -> None:
         "years",
         "title-page years",
         "dotted numbers",
+        "comparisons and roots",
+        "runs of signs",
+        "squared units",
+        "french titles",
     ],
 )
 def test_a_long_paragraph_is_prepared_in_time_that_grows_with_its_length(paragraph: str) -> None:
@@ -2544,6 +2555,112 @@ def test_a_plain_text_books_footnote_markers_are_not_voiced(tmp_path: Path) -> N
         assert words_lost(paragraph, say(paragraph), english.consumed_words) == []
 
 
+# --- French titles, maths words and squared units ----------------------------------------------
+
+# Each was garbled or silent on main with Tomecast's eSpeak: "Mme." was "M M E", "x > 5" was
+# "x five", "sinh x" was "sin x", "5 cm³" was "five C M three" and "3 sq. ft." "three S Q F T".
+_TITLES_MATHS_AND_UNITS = [
+    # French titles before a name, with a full stop or without one.
+    ("He met Mme. Sofronie.", "He met Madame Sofronie."),
+    ("Messrs. Smith and Mlle. Dupont", "Messieurs Smith and Mademoiselle Dupont"),
+    ("Mmes. Roland and Vernet", "Mesdames Roland and Vernet"),
+    ("the Mlles. Bennet", "the Mesdemoiselles Bennet"),
+    ("Mme Bovary and Mlle Reuss", "Madame Bovary and Mademoiselle Reuss"),
+    ("MME. BOVARY", "MADAME BOVARY"),
+    ("Mr. and Mrs. Jones", "Mister and Missus Jones"),  # as before
+    # Comparisons between operands.
+    ("x > 5 and y < 3", "x greater than five and y less than three"),
+    ("if x<5 then", "if x less than five then"),
+    ("a <= b and c >= d", "a less than or equal to b and c greater than or equal to d"),
+    ("(a + b) > c", "(a + b) greater than c"),
+    ("x < \u22122 or x>-1", "x less than minus two or x greater than minus one"),
+    ("if 2x > 3y", "if two x greater than three y"),
+    # Roots before a bracket, and the fourth root, which eSpeak doesn't say.
+    ("\u221a(x + 1)", "the square root of (x + one)"),
+    ("\u221b(x + 1)", "the cube root of (x + one)"),
+    ("\u221c16", "the fourth root of sixteen"),
+    ("so 2\u221a(3)", "so two square root of (three)"),
+    # Hyperbolic functions and "nth".
+    ("sinh x and tanh x", "hyperbolic sine x and hyperbolic tangent x"),
+    ("sech x, csch x, cosech x and coth x", "hyperbolic secant x, hyperbolic cosecant x, "
+     "hyperbolic cosecant x and hyperbolic cotangent x"),
+    ("cosh x and cosh(2t)", "hyperbolic cosine x and hyperbolic cosine (two t)"),
+    ("sinh^2 x + cosh^2 x", "hyperbolic sine squared x + hyperbolic cosine squared x"),
+    ("the nth time, to the Nth degree", "the enth time, to the Enth degree"),
+    # A unit of length before a power, and "sq." before one.
+    ("5 cm\u00b3 of water", "five centimetres cubed of water"),
+    ("an area of 12 m\u00b2", "an area of twelve metres squared"),
+    ("6 in.\u00b2 of board", "six inches squared of board"),
+    ("1 m\u00b3 and 3 mm\u00b3", "one metre cubed and three millimetres cubed"),
+    ("10 km\u00b2 of forest.", "ten kilometres squared of forest."),
+    ("5 ft\u00b2, 2 yd\u00b2 and 4 mi\u00b2", "five feet squared, two yards squared and four "
+     "miles squared"),
+    ("the 10 m^2 plot", "the ten metres squared plot"),
+    ("a 12m\u00b2 room", "a twelve metre squared room"),
+    ("5 cm^2 of cloth", "five centimetres squared of cloth"),  # as before
+    ("3 sq. ft.", "three square feet."),
+    ("3 sq. ft. of it", "three square feet of it"),
+    ("100 sq ft and 5 sq. m of land", "one hundred square feet and five square metres of land"),
+    ("1 sq. mi.", "one square mile."),
+    ("at $5 per sq. ft. and a sq. mi. of land", "at five dollars per square foot and a square "
+     "mile of land"),
+]  # fmt: skip
+
+# The same symbols and words where they are something else: left as they are, but for their
+# numbers, which are said as before.
+_NOT_TITLES_MATHS_OR_UNITS = [
+    ("> quoted line", "> quoted line"),
+    ("a <- b and a -> b", "a <- b and a -> b"),
+    ("a => b and a << b and x <> y", "a => b and a << b and x <> y"),
+    ("I <3 you", "I <three you"),  # a heart, its spaces unlike a comparison's
+    ("I<3 you", "I<three you"),
+    ("<b>bold</b> and <i>x</i>", "<b>bold</b> and <i>x</i>"),
+    ("File > Open", "File > Open"),
+    ("struck him with a cosh.", "struck him with a cosh."),
+    # Dialect "such" in Dickens and Twain, and an elided "seventh".
+    (
+        "at sech a time, betwixt two sech, sech poor lambs",
+        "at sech a time, betwixt two sech, sech poor lambs",
+    ),
+    ("Beyond the sev\u2019nth, and the sev'nth", "Beyond the sev\u2019nth, and the sev'nth"),
+    # Angle brackets in one run of text: a stamp in a scanned report, a tag.
+    ("VerDate Sep<11>2014 15:47", "VerDate Sep<eleven>two thousand fourteen fifteen forty-seven"),
+    ("x<y>z", "x<y>z"),
+    ("VerDate Sep<1 1>2014", "VerDate Sep<one one>two thousand fourteen"),
+    ("a cosh and a knife", "a cosh and a knife"),
+    ("a cosh I had", "a cosh I had"),
+    ("Sinh Nguyen and Tanh", "Sinh Nguyen and Tanh"),
+    ("5 m away", "five m away"),  # minutes, a million or metres: eSpeak's "M"
+    ("so 2m\u00b2 + 3m = 0", "so two m squared + three m = zero"),  # a variable in a formula
+    ("(4m\u00b2)", "(four m squared)"),
+    ("the Mme. said", "the Mme. said"),
+    ("the Mme said", "the Mme said"),
+    ("\u221a2 and \u221a\u22122", "\u221atwo and \u221aminus two"),  # eSpeak says "square root"
+    ("the sq. of it", "the sq. of it"),
+]
+
+
+@pytest.mark.parametrize(("written", "spoken"), _TITLES_MATHS_AND_UNITS)
+def test_french_titles_maths_words_and_squared_units_are_said_in_words(
+    written: str, spoken: str
+) -> None:
+    assert _prepared_and_kept(written) == spoken
+
+
+@pytest.mark.parametrize(("written", "spoken"), _NOT_TITLES_MATHS_OR_UNITS)
+def test_the_same_symbols_and_words_elsewhere_are_left_as_written(
+    written: str, spoken: str
+) -> None:
+    assert _prepared_and_kept(written) == spoken
+
+
+@pytest.mark.parametrize("written", [case[0] for case in _TITLES_MATHS_AND_UNITS])
+def test_no_word_is_lost_from_french_titles_maths_words_or_squared_units(written: str) -> None:
+    prepared = say(written)
+    assert words_lost(written, prepared, english.consumed_words, english.bare_abbreviations) == []
+    assert TextPrep.for_language("en").body(written) == prepared  # the safety net kept it all
+
+
 # --- Roman numerals ---------------------------------------------------------------------------
 
 
@@ -3235,13 +3352,16 @@ SAMPLE_PARAGRAPHS = [
     "Then Dr. A. B. Smith came to the Hotel St. Louis at 4.20 metres, a *very* good 12 pt. font.",
     "the Rue M***** on Wall St. Journal day, at 8.45 sharp, I saw the Dr. He was **kind**.",
     "Flour sold at 5.25 to 5.50 per barrel; we met at 8.45-9.30, and a 12 in. ruler weighs 9 st.",
+    # French titles, comparisons, roots, hyperbolic functions and squared units.
+    "Mme. Roland and Messrs. Smith met Mlle Dupont; if x > 5 and y<3, then sinh x, the nth one.",
+    "It held 5 cm\u00b3, or 12 m\u00b2, or 6 in.\u00b2, or 3 sq. ft. of it; \u221a(x + 1) > 2.",
 ]
 
 
 @pytest.mark.parametrize("paragraph", SAMPLE_PARAGRAPHS)
 def test_prep_never_drops_a_word(paragraph: str) -> None:
     prepared = TextPrep.for_language("en").body(paragraph)
-    assert words_lost(paragraph, prepared, english.consumed_words) == []
+    assert words_lost(paragraph, prepared, english.consumed_words, english.bare_abbreviations) == []
     if any(c.isalnum() for c in paragraph):
         assert any(c.isalnum() for c in prepared)
 
@@ -3253,7 +3373,7 @@ def test_every_input_word_is_in_the_output_or_has_a_known_expansion(paragraph: s
         "dr", "mr", "mrs", "ms", "st", "jr", "sr", "e", "g", "i", "etc", "vs", "approx", "fig",
         "p", "pp", "no", "nos", "ch", "a", "m", "d", "b", "c", "th", "nd", "rd", "s", "x",
         "km", "ave", "et", "al", "cf", "vol", "chap", "rds", "ths", "l", "bn", "k", "mm", "ft",
-        "in", "oz", "lb", "mph", "pt",
+        "in", "oz", "lb", "mph", "pt", "mme", "messrs", "mlle", "sinh", "nth", "cm", "sq",
     }  # fmt: skip
     prepared_words = set("".join(c if c.isalpha() else " " for c in say(paragraph)).lower().split())
     for word in "".join(c if c.isalpha() else " " for c in paragraph).split():
@@ -3741,7 +3861,8 @@ def test_sentence_starts_only_change_case_and_only_split_after_a_clear_end() -> 
         text = " ".join(split_sentences(prepared))
         for end in ends - reference_ends:
             assert _CLEAR_END.search(text[:end]), (written, text[:end])
-        assert words_lost(written, prepared, english.consumed_words) == [], written
+        lost = words_lost(written, prepared, english.consumed_words, english.bare_abbreviations)
+        assert lost == [], written
         chunk_paragraphs(0, [prepared], 60)  # raises if a chunk loses a character
 
 

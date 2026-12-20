@@ -199,9 +199,11 @@ def words_lost(
 # Runs of letters and of other word characters: "x²y" is the letters "x" and "y".
 _WORD_RUN = re.compile(r"[^\W\d_]+")
 # Right after a number, where the rules read a consumed word with it: "5 ft", "1st", "1990s",
-# "1990's", "2/3rds", "⅘ths", "$5bn", "£3 10s." and the "h" of "50 km/h".
+# "1990's", "2/3rds", "⅘ths", "$5bn", "£3 10s." and the "h" of "50 km/h". Or a unit after
+# "sq", which says it as "square" ("100 sq ft", "per sq m").
 _AFTER_A_NUMBER = re.compile(
-    r"[\d\u00bc-\u00be\u2150-\u215e\u2189]['\u2019]?[ \u00a0]?(?:[^\W\d_]+/)?$"
+    r"(?:[\d\u00bc-\u00be\u2150-\u215e\u2189]['\u2019]?|(?<![^\W\d_])sq\.?)[ \u00a0]?"
+    r"(?:[^\W\d_]+/)?$"
 )
 # The rest of an abbreviation whose full stop comes a word later: the "al." of "et al.".
 _WORD_AND_FULL_STOP = re.compile(r"\s+([^\W\d_]+)\.")
