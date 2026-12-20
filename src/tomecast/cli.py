@@ -566,7 +566,7 @@ def _convert(args: argparse.Namespace) -> int:
     book = cleaned.book
     chapters = cleaned.kept
     if not chapters:
-        raise CliError(f"no readable text found in {book_path.name}")
+        raise CliError(_nothing_to_read(book_path, cleaned.removed, book.chapters))
     for line in _cleanup_notes(cleaned.removed, book.chapters):
         print(line)
     # What the reader couldn't read (sideways text, a damaged page), said now rather than only
@@ -1674,6 +1674,15 @@ def _cleanup_notes(removed: Sequence[Removal], chapters: Sequence[Chapter]) -> l
         parts = ", ".join(f"{RULES[rule]} ({count:,})" for rule, count in counts.items())
         lines.append(f"Left out: {parts}.")
     return lines
+
+
+def _nothing_to_read(book: Path, removed: Sequence[Removal], chapters: Sequence[Chapter]) -> str:
+    """Why there's nothing to voice: the book has no text, or cleanup left all of it out
+    (then say what it left out, rather than that there's no text)."""
+    if not removed:
+        return f"no readable text found in {book.name}"
+    notes = " ".join(_cleanup_notes(removed, chapters))
+    return f"nothing is left to read in {book.name}: cleanup left all of its text out. {notes}"
 
 
 def _display_name(removal: Removal, chapters: Sequence[Chapter]) -> str:
