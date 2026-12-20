@@ -84,6 +84,7 @@ from __future__ import annotations
 import bisect
 import ctypes
 import dataclasses
+import functools
 import itertools
 import math
 import re
@@ -121,6 +122,7 @@ from tomecast.cleanup import (
     join_lines,
 )
 from tomecast.downloads import Cancelled, IsCancelled
+from tomecast.names import common_words
 from tomecast.readers._markup import GUTENBERG_END, GUTENBERG_START, _repeats
 from tomecast.readers.errors import InvalidEbookError, ScannedPdfError
 from tomecast.textprep_en import ROMAN_PATTERN, roman_value
@@ -1132,14 +1134,16 @@ def _join_drop_caps(segments: Sequence[_Segment]) -> list[_Segment]:
     indented to make room for it, so they're moved to start where it does: they aren't new
     paragraphs.
 
-    A space comes after a drop cap only if the PDF has one there, or if the first line
-    starts a space further from it than the lines below it do: the cap is a word of its own
-    ("I" + "WAS born" reads "I WAS born"). With the lines beside it all set the same way,
-    nothing on the page tells "I" + "WAS" from "I" + "T was", so it joins the word.
+    A space comes after a drop cap if the PDF has one there, or if the first line starts a
+    space further from it than the lines below it do: the cap is a word of its own ("I" +
+    "WAS born" reads "I WAS born"). An initial raised on the first line's baseline is joined
+    to it too, as it's drawn: it's set like any other letter on the line, so where the pen
+    goes says whether a space follows it (see :func:`_gap`).
 
-    An initial raised on the first line's baseline is joined to it too, as it's drawn: it's
-    set like any other letter on the line, so where the pen goes says whether a space
-    follows it (see :func:`_gap`).
+    When the page shows no space (the lines beside a drop cap all set the same way, a
+    raised initial right against its line), the words decide (see :func:`_stands_alone`):
+    "I" + "WAS" reads "I WAS", while "I" + "T was", "O" + "NE" and "A" + "LICE" join. A
+    space the page shows is always kept.
 
     Only an initial at least DROP_CAP_RATIO times the size of the page's smallest text can
     be a drop cap, and only the lines whose baselines are within its height are looked at,
@@ -1168,6 +1172,7 @@ def _join_drop_caps(segments: Sequence[_Segment]) -> list[_Segment]:
     now: dict[int, _Segment | None] = {}  # what a segment has become (None: joined to a line)
     joined_ids: set[int] = set()
     looks = DROP_CAP_LOOKS * len(segments)
+    vocabulary = functools.cache(lambda: _page_words(segments))
     for cap in caps:
         if id(cap) in joined_ids or id(cap) in now:
             continue
@@ -1209,6 +1214,8 @@ def _join_drop_caps(segments: Sequence[_Segment]) -> list[_Segment]:
             further = first.x0 - min((s.x0 for _, s in below), default=first.x0)
             if 0.2 * first.size <= further <= 0.75 * first.size:
                 chars[0] = dataclasses.replace(chars[0], space_before=True)
+        if not chars[0].space_before and _stands_alone(cap.chars, chars, vocabulary):
+            chars[0] = dataclasses.replace(chars[0], space_before=True)
         joined_ids.update((id(cap), id(first_original)))
         now[id(cap)] = None
         now[id(first_original)] = _Segment([*initial, *chars]).finish()
@@ -1216,6 +1223,60 @@ def _join_drop_caps(segments: Sequence[_Segment]) -> list[_Segment]:
             now[id(original)] = dataclasses.replace(segment, x0=min(segment.x0, cap.x0))
     result = [now.get(id(segment), segment) for segment in segments]
     return [segment for segment in result if segment is not None]
+
+
+@functools.cache
+def _common_words() -> frozenset[str]:
+    return common_words()
+
+
+def _stands_alone(
+    initial: Sequence[_Char], line: Sequence[_Char], vocabulary: Callable[[], Set[str]]
+) -> bool:
+    """Whether a big initial the page sets right against its line is a word of its own.
+
+    Only a single letter that's a word ("I", "A") can be. It stands alone when the line's
+    first word is a word too, and the two joined aren't one: "I" + "WAS" reads "I WAS", and
+    "A" + "MAN" reads "A MAN". It starts the word when the two joined are a word ("I" + "T",
+    "A" + "LONG", "O" + "NE") or when the rest alone isn't one ("A" + "LICE"). A word is one
+    in :func:`tomecast.names.common_words`; the joined form also counts as one when it's
+    on the page, in any case, so a name like "ADAM" ("A" + "DAM") that the page names again
+    is joined. If in doubt, the letters are joined, as the page draws them: no letter is
+    lost either way.
+    """
+    letters = "".join(char.text for char in initial if char.text.isalpha()).lower()
+    if len(letters) != 1 or not line or not line[0].text.isalpha():
+        return False
+    rest = next(_words(line), "").lower()
+    common = _common_words()
+    return (
+        letters in common
+        and rest in common
+        and letters + rest not in common
+        and letters + rest not in vocabulary()
+    )
+
+
+def _words(chars: Sequence[_Char]) -> Iterator[str]:
+    """The words in a run of characters: letters, split where a space or a gap (see
+    :func:`_gap`) or anything but a letter comes."""
+    word = ""
+    for index, char in enumerate(chars):
+        if not char.text.isalpha() or (
+            index and (char.space_before or _gap(chars[index - 1], char))
+        ):
+            if word:
+                yield word
+            word = ""
+        if char.text.isalpha():
+            word += char.text
+    if word:
+        yield word
+
+
+def _page_words(segments: Sequence[_Segment]) -> frozenset[str]:
+    """Every word on a page, in lowercase."""
+    return frozenset(word.lower() for segment in segments for word in _words(segment.chars))
 
 
 @dataclass(slots=True)
