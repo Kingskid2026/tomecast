@@ -1372,8 +1372,10 @@ class _StopsEarly:
 
     LINE = "The quick brown fox jumps over the lazy dog again and again and"
 
-    def __init__(self) -> None:
+    def __init__(self, spacing: float = 12.0, share: float = 0.3) -> None:
         self.calls: list[int] = []
+        self.spacing = spacing  # points from one line to the next
+        self.share = share  # of the lines it reads
 
     def read(
         self,
@@ -1384,7 +1386,7 @@ class _StopsEarly:
         guard: Callable[[str], str | None],
     ) -> ReadResult:
         self.calls.append(crop.height)
-        lines = max(1, round(crop.height / 24 * 0.3))  # a line every 12 points, at 2x
+        lines = max(1, round(crop.height / (2 * self.spacing) * self.share))  # drawn at 2x
         return ReadResult("\n".join([self.LINE] * lines), 0.0)
 
 
@@ -1453,6 +1455,87 @@ def test_heavy_ink_with_many_marks_that_reads_as_no_text_names_the_page(
         "it read nothing in a box with printed lines"
     )
     assert page.problem == (expected if named else None)
+
+
+def test_a_page_of_heavy_type_the_model_stops_early_on_names_the_page(tmp_path: Path) -> None:
+    """A whole page of bold, worn or blurred type isn't drawn in strokes, as type usually is.
+    When Heron takes it for a picture it isn't sure of, its lines are read as left-out
+    lines. With many marks they're held to a text box's floor (review of #161: they had a
+    floor of 1 character, so a model that stopped 30% of the way down passed, and most of
+    the page was lost without a word). Now the read is tried again and the page is named.
+    (The model here reads the first quarter of the page: its lines are longer than these
+    30 marks, so 30% of them would be enough characters.)"""
+    builder = PageBuilder()
+    for number in range(30):
+        foot = 650 - number * 18
+        for mark in range(30):
+            x = 50 + 8 * mark
+            builder.page.rules.append(Rule(x, foot, 6, 1.5))  # the foot
+            builder.page.rules.append(Rule(x, foot + 6.5, 6, 1.5))  # the top
+            builder.page.rules.append(Rule(x, foot, 1, 8))  # the stem
+    unsure = Region(Label.PICTURE, 0.6, 0, 0, PAGE_WIDTH, PAGE_HEIGHT)
+    document = pdfium.PdfDocument(build_pdf(tmp_path / "heavy.pdf", [builder.page]))
+    reader = _StopsEarly(spacing=18.0, share=0.25)
+    try:
+        image = render_page(document[0], 0)
+        lines = unboxed_text(image, [], image.scale)
+        page = read_page(document, 0, FakeDetector([[unsure]]), reader)
+    finally:
+        document.close()
+    assert lines and not any(line.stroked for line in lines)  # heavy ink, not strokes
+    assert [block.label for block in page.blocks] == [Label.ORPHAN]
+    assert len(reader.calls) == 4  # greedy, warmer, then the two halves
+    assert page.problem is not None
+    assert page.problem.startswith(
+        "printed lines the layout model left out of its boxes: it stopped early"
+    )
+
+
+@pytest.mark.parametrize(
+    ("overhang", "marks"),
+    [(5, 30), (2, 4)],
+    ids=["last-line-tail", "one-word"],
+)
+def test_a_word_a_box_clips_off_its_line_is_read_and_names_the_page(
+    tmp_path: Path, overhang: int, marks: int
+) -> None:
+    """A box that clips a line's last word or two (fewer marks than a left-out line needs
+    to be read on its own, :data:`UNBOXED_MARKS`) lost them without a word (review of
+    #161). Ink that runs on into a box that's read is read however little it is, and the
+    page is named, as for any box cut short."""
+    builder = PageBuilder().ink_lines(10, y=500, marks=25)  # x 54 to 254
+    # One line goes on ``overhang`` marks past the box's right edge (and its 3-point margin).
+    builder.ink_lines(1, y=500 - 2 * 12, x=54 + (25 + overhang - marks) * 8, marks=marks)
+    box = Region(Label.TEXT, 0.95, 50, 388, 54 + 25 * 8 + 1, 512)
+    document = pdfium.PdfDocument(build_pdf(tmp_path / "clipped.pdf", [builder.page]))
+    try:
+        image = render_page(document[0], 0)
+        to_pixel = _page_to_pixel(document[0], image.width, image.height)
+        clipped = unboxed_text(image, [pixel_box(to_pixel, box, CROP_MARGIN)], image.scale)
+        page = read_page(document, 0, FakeDetector([[box]]), FakeReader([_TEN, "aboard."]))
+    finally:
+        document.close()
+    assert 0 < sum(line.marks for line in clipped) < UNBOXED_MARKS  # too few on its own
+    assert [block.text for block in page.blocks] == [_TEN, "aboard."]  # every word kept
+    assert page.blocks[1].label is Label.ORPHAN
+    assert page.problem == CUT_SHORT
+
+
+def test_a_clipped_word_the_model_can_t_read_names_the_page(tmp_path: Path) -> None:
+    """The word a box clipped off its line, read as nothing, still names the page: it's
+    drawn in strokes, as type is, so it's text that wasn't read."""
+    builder = PageBuilder().ink_lines(10, y=500, marks=25)
+    builder.ink_lines(1, y=500 - 2 * 12, x=54 + 25 * 8, marks=2)
+    box = Region(Label.TEXT, 0.95, 50, 388, 54 + 25 * 8 + 1, 512)
+    document = pdfium.PdfDocument(build_pdf(tmp_path / "clipped.pdf", [builder.page]))
+    try:
+        page = read_page(document, 0, FakeDetector([[box]]), FakeReader([_TEN, "[Non-Text]"]))
+    finally:
+        document.close()
+    assert page.problem == (
+        "printed lines the layout model left out of its boxes: "
+        "it read nothing in a box with printed lines"
+    )
 
 
 def _ink_page_only() -> PdfPage:

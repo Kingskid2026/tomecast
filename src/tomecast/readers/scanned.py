@@ -136,26 +136,27 @@ SHORT_LINE = 4.0
 MAX_TOKENS = 4096
 # Printed lines outside every box (read, picture or furniture) are read as boxes of their own
 # (:func:`unboxed_text`, :func:`_left_out_lines`) when they have at least UNBOXED_MARKS marks
-# between them, so an ornament, a row of stars or most page numbers ("16", "- 16 -") alone
-# aren't read, but a heading ("CHAPTER IV") or a line of text is. Lines up to UNBOXED_GROUP
-# line heights apart are read as one box. Ink within UNBOXED_EDGE of the page's edge (a share
-# of its size) is the scan's border; runs of ink taller than UNBOXED_TALLEST points are
-# pictures or shadows, and runs more than UNBOXED_SOLID ink are bars and blots, not type. A
-# page whose ink threshold is under UNBOXED_INK has dark paper (a cloth cover, a photograph),
-# where ink can't be told from the paper's grain, so it isn't checked. Type is drawn in
-# strokes: UNBOXED_STROKES of a line's ink or more lies in pieces of rows no longer than
-# STROKE_SHARE of its height (0.94 in the middle over 9,056 lines on 9 test scans; a mottled
-# background 0.15 to 0.57). On a 284-page Internet Archive scan (1906), Heron left no printed
-# line out but on the back endpaper's library label. With each of Heron's boxes on 10 of its
-# pages left out in turn, every paragraph, heading and running head was found, and one page
-# number of the ten: "[16]", its brackets printed in pieces, is 7 marks. Ink more than
-# UNBOXED_GUTTER line heights apart on a line is in two columns (a gutter, not a word space),
-# so it's never one box: reading across the gutter would mix the columns' lines. A box of
-# lines that aren't stroked with UNBOXED_DOUBTFUL_MARKS marks or more must still read as some
-# text: on the 9 test scans, mottled patches beside the text came to 1 to 3 marks a box, and
-# the one such box of real text (a "WIKISOURCE" logo) to 11. A left-out line level with a
-# box that's read, and no more than UNBOXED_GUTTER line heights from it, runs on into it:
-# that box is narrower than its lines, and the page is named if text is read there.
+# between them, so an ornament, a row of stars or most page numbers ("16", "- 16 -") alone aren't
+# read, but a heading ("CHAPTER IV") or a line of text is. Fewer marks are read when they run on
+# into a box that's read (below): a word the box clipped off its line. Lines up to UNBOXED_GROUP
+# line heights apart are read as one box. Ink within UNBOXED_EDGE of the page's edge (a share of its
+# size) is the scan's border; runs of ink taller than UNBOXED_TALLEST points are pictures or
+# shadows, and runs more than UNBOXED_SOLID ink are bars and blots, not type. A page whose ink
+# threshold is under UNBOXED_INK has dark paper (a cloth cover, a photograph), where ink can't be
+# told from the paper's grain, so it isn't checked. Type is drawn in strokes: UNBOXED_STROKES of a
+# line's ink or more lies in pieces of rows no longer than STROKE_SHARE of its height (0.94 in the
+# middle over 9,056 lines on 9 test scans; a mottled background 0.15 to 0.57). On a 284-page
+# Internet Archive scan (1906), Heron left no printed line out but on the back endpaper's library
+# label. With each of Heron's boxes on 10 of its pages left out in turn, every paragraph, heading
+# and running head was found, and one page number of the ten: "[16]", its brackets printed in
+# pieces, is 7 marks. Ink more than UNBOXED_GUTTER line heights apart on a line is in two columns (a
+# gutter, not a word space), so it's never one box: reading across the gutter would mix the columns'
+# lines. A box of lines that aren't stroked with UNBOXED_DOUBTFUL_MARKS marks or more is held to a
+# text box's floor, as stroked lines are (bold, worn or blurred type can look like that): on the 9
+# test scans, mottled patches beside the text came to 1 to 3 marks a box, and the one such box of
+# real text (a "WIKISOURCE" logo) to 11. Fewer marks than that may read as no text. A left-out line
+# level with a box that's read, and no more than UNBOXED_GUTTER line heights from it, runs on into
+# it: that box is narrower than its lines, and the page is named if text is read there.
 UNBOXED_MARKS = 6
 UNBOXED_EDGE = 0.02
 UNBOXED_TALLEST = 72.0
@@ -179,7 +180,7 @@ CUT_THROUGH_LINES = (
 )
 INK_SHARE = 0.6  # a pixel is ink if it's darker than this share of the paper's brightness
 LIVE_AFTER = 2  # pages read before the time left comes from this machine's own timing
-PIPELINE_VERSION = "9"  # cache key: bump it when reading changes (9: lines in no box read, floors)
+PIPELINE_VERSION = "9"  # cache key: bump it when reading changes (9: left-out lines, repeats)
 # Paragraphs in a column are read as one box up to this many square points: about a million
 # pixels at 144 dpi, within the nine tiles of about 448 x 448 MiniCPM-OCR cuts a picture
 # into, so the text isn't shrunk. Measured on a 1906 book: the same accuracy as box by box,
@@ -1273,10 +1274,9 @@ def read_page(
     # The printed lines of each box (not its margin), to tell a reply that stopped early.
     printed = [printed_lines(image, pixel_box(to_pixel, item.region, 0.0)) for item in planned]
     least = [
-        _left_out_least(found[id(item.region)])
-        if id(item.region) in found and not found[id(item.region)].stroked
-        else fewest_chars(item.region, lines.lines, lines.height / scale, lines.full)
+        _left_out_least(found[id(item.region)], floor) if id(item.region) in found else floor
         for item, lines in zip(planned, printed, strict=True)
+        for floor in [fewest_chars(item.region, lines.lines, lines.height / scale, lines.full)]
     ]
     bands = [number for number, item in enumerate(planned) if item.band is not None]
     together = read_together(
@@ -1338,14 +1338,17 @@ class LeftOut(NamedTuple):
 _NO_TEXT = re.compile(r"\s*\[non-text\]\s*", re.IGNORECASE)
 
 
-def _left_out_least(group: LeftOut) -> int:
-    """The fewest characters a reply should have for a box of left-out lines whose ink isn't
-    drawn in strokes, as type is (:func:`fewest_chars` holds the others to the floor of a
-    text box). A mottled background or a smudge has few marks, and the model finding no text
-    there is no failure: 0. Ink with :data:`UNBOXED_DOUBTFUL_MARKS` marks or more is too
-    like a line of letters to drop without a word (bold or worn type, a heading on a noisy
-    scan): an empty reply there fails, and names the page if no retry reads it: 1."""
-    return 1 if group.marks >= UNBOXED_DOUBTFUL_MARKS else 0
+def _left_out_least(group: LeftOut, floor: int) -> int:
+    """The fewest characters a reply should have for a box of left-out lines, given
+    ``floor``, a text box's (:func:`fewest_chars`). Lines drawn in strokes, as type is, are
+    held to it. So is ink that isn't, with :data:`UNBOXED_DOUBTFUL_MARKS` marks or more: it's
+    too like lines of letters (bold, worn or blurred type on a noisy scan, or a whole page
+    of it under a picture the layout model isn't sure of) to let a reply that stopped early
+    pass, and an empty reply there fails too. A mottled background or a smudge has fewer
+    marks, and the model finding no text there is no failure: 0."""
+    if group.stroked or group.marks >= UNBOXED_DOUBTFUL_MARKS:
+        return max(1, floor)
+    return 0
 
 
 def _left_out_text(
@@ -1401,7 +1404,9 @@ def _left_out_lines(
     top to bottom.
 
     None unless they have :data:`UNBOXED_MARKS` marks or more between them: an ornament, a
-    row of stars or a page number alone isn't read. Lines no more than
+    row of stars or a page number alone isn't read. Fewer marks are read only where they run
+    on into a box that's read (:func:`_runs_into`): a box that clips a line's last word
+    names the page, never loses the word without a word. Lines no more than
     :data:`UNBOXED_GROUP` line heights apart are one box, unless that box would reach into
     another box. Furniture and pictures count as boxes, except a picture the layout model
     isn't sure of (under :data:`FURNITURE_SCORE`), whatever else the page has: it can take
@@ -1419,7 +1424,9 @@ def _left_out_lines(
     read = [pixel_box(to_pixel, item.region, CROP_MARGIN) for item in planned]
     found = unboxed_text(image, boxes, scale)
     if sum(line.marks for line in found) < UNBOXED_MARKS:
-        return []
+        # Too little to read on its own, unless it runs on into a box that's read: then the
+        # box cut a line short by a word or two, and that word is read (naming the page).
+        found = [line for line in found if any(_runs_into(line.box, box) for box in read)]
     groups: list[tuple[LeftOut, int]] = []  # (the box so far, its tallest line)
     for line in found:
         x0, y0, x1, y1 = line.box
