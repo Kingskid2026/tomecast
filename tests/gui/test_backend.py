@@ -1467,6 +1467,82 @@ def test_saved_audio_that_cant_be_reused_is_named_on_the_done_screen(
     )
 
 
+LOST_PROGRESS = (
+    "This book was partly voiced before (3 pieces), but that audio was made with a different "
+    "build of the voice engine or its models and can't be reused"
+)
+
+
+def _stopped_then_upgraded(
+    qtbot: QtBot, backend: Backend, engines: Engines, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Three pieces voiced, the book stopped, then an update to the engine."""
+    engines.block_at = 3
+    backend.goTo("voice")
+    backend.startConversion()
+    qtbot.waitUntil(engines.blocked.is_set)
+    backend.cancelConversion()
+    engines.release.set()
+    qtbot.waitUntil(lambda: bool(engines.made) and engines.made[0].closed)
+    assert len(engines.texts) == 3
+    monkeypatch.setattr(workdirs, "AUDIOCPP_VERSION", "9.9.9")  # an upgrade's new build
+
+
+def test_a_run_stopped_before_the_note_was_shown_says_it_when_started_again(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The window shows the note with the finished book. A run stopped before then (it
+    started from 0% and was cancelled to find out why) mustn't lose it: the next run resumes
+    in the new folder and still says why the older audio wasn't used."""
+    engines = Engines()
+    backend = make_backend(engines)
+    _open(qtbot, backend, _short_book(tmp_path))
+    _stopped_then_upgraded(qtbot, backend, engines, monkeypatch)
+    engines.blocked.clear()
+    engines.release.clear()
+    engines.block_at = 5  # the new run's second piece
+    backend.startConversion()
+    qtbot.waitUntil(engines.blocked.is_set)
+    backend.cancelConversion()
+    engines.release.set()
+    qtbot.waitUntil(lambda: len(engines.made) == 2 and engines.made[1].closed)
+
+    backend.startConversion()
+    qtbot.waitUntil(lambda: backend.screen == "done", timeout=CONVERSION_TIMEOUT)
+
+    assert backend.warnings[0] == (
+        f"{LOST_PROGRESS}, so this book was started again from the first piece."
+    )
+    book = backend._book
+    assert book is not None
+    new_run = engines.texts[3:]
+    assert len(set(new_run)) == _speakable_chunks(book)  # every piece, from the first
+    assert new_run[0] == engines.texts[0]
+
+
+def test_a_run_that_fails_names_the_saved_audio_it_couldnt_reuse(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The error banner says why the book started again, so a failed run doesn't lose the
+    note either; once shown, it isn't said again."""
+    engines = Engines()
+    backend = make_backend(engines)
+    _open(qtbot, backend, _short_book(tmp_path))
+    _stopped_then_upgraded(qtbot, backend, engines, monkeypatch)
+    engines.fail_from = 5  # the new run's second piece
+
+    _convert(qtbot, backend)
+
+    assert backend.screen == "voice"
+    assert backend.errorMessage.endswith(
+        f"{KEPT} {LOST_PROGRESS}, so this book was started again from the first piece."
+    )
+    engines.fail_from = None
+    backend.startConversion()
+    qtbot.waitUntil(lambda: backend.screen == "done", timeout=CONVERSION_TIMEOUT)
+    assert not any("partly voiced before" in warning for warning in backend.warnings)
+
+
 @pytest.mark.parametrize("failure", ["start", "synthesize"])
 def test_engine_errors_show_in_the_banner(
     qtbot: QtBot,

@@ -29,7 +29,17 @@ from format_factory import book_in_format
 from machine_factory import ON_BATTERY, PLUGGED_IN, pin_machine
 from pdf_factory import MARGIN, PAGE_HEIGHT, PAGE_WIDTH, Line, PageBuilder, build_pdf, spans
 
-from tomecast import __version__, cli, listen_back, machine, manifest, ocr, packaging, workdirs
+from tomecast import (
+    __version__,
+    cli,
+    listen_back,
+    machine,
+    manifest,
+    ocr,
+    packaging,
+    voices,
+    workdirs,
+)
 from tomecast import speed as speed_module
 from tomecast.audio import wav_info
 from tomecast.convert import ConversionProgress
@@ -711,6 +721,70 @@ def test_saved_audio_that_cant_be_reused_is_named_and_the_whole_book_is_voiced(
         assert sentence in spoken  # the whole book, every sentence
     assert len(list(tmp_path.glob("*.m4b"))) == 1
     assert old.is_dir()  # the old audio isn't mixed in, nor thrown away
+
+
+def test_the_note_about_saved_audio_that_cant_be_reused_is_said_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Printed, it has been seen: a run that resumes the new folder doesn't say it again."""
+    book = _epub(tmp_path)
+    FakeKokoro.fail_after = 2
+    assert cli.main(["convert", str(book), "--no-gpu"]) == 1
+    monkeypatch.setattr(workdirs, "AUDIOCPP_VERSION", "9.9.9")  # an upgrade's new build
+    FakeKokoro.fail_after = 3  # counts every run's pieces: one more
+    assert cli.main(["convert", str(book), "--no-gpu"]) == 1
+    assert "partly voiced before (2 pieces)" in capsys.readouterr().err
+
+    FakeKokoro.fail_after = None
+    assert cli.main(["convert", str(book), "--no-gpu"]) == 0
+
+    captured = capsys.readouterr()
+    assert "partly voiced before" not in captured.err
+    assert "Picked up where the last run stopped (1 piece" in captured.out
+
+
+def test_doctor_names_a_damaged_premium_voice_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file of the pinned size isn't hashed to see whether it needs downloading, but the
+    doctor hashes it: the premium voice's row says it's damaged, as the Installed list does,
+    not "installed"."""
+    root = tmp_path / "data"
+    model = dataclasses.replace(
+        manifest.MING_Q8, sha256=hashlib.sha256(b"0123456789").hexdigest(), size=10
+    )
+    monkeypatch.setattr(voices, "required_assets", lambda voice, use_gpu: (model,))
+    (root / model.path).parent.mkdir(parents=True)
+    (root / model.path).write_bytes(b"0123456780")  # the same size, one byte changed
+
+    assert cli._premium_state(root, None) == (
+        f"damaged ({model.name}: the size or checksum is wrong), will be downloaded again when "
+        "it's next needed; the graphics cards weren't checked"
+    )
+    (root / model.path).write_bytes(b"0123456789")
+    assert cli._premium_state(root, None).startswith("installed;")
+
+
+def test_doctor_keeps_an_add_ons_licence_and_parts_its_sizes_when_a_file_is_damaged(
+    tmp_path: Path,
+) -> None:
+    """Only the damaged file is downloaded *again*; the ones never downloaded are counted
+    apart, and the licence is still named."""
+    root = tmp_path / "data"
+    layout, ocr_model, vision = manifest.OCR_ADDON.assets
+    (root / layout.path).parent.mkdir(parents=True, exist_ok=True)
+    (root / layout.path).write_bytes(b"not the model")
+
+    state = cli._addon_state(manifest.OCR_ADDON, root)
+
+    again = cli._megabytes(layout.size)
+    new = cli._megabytes(ocr_model.size + vision.size)
+    total = cli._megabytes(layout.size + ocr_model.size + vision.size)
+    assert state.startswith(
+        f"damaged ({layout.name}: the size or checksum is wrong), so {again} will be downloaded "
+        f"again and {new} downloaded when it's next used, after asking ({total} in all, "
+        f"{manifest.OCR_ADDON.licence})"
+    )
 
 
 def test_the_same_book_cant_be_converted_twice_at_once(

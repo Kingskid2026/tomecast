@@ -122,7 +122,13 @@ from tomecast.speed import (
 )
 from tomecast.spoken_check import not_the_builds_fault
 from tomecast.textprep import TextPrep
-from tomecast.workdirs import WorkFolderBusy, exclusive, lost_progress_note, work_folder
+from tomecast.workdirs import (
+    WorkFolderBusy,
+    exclusive,
+    lost_progress_note,
+    lost_progress_told,
+    work_folder,
+)
 
 
 class CliError(Exception):
@@ -658,6 +664,7 @@ def _convert(args: argparse.Namespace) -> int:
     # rollback or the card switched the other way (the audio is keyed by them): say so.
     if unusable := lost_progress_note(workdir):
         print(f"Note: {unusable}", file=sys.stderr)
+        lost_progress_told(workdir)
 
     plan = [chunk for chapter in chunked for chunk in chapter]
     print(
@@ -1185,21 +1192,32 @@ def _local_time(seconds: float) -> str:
     return datetime.datetime.fromtimestamp(seconds).strftime("%Y-%m-%d %H:%M")
 
 
+# A pinned file that's there but whose size or SHA-256 is wrong (changed on disk, or cut
+# short): it isn't used, and it's downloaded again the next time it's needed.
+DAMAGED_AGAIN = "will be downloaded again when it's next needed"
+DAMAGED_STATE = f"damaged (the size or checksum is wrong), {DAMAGED_AGAIN}"
+
+
 def _addon_state(addon: AddOn, root: Path) -> str:
     """For ``tomecast doctor``: ``"installed"``, or what an add-on still needs: its files
-    (``"not installed (171 MB, Apache 2.0; …)"``) and its Python extra, if any."""
+    (``"not installed (171 MB, Apache 2.0; …)"``, and which of them are damaged) and its
+    Python extra, if any."""
     states = {asset: file_state(asset, root) for asset in addon.assets}
-    missing = [asset for asset, state in states.items() if state != "installed"]
+    missing = [asset for asset, state in states.items() if state == "missing"]
+    damaged = [asset for asset, state in states.items() if state == "damaged"]
     needs_extra = f"the {addon.extra} extra: {addon.install_extra}"
-    if not missing:
+    if not missing and not damaged:
         return "installed" if addon.extra_installed() else f"downloaded, but needs {needs_extra}"
-    size = _megabytes(sum(asset.size for asset in missing))
-    damaged = [asset.name for asset, state in states.items() if state == "damaged"]
+    size = _megabytes(sum(asset.size for asset in (*missing, *damaged)))
     if damaged:
+        names = ", ".join(asset.name for asset in damaged)
+        again = _megabytes(sum(asset.size for asset in damaged))
         state = (
-            f"damaged ({', '.join(damaged)}: the size or checksum is wrong), so {size} will be "
-            "downloaded again when it's next used, after asking"
+            f"damaged ({names}: the size or checksum is wrong), so {again} will be downloaded again"
         )
+        if missing:
+            state += f" and {_megabytes(sum(asset.size for asset in missing))} downloaded"
+        state += f" when it's next used, after asking ({size} in all, {addon.licence})"
     else:
         state = f"not installed ({size}, {addon.licence}; downloaded when first used, after asking)"
     return state if addon.extra_installed() else f"{state}; also needs {needs_extra}"
@@ -1210,12 +1228,20 @@ def _premium_state(root: Path, devices: list[GpuDevice] | None) -> str:
     the engine would use has room for it (the scan's rule, :func:`tomecast.machine.recommend`):
     ``"installed; the NVIDIA RTX PRO 1000 has room for it"``. ``devices`` are the cards the
     installed graphics-card build sees (``None``: not known)."""
-    missing = [
+    assets = voices.required_assets(ming.DEFAULT_VOICE, True)
+    missing = [asset for asset in assets if needs_download(asset, root, verify=False)]
+    # A file of the right size isn't hashed by needs_download(verify=False): the Installed
+    # list hashes them all (file_state), so this row must too, or a damaged model would be
+    # "installed" here and "damaged" there.
+    damaged = [
         asset
-        for asset in voices.required_assets(ming.DEFAULT_VOICE, True)
-        if needs_download(asset, root, verify=False)
+        for asset in assets
+        if asset not in missing and not asset.archive and file_state(asset, root) == "damaged"
     ]
-    if not missing:
+    if damaged:
+        names = ", ".join(asset.name for asset in damaged)
+        installed = f"damaged ({names}: the size or checksum is wrong), {DAMAGED_AGAIN}"
+    elif not missing:
         installed = "installed"
     elif any(asset.opt_in for asset in missing):
         size = sum(asset.size for asset in missing) / 1e9
@@ -1234,13 +1260,6 @@ def _premium_state(root: Path, devices: list[GpuDevice] | None) -> str:
         f"(it needs {PREMIUM_MIN_GPU_BYTES / 2**30:.0f} GiB in all and "
         f"{PREMIUM_MIN_FREE_GPU_BYTES / 1e9:.0f} GB free)"
     )
-
-
-# A pinned file that's there but whose size or SHA-256 is wrong (changed on disk, or cut
-# short): it isn't used, and it's downloaded again the next time it's needed.
-DAMAGED_STATE = (
-    "damaged (the size or checksum is wrong), will be downloaded again when it's next needed"
-)
 
 
 def _install_state(asset: Asset, root: Path) -> str:

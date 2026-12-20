@@ -12,8 +12,8 @@ path it was read from), the voice and the settings it was made with. A run whose
 new uses it to see that an older folder holds pieces of the same book in the same voice that
 it can't reuse (made by another engine build, at another speed, or with the graphics card
 switched the other way), and says so (:func:`lost_progress_note`) rather than starting from
-the first piece without a word. Folders from Tomecast 0.2.0 have no note: they're recognised
-by their key, which is made again with 0.2.0's pins.
+the first piece without a word. Folders from Tomecast 0.2.0 and 0.1.x have no note: they're
+recognised by their key, which is made again with those versions' pins.
 """
 
 from __future__ import annotations
@@ -43,18 +43,28 @@ STALE_WORK_DAYS = 14
 BOOK_NOTE = "book.json"
 _NOTE_FORMAT = 1
 
-# What Tomecast 0.2.0 keyed its work folders by (besides the book, the voice and the speed),
-# so a folder it left can be recognised though it has no note: the audio.cpp version and the
-# SHA-256s it pinned. Builds of the engine and of eSpeak NG found in the data folder are tried
-# too, in case 0.2.0 ran an older or newer build than its own.
+# The note left in a run's own folder when it found saved audio it couldn't reuse, until the
+# user has been told (see :func:`lost_progress_note` and :func:`lost_progress_told`).
+UNTOLD_NOTE = "earlier-work.json"
+
+# What Tomecast 0.2.0 and 0.1.x keyed their work folders by (besides the book, the voice and
+# the speed), so a folder they left can be recognised though it has no note: the audio.cpp
+# version and the SHA-256s they pinned. Both used audio.cpp 0.9.4, eSpeak NG 1.52 and the
+# same Kokoro model, and the same key, so only the engine build tells them apart. Builds of
+# the engine and of eSpeak NG found in the data folder are tried too (0.2.0 kept 0.1.x's
+# build in use after an upgrade, and when its own failed its check), in case it ran another
+# build than its own.
 _V020 = "0.2.0"
-_V020_AUDIOCPP = "audiocpp-0.9.4"
-_V020_ENGINES = {
-    "fb4465a856fbae3843ef506706b5dc145300b95f55dc2b2ae068196f570200db": False,  # CPU
-    "8466f9c628d1635e52ccf30e9a8f98dfc1cb7b76093252d762c22f87a0664742": True,  # graphics card
+_V01X = "0.2.0 or earlier"  # 0.1.x's builds: 0.1.x, or 0.2.0 still using them
+_OLD_AUDIOCPP = "audiocpp-0.9.4"
+_OLD_ENGINES = {  # SHA-256: (on the graphics card, the version it says made the folder)
+    "fb4465a856fbae3843ef506706b5dc145300b95f55dc2b2ae068196f570200db": (False, _V020),
+    "8466f9c628d1635e52ccf30e9a8f98dfc1cb7b76093252d762c22f87a0664742": (True, _V020),
+    "13529ee5366daeb13546190ba25e8118f46bece9c8811e7eb113c41bd121a41a": (False, _V01X),
+    "e5d8af8eb6500d87eb2ef94c1bc52be7dfc63b26012ff9abf0adce6f1f960208": (True, _V01X),
 }
-_V020_ESPEAK = "08721baf27d13d461f6be6eed9a65277e70d68234ff484fd8b9897b222cdcb6d"
-_V020_KOKORO = "9a4ca6176460cdc8c7845b804c0bbe85a4791ee3ffff568a3fdadbb708c63f47"
+_OLD_ESPEAK = "08721baf27d13d461f6be6eed9a65277e70d68234ff484fd8b9897b222cdcb6d"
+_OLD_KOKORO = "9a4ca6176460cdc8c7845b804c0bbe85a4791ee3ffff568a3fdadbb708c63f47"
 
 
 class WorkFolderBusy(RuntimeError):
@@ -123,7 +133,7 @@ def work_folder(
     with contextlib.suppress(OSError):
         if _read_note(folder) != note:
             _write_note(folder, note)
-        _recognise_v020(cache, book_digest, book_sha256, voice, str(speed))
+        _recognise_older(cache, book_digest, book_sha256, voice, str(speed))
     return folder
 
 
@@ -133,7 +143,7 @@ class EarlierWork:
     can't reuse."""
 
     folder: Path
-    pieces: int  # chunk audio files in it
+    pieces: int  # pieces of the book with audio in it
     tomecast: str | None  # the version that made it, if known
     why: str  # how it was made differently: "with a different engine build", ...
 
@@ -177,32 +187,61 @@ def lost_progress_note(folder: Path) -> str | None:
     """A sentence for the user when an older work folder holds pieces of this book, in this
     voice, that this run can't reuse (:func:`earlier_work`), or ``None``. The old audio stays
     where it is (it's used again if the old build or setting comes back) until it's been
-    unused for :data:`STALE_WORK_DAYS`; it's never mixed into this run."""
-    found = earlier_work(folder)
-    if not found:
+    unused for :data:`STALE_WORK_DAYS`; it's never mixed into this run.
+
+    The sentence is kept in ``folder`` (:data:`UNTOLD_NOTE`) until :func:`lost_progress_told`
+    says the user has seen it, so a run that's stopped before it could show it (the window
+    shows it with the finished book, or with the error) says it again when it resumes, in
+    the past tense. Never raises: it only helps say what happened."""
+    try:
+        if not _pieces(folder):
+            found = earlier_work(folder)
+            if not found:
+                with contextlib.suppress(OSError):
+                    (folder / UNTOLD_NOTE).unlink(missing_ok=True)
+                return None
+            work = found[0]
+            pieces = f"{work.pieces} piece{'' if work.pieces == 1 else 's'}"
+            by = f", by Tomecast {work.tomecast}"
+            if not work.tomecast or work.tomecast == __version__:
+                by = ""
+            said = f"This book was partly voiced before ({pieces}{by}), but that audio was made "
+            said += f"{work.why} and can't be reused"
+            with contextlib.suppress(OSError):
+                _write_note(folder, {"format": _NOTE_FORMAT, "said": said}, UNTOLD_NOTE)
+            return f"{said}, so the book starts again from the first piece."
+        untold = json.loads((folder / UNTOLD_NOTE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
         return None
-    work = found[0]
-    pieces = f"{work.pieces} piece{'' if work.pieces == 1 else 's'}"
-    by = f", by Tomecast {work.tomecast}" if work.tomecast and work.tomecast != __version__ else ""
-    return (
-        f"This book was partly voiced before ({pieces}{by}), but that audio was made "
-        f"{work.why} and can't be reused, so the book starts again from the first piece."
-    )
+    kept = untold.get("said") if isinstance(untold, dict) else None
+    if not isinstance(kept, str) or not kept:
+        return None
+    return f"{kept}, so this book was started again from the first piece."
+
+
+def lost_progress_told(folder: Path) -> None:
+    """The user has seen :func:`lost_progress_note`'s sentence: it isn't said again when the
+    run in ``folder`` resumes. Never raises."""
+    with contextlib.suppress(OSError):
+        (folder / UNTOLD_NOTE).unlink(missing_ok=True)
 
 
 def _what_differs(mine: Mapping[str, object], theirs: Mapping[str, object]) -> str:
-    """How the audio in ``theirs`` was made differently, to follow "that audio was made"."""
+    """How the audio in ``theirs`` was made differently, to follow "that audio was made".
+    Another Tomecast version may have changed the engine build or a model's pin, or both, so
+    a version alone gets the wording that covers both."""
     if theirs.get("voiced_at") != mine.get("voiced_at"):
         return "at a different speed"
     if theirs.get("use_gpu") != mine.get("use_gpu"):
         return f"with the graphics card switched {'on' if theirs.get('use_gpu') else 'off'}"
-    if theirs.get("tomecast") != mine.get("tomecast"):
-        return "with a different engine build"
     return "with a different build of the voice engine or its models"
 
 
 def _pieces(folder: Path) -> int:
-    return sum(1 for _ in (folder / "chunks").glob("*.wav"))
+    """How many pieces of the book have audio in ``folder``. A chunk's file is named by its
+    ID and a hash of its text, and a chunk voiced again after its text changed leaves its old
+    file beside the new one, so each ID counts once."""
+    return len({wav.stem.rsplit("-", 1)[0] for wav in (folder / "chunks").glob("*.wav")})
 
 
 def _read_note(folder: Path) -> dict[str, object] | None:
@@ -220,12 +259,12 @@ def _read_note(folder: Path) -> dict[str, object] | None:
     return note
 
 
-def _write_note(folder: Path, note: Mapping[str, object]) -> None:
+def _write_note(folder: Path, note: Mapping[str, object], name: str = BOOK_NOTE) -> None:
     """Write the note all at once, keeping the folder's modification time (which says when it
     was last used, for the clean-up of :data:`STALE_WORK_DAYS`)."""
     times = folder.stat()
     with tempfile.NamedTemporaryFile(
-        "w", dir=folder, prefix=f".{BOOK_NOTE}.", delete=False, encoding="utf-8"
+        "w", dir=folder, prefix=f".{name}.", delete=False, encoding="utf-8"
     ) as f:
         try:
             json.dump(note, f, indent=2)
@@ -234,41 +273,44 @@ def _write_note(folder: Path, note: Mapping[str, object]) -> None:
             Path(f.name).unlink(missing_ok=True)
             raise
     try:
-        os.replace(f.name, folder / BOOK_NOTE)
+        os.replace(f.name, folder / name)
     except OSError:
         Path(f.name).unlink(missing_ok=True)
         raise
     os.utime(folder, ns=(times.st_atime_ns, times.st_mtime_ns))
 
 
-def _recognise_v020(
+def _recognise_older(
     cache: Path,
     book_digest: hashlib._Hash,
     book_sha256: str,
     voice: str,
     speed: str,
 ) -> None:
-    """Give a work folder Tomecast 0.2.0 left for this book, in this voice, at this speed its
-    note, so :func:`earlier_work` finds it. 0.2.0 wrote no note, but its key is made again
-    here from its pins (and any engine build in the data folder): only a folder whose name
-    is exactly that key is taken, so no other book's folder can be. 0.2.0 had Kokoro voices
-    only, keyed by name and speed."""
+    """Give a work folder Tomecast 0.2.0 or 0.1.x left for this book, in this voice, at this
+    speed its note, so :func:`earlier_work` finds it. They wrote no note, but their key is
+    made again here from their pins (and any engine or eSpeak NG build in the data folder,
+    including the folders 0.1.x installed them in): only a folder whose name is exactly that
+    key is taken, so no other book's folder can be. They had Kokoro voices only, keyed by
+    name and speed."""
     if ming.is_ming_voice(voice):
         return
     root = cache.parent
-    engines = dict(_V020_ENGINES)
+    engines = dict(_OLD_ENGINES)
     for asset, on_card in ((AUDIOCPP_CPU, False), (AUDIOCPP_VULKAN, True)):
         for build in (root / asset.path).glob("*"):
             if (sha := build_sha256(build)) is not None:
-                engines.setdefault(sha, on_card)
-    espeaks = {_V020_ESPEAK}
-    espeaks.update(
-        sha for build in (root / ESPEAK_NG.path).glob("*") if (sha := build_sha256(build))
-    )
-    for engine, on_card in engines.items():
+                engines.setdefault(sha, (on_card, _V020))
+        for legacy in asset.replaces:  # 0.1.x's own folder, which 0.2.0 kept using
+            if (sha := build_sha256(root / legacy)) is not None:
+                engines.setdefault(sha, (on_card, _V01X))
+    espeaks = {_OLD_ESPEAK}
+    builds = [*(root / ESPEAK_NG.path).glob("*"), *(root / p for p in ESPEAK_NG.replaces)]
+    espeaks.update(sha for build in builds if (sha := build_sha256(build)))
+    for engine, (on_card, version) in engines.items():
         for espeak in espeaks:
-            settings = [voice, speed, f"seed={DEFAULT_SEED}", _V020_AUDIOCPP]
-            settings += [engine, espeak, _V020_KOKORO]
+            settings = [voice, speed, f"seed={DEFAULT_SEED}", _OLD_AUDIOCPP]
+            settings += [engine, espeak, _OLD_KOKORO]
             digest = book_digest.copy()
             digest.update("|".join(settings).encode())
             old = cache / f"convert-{digest.hexdigest()[:16]}"
@@ -276,11 +318,11 @@ def _recognise_v020(
                 note = {
                     "format": _NOTE_FORMAT,
                     "book_sha256": book_sha256,
-                    "book": None,  # where 0.2.0 read it from isn't known
+                    "book": None,  # where it was read from isn't known
                     "voice": voice,
                     "voiced_at": speed,
                     "use_gpu": on_card,
-                    "tomecast": _V020,
+                    "tomecast": version,
                     "settings": settings,
                 }
                 _write_note(old, note)

@@ -95,7 +95,13 @@ from tomecast.readers.scanned import OcrUnavailable, ScannedText
 from tomecast.speed import Speeds, probe
 from tomecast.spoken_check import UncheckableTextError, not_the_builds_fault
 from tomecast.textprep import TextPrep
-from tomecast.workdirs import WorkFolderBusy, exclusive, lost_progress_note, work_folder
+from tomecast.workdirs import (
+    WorkFolderBusy,
+    exclusive,
+    lost_progress_note,
+    lost_progress_told,
+    work_folder,
+)
 
 if TYPE_CHECKING:  # the AI pass is only loaded when it's turned on
     from tomecast.ai.cleanup_pass import ServerFactory
@@ -1083,6 +1089,7 @@ class ConversionWorker(QObject):
         workdir: Path | None = None
         builds: dict[str, Path] = {}
         engine: Engine | None = None
+        unusable: str | None = None
         try:
             self._close_preview_engine()  # one model in memory at a time
             self._system_check()
@@ -1139,7 +1146,9 @@ class ConversionWorker(QObject):
                 builds=builds,
             )  # fmt: skip
             # Saved pieces of this book that this run can't reuse (made by another engine
-            # build, or with the card switched the other way): the done screen's notes say so.
+            # build, or with the card switched the other way): the done screen's notes say
+            # so, or the error banner if the run fails. A run that's stopped first says it
+            # when it's started again (the note stays in the folder until it's been shown).
             if unusable := lost_progress_note(workdir):
                 install_notes = (unusable, *install_notes)
             with exclusive(workdir):
@@ -1191,6 +1200,10 @@ class ConversionWorker(QObject):
                 message += f" {UPDATE_FAILED_NOTE} Start again to make the book with it."
             elif workdir is not None and any((workdir / "chunks").glob("*.wav")):
                 message += " The audio made so far is kept, so starting again continues from there."
+            # Said again now, in the past tense once this run has saved pieces of its own.
+            if unusable and workdir is not None:
+                message += f" {lost_progress_note(workdir) or unusable}"
+                lost_progress_told(workdir)
             self.failed.emit(job.job, message)
             return
         if self._lost_card(job, engine, builds, wait=PROVE_WAIT):  # a finished book counts too
