@@ -79,6 +79,9 @@ MAX_TOTAL_BYTES = 512 * 1024 * 1024
 # markup and three runs in each paragraph, has 44 MB in one part and 1.6 million tags. So a part
 # may be as large as the zip-bomb guard allows (MAX_MEMBER_BYTES), and it's the attributes that
 # are limited, since each takes about 240 bytes once parsed: 64 MB of short ones took 1.9 GB.
+# The XML's end tags don't count toward MarkupBudget's limit on tags (MAX_TAGS), since they
+# cost no memory and they're a third of Word's tags: with six runs in each paragraph, the
+# Complete Works have 62 MB of markup and 2.3 million tags, of which 1.6 million aren't end tags.
 MAX_MARKUP_BYTES = 64 * 1024 * 1024
 MAX_ATTRIBUTES = 2_500_000  # counted by their "="
 
@@ -276,7 +279,7 @@ def _check_zip(path: Path) -> _Checked:
                     raise InvalidEbookError(_damaged(path.name, info.filename, error)) from error
                 damaged.append(info.filename)
                 continue
-            markup.take(info.filename, data)
+            markup.take(info.filename, data, end_tags=not _only_xml(info.filename, types))
             if info.filename in parsed:
                 _refuse_doctype(path.name, info.filename, data)
     source = _without(path, damaged) if damaged else str(path)
@@ -353,6 +356,16 @@ def _parsed_as_xml(name: str, types: dict[str, frozenset[str]] | None) -> bool:
 
 def _always_parsed(name: str) -> bool:
     return name == _CONTENT_TYPES or name.lower().endswith(".rels")
+
+
+def _only_xml(name: str, types: dict[str, frozenset[str]] | None) -> bool:
+    """Whether a part is parsed as XML if it's parsed at all, so its end tags make nothing (see
+    :meth:`MarkupBudget.take`): no type it's given, nor the end of its name, says it may be
+    imported HTML or plain text (see :func:`_imported_kind`)."""
+    if PurePosixPath(name).suffix.lower() in _HTML_SUFFIXES | _TEXT_SUFFIXES:
+        return False
+    declared = types.get(name, frozenset()) if types is not None else frozenset()
+    return not declared & (_HTML_TYPES | _TEXT_TYPES)
 
 
 def _is_text_type(content_type: str) -> bool:
@@ -695,7 +708,7 @@ class _Reader:
         if name in self._unparsed and not isinstance(part, XmlPart):
             self._unparsed.discard(name)
         else:
-            self._markup.take(name, blob)
+            self._markup.take(name, blob, end_tags=not xml)
         if xml and name not in self._doctypes_checked:
             _refuse_doctype(self._name, name, blob)
         return blob

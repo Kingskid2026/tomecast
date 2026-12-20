@@ -1552,16 +1552,23 @@ def test_a_damaged_part_that_holds_text_is_refused_by_name(
 # --- Limits on markup ----------------------------------------------------------------------
 
 
+# Tag bombs of 2.1 million elements (end tags aren't counted): one-letter paragraphs, empty
+# paragraphs, and paragraphs nested in 100 content controls each.
+_TAG_BOMBS = {
+    "one-letter-paragraphs": "<w:p><w:r><w:t>a</w:t></w:r></w:p>" * 700_000,
+    "empty-paragraphs": "<w:p/>" * 2_100_000,
+    "nested": ("<w:sdt><w:sdtContent>" * 100 + "<w:p/>" + "</w:sdtContent></w:sdt>" * 100) * 10_500,
+}
+
+
+@pytest.mark.parametrize("bomb", _TAG_BOMBS)
 def test_dense_markup_is_refused_before_it_is_parsed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bomb: str
 ) -> None:
     """16 MB of one-letter paragraphs, in an 85 KB file, took 450 MB to read. With the real
-    limits, a document of 2.1 million tags is refused before python-docx opens it."""
-    path = _with_body(
-        build_docx(tmp_path / "dense.docx", [("Normal", "Text.")]),
-        "<w:p><w:r><w:t>a</w:t></w:r></w:p>" * 350_000,
-    )
-    assert path.stat().st_size < 200_000
+    limits, a document of 2.1 million elements is refused before python-docx opens it."""
+    path = _with_body(build_docx(tmp_path / "dense.docx", [("Normal", "Text.")]), _TAG_BOMBS[bomb])
+    assert path.stat().st_size < 250_000
 
     def open_document(source: object) -> None:
         raise AssertionError("python-docx opened it")
@@ -1618,9 +1625,96 @@ def test_too_much_markup_in_all_is_refused(tmp_path: Path, monkeypatch: pytest.M
 
 
 def test_too_many_tags_are_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(_markup, "MAX_TAGS", 30_000)  # the empty document has 25,000
+    monkeypatch.setattr(_markup, "MAX_TAGS", 20_000)  # the empty document has 18,700
     path = _with_body(build_docx(tmp_path / "book.docx", []), _paragraph("a") * 2_000)
 
+    with pytest.raises(InvalidEbookError, match="has more text than Tomecast can read safely"):
+        read_docx(path)
+
+
+def _word_and_plain_books(tmp_path: Path, count: int) -> tuple[Path, Path, list[str]]:
+    """The same ``count`` paragraphs of public-domain text, as a DOCX with Word's markup (five
+    runs in each paragraph) and as one without, and the paragraphs."""
+    texts = [ALICE_1, ALICE_2, ALICE_3, ISHMAEL]
+    paragraphs = [f"{n}. {texts[n % len(texts)]}" for n in range(count)]
+    word = _with_body(
+        build_docx(tmp_path / "word.docx", []),
+        "".join(_word_paragraph(text, runs=5) for text in paragraphs),
+    )
+    plain = _with_body(
+        build_docx(tmp_path / "plain.docx", []), "".join(map(_paragraph, paragraphs))
+    )
+    return word, plain, paragraphs
+
+
+def _every_tag(path: Path) -> int:
+    """Every "<" in a DOCX's parts but its pictures, end tags too."""
+    with zipfile.ZipFile(path) as archive:
+        return sum(
+            archive.read(info).count(b"<")
+            for info in archive.infolist()
+            if not _is_picture(info.filename)
+        )
+
+
+def test_end_tags_dont_count_toward_the_limit_on_tags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An end tag ("</w:r>") makes nothing once it's parsed, and Word's markup has a lot of
+    them, so they don't count. A book with Word's markup is read, every paragraph as from
+    the same book without it, while its other tags are within the limit, though with its end
+    tags it's over. One more tag is refused."""
+    word, plain, paragraphs = _word_and_plain_books(tmp_path, 300)
+    monkeypatch.setattr(_markup, "MAX_TAGS", _tags(word))
+    assert _every_tag(word) > _markup.MAX_TAGS * 1.3
+
+    assert paragraphs_of(read_docx(word)) == paragraphs_of(read_docx(plain)) == [paragraphs]
+
+    monkeypatch.setattr(_markup, "MAX_TAGS", _tags(word) - 1)
+    with pytest.raises(
+        InvalidEbookError, match=r"^word\.docx has more text than Tomecast can read safely$"
+    ):
+        read_docx(word)
+
+
+def test_a_word_book_past_two_million_tags_is_read_completely(tmp_path: Path) -> None:
+    """The Complete Works of Shakespeare written in Word, with five runs in each paragraph,
+    has 55 MB of markup and 2.1 million tags. It was refused for its tags, though it reads in
+    730 MB: 650,000 of them are end tags. This book has as many paragraphs (of public-domain
+    text) and tags, and with the real limits every paragraph is read, as from the same book
+    without Word's markup."""
+    word, plain, paragraphs = _word_and_plain_books(tmp_path, 37_000)
+    assert _every_tag(word) > _markup.MAX_TAGS
+
+    assert paragraphs_of(read_docx(word)) == paragraphs_of(read_docx(plain)) == [paragraphs]
+
+
+@pytest.mark.parametrize(
+    ("name", "content_type"),
+    [
+        ("chunk.htm", "text/html"),
+        ("chunk.bin", "text/html"),
+        ("chunk.htm", "application/octet-stream"),
+    ],
+)
+def test_an_imported_file_s_end_tags_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, content_type: str
+) -> None:
+    """Imported HTML is parsed as HTML, whose parser may make an element of an end tag, so
+    all of its tags count. A file is read as HTML by its type or by its name, so either one
+    makes every "<" count."""
+    html = "<html><body>" + "<p>a</p>" * 2_000 + "</body></html>"
+    document = Document()
+    part = Part(PackURI(f"/word/{name}"), content_type, html.encode(), document.part.package)
+    rid = document.part.relate_to(part, RT.A_F_CHUNK)
+    _add_to_body(document, f"<w:altChunk {nsdecls('w', 'r')} r:id='{rid}'/>")
+    path = tmp_path / "book.docx"
+    document.save(str(path))
+    tags = _tags(path, imported=f"word/{name}")
+    monkeypatch.setattr(_markup, "MAX_TAGS", tags)
+    assert paragraphs_of(read_docx(path)) == [["a"] * 2_000]
+
+    monkeypatch.setattr(_markup, "MAX_TAGS", tags - 1)
     with pytest.raises(InvalidEbookError, match="has more text than Tomecast can read safely"):
         read_docx(path)
 
@@ -1651,14 +1745,30 @@ def test_base64_in_text_counts_toward_the_limit_on_markup_in_all(
         read_docx(path)
 
 
-def _tags(path: Path, *, leave_out: str = "") -> int:
-    """The tags (their "<") in every part of a DOCX but its pictures and ``leave_out``."""
+def _tags(path: Path, *, leave_out: str = "", imported: str = "") -> int:
+    """The tags in every part of a DOCX but its pictures and ``leave_out``, counted as the
+    reader counts them: by their "<", but an XML part's end tags ("</") don't count. A part
+    named ``.htm``, or ``imported``, is imported HTML, whose every "<" counts."""
+    tags = 0
     with zipfile.ZipFile(path) as archive:
-        return sum(
-            archive.read(info).count(b"<")
-            for info in archive.infolist()
-            if not info.filename.startswith("word/media/") and info.filename != leave_out
-        )
+        for info in archive.infolist():
+            if _is_picture(info.filename) or info.filename == leave_out:
+                continue
+            html = info.filename.endswith(".htm") or info.filename == imported
+            tags += _xml_tags(archive.read(info), imported=html)
+    return tags
+
+
+def _is_picture(name: str) -> bool:
+    """Whether a part of a DOCX made by python-docx is a picture: the document's own, or the
+    file's thumbnail."""
+    return name.startswith("word/media/") or name == "docProps/thumbnail.jpeg"
+
+
+def _xml_tags(data: bytes, *, imported: bool = False) -> int:
+    """The tags in a part, as the reader counts them: an imported HTML file's every "<", and an
+    XML part's every "<" but its end tags."""
+    return data.count(b"<") - (0 if imported else data.count(b"</"))
 
 
 @pytest.mark.parametrize("imports", [1, 2])
@@ -1717,7 +1827,7 @@ def test_notes_in_a_part_whose_type_says_it_is_a_picture_still_count(
         lambda xml: xml.replace(b"</w:footnotes>", notes.encode() + b"</w:footnotes>"),
     )
     with zipfile.ZipFile(path) as archive:
-        footnotes = archive.read("word/footnotes.xml").count(b"<")
+        footnotes = _xml_tags(archive.read("word/footnotes.xml"))
     monkeypatch.setattr(
         _markup, "MAX_TAGS", _tags(path, leave_out="word/footnotes.xml") + footnotes // 2
     )
@@ -1791,7 +1901,7 @@ def test_a_part_given_two_types_counts_if_either_is_markup(
     markup in it is still refused before python-docx opens the file."""
     path = _with_body(
         build_docx(tmp_path / "dense.docx", [("Normal", "Text.")]),
-        "<w:p><w:r><w:t>a</w:t></w:r></w:p>" * 350_000,
+        _TAG_BOMBS["one-letter-paragraphs"],
     )
     _rewrite_part(
         path,
