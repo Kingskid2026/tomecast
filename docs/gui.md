@@ -118,7 +118,7 @@ A scanned PDF (pages that are pictures with no text, or with only a stamp of sma
 | `scanStatus` | string | `"ABOUT 32 MIN LEFT · 1 PAGE COULDN’T BE READ"` |
 | `scanPages`, `scanDone` | int | the pages to read, and how many are read |
 | `scanCurrent` | int | the page being read (its dot is the accent), or -1 (downloading, starting) |
-| `scanUnread` | list of int | positions among the pages read that couldn't be read in full (the model looped or stopped early, or the layout model left printed lines out of its boxes): their dots stay dim |
+| `scanUnread` | list of int | positions among the pages read that couldn't be read in full (the model looped or stopped early, or couldn't read printed lines the layout model left out of its boxes, or a layout box cut its lines short): their dots stay dim |
 | `scanFile` | string | the file name in capitals, for the footer while reading (the question keeps NO BOOK YET, as in the mockup) |
 
 | Slot | Does |

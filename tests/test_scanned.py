@@ -25,6 +25,7 @@ from pdf_factory import (
     PageBuilder,
     PdfPage,
     Picture,
+    Rule,
     build_pdf,
     spans,
     wrap,
@@ -1022,26 +1023,32 @@ def test_header_and_footer_lines_are_read_together_when_the_model_keeps_them_apa
 
 def _printed(width: int, height: int, lines: Sequence[tuple[int, int, int, int]]) -> list[str]:
     """Rows of a picture (for :func:`_image`) with lines of letter-like marks: each ``(top,
-    left, marks, rows)`` is a line ``rows`` tall from ``top``, with ``marks`` marks four
-    columns wide and two apart from ``left``. Each mark is an "L", as thin as type is."""
+    left, marks, rows)`` is a line ``rows`` tall from ``top``, with ``marks`` marks two
+    columns wide and four apart from ``left``. Each mark is an "L", as thin as type is."""
     grid = [["."] * width for _ in range(height)]
     for top, left, marks, rows in lines:
         for mark in range(marks):
             x = left + 6 * mark
             for row in range(top, top + rows):
                 grid[row][x] = "#"
-            for column in range(x, x + 4):
-                grid[top + rows - 1][column] = "#"
+            grid[top + rows - 1][x + 1] = "#"
     return ["".join(row) for row in grid]
 
 
-def test_printed_lines_outside_every_box_are_counted_with_their_marks() -> None:
+def _found(image: PageImage, boxes: Sequence[tuple[int, int, int, int]] = ()) -> list[Any]:
+    return [(line.box, line.marks, line.stroked) for line in unboxed_text(image, boxes, 1.0)]
+
+
+def test_printed_lines_outside_every_box_are_found_with_where_they_are() -> None:
     lines = [(5, 10, 8, 6), (15, 80, 2, 6), (45, 10, 8, 6)]  # a line, a page number, a line
     image = _image(_printed(100, 60, lines))
-    assert unboxed_text(image, [], 1.0) == (3, 18)
+    first = ((10, 5, 54, 11), 8, True)
+    number = ((80, 15, 88, 21), 2, True)
+    last = ((10, 45, 54, 51), 8, True)
+    assert _found(image) == [first, number, last]
     # The boxes' lines are left out: the first line's box, then every one.
-    assert unboxed_text(image, [(5, 3, 60, 12)], 1.0) == (2, 10)
-    assert unboxed_text(image, [(5, 3, 60, 12), (5, 43, 60, 52), (75, 13, 95, 22)], 1.0) == (0, 0)
+    assert _found(image, [(5, 3, 60, 12)]) == [number, last]
+    assert _found(image, [(5, 3, 60, 12), (5, 43, 60, 52), (75, 13, 95, 22)]) == []
 
 
 def test_rules_bars_shadows_and_the_scan_s_border_are_not_printed_lines() -> None:
@@ -1055,7 +1062,57 @@ def test_rules_bars_shadows_and_the_scan_s_border_are_not_printed_lines() -> Non
         for row in range(20, 26):
             grid[row][column] = "#"  # a bar: solid ink, not type
     image = _image(["".join(row) for row in grid])
-    assert unboxed_text(image, [], 1.0) == (1, 8)  # only the line of marks
+    assert _found(image) == [((10, 5, 54, 11), 8, True)]  # only the line of marks
+
+
+def test_a_line_running_into_a_box_is_cut_where_it_meets_it() -> None:
+    """A line left out beside a box, or above its top and beside it, is cut in two there, so
+    reading it doesn't read the box's own lines again."""
+    image = _image(_printed(100, 40, [(5, 10, 14, 6)]))  # marks from column 10 to 89
+    box = (40, 8, 70, 30)  # covers the marks from column 40 to 70, below their tops
+    assert _found(image, [box]) == [
+        ((10, 5, 36, 11), 5, True),
+        ((40, 5, 65, 8), 5, True),  # the tops of the marks above the box
+        ((70, 5, 90, 11), 4, True),
+    ]
+
+
+def test_a_mottled_background_is_not_drawn_in_strokes_as_type_is() -> None:
+    """Patches of a stained or mottled page, darker than the ink threshold, can make runs of
+    rows as tall as type and not solid. Their ink lies in long stretches across the rows, so
+    they aren't ``stroked``; the letters beside them are."""
+    grid = [list(row) for row in _printed(100, 40, [(5, 10, 8, 9)])]
+    for left, top in ((8, 22), (30, 25), (55, 23), (75, 27)):  # staggered streaks
+        for row in range(top, top + 3):
+            for column in range(left, left + 16):
+                grid[row][column] = "#"
+    image = _image(["".join(row) for row in grid])
+    found = unboxed_text(image, [], 1.0)
+    assert [(line.marks, line.stroked) for line in found] == [(8, True), (4, False)]
+
+
+def test_a_line_with_a_column_gutter_in_it_is_two_parts() -> None:
+    """Ink more than two line heights apart on one line is in two columns: each side is a
+    part of its own, so reading it never mixes the columns."""
+    image = _image(_printed(100, 20, [(5, 5, 5, 6), (5, 60, 5, 6)]))
+    assert _found(image) == [((5, 5, 31, 11), 5, True), ((60, 5, 86, 11), 5, True)]
+    # A word space (here a mark's gap, under two line heights) stays one part.
+    near = _image(_printed(100, 20, [(5, 5, 5, 6), (5, 38, 5, 6)]))
+    assert _found(near) == [((5, 5, 64, 11), 10, True)]
+
+
+def test_a_stain_beside_a_heading_doesn_t_make_it_look_like_a_stain() -> None:
+    """A heading and a stain on the same rows, a gutter apart: whether ink is drawn in
+    strokes is measured for each part, so the heading still looks like type."""
+    grid = [list(row) for row in _printed(100, 20, [(5, 5, 8, 6)])]
+    for row in range(6, 9):
+        for column in range(70, 95):
+            grid[row][column] = "#"
+    image = _image(["".join(row) for row in grid])
+    assert [(line.marks, line.stroked) for line in unboxed_text(image, [], 1.0)] == [
+        (8, True),
+        (1, False),
+    ]
 
 
 def _ink_page(tmp_path: Path) -> Path:
@@ -1068,23 +1125,46 @@ HEADING = Region(Label.SECTION_HEADER, 0.9, 145, 555, 275, 577)
 PARAGRAPH = Region(Label.TEXT, 0.95, 50, 388, 300, 512)
 
 
-def test_a_heading_the_layout_model_left_out_flags_its_page(tmp_path: Path) -> None:
-    """Text in no box is never read, so its page is named as read only in part, as a page
-    whose box the model stopped early on is (the module docstring, step 3)."""
+def test_a_heading_the_layout_model_left_out_is_read_where_it_is(tmp_path: Path) -> None:
+    """Printed lines in no box are found, and read as a box of their own, in their place on
+    the page: the page isn't named, and no word is lost (ocr-unboxed-lines-named-not-read:
+    a part's title over a chapter's heading was found and counted, but never read)."""
     document = pdfium.PdfDocument(_ink_page(tmp_path))
+    reader = _two_reads()
     try:
         whole = read_page(document, 0, FakeDetector([[HEADING, PARAGRAPH]]), _two_reads())
-        left_out = read_page(document, 0, FakeDetector([[PARAGRAPH]]), FakeReader([_TEN]))
+        left_out = read_page(document, 0, FakeDetector([[PARAGRAPH]]), reader)
     finally:
         document.close()
     assert whole.problem is None and whole.missed is None
-    assert left_out.missed == (
-        "the layout model left a printed line out of its boxes, so it wasn't read"
+    assert left_out.problem is None and left_out.missed is None
+    assert [block.text for block in left_out.blocks] == ["CHAPTER IV", _TEN]
+    heading = left_out.blocks[0]
+    assert heading.label is Label.ORPHAN and heading.role is Role.BODY
+    # The box read is where the heading's ink is: inside its box, on the page.
+    x0, y0, x1, y1 = heading.box
+    assert HEADING.x0 <= x0 < x1 <= HEADING.x1 and HEADING.y0 <= y0 < y1 <= HEADING.y1
+    crop = reader.calls[0][0]
+    assert crop.height == pytest.approx(2 * (y1 - y0 + 2 * CROP_MARGIN), abs=3)
+    spoken = "\n".join(block.text for block in ScannedText({0: left_out}).pages[0].blocks)
+    assert _words(spoken) == _words("CHAPTER IV\n" + _TEN)
+
+
+def test_a_left_out_line_the_model_can_t_read_flags_its_page(tmp_path: Path) -> None:
+    """Only a read that fails names the page: here the model reads nothing in the heading's
+    box, however it's asked, so the page is named, and the paragraph is kept."""
+    document = pdfium.PdfDocument(_ink_page(tmp_path))
+    try:
+        page = read_page(document, 0, FakeDetector([[PARAGRAPH]]), FakeReader(["", "", _TEN]))
+    finally:
+        document.close()
+    assert page.problem == (
+        "printed lines the layout model left out of its boxes: "
+        "it read nothing in a box with printed lines"
     )
-    assert left_out.problem == left_out.missed
-    assert [block.text for block in left_out.blocks] == [_TEN]  # what was read is kept
-    with pytest.raises(OcrProblem, match="left printed lines out"):
-        ScannedText({0: left_out})
+    assert [block.text for block in page.blocks] == ["", _TEN]
+    with pytest.raises(OcrProblem, match="printed lines the layout model left out"):
+        ScannedText({0: page})
 
 
 _TEN = "\n".join(f"Line {number} of the paragraph." for number in range(1, 11))
@@ -1094,30 +1174,29 @@ def _two_reads() -> FakeReader:
     return FakeReader(["CHAPTER IV", _TEN])
 
 
-def test_a_page_of_text_taken_for_an_unsure_picture_is_flagged_not_skipped(
+def test_a_page_of_text_taken_for_an_unsure_picture_is_read_not_skipped(
     tmp_path: Path,
 ) -> None:
-    """The layout model can take a faint or decorated page of text for a picture. Nothing on
-    it is read, but its printed lines are found, and the page is named. A picture it's sure
-    of (a plate) is left alone, and so is a page with no ink (a blank page)."""
+    """The layout model can take a faint or decorated page of text for a picture. Its printed
+    lines are found and read, so nothing is lost and the page isn't named. A picture it's
+    sure of (a plate) is left alone, and so is a page with no ink (a blank page)."""
     path = build_pdf(tmp_path / "pages.pdf", [_ink_page_only(), _scan()])
     document = pdfium.PdfDocument(path)
     whole = Region(Label.PICTURE, 0.6, 0, 0, PAGE_WIDTH, PAGE_HEIGHT)
     sure = replace(whole, score=0.95)
     reader = FakeReader([])
     try:
-        unsure_page = read_page(document, 0, FakeDetector([[whole]]), reader)
+        unsure_page = read_page(document, 0, FakeDetector([[whole]]), _two_reads())
         plate = read_page(document, 0, FakeDetector([[sure]]), reader)
         blank = read_page(document, 1, FakeDetector([[whole]]), reader)
-        no_boxes = read_page(document, 0, FakeDetector([[]]), reader)
+        no_boxes = read_page(document, 0, FakeDetector([[]]), _two_reads())
     finally:
         document.close()
-    assert unsure_page.blocks == () and reader.calls == []  # never sent to the model
-    assert unsure_page.missed == (
-        "the layout model left 11 printed lines out of its boxes, so they weren't read"
-    )
-    assert no_boxes.missed == unsure_page.missed
-    assert plate.missed is None and blank.missed is None
+    for page in (unsure_page, no_boxes):
+        assert [block.text for block in page.blocks] == ["CHAPTER IV", _TEN]
+        assert page.problem is None
+    assert plate.blocks == () and blank.blocks == () and reader.calls == []
+    assert plate.problem is None and blank.problem is None
 
 
 @pytest.mark.parametrize(
@@ -1129,27 +1208,350 @@ def test_a_page_of_text_taken_for_an_unsure_picture_is_flagged_not_skipped(
     ],
     ids=["unsure-header", "heading", "furniture"],
 )
-def test_text_under_an_unsure_picture_is_flagged_whatever_else_the_page_has(
+def test_text_under_an_unsure_picture_is_read_whatever_else_the_page_has(
     tmp_path: Path, heading: Region, reads: list[str]
 ) -> None:
     """A chapter's opening page whose body the layout model took for a picture it isn't sure
-    of: the heading is read (or left as furniture), and the body's ten lines aren't, so the
-    page is named, whether or not something else on it was read. Under a picture it's sure
-    of (a plate), nothing is flagged."""
+    of: the heading is read (or left as furniture), and the body's ten lines are read too,
+    after it. Under a picture it's sure of (a plate), nothing more is read."""
     document = pdfium.PdfDocument(_ink_page(tmp_path))
     unsure = replace(PARAGRAPH, label=Label.PICTURE, score=0.6)
     sure = replace(unsure, score=0.95)
     try:
-        page = read_page(document, 0, FakeDetector([[heading, unsure]]), FakeReader(reads))
+        page = read_page(document, 0, FakeDetector([[heading, unsure]]), FakeReader([*reads, _TEN]))
         plate = read_page(document, 0, FakeDetector([[heading, sure]]), FakeReader(reads))
     finally:
         document.close()
-    assert [block.text for block in page.blocks] == reads  # what was read is kept
-    assert page.missed == (
-        "the layout model left 10 printed lines out of its boxes, so they weren't read"
+    assert [block.text for block in page.blocks] == [*reads, _TEN]
+    assert page.problem is None
+    assert [block.text for block in plate.blocks] == reads and plate.problem is None
+
+
+def test_two_columns_under_an_unsure_picture_are_read_column_by_column(
+    tmp_path: Path,
+) -> None:
+    """A two-column page the layout model took for one picture it isn't sure of, with the
+    columns' lines level: each column is read as a box of its own, left then right, and
+    never one box across the gutter, where the model could read across the columns."""
+    builder = PageBuilder().ink_lines(10, y=500, x=50, marks=12)
+    builder.ink_lines(10, y=500, x=320, marks=12)
+    document = pdfium.PdfDocument(build_pdf(tmp_path / "columns.pdf", [builder.page]))
+    whole = Region(Label.PICTURE, 0.6, 0, 0, PAGE_WIDTH, PAGE_HEIGHT)
+    left = "\n".join(f"Left line {number}." for number in range(1, 11))
+    right = "\n".join(f"Right line {number}." for number in range(1, 11))
+    try:
+        page = read_page(document, 0, FakeDetector([[whole]]), FakeReader([left, right]))
+    finally:
+        document.close()
+    assert [block.text for block in page.blocks] == [left, right]
+    assert page.problem is None
+    first, second = (block.box for block in page.blocks)
+    assert first[2] < 200 < second[0]  # one box each side of the gutter
+
+
+def _mottled_page() -> PdfPage:
+    """Ten lines of type in :data:`PARAGRAPH`'s box, and under it a band of staggered streaks
+    (a stain, a mottled background): as tall as type, not solid, with seven pieces."""
+    builder = PageBuilder().ink_lines(10, y=500)
+    for number in range(7):
+        builder.page.rules.append(Rule(60 + 34 * number, 200 + 1.5 * (number % 3), 24, 2.0))
+    return builder.page
+
+
+@pytest.mark.parametrize(
+    ("reply", "kept"),
+    [
+        ("", ""),
+        ("[Non-Text]", ""),  # MiniCPM-OCR's answer for a picture with no text
+        ("-", ""),  # guesses at the ink, as on the mottled test page: "-", "i"
+        ("i", ""),
+        ("THE END", "THE END"),  # bold type: kept
+    ],
+    ids=["empty", "non-text", "dash", "one-letter", "bold-type"],
+)
+def test_a_mottled_background_outside_the_boxes_is_not_named(
+    tmp_path: Path, reply: str, kept: str
+) -> None:
+    """Ink outside the boxes that isn't drawn in strokes, as type is (a stained or mottled
+    page: ocr-unboxed-lines-named-not-read's false alarm), is still read, in case it's bold
+    type, but the model finding no text in it is no failure: the page isn't named. What the
+    model reads there is kept, unless it's no text or a guess at the ink."""
+    path = build_pdf(tmp_path / "mottled.pdf", [_mottled_page()])
+    document = pdfium.PdfDocument(path)
+    reader = FakeReader([_TEN, reply])
+    try:
+        page = read_page(document, 0, FakeDetector([[PARAGRAPH]]), reader)
+    finally:
+        document.close()
+    assert page.problem is None and page.missed is None
+    assert [block.text for block in page.blocks] == [_TEN, kept]
+    assert len(reader.calls) == 2  # an empty reply there isn't read again
+    ScannedText({0: page})  # not refused
+
+
+def test_a_left_out_heading_the_model_says_has_no_text_flags_its_page(tmp_path: Path) -> None:
+    """Lines drawn in strokes, as type is, that the model says hold no text ("[Non-Text]"):
+    nothing is spoken for them, and the page is named."""
+    document = pdfium.PdfDocument(_ink_page(tmp_path))
+    try:
+        page = read_page(document, 0, FakeDetector([[PARAGRAPH]]), FakeReader(["[Non-Text]", _TEN]))
+    finally:
+        document.close()
+    assert [block.text for block in page.blocks] == ["", _TEN]
+    assert page.problem == (
+        "printed lines the layout model left out of its boxes: "
+        "it read nothing in a box with printed lines"
     )
-    assert page.problem == page.missed
-    assert plate.missed is None and plate.problem is None
+
+
+CUT_SHORT = (
+    "a box the layout model drew cut its printed lines short, so part of them was read apart "
+    "from the rest and may be out of order"
+)
+
+
+def test_a_box_narrower_than_its_lines_names_the_page(tmp_path: Path) -> None:
+    """Heron's box ends part of the way along its lines (review of #161). The lines' ends
+    outside it are read as a box of their own, so no word is lost, but after the box: every
+    line's end would be spoken after all their starts. That page is named, as it was before
+    left-out lines were read, never garbled without a word."""
+    builder = PageBuilder().ink_lines(10, y=500)  # marks from x = 54 to 294
+    narrow = Region(Label.TEXT, 0.95, 50, 388, 200, 512)
+    starts = "\n".join(f"The start of line {number} of the paragraph," for number in range(1, 11))
+    ends = "\n".join(f"and the end of line {number}." for number in range(1, 11))
+    document = pdfium.PdfDocument(build_pdf(tmp_path / "narrow.pdf", [builder.page]))
+    try:
+        page = read_page(document, 0, FakeDetector([[narrow]]), FakeReader([starts, ends]))
+    finally:
+        document.close()
+    assert [block.text for block in page.blocks] == [starts, ends]  # every word kept
+    assert page.blocks[1].label is Label.ORPHAN
+    assert page.problem == CUT_SHORT
+    with pytest.raises(OcrProblem, match="out of order"):
+        ScannedText({0: page})
+
+
+def test_a_column_left_out_beside_a_box_is_not_cut_short(tmp_path: Path) -> None:
+    """A column Heron left out, a gutter from the column it boxed, isn't a box cut short:
+    it's read after it, and the page isn't named."""
+    builder = PageBuilder().ink_lines(10, y=500, x=50, marks=12)  # x 50 to 146
+    builder.ink_lines(10, y=500, x=230, marks=12)  # x 230 to 326: a gutter of 84 points
+    left = Region(Label.TEXT, 0.95, 45, 388, 150, 512)
+    left_text = "\n".join(f"Left line {number} of the page." for number in range(1, 11))
+    right_text = "\n".join(f"Right line {number} of the page." for number in range(1, 11))
+    document = pdfium.PdfDocument(build_pdf(tmp_path / "columns.pdf", [builder.page]))
+    try:
+        page = read_page(document, 0, FakeDetector([[left]]), FakeReader([left_text, right_text]))
+    finally:
+        document.close()
+    assert [block.text for block in page.blocks] == [left_text, right_text]
+    assert page.problem is None
+
+
+def test_a_stain_beside_a_box_that_reads_as_no_text_is_not_named(tmp_path: Path) -> None:
+    """Mottled ink level with a box and close to it runs on into it as a line would, but the
+    model finds no text there: nothing is out of order, so the page isn't named."""
+    builder = PageBuilder().ink_lines(10, y=500)
+    for number in range(7):  # streaks just right of the paragraph's box, on its rows
+        builder.page.rules.append(Rule(306 + 10 * number, 450 + 1.5 * (number % 3), 8, 2.0))
+    document = pdfium.PdfDocument(build_pdf(tmp_path / "stain.pdf", [builder.page]))
+    reader = FakeReader([_TEN, "[Non-Text]"])
+    try:
+        page = read_page(document, 0, FakeDetector([[PARAGRAPH]]), reader)
+    finally:
+        document.close()
+    assert len(reader.calls) == 2  # the stain was read
+    assert [block.text for block in page.blocks] == [_TEN, ""]
+    assert page.problem is None
+
+
+class _StopsEarly:
+    """A model that reads only the first 30% of whatever lines it's shown, however asked."""
+
+    LINE = "The quick brown fox jumps over the lazy dog again and again and"
+
+    def __init__(self, spacing: float = 12.0, share: float = 0.3) -> None:
+        self.calls: list[int] = []
+        self.spacing = spacing  # points from one line to the next
+        self.share = share  # of the lines it reads
+
+    def read(
+        self,
+        crop: Crop,
+        *,
+        max_tokens: int,
+        temperature: float,
+        guard: Callable[[str], str | None],
+    ) -> ReadResult:
+        self.calls.append(crop.height)
+        lines = max(1, round(crop.height / (2 * self.spacing) * self.share))  # drawn at 2x
+        return ReadResult("\n".join([self.LINE] * lines), 0.0)
+
+
+def test_a_left_out_column_the_model_stops_early_on_names_the_page(tmp_path: Path) -> None:
+    """A page of text Heron took for a picture it isn't sure of is read as left-out lines.
+    They're held to a text box's floor (review of #161: they had a heading's, 0.35 of the
+    line, against 0.6), so a model that stops a third of the way down is asked again, and
+    the page is named when it still stops: before, the read passed and most of the page was
+    lost without a word."""
+    builder = PageBuilder().ink_lines(30, y=600, x=50, marks=40)
+    unsure = Region(Label.PICTURE, 0.6, 0, 0, PAGE_WIDTH, PAGE_HEIGHT)
+    document = pdfium.PdfDocument(build_pdf(tmp_path / "column.pdf", [builder.page]))
+    reader = _StopsEarly()
+    try:
+        page = read_page(document, 0, FakeDetector([[unsure]]), reader)
+    finally:
+        document.close()
+    assert [block.label for block in page.blocks] == [Label.ORPHAN]
+    assert len(reader.calls) == 4  # greedy, warmer, then the two halves
+    assert page.problem is not None
+    assert page.problem.startswith(
+        "printed lines the layout model left out of its boxes: it stopped early"
+    )
+    box = Region(Label.ORPHAN, 0.0, 50, 250, 370, 610)
+    assert fewest_chars(box, 30, 8.0, 30.0) == fewest_chars(
+        replace(box, label=Label.TEXT), 30, 8.0, 30.0
+    )
+
+
+def _bold_line(marks: int) -> PdfPage:
+    """:func:`_ink_page_only`'s paragraph, and over it a line of ``marks`` heavy marks: each
+    a thick bar at the top and the foot and a thin stem, so most of its ink lies in long
+    stretches across the rows, as bold type's can on a noisy scan. Not drawn in strokes."""
+    builder = PageBuilder().ink_lines(10, y=500)
+    for mark in range(marks):
+        x = 150 + 8 * mark
+        builder.page.rules.append(Rule(x, 556, 6, 1.5))  # the foot
+        builder.page.rules.append(Rule(x, 562.5, 6, 1.5))  # the top
+        builder.page.rules.append(Rule(x, 556, 1, 8))  # the stem
+    return builder.page
+
+
+@pytest.mark.parametrize(("marks", "named"), [(10, True), (7, False)], ids=["many", "few"])
+def test_heavy_ink_with_many_marks_that_reads_as_no_text_names_the_page(
+    tmp_path: Path, marks: int, named: bool
+) -> None:
+    """Ink outside the boxes that isn't drawn in strokes, as type is, but has many marks
+    (bold or worn type, a heading on a noisy scan) must read as some text: "[Non-Text]"
+    there names the page (review of #161). With few marks (a mottled background's patches)
+    it's no failure."""
+    path = build_pdf(tmp_path / "bold.pdf", [_bold_line(marks)])
+    document = pdfium.PdfDocument(path)
+    try:
+        image = render_page(document[0], 0)
+        to_pixel = _page_to_pixel(document[0], image.width, image.height)
+        heading = [
+            line for line in unboxed_text(image, [pixel_box(to_pixel, PARAGRAPH, CROP_MARGIN)], 2.0)
+        ]
+        page = read_page(document, 0, FakeDetector([[PARAGRAPH]]), FakeReader(["[Non-Text]", _TEN]))
+    finally:
+        document.close()
+    assert [(line.marks, line.stroked) for line in heading] == [(marks, False)]
+    assert [block.text for block in page.blocks] == ["", _TEN]
+    expected = (
+        "printed lines the layout model left out of its boxes: "
+        "it read nothing in a box with printed lines"
+    )
+    assert page.problem == (expected if named else None)
+
+
+def test_a_page_of_heavy_type_the_model_stops_early_on_names_the_page(tmp_path: Path) -> None:
+    """A whole page of bold, worn or blurred type isn't drawn in strokes, as type usually is.
+    When Heron takes it for a picture it isn't sure of, its lines are read as left-out
+    lines. With many marks they're held to a text box's floor (review of #161: they had a
+    floor of 1 character, so a model that stopped 30% of the way down passed, and most of
+    the page was lost without a word). Now the read is tried again and the page is named.
+    (The model here reads the first quarter of the page: its lines are longer than these
+    30 marks, so 30% of them would be enough characters.)"""
+    builder = PageBuilder()
+    for number in range(30):
+        foot = 650 - number * 18
+        for mark in range(30):
+            x = 50 + 8 * mark
+            builder.page.rules.append(Rule(x, foot, 6, 1.5))  # the foot
+            builder.page.rules.append(Rule(x, foot + 6.5, 6, 1.5))  # the top
+            builder.page.rules.append(Rule(x, foot, 1, 8))  # the stem
+    unsure = Region(Label.PICTURE, 0.6, 0, 0, PAGE_WIDTH, PAGE_HEIGHT)
+    document = pdfium.PdfDocument(build_pdf(tmp_path / "heavy.pdf", [builder.page]))
+    reader = _StopsEarly(spacing=18.0, share=0.25)
+    try:
+        image = render_page(document[0], 0)
+        lines = unboxed_text(image, [], image.scale)
+        page = read_page(document, 0, FakeDetector([[unsure]]), reader)
+    finally:
+        document.close()
+    assert lines and not any(line.stroked for line in lines)  # heavy ink, not strokes
+    assert [block.label for block in page.blocks] == [Label.ORPHAN]
+    assert len(reader.calls) == 4  # greedy, warmer, then the two halves
+    assert page.problem is not None
+    assert page.problem.startswith(
+        "printed lines the layout model left out of its boxes: it stopped early"
+    )
+
+
+@pytest.mark.parametrize(
+    ("overhang", "marks"),
+    [(5, 30), (2, 4)],
+    ids=["last-line-tail", "one-word"],
+)
+def test_a_word_a_box_clips_off_its_line_is_read_and_names_the_page(
+    tmp_path: Path, overhang: int, marks: int
+) -> None:
+    """A box that clips a line's last word or two (fewer marks than a left-out line needs
+    to be read on its own, :data:`UNBOXED_MARKS`) lost them without a word (review of
+    #161). Ink that runs on into a box that's read is read however little it is, and the
+    page is named, as for any box cut short."""
+    builder = PageBuilder().ink_lines(10, y=500, marks=25)  # x 54 to 254
+    # One line goes on ``overhang`` marks past the box's right edge (and its 3-point margin).
+    builder.ink_lines(1, y=500 - 2 * 12, x=54 + (25 + overhang - marks) * 8, marks=marks)
+    box = Region(Label.TEXT, 0.95, 50, 388, 54 + 25 * 8 + 1, 512)
+    document = pdfium.PdfDocument(build_pdf(tmp_path / "clipped.pdf", [builder.page]))
+    try:
+        image = render_page(document[0], 0)
+        to_pixel = _page_to_pixel(document[0], image.width, image.height)
+        clipped = unboxed_text(image, [pixel_box(to_pixel, box, CROP_MARGIN)], image.scale)
+        page = read_page(document, 0, FakeDetector([[box]]), FakeReader([_TEN, "aboard."]))
+    finally:
+        document.close()
+    assert 0 < sum(line.marks for line in clipped) < UNBOXED_MARKS  # too few on its own
+    assert [block.text for block in page.blocks] == [_TEN, "aboard."]  # every word kept
+    assert page.blocks[1].label is Label.ORPHAN
+    assert page.problem == CUT_SHORT
+
+
+def test_a_drop_cap_left_out_of_its_paragraph_s_box_is_read_and_names_the_page(
+    tmp_path: Path,
+) -> None:
+    """A drop cap is one mark. Left out of its paragraph's box (as on the torture test's
+    page 7 on the RTX 3090 desktop), it was never read: the chapter started "or a minute",
+    and nothing was said. Now its letter is read and the page is named."""
+    builder = PageBuilder().ink_lines(10, y=500, x=90, marks=25)
+    builder.ink_lines(1, y=476, x=50, marks=1, size=30)  # a letter three lines tall
+    box = Region(Label.TEXT, 0.95, 86, 388, 300, 512)
+    document = pdfium.PdfDocument(build_pdf(tmp_path / "drop.pdf", [builder.page]))
+    try:
+        page = read_page(document, 0, FakeDetector([[box]]), FakeReader([_TEN, "F"]))
+    finally:
+        document.close()
+    assert sorted(block.text for block in page.blocks) == sorted([_TEN, "F"])
+    assert page.problem == CUT_SHORT
+
+
+def test_a_clipped_word_the_model_can_t_read_names_the_page(tmp_path: Path) -> None:
+    """The word a box clipped off its line, read as nothing, still names the page: it's
+    drawn in strokes, as type is, so it's text that wasn't read."""
+    builder = PageBuilder().ink_lines(10, y=500, marks=25)
+    builder.ink_lines(1, y=500 - 2 * 12, x=54 + 25 * 8, marks=2)
+    box = Region(Label.TEXT, 0.95, 50, 388, 54 + 25 * 8 + 1, 512)
+    document = pdfium.PdfDocument(build_pdf(tmp_path / "clipped.pdf", [builder.page]))
+    try:
+        page = read_page(document, 0, FakeDetector([[box]]), FakeReader([_TEN, "[Non-Text]"]))
+    finally:
+        document.close()
+    assert page.problem == (
+        "printed lines the layout model left out of its boxes: "
+        "it read nothing in a box with printed lines"
+    )
 
 
 def _ink_page_only() -> PdfPage:
@@ -1216,6 +1618,194 @@ def test_a_page_is_read_box_by_box_and_a_page_without_text_is_not_read(tmp_path:
     assert crop.width == pytest.approx(2 * (378 - 54 + 6), abs=2)  # 144 dpi, 3-point margin
     assert empty.blocks == () and empty.left == (("picture", 0.9),)
     assert len(reader.calls) == 1  # the page with only a picture never reached the model
+
+
+UPPER = Region(Label.TEXT, 0.98, 54, 454, 378, 530)
+_ALICE = (
+    "Alice was beginning to get very tired of sitting by her sister on the bank, and what "
+    "is the use of a book, thought Alice \u201cwithout pictures or conversations?\u201d"
+)
+_DAISY = (
+    "So she was considering in her own mind whether the pleasure of making a daisy-chain "
+    "would be worth the trouble of getting up and picking the daisies."
+)
+_FAN = (
+    "She found her way into a tidy little room, and had just finished drinking from a "
+    "bottle at the back of the house before she had found the fan and gloves"
+)
+
+
+def _read_two(tmp_path: Path, lower: Region, replies: Sequence[str]) -> list[str]:
+    """What two boxes, :data:`UPPER` and ``lower``, read on a scanned page: each box read on
+    its own (not merged), with ``replies``."""
+    return _read_boxes(tmp_path, [UPPER, lower], replies)
+
+
+def _read_boxes(tmp_path: Path, boxes: list[Region], replies: Sequence[str]) -> list[str]:
+    """What ``boxes`` read on a scanned page: each box read on its own (not merged)."""
+    document = pdfium.PdfDocument(build_pdf(tmp_path / "boxes.pdf", [_scan()]))
+    try:
+        page = read_page(document, 0, FakeDetector([boxes]), FakeReader(replies), merge_area=0.0)
+    finally:
+        document.close()
+    assert page.problem is None
+    return [block.text for block in page.blocks]
+
+
+@pytest.mark.parametrize(
+    ("upper", "lower", "kept"),
+    [
+        (_ALICE, "Alice \u201cwithout pictures or conversations.\n" + _DAISY, _DAISY),
+        (_DAISY, "of getting up and picking the daisies. " + _FAN, _FAN),
+        # The second copy misread: "fan and gloves" as "fall and grove".
+        (_FAN, "of the house before she had found the fall and grove. Then", "Then"),
+        # Two words, but a whole line of their own.
+        (
+            "the little door, had vanished completely.",
+            "vanished completely.\nVery soon",
+            "Very soon",
+        ),
+    ],
+    ids=["line", "run-on", "misread", "two-word-line"],
+)
+def test_a_line_read_in_two_overlapping_boxes_is_spoken_once(
+    tmp_path: Path, upper: str, lower: str, kept: str
+) -> None:
+    """On a skewed, noisy scan the layout model's boxes overlap by a few points, and the line
+    on the boundary is read in both (ocr-skew-overlap-duplicates). The repeat is dropped
+    from the lower box; every other word stays, in order."""
+    lower_box = Region(Label.TEXT, 0.98, 56, 380, 380, 459)  # 5 points into UPPER
+    texts = _read_two(tmp_path, lower_box, [upper, lower])
+    assert texts == [upper, kept]
+    assert _words("\n".join(texts)) == _words(upper + "\n" + kept)
+
+
+_REFRAIN = "Twinkle, twinkle, little bat! How I wonder what you're at!"
+
+
+@pytest.mark.parametrize(
+    ("lower_box", "upper", "lower"),
+    [
+        # Boxes 20 points apart: a refrain ends one and starts the next, and both are spoken.
+        (Region(Label.TEXT, 0.98, 54, 380, 378, 434), "He sang. " + _REFRAIN, _REFRAIN + " Up"),
+        (Region(Label.TEXT, 0.98, 54, 380, 378, 434), _REFRAIN + " Down", _REFRAIN + " Up"),
+        # Overlapping boxes, but only two words alike: too few to tell from chance.
+        (Region(Label.TEXT, 0.98, 54, 380, 378, 459), "ran close by her.", "by her. Then"),
+        # A paragraph that starts with the words the one before ended with.
+        (
+            Region(Label.TEXT, 0.98, 54, 380, 378, 459),
+            "said the Mock Turtle.",
+            "The Mock Turtle sighed deeply.",
+        ),
+        # The text's own repetition, which a line read twice can't be told from.
+        (
+            Region(Label.TEXT, 0.98, 54, 380, 378, 459),
+            "singing Twinkle, twinkle, twinkle,",
+            "twinkle, twinkle, twinkle, and went on",
+        ),
+        # Overlapping by a point: more repeated than the shared strip could hold.
+        (Region(Label.TEXT, 0.98, 54, 380, 378, 455), "Said: " + _ALICE, _ALICE + " Then"),
+        # Side by side: a box in the next column.
+        (Region(Label.TEXT, 0.98, 390, 454, 560, 530), "He sang. " + _REFRAIN, _REFRAIN),
+    ],
+    ids=[
+        "apart",
+        "both-start",
+        "two-words",
+        "new-paragraph",
+        "the-text-s-own-repetition",
+        "longer-than-overlap",
+        "next-column",
+    ],
+)
+def test_text_repeated_where_boxes_do_not_share_a_line_is_kept(
+    tmp_path: Path, lower_box: Region, upper: str, lower: str
+) -> None:
+    """Only the overlap's own repeat is dropped: a refrain that ends one paragraph and starts
+    the next, in boxes that don't overlap, is spoken twice, as printed."""
+    texts = _read_two(tmp_path, lower_box, [upper, lower])
+    assert texts == [upper, lower]
+
+
+_SOUP = "Who for such dainties would not stoop?\nSoup of the evening, beautiful Soup!"
+
+
+@pytest.mark.parametrize("gap", [0.0, 2.0, 4.0])
+def test_boxes_that_touch_or_lie_a_few_points_apart_keep_their_text(
+    tmp_path: Path, gap: float
+) -> None:
+    """Boxes that only touch, or lie a few points apart, don't overlap, so no line was read
+    in both: the text's own repetition across them is spoken, and so is the start of a
+    paragraph under a heading set just above it (review of #161)."""
+    lower_box = Region(Label.TEXT, 0.98, 54, 380, 378, UPPER.y0 - gap)
+    lower = "Soup of the evening, beautiful Soup!\nBeau--ootiful Soo--oop!"
+    assert _read_two(tmp_path, lower_box, [_SOUP, lower]) == [_SOUP, lower]
+    heading = Region(Label.SECTION_HEADER, 0.9, 150, 462, 350, 478)
+    body = Region(Label.TEXT, 0.98, 54, 300, 378, 462 - 3 - gap)
+    replies = [
+        "OF THE WAGES OF LABOUR.",
+        "The produce of labour constitutes the natural recompence or wages of labour.",
+    ]
+    assert _read_boxes(tmp_path, [heading, body], replies) == replies
+
+
+@pytest.mark.parametrize(
+    ("upper", "lower"),
+    [
+        # Two words that only look alike: a question and its answer.
+        (
+            "\u201cWell, then, my Bouton-de-Rose-bud, have you seen the White Whale?\u201d",
+            "\u201cWhat whale?\u201d\nThe captain shook his head.",
+        ),
+        ("The end of the chapter.\nCHAPTER IX", "CHAPTER X\nIt was late."),
+        # A name in another case: a stage direction, then the speaker.
+        ("Music. Enter Lady Capulet.", "LADY CAPULET.\nWhat noise is here?"),
+        (
+            "Enter Falstaff disguised as an old woman, led by Mistress Page.",
+            "MISTRESS PAGE.\nCome, mother Prat; come, give me your hand.",
+        ),
+        # Lines that match over two lines: two speakers.
+        (
+            "MISTRESS FORD.\nWhat cause of suspicion?",
+            "MISTRESS PAGE.\nWhat cause of suspicion? Out upon you!",
+        ),
+        (
+            "Lord Thaliard from Antiochus is welcome.",
+            "THALIARD.\nFrom him I come",
+        ),
+        # A line of its own in the upper box: a reply, a caption and its paragraph.
+        (
+            "He said: \u201cAre you going?\u201d\n\u201cWith our train?\u201d",
+            "\u201cWith our train.\u201d\nThey left.",
+        ),
+        ("THE GREY MULLET.", "THE GREY MULLET.--This is quite a different fish."),
+        # A short reply that ends the speech before it.
+        (
+            "\u201cAll right. Tell them I\u2019ll be right there \u2026 Good night.\u201d",
+            "\u201cGood night.\u201d\nThe door closed.",
+        ),
+    ],
+    ids=[
+        "white-whale",
+        "chapter-ix-x",
+        "lady-capulet",
+        "mistress-page",
+        "two-speakers",
+        "thaliard",
+        "with-our-train",
+        "grey-mullet",
+        "good-night",
+    ],
+)
+def test_text_that_only_looks_like_a_repeat_is_kept_in_overlapping_boxes(
+    tmp_path: Path, upper: str, lower: str
+) -> None:
+    """Even where the boxes overlap, as on a skewed page, words that differ ("White" and
+    "What", "IX" and "X"), names in another case, two lines that match, and a line of its
+    own are real text, not a line read twice: every word is spoken (review of #161)."""
+    lower_box = Region(Label.TEXT, 0.98, 54, 380, 378, 459)  # 5 points into UPPER
+    texts = _read_two(tmp_path, lower_box, [upper, lower])
+    assert texts == [upper, lower]
 
 
 def test_a_page_the_layout_model_fails_on_is_read_whole(tmp_path: Path) -> None:

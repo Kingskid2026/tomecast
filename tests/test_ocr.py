@@ -424,26 +424,40 @@ def _printed_page() -> PdfPage:
     return PageBuilder().ink_lines(12, y=PAGE_HEIGHT - 2 * MARGIN).page
 
 
-def test_a_page_of_text_the_layout_model_took_for_a_picture_is_named(tmp_path: Path) -> None:
-    """Heron can take a faint or decorated page of text for a picture, and then nothing on
-    it is read. Its printed lines are still found, so the page is named as read only in part
-    (on the command line, the banner and Done), never dropped without a word. A blank page
-    it calls a picture has no ink, and isn't named."""
+_TWELVE = "\n".join(
+    f"Printed line {number} of the page Heron took for a picture." for number in range(1, 13)
+)
+
+
+@pytest.mark.parametrize("readable", [True, False], ids=["read", "unreadable"])
+def test_a_page_of_text_the_layout_model_took_for_a_picture_is_read(
+    tmp_path: Path, readable: bool
+) -> None:
+    """Heron can take a faint or decorated page of text for a picture. Its printed lines are
+    still found, and read as a box of their own, so nothing is lost. If the model can't read
+    them either, the page is named as read only in part (on the command line, the banner and
+    Done), never dropped without a word. A blank page it calls a picture has no ink, and
+    isn't read or named."""
     path = build_pdf(tmp_path / "scan.pdf", [_scan(), _printed_page(), _scan()])
     picture = Region(Label.PICTURE, 0.6, 0, 0, PAGE_WIDTH, PAGE_HEIGHT)
     seen: list[ocr.Progress] = []
+    middle = [_TWELVE] if readable else ["", "", "", ""]  # unreadable: every retry, and halves
     result = ocr.read_scan(
         path,
         [0, 1, 2],
         root=tmp_path / "data",
         progress=seen.append,
         detector=_by_page([[BODY], [picture], [BODY]]),
-        reader=opens(FakeReader([PAGES[0], PAGES[2]])),
+        reader=opens(FakeReader([PAGES[0], *middle, PAGES[2]])),
     )
-    assert result.unread == (1,) and seen[-1].unread == (1,)
     assert result.book is not None
-    assert result.book.warnings == ("Scanned page 2 couldn't be read in full.",)
-    assert _words(_spoken(result.book)) == _words(f"{PAGES[0]} {PAGES[2]}")
+    if readable:
+        assert result.unread == () and result.book.warnings == ()
+        assert _words(_spoken(result.book)) == _words(f"{PAGES[0]} {_TWELVE} {PAGES[2]}")
+    else:
+        assert result.unread == (1,) and seen[-1].unread == (1,)
+        assert result.book.warnings == ("Scanned page 2 couldn't be read in full.",)
+        assert _words(_spoken(result.book)) == _words(f"{PAGES[0]} {PAGES[2]}")
 
     (tmp_path / "blank").mkdir()
     blank = ocr.read_scan(
