@@ -243,6 +243,42 @@ def test_a_skip_inside_a_number_is_still_caught() -> None:
     assert "sixty five" in comparison.describe()
 
 
+# A chunk that is one letter kept as written ("V" in a contents list) is heard as "V.",
+# which text prep reads as a lone numeral ("five."). Found with Kokoro and Moonshine on a
+# 3090: the premium voice's chunk failed every try, and Kokoro had to read it.
+@pytest.mark.parametrize(
+    ("sent", "heard"),
+    [("V", "V."), ("X", "X."), ("v", "V."), ("x", "X."), ("I", "I."), ("v.", "V."),
+     ("xxx", "XXX.")],
+)  # fmt: skip
+def test_a_letter_heard_as_written_passes_though_text_prep_would_change_it(
+    sent: str, heard: str
+) -> None:
+    assert PREP(sent) == sent  # sent to the voice as written
+    passed, comparison = check(sent, heard, prepare_heard=PREP)
+    assert passed, comparison.describe()
+    assert comparison.words_lost == 0
+
+
+def test_a_numeral_said_as_a_number_still_matches_its_digits() -> None:
+    passed, comparison = check(PREP("II."), "2.", prepare_heard=PREP)
+    assert PREP("II.") == "two."
+    assert passed, comparison.describe()
+
+
+@pytest.mark.parametrize(
+    ("sent", "heard"),
+    [
+        ("V. It was a fine day.", "V."),  # the sentence after the letter is lost
+        ("five. It was a fine day.", "V."),
+        ("V", ""),
+    ],
+)
+def test_the_transcript_as_heard_never_hides_a_skip(sent: str, heard: str) -> None:
+    passed, comparison = check(sent, heard, prepare_heard=PREP)
+    assert not passed, comparison.describe()
+
+
 @pytest.mark.parametrize(
     ("text", "heard"),
     [

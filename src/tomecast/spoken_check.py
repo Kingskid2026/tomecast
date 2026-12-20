@@ -404,7 +404,10 @@ def compare(
     goes through ``prepare_heard`` first: pass Tomecast's own text prep for the book's language
     (``TextPrep.for_language(lang).body``), and digits come out as the same words the voice was
     given. Numbers that still differ (``three fifteen`` and ``three hundred fifteen``) match
-    as long as both sides are only numbers.
+    as long as both sides are only numbers. The transcript as heard is tried too, and the
+    closer of the two is kept: text prep may change what the voice was given unchanged (a
+    chunk sent as "V", heard as "V.", which text prep makes "five."), and a word heard as
+    written was spoken.
 
     ``respellings`` are the spoken sides of the book's pronunciation lists (``noo zee-lund``
     for *New Zealand*). The voice was given the respelling but the recogniser writes the
@@ -415,14 +418,36 @@ def compare(
     reason = uncheckable(expected_text)
     if reason:
         raise UncheckableTextError(reason)
-    if prepare_heard is not None:
-        heard_text = prepare_heard(heard_text)
+    marks = _respelled(_words_by_sentence(expected_text)[0], respellings)
+    if prepare_heard is None:
+        return _compared(expected_text, heard_text, marks)
+    prepared = _compared(expected_text, prepare_heard(heard_text), marks)
+    if not _loses_anything(prepared):
+        return prepared
+    as_heard = _compared(expected_text, heard_text, marks)
+    return min(prepared, as_heard, key=_losses)  # the prepared one when they tie
+
+
+def _losses(comparison: Comparison) -> tuple[int, ...]:
+    return (
+        comparison.nothing_heard,
+        len(comparison.missing_sentences),
+        comparison.words_lost,
+        comparison.largest_gap,
+        comparison.most_unclear,
+    )
+
+
+def _loses_anything(comparison: Comparison) -> bool:
+    return any(_losses(comparison))
+
+
+def _compared(expected_text: str, heard_text: str, marks: list[bool]) -> Comparison:
     expected_words, sentences = _words_by_sentence(expected_text)
     expected = tuple(expected_words)
     heard = tuple(
         word for sentence in split_sentences(heard_text) for word in spoken_words(sentence)
     )
-    marks = _respelled(expected, respellings)
     gaps = tuple(
         Gap(
             start=a0,

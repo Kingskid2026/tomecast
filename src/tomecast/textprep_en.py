@@ -1856,8 +1856,9 @@ def _lone_numeral(text: str) -> str:
     sentence. Conservative where a numeral is also a letter, a word or an abbreviation: one
     capital needs its full stop and is only I, V or X ("I" is the pronoun, "C." an index's
     letter), and so does a two-letter numeral with an L or a C ("XL", "CV"); one small
-    letter needs its full stop, and so does "vi" (Latin, and an editor); and up to two
-    hundred only ("MD.", "MIX" stay)."""
+    letter is never a number ("v." is "versus" in a case's caption), "vi" needs its full
+    stop (Latin, and an editor), and only x's ("xx", "xxx") are kisses at a letter's end;
+    and up to two hundred only ("MD.", "MIX" stay)."""
     match = _LONE_NUMERAL.fullmatch(text)
     if match is None:
         return text
@@ -1870,7 +1871,7 @@ def _lone_numeral(text: str) -> str:
             return text
         if len(numeral) == 2 and set(numeral) & set("LC") and not stop:
             return text
-    elif (len(numeral) == 1 or numeral == "vi") and not stop:
+    elif len(numeral) == 1 or set(numeral) == {"x"} or (numeral == "vi" and not stop):
         return text
     spoken = cardinal(roman_value(upper)) + ("." if stop else "")
     return f"{match['lead']}{spoken}{match['trail']}"

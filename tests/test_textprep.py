@@ -2980,7 +2980,8 @@ def test_a_numeral_title_in_a_numbered_book_is_a_number() -> None:
         ("V.", "five."),
         ("XL.", "forty."),
         ("vi.", "six."),
-        ("x.", "ten."),
+        ("xi", "eleven"),
+        ("xxiv", "twenty-four"),
         ("  II.  ", "  two.  "),
     ],
 )
@@ -2998,6 +2999,12 @@ def test_a_lone_numeral_is_said_as_a_number(written: str, spoken: str) -> None:
         "X",  # a letter
         "i",
         "v",
+        "v.",  # "versus" in a case's caption: "SMITH" / "v." / "JONES"
+        "x.",
+        "i.",
+        "xx",  # kisses at the end of a letter
+        "xxx",
+        "xxx.",
         "C.",  # an index's letter
         "L.",
         "D.",
