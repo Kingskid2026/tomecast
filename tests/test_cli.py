@@ -1495,7 +1495,7 @@ class _DropAllServer:
     stopped = 0
     configs: ClassVar[list[Any]] = []
 
-    def __init__(self, config: Any) -> None:
+    def __init__(self, config: Any, **kwargs: Any) -> None:  # cancelled=, as LlamaModel takes
         self.config = config
         _DropAllServer.started += 1
         _DropAllServer.configs.append(config)

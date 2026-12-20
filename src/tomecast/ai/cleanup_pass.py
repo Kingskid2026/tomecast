@@ -14,9 +14,12 @@ whole model on it. There the pass takes seconds where the CPU takes minutes
 llama.cpp's CPU build: the card is known before anything is downloaded
 (:func:`tomecast.engines.llamacpp.voice_card`), so a computer without one never downloads the
 Vulkan build for the pass. On the CPU it takes fewer threads when the computer is busy
-(:func:`tomecast.machine.model_threads`). If the card doesn't start (out of memory, say), the
-pass runs on the CPU; if it stops working part way, the pass carries on on the CPU, asking the
-request that failed again there (:class:`_CardThenCpu`). :attr:`PassResult.warning` says so.
+(:func:`tomecast.machine.model_threads`). If the card's build is declined or its download
+fails, or the card doesn't start (out of memory, say), the pass runs on the CPU; if it stops
+working part way, the pass carries on on the CPU, asking the request that failed again there
+(:class:`_CardThenCpu`). On the CPU after a card failure it runs the CPU build when that's here
+(it loads no graphics driver). :attr:`PassResult.warning` says so; if the CPU fails too, the
+note says both did.
 
 It never stops a conversion. If the download is declined or fails, the server won't start,
 or the model keeps timing out or stops, the book is cleaned by the rules alone (or keeps the
@@ -83,6 +86,15 @@ CARD_LOST_NOTE = (
     "The graphics card stopped working during the AI pass, so Tomecast carried on with it on "
     "the CPU."
 )
+# The card stopped working part way and the CPU couldn't take over: the judge's note then says
+# the pass stopped, and why.
+CARD_LOST_CPU_FAILED_NOTE = (
+    "The graphics card stopped working during the AI pass, and the pass couldn't carry on on "
+    "the CPU."
+)
+# Why the pass runs on the CPU when the card's files couldn't be downloaded (a network error,
+# not a no): on_the_cpu() finishes the sentence.
+CARD_FILES_FAILED = "The AI pass's graphics card files couldn't be downloaded"
 
 # A server config -> a running model, as a context manager: LlamaModel, or a stand-in in the
 # tests.
@@ -198,13 +210,16 @@ def _prepare(
     cancelled: Callable[[], bool] | None,
 ) -> tuple[Asset, downloads.Prepared, _Plan]:
     """Download what the pass needs where it's to run (see :func:`tomecast.downloads.prepare`)
-    and return the llama.cpp build it runs. If the card's build was declined, the pass runs on
-    the CPU with the files that are here, without asking again.
+    and return the llama.cpp build it runs. If the card's build was declined, or its download
+    failed, the pass runs on the CPU with the files that are here, without asking again.
 
     Raises:
         DownloadDeclined: if the user said no to the files it can't run without.
+        DownloadError: (or another error) if a download failed and the files that are here
+            can't run the pass on the CPU either.
     """
     build, model = assets_for(root, plan.card is not None)
+    failed: Exception | None = None
     try:
         prepared = downloads.prepare(
             (build, model),
@@ -214,20 +229,33 @@ def _prepare(
             on_download=on_download,
             cancelled=cancelled,
         )
+    except downloads.Cancelled:
+        raise
     except downloads.DownloadDeclined:
         if plan.card is None:
             raise
+        why = llamacpp.NO_LLAMA_BUILD
+    except Exception as error:  # a failed download: the CPU may still run what's here
+        if plan.card is None:
+            raise
+        failed = error
+        why = f"{CARD_FILES_FAILED} ({_first_line(error)})"
     else:
         return build, prepared, plan
     build, model = assets_for(root, False)
-    prepared = downloads.prepare(
-        (build, model),
-        root,
-        check=check_build,
-        consent=lambda missing, updates: False,  # asked once already
-        cancelled=cancelled,
-    )
-    return build, prepared, _Plan(why=llamacpp.NO_LLAMA_BUILD)
+    try:
+        prepared = downloads.prepare(
+            (build, model),
+            root,
+            check=check_build,
+            consent=lambda missing, updates: False,  # asked once already
+            cancelled=cancelled,
+        )
+    except downloads.DownloadDeclined:
+        if failed is not None:  # the CPU's files aren't here either: the download's error
+            raise failed from None
+        raise
+    return build, prepared, _Plan(why=why)
 
 
 # The most characters of an error the user is shown (a failed check quotes the book's line).
@@ -308,9 +336,12 @@ def run_pass(
         return PassResult(book, None)
     if on_start is not None:
         on_start()
-    start = server or LlamaModel
+    # The user's Stop is seen as each server starts, so one that comes as the model moves to
+    # the CPU never waits for it to load (LlamaModel.start).
+    start: ServerFactory = server or (lambda config: LlamaModel(config, cancelled=stop))
     warning = None if why is None else llamacpp.on_the_cpu(why, ON_THE_CPU)
     card = ""
+    card_failed: list[BaseException] = []  # the card's start-up error, if it didn't start
     stats = Stats()
     began = time.monotonic()
     try:
@@ -327,7 +358,10 @@ def run_pass(
             if device is None:
                 model: JsonModel = stack.enter_context(start(config))
             else:
-                model = _on_card(start, config, stack, stop)
+                on_cpu = replace(
+                    config, gpu_layers=0, device=None, executable=_cpu_build(root, executable)
+                )
+                model = _on_card(start, config, on_cpu, stack, stop, card_failed.append)
                 card = device.description if isinstance(model, _CardThenCpu) else ""
                 warning = None if card else CARD_FAILED_NOTE
             if on_running is not None:
@@ -338,14 +372,17 @@ def run_pass(
                 )
             finally:
                 if isinstance(model, _CardThenCpu) and model.moved:
-                    warning = CARD_LOST_NOTE
+                    warning = CARD_LOST_CPU_FAILED_NOTE if model.cpu_failed else CARD_LOST_NOTE
     except Exception as error:  # the server, the model, a failed check or a bug: never fatal
         if stop():
             return PassResult(book, None)
         reason = _first_line(error)
         if not isinstance(error, LlamaError | OSError):
             reason = f"{type(error).__name__}: {reason}"  # one it didn't expect: say what it was
-        note = f"The AI pass couldn't run ({reason}), {RULES_ALONE}."
+        where = ""
+        if card_failed and not card:  # the card didn't start, then the CPU didn't either
+            where, warning = " on the graphics card or on the CPU", None
+        note = f"The AI pass couldn't run{where} ({reason}), {RULES_ALONE}."
         return PassResult(book, None, note, card=card, warning=warning)
     seconds = time.monotonic() - began
     if stop():
@@ -353,24 +390,40 @@ def run_pass(
     return PassResult(judged.book, judged, judged.stopped, seconds, stats, card, warning)
 
 
+def _cpu_build(root: Path, card_build: Path) -> Path:
+    """The llama-server for the CPU when the card fails: the CPU build if it's here (it never
+    loads a graphics driver, which may be what failed), or else the card's build, which runs
+    on the CPU just the same with the card hidden from it (``--device none``, see
+    :func:`tomecast.engines.llamacpp.server_environment`)."""
+    try:
+        folder = downloads.run_builds((LLAMACPP_CPU,), root).get(LLAMACPP_CPU.slot)
+    except Exception:  # a data folder it can't read: the card's build will do
+        return card_build
+    if folder is None or not (folder / LLAMACPP_SERVER).is_file():
+        return card_build
+    return folder / LLAMACPP_SERVER
+
+
 def _on_card(
     start: ServerFactory,
     config: ServerConfig,
+    on_cpu: ServerConfig,
     stack: contextlib.ExitStack[bool | None],
     stop: Callable[[], bool],
+    failed: Callable[[BaseException], None],
 ) -> JsonModel:
-    """The model on the graphics card, ready to move to the CPU (:class:`_CardThenCpu`). If
-    it doesn't start there (out of memory, say), the model on the CPU, at once. Both stop
-    when ``stack`` closes."""
-    on_cpu = replace(config, gpu_layers=0, device=None)  # the same build, with --device none
+    """The model on the graphics card (``config``), ready to move to the CPU (``on_cpu``,
+    :class:`_CardThenCpu`). If it doesn't start there (out of memory, say), ``failed`` is told
+    why and the model starts on the CPU, at once. Both stop when ``stack`` closes."""
     card = contextlib.ExitStack()
     stack.enter_context(card)
     try:
         model = card.enter_context(start(config))
-    except Exception:
+    except Exception as error:
         if stop():
             raise
         card.close()
+        failed(error)
         return stack.enter_context(start(on_cpu))
     return _CardThenCpu(model, card, lambda: stack.enter_context(start(on_cpu)), stop)
 
@@ -399,6 +452,7 @@ class _CardThenCpu:
         self._cpu_stats = Stats()
         self._options = JudgeOptions()
         self.moved = False  # the card stopped working, and the pass went on on the CPU
+        self.cpu_failed = False  # ... and the model didn't start on the CPU
 
     def generate_json(
         self,
@@ -416,7 +470,11 @@ class _CardThenCpu:
             self.moved = True
             self._card_server.close()  # the card's server stops, and its memory is free again
             if not self._cancelled():  # a Stop that came meanwhile starts nothing
-                self._cpu = self._start_cpu()
+                try:
+                    self._cpu = self._start_cpu()
+                except BaseException:
+                    self.cpu_failed = not self._cancelled()
+                    raise
         # A Stop that came while the CPU's server started: the window's Stop may have found
         # no server to stop, so the request isn't asked (the pass is thrown away).
         if self._cancelled():

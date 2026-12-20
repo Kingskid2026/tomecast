@@ -289,9 +289,32 @@ def _alive(pid: int) -> bool:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
-    # A zombie (not reaped yet) counts as stopped.
-    status = Path(f"/proc/{pid}/status")
-    return not status.exists() or "zombie" not in status.read_text()
+    # A zombie (not reaped yet) counts as stopped. The process can be reaped between the
+    # check above and this read (/proc/<pid> then vanishes, or raises ProcessLookupError on
+    # read): that counts as stopped too.
+    try:
+        status = Path(f"/proc/{pid}/status").read_text()
+    except OSError:
+        return False
+    return "zombie" not in status
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="/proc")
+def test_a_server_reaped_while_it_is_checked_counts_as_stopped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The process can be reaped between ``os.kill(pid, 0)`` and the read of its status: the
+    read then raises (ProcessLookupError), which must mean "stopped", not fail the test."""
+    real = Path.read_text
+
+    def reaped(self: Path, *args: object, **kwargs: object) -> str:
+        if self.name == "status" and self.parent.name == str(os.getpid()):
+            raise ProcessLookupError(3, "No such process")
+        return real(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    assert _alive(os.getpid())
+    monkeypatch.setattr(Path, "read_text", reaped)
+    assert not _alive(os.getpid())
 
 
 @pytest.mark.parametrize("when", ["before the process", "after the process"])

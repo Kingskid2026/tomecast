@@ -20,7 +20,12 @@ from fake_llama import fake_server
 
 from tomecast import downloads, manifest
 from tomecast.ai import cleanup_pass, judge
-from tomecast.ai.cleanup_pass import CARD_FAILED_NOTE, CARD_LOST_NOTE, Running
+from tomecast.ai.cleanup_pass import (
+    CARD_FAILED_NOTE,
+    CARD_LOST_CPU_FAILED_NOTE,
+    CARD_LOST_NOTE,
+    Running,
+)
 from tomecast.ai.judge import EditCheckError, Message, ModelTimeout, Reply
 from tomecast.ai.llama import LlamaError, LlamaTimeout
 from tomecast.book import Book, Chapter
@@ -172,8 +177,12 @@ def files(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Files:
     def is_usable(asset: downloads.Asset, root: Path) -> bool:
         return asset in faked.installed
 
+    def run_builds(assets: Sequence[downloads.Asset], root: Path) -> dict[str, Path]:
+        return faked.builds([asset for asset in assets if asset in faked.installed])
+
     monkeypatch.setattr(downloads, "prepare", prepare)
     monkeypatch.setattr(downloads, "is_usable", is_usable)
+    monkeypatch.setattr(downloads, "run_builds", run_builds)
     monkeypatch.setattr(cleanup_pass, "voice_threads", lambda: 3)
     monkeypatch.setattr(cleanup_pass, "idle_cpus", lambda: None)
     return faked
@@ -534,13 +543,144 @@ def test_a_card_lost_part_way_with_a_cpu_that_wont_start_keeps_every_line(
     result = cleanup_pass.run_pass(
         LONG_BOOK, tmp_path, consent=lambda m, u: True, server=server, use_gpu=True
     )
-    assert result.warning == CARD_LOST_NOTE
+    # It never says it carried on on the CPU: it says the CPU couldn't take over.
+    assert result.warning == CARD_LOST_CPU_FAILED_NOTE
     assert result.note is not None and result.note.startswith("The AI pass stopped")
     assert "\n" not in result.note
     assert result.judged is not None and result.judged.dropped == 1  # the first chapter's
     # Only the first chapter's stray line is gone: every other line is spoken, in order.
     assert Counter(spoken(LONG_BOOK)) - Counter(spoken(result.book)) == Counter([JUNK[0]])
     assert [line for line in spoken(result.book) if line != JUNK[0]] == without_junk(LONG_BOOK)
+
+
+def _cpu_build_here(files: Files) -> Path:
+    """The CPU build is installed too: its llama-server is on disk."""
+    files.installed.add(CPU_BUILD)
+    program = files.root / CPU_BUILD.id / manifest.LLAMACPP_SERVER
+    program.parent.mkdir(parents=True, exist_ok=True)
+    program.write_text("")
+    return program
+
+
+@pytest.mark.usefixtures("on_card")
+@pytest.mark.parametrize("when", ["at the start", "part way"])
+def test_after_the_card_fails_the_cpu_build_runs_when_it_is_here(
+    files: Files, tmp_path: Path, when: str
+) -> None:
+    """The CPU build loads no graphics driver, which may be what failed: it's used for the
+    CPU when it's installed, rather than the card's build with --device none."""
+    program = _cpu_build_here(files)
+    failure = LlamaError("llama-server isn't running")
+    if when == "at the start":
+        server = FakeServer(DropAll(), card_fails=failure)
+    else:
+        server = FakeServer(DropAll(failure, fail_after=1, name="card"), cpu=DropAll(name="cpu"))
+    result = cleanup_pass.run_pass(
+        LONG_BOOK, tmp_path, consent=lambda m, u: True, server=server, use_gpu=True
+    )
+    card, cpu = server.started
+    assert card.executable.parent == tmp_path / CARD_BUILD.id and card.gpu_layers == 99
+    assert cpu.executable == program and (cpu.device, cpu.gpu_layers) == (None, 0)
+    assert result.judged is not None and result.judged.dropped == 4
+    assert spoken(result.book) == without_junk(LONG_BOOK)
+
+
+@pytest.mark.usefixtures("on_card")
+def test_a_failed_card_build_download_runs_the_pass_on_the_cpu_with_what_is_here(
+    files: Files, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A network error on the card's build (not a no) doesn't end the pass when the CPU
+    build and the model are here: it runs on the CPU, and says why."""
+    files.installed = {CPU_BUILD, MODEL}
+    faked = downloads.prepare
+
+    def prepare(assets: Sequence[downloads.Asset], root: Path, **kwargs: object) -> object:
+        if CARD_BUILD in assets:
+            raise downloads.DownloadError("HTTP Error 503: Service Unavailable")
+        return faked(assets, root, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(downloads, "prepare", prepare)
+    server = FakeServer(DropAll())
+    result = cleanup_pass.run_pass(
+        BOOK, tmp_path, consent=lambda m, u: True, server=server, use_gpu=True
+    )
+    assert [config.executable.parent for config in server.started] == [tmp_path / CPU_BUILD.id]
+    assert [config.device for config in server.started] == [None]
+    assert result.warning == (
+        "The AI pass's graphics card files couldn't be downloaded (HTTP Error 503: Service "
+        "Unavailable), so Tomecast runs the AI pass on the CPU."
+    )
+    assert result.note is None
+    assert spoken(result.book) == without_junk(BOOK)
+
+
+@pytest.mark.usefixtures("on_card")
+def test_a_failed_card_build_download_without_the_cpu_s_files_says_what_failed(
+    files: Files, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files.installed = set()
+    faked = downloads.prepare
+
+    def prepare(assets: Sequence[downloads.Asset], root: Path, **kwargs: object) -> object:
+        if CARD_BUILD in assets:
+            raise downloads.DownloadError("HTTP Error 503: Service Unavailable")
+        return faked(assets, root, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(downloads, "prepare", prepare)
+    server = FakeServer(DropAll())
+    result = cleanup_pass.run_pass(
+        BOOK, tmp_path, consent=lambda m, u: True, server=server, use_gpu=True
+    )
+    assert server.started == []
+    assert result.book is BOOK and result.judged is None
+    assert result.note == (
+        "The AI pass's files couldn't be downloaded (HTTP Error 503: Service Unavailable), so "
+        "the book is cleaned by the rules alone."
+    )
+
+
+@pytest.mark.usefixtures("on_card")
+def test_a_card_that_fails_at_the_start_then_a_cpu_that_fails_names_both(tmp_path: Path) -> None:
+    """The card runs out of memory at the start, then the CPU's server stops while loading:
+    the note says it couldn't run on either, and nothing is lost."""
+    events: list[str] = []
+    server = FakeServer(DropAll(events=events), card_fails=LlamaError("out of device memory"))
+    real = server._run
+
+    @contextlib.contextmanager
+    def cpu_fails(config: ServerConfig) -> Iterator[DropAll]:
+        if not config.gpu_layers:
+            raise LlamaError("llama-server stopped while loading the model")
+        with real(config) as model:
+            yield model
+
+    server._run = cpu_fails  # type: ignore[method-assign]
+    result = cleanup_pass.run_pass(
+        BOOK, tmp_path, consent=lambda m, u: True, server=server, use_gpu=True
+    )
+    assert result.note is not None and "on the graphics card or on the CPU" in result.note
+    assert result.warning is None and result.book is BOOK
+
+
+def test_the_pass_s_own_servers_see_the_user_s_stop_as_they_start(
+    files: Files, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without a stand-in server, every model the pass starts is given its Stop, so one
+    started after the window looked for servers to stop still sees it (LlamaModel.start)."""
+    given: list[object] = []
+
+    @contextlib.contextmanager
+    def model(config: ServerConfig, **kwargs: object) -> Iterator[DropAll]:
+        given.append(kwargs.get("cancelled"))
+        yield DropAll()
+
+    monkeypatch.setattr(cleanup_pass, "LlamaModel", model)
+    stop = [False]
+    cleanup_pass.run_pass(BOOK, tmp_path, consent=lambda m, u: True, cancelled=lambda: stop[0])
+    (cancelled,) = given
+    assert callable(cancelled) and cancelled() is False
+    stop[0] = True
+    assert cancelled() is True
 
 
 @pytest.mark.usefixtures("on_card")
@@ -687,10 +827,12 @@ def test_a_server_that_wont_start_on_the_card_or_the_cpu_never_stops_the_convers
     )
     assert [config.device for config in server.started] == ["Vulkan0", None]
     assert result.book is BOOK and result.judged is None
+    # It says the card failed first, and doesn't also claim the pass runs on the CPU.
     assert result.note == (
-        "The AI pass couldn't run (llama-server stopped while loading the model), so the book "
-        "is cleaned by the rules alone."
+        "The AI pass couldn't run on the graphics card or on the CPU (llama-server stopped "
+        "while loading the model), so the book is cleaned by the rules alone."
     )
+    assert result.warning is None
 
 
 def test_a_model_that_keeps_timing_out_stops_the_pass_not_the_conversion(

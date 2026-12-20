@@ -244,6 +244,44 @@ def test_stop_all_servers_stops_a_model_that_is_starting(
         assert json.loads(model.generate_json(CHAT, schema([1]), 10, timeout=30).text)
 
 
+def test_a_stop_that_came_before_the_model_was_known_never_waits_for_it_to_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The window sets the pass's Stop, then stops every server it knows of. A model that
+    starts just after that list was taken (the pass moving to the CPU after a lost card)
+    wasn't on it: it sees the Stop itself and never starts its server."""
+    made: list[object] = []
+    monkeypatch.setattr(llamacpp, "start_tied", lambda *args, **kwargs: made.append(args))
+    config = judge_config(fake_server(tmp_path), tmp_path / "m.gguf", threads=1)
+    stop_all_servers()  # the window's Stop, before the model is known
+    model = LlamaModel(config, cancelled=lambda: True)
+    with pytest.raises(LlamaError, match="was stopped"):
+        model.start()
+    assert made == [] and model.pid is None
+
+
+def test_a_stop_after_the_model_is_known_stops_it_as_it_starts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The other order: the flag isn't set yet when the start looks, so the window's list
+    must find the model (it's known as running first), and its Stop ends the start."""
+    stop = [False]
+    start_tied = oslayer.start_tied
+
+    def the_window_stops(*args: Any, **kwargs: Any) -> Any:
+        stop[0] = True
+        stop_all_servers()
+        return start_tied(*args, **kwargs)
+
+    monkeypatch.setattr(llamacpp, "start_tied", the_window_stops)
+    model = _model(tmp_path)
+    model.cancelled = lambda: stop[0]
+    began = time.monotonic()
+    with pytest.raises(LlamaError, match="was stopped"):
+        model.start()
+    assert time.monotonic() - began < 10 and model.pid is None
+
+
 def _alive(pid: int) -> bool:
     status = Path(f"/proc/{pid}/status")
     try:

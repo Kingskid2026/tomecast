@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import threading
 import weakref
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from types import TracebackType
 from typing import Self
@@ -173,7 +173,11 @@ def stop_all_servers() -> None:
 class LlamaModel:
     """The judge's model in a running llama-server (:class:`tomecast.ai.judge.JsonModel`).
     Use it as a context manager. Start it from a thread that lives as long as it runs
-    (:func:`tomecast.oslayer.start_tied` ties the server to the starting thread)."""
+    (:func:`tomecast.oslayer.start_tied` ties the server to the starting thread).
+
+    ``cancelled`` is the user's Stop: the window sets it, then calls :func:`stop_all_servers`.
+    A start checks it once the model is known as running, so a Stop that came just before
+    never waits for the model to load (see :meth:`start`)."""
 
     def __init__(
         self,
@@ -181,10 +185,12 @@ class LlamaModel:
         *,
         thinking: bool = False,
         sampling: Mapping[str, float | int] = LIQUID_SAMPLING,
+        cancelled: Callable[[], bool] | None = None,
     ) -> None:
         self.config = config
         self.thinking = thinking
         self.sampling = dict(sampling)
+        self.cancelled = cancelled
         self.server = LlamaServer(config)
 
     @property
@@ -208,12 +214,18 @@ class LlamaModel:
         """Start the server and wait until the model is loaded.
 
         Raises:
-            LlamaError: if it exits, doesn't get ready in time, or was stopped (:meth:`abort`).
+            LlamaError: if it exits, doesn't get ready in time, or was stopped (:meth:`abort`,
+                or ``cancelled`` before it started).
         """
         # Known as running before it starts, so stop_all_servers() can't miss one that's
         # starting (the runner then kills it as soon as its process is there).
         with _RUNNING_LOCK:
             _RUNNING.add(self)
+        # A Stop that came before it was known as running found nothing to stop: it's seen
+        # here instead. One that comes after finds it (the window sets the flag first).
+        if self.cancelled is not None and self.cancelled():
+            self._forget()
+            raise LlamaError("the AI pass was stopped")
         try:
             self.server.start()
         except LlamaServerError as error:
