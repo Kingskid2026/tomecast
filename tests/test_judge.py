@@ -1203,6 +1203,44 @@ def test_a_drop_that_stops_a_book_reading_as_all_front_matter_is_taken_back() ->
     assert words_after_cleanup(judged.book) == words_after_cleanup(book)
 
 
+def test_only_the_drops_in_the_section_that_lost_text_are_taken_back() -> None:
+    """From the review of PR #63: when a drop makes cleanup leave out a section, only the
+    drops in the chapters that held its text are taken back. Cleanup leaves out a section
+    titled "Epigraph" as front matter when it's under 100 words. This one is 102 with the
+    producers' note, so it's read; without the note it's 92, and its passage would go
+    unspoken. That drop is taken back (DROP_LOSES_TEXT). The "[Illustration]" dropped in
+    chapter I cost nothing, so it stays left out."""
+    passage = (
+        "To my mother, who kept the old mill and the orchard behind it, and who taught me to "
+        "love the apples, the river and the long summer evenings. She would sit on the step "
+        "with her sewing and watch us gather the windfalls, and tell us stories of the years "
+        "when she was a girl and the orchard was new and green and very small. This book is "
+        "hers, as the orchard was, and everything else I have. I write it down now, in the "
+        "winter, so that the children will know."
+    )
+    note = "Produced by Jane Doe and the Online Distributed Proofreading Team"
+    body = tuple(
+        f"This is paragraph {n} of the chapter, and it tells of the long summer days in the "
+        "valley when the river ran low and slow."
+        for n in range(8)
+    )
+    book = Book("The Orchard", ("A. Writer",), "en", (
+        Chapter("Epigraph", (passage, note)),
+        Chapter("CHAPTER I", ("[Illustration]", *body)),
+        Chapter("CHAPTER II", body),
+    ))  # fmt: skip
+    assert len(passage.split()) + len(note.split()) == 102
+    assert clean(book).skipped == frozenset()
+    without = replace(book, chapters=(Chapter("Epigraph", (passage,)), *book.chapters[1:]))
+    assert clean(without).skipped == {0}  # what the drop alone would do
+    judged = judge_book(book, FakeModel([DROP_EVERYTHING] * 3))
+    assert [(r.line, r.reason) for r in judged.edits[0].refused] == [(1, DROP_LOSES_TEXT)]
+    assert [edit.dropped for edit in judged.edits] == [(), (0,), ()]
+    assert spoken_after_cleanup(judged.book)[passage] == 1
+    lost = words_after_cleanup(book) - words_after_cleanup(judged.book) - dropped_words(judged)
+    assert lost == Counter()
+
+
 def test_marks_cleanup_leaves_of_a_dropped_web_address_are_not_text_lost() -> None:
     """From the corpus sweep (a USGS fact sheet's reference list): cleanup takes the web
     address out of "https://doi.org/10.1093/biosci/biz045.]" and reads the ".]" left. The
