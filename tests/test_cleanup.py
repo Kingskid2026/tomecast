@@ -426,6 +426,50 @@ def test_a_cut_caption_tail_is_carried_on_where_the_paragraph_before_it_ended() 
     )
 
 
+@pytest.mark.parametrize(
+    "tail", ["a jar from one of the shelves, as drawn by John Tenniel", "as drawn by"]
+)
+def test_a_caption_tail_with_no_full_stop_is_not_joined_by_a_capitalised_block(tail: str) -> None:
+    """Many captions have no full stop, and a block at the top of a page carries on just
+    by starting flush. So where the paragraph before the figure ended a sentence, a block
+    that starts with a capital isn't joined onto the caption's tail: nothing shows the tail
+    was cut. It's read as a paragraph of its own, as it was before captions were kept to
+    their own lines."""
+    blocks = (
+        Block(("Then she looked at the sides of the well.",), page=0),
+        Block(("Figure 3: Alice, falling down the rabbit-hole, takes",), page=0, out_of_place=True),
+        Block((tail,), page=0, out_of_place=True),
+        Block(("The rabbit-hole went straight on like a tunnel.",), page=1, continues=True),
+    )
+    book = Book("B", (), None, (), raw=(RawChapter("One", blocks),))
+
+    assert clean(book).book.chapters[0].paragraphs == (
+        "Then she looked at the sides of the well.",
+        tail,
+        "The rabbit-hole went straight on like a tunnel.",
+    )
+
+
+@pytest.mark.parametrize(
+    ("end", "joined"), [("Anglo-", "Anglo-Saxon"), ("Wessex \u2014", "Wessex \u2014Saxon")]
+)
+def test_a_caption_tail_ending_in_a_hyphen_or_dash_is_carried_on(end: str, joined: str) -> None:
+    """A hyphen or a dash at the end of a caption's tail shows it was cut, so the block that
+    carries on joins it even when it starts with a capital."""
+    blocks = (
+        Block(("Then she looked at the sides of the well.",), page=0),
+        Block(("Figure 3: A map of the",), page=0, out_of_place=True),
+        Block((f"old {end}",), page=0, out_of_place=True),
+        Block(("Saxon kingdoms.",), page=1, continues=True),
+    )
+    book = Book("B", (), None, (), raw=(RawChapter("One", blocks),))
+
+    assert clean(book).book.chapters[0].paragraphs == (
+        "Then she looked at the sides of the well.",
+        f"old {joined} kingdoms.",
+    )
+
+
 def test_a_chapter_of_only_notes_goes_whole_with_them_and_keeps_its_name_otherwise() -> None:
     notes = RawChapter("Notes", (Block(("A note.",), role=Role.FOOTNOTE),))
     story = RawChapter("One", (Block(("The story.",)),))

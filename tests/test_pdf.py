@@ -4907,6 +4907,86 @@ def test_a_caption_tail_is_read_after_the_paragraph_its_figure_cut(
     _assert_nothing_lost(path, " ".join(WELL), *CUPBOARDS, *TENNIEL_CAPTION)
 
 
+UNSTOPPED_CAPTIONS = {
+    "full-name": (
+        "Figure 3: Alice, falling down the rabbit-hole, takes",
+        "a jar from one of the shelves, as drawn by John Tenniel",
+    ),
+    "cut-short": (
+        "Figure 3: Alice, falling down the rabbit-hole, takes",
+        "a jar from one of the shelves, as drawn by",
+    ),
+}
+NEXT_PAGE = (
+    "Then she looked at the sides of the well and noticed that they",
+    "were filled with cupboards and book-shelves; here and there she",
+    "saw maps and pictures hung upon pegs.",
+)
+
+
+@pytest.mark.parametrize("captions", [True, False], ids=["captions-out", "captions-read"])
+@pytest.mark.parametrize("size", [BODY_SIZE, 9.0], ids=["body-type", "small"])
+@pytest.mark.parametrize("caption", list(UNSTOPPED_CAPTIONS))
+def test_a_caption_with_no_full_stop_keeps_off_the_next_page_s_new_sentence(
+    tmp_path: Path, caption: str, size: float, captions: bool
+) -> None:
+    """A figure at the foot of a page, under a paragraph that ends a sentence, with a
+    caption that wraps and has no full stop, as many captions don't. The next page starts
+    flush with a capital, so its first block is taken to carry on just by starting flush.
+    That block starts a new sentence: it isn't joined onto the caption's tail (read out of
+    place), which a missing full stop alone doesn't show was cut. Joined, a caption
+    fragment ran into the page's first sentence ("…as drawn by Then she looked…")."""
+    lines = UNSTOPPED_CAPTIONS[caption]
+    first = PageBuilder()
+    first.paragraph(MARGIN_PROSE)
+    first.picture(MARGIN, first.y - 100, first.width, 100).gap(120)
+    for text in lines:
+        first.line(text, size=size, font="typeset")
+    second = PageBuilder()
+    second.paragraph(NEXT_PAGE, indent=0)
+    path = build_pdf(tmp_path / "unstopped.pdf", [first.page, second.page])
+
+    result = clean(read_pdf(path), CleanupOptions(captions=captions))
+
+    read = () if captions else lines[:1]
+    assert result.book.chapters[0].paragraphs == (
+        " ".join(MARGIN_PROSE),
+        *read,
+        lines[1],
+        " ".join(NEXT_PAGE),
+    )
+    removed = [(r.rule, r.text) for r in result.removed]
+    assert removed == ([("captions", lines[0])] if captions else [])
+    _assert_nothing_lost(path, *MARGIN_PROSE, *lines, *NEXT_PAGE)
+
+
+def test_a_caption_tail_cut_mid_sentence_is_carried_on_across_the_page(tmp_path: Path) -> None:
+    """Where the next page's first block starts in lowercase, the caption's tail with no
+    full stop was plainly cut, and that block carries it on, not the paragraph before the
+    figure, which ended a sentence."""
+    lines = UNSTOPPED_CAPTIONS["cut-short"]
+    first = PageBuilder()
+    first.paragraph(MARGIN_PROSE)
+    first.picture(MARGIN, first.y - 100, first.width, 100).gap(120)
+    for text in lines:
+        first.line(text, size=9.0, font="typeset")
+    second = PageBuilder()
+    rest = ("the illustrator of the first edition in 1865.",)
+    second.paragraph(rest, indent=0)
+    second.gap(LEADING).paragraph(NEXT_PAGE)
+    path = build_pdf(tmp_path / "cut-tail.pdf", [first.page, second.page])
+
+    result = clean(read_pdf(path), CleanupOptions(captions=False))
+
+    assert result.book.chapters[0].paragraphs == (
+        " ".join(MARGIN_PROSE),
+        lines[0],
+        f"{lines[1]} {rest[0]}",
+        " ".join(NEXT_PAGE),
+    )
+    _assert_nothing_lost(path, *MARGIN_PROSE, *lines, *rest, *NEXT_PAGE)
+
+
 @pytest.mark.parametrize(
     "lines",
     [

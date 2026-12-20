@@ -527,9 +527,11 @@ def _join_fragments(blocks: Sequence[Block]) -> list[Block]:
 
     Text read out of place (``Block.out_of_place``: a PDF caption, and the lines under it
     that may be its tail) is passed over the same way, and never joins anything. But where
-    the paragraph before it ended a sentence and it didn't ("…Some native grasses can" over
-    "be difficult to tell apart"), the block that carries on joins it instead: it's the one
-    that was cut.
+    the paragraph before it ended a sentence and it was plainly cut ("…Some native grasses
+    can" over "be difficult to tell apart", or a hyphen or dash at its end), the block that
+    carries on joins it instead. A tail with no full stop before a block that starts with a
+    capital isn't joined: captions often have no full stop, and that block is most likely a
+    new sentence.
     """
     result: list[Block] = []
     at = -1  # where the last block in result that isn't passed over is
@@ -572,11 +574,26 @@ def _joined_by(result: Sequence[Block], at: int, block: Block) -> int | None:
     aside = len(result) - 1 if result and result[-1].out_of_place else None
     if previous is not None and joins(previous) and _unfinished(previous.lines):
         return at
-    if aside is not None and joins(result[aside]) and _unfinished(result[aside].lines):
+    if aside is not None and joins(result[aside]) and _cut(result[aside].lines, block.lines):
         return aside
     if previous is not None and joins(previous):
         return at
     return None
+
+
+def _cut(before: Sequence[str], after: Sequence[str]) -> bool:
+    """Whether there's a strong sign that the lines ``after`` carry on the lines ``before``
+    out of place (a caption's tail): ``before`` stops partway through a sentence and
+    ``after`` starts in lowercase, or ``before`` ends in a hyphen or a dash. A caption often
+    has no full stop, and a block at the top of a page is taken to carry on just by
+    starting flush, so a missing full stop alone isn't enough."""
+    last = _plain(before[-1]).rstrip() if before else ""
+    first = after[0].lstrip() if after else ""
+    if not last or not first:
+        return False
+    if last.endswith((*_HYPHENS, _SOFT_HYPHEN, "\u2014", "\u2013")):
+        return True
+    return _unfinished(before) and _starts_lowercase(first)
 
 
 def _unfinished(lines: Sequence[str]) -> bool:
