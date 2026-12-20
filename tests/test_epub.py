@@ -1388,24 +1388,151 @@ def test_a_chapter_pointed_at_inside_a_raised_note_link_still_starts(tmp_path: P
     assert spoken(book) == ["One", "It began.", "He said", "Two", "that it was so.", "1. A note."]
 
 
-def test_a_heading_with_a_note_link_still_repeats_a_title_that_kept_the_label(
-    tmp_path: Path,
+PRINCE_HEADING = (
+    '<h2><a id="chap18"/>CHAPTER XVIII.<a href="book.xhtml#fn-18.1" id="fnref-18.1"'
+    ' class="pginternal"><sup>[1]</sup></a><br/>CONCERNING THE WAY IN WHICH PRINCES SHOULD'
+    " KEEP FAITH</h2>"
+)
+PRINCE_NOTE = (
+    '<p class="footnote"><a id="fn-18.1"/> <a href="book.xhtml#fnref-18.1" class="pginternal">'
+    "[1]</a> The present chapter has given greater offence than any other.</p>"
+)
+PRINCE_TITLE = "CHAPTER XVIII.[1] CONCERNING THE WAY IN WHICH PRINCES SHOULD KEEP FAITH"
+PRINCE_SPOKEN_TITLE = "CHAPTER XVIII. CONCERNING THE WAY IN WHICH PRINCES SHOULD KEEP FAITH"
+
+
+@pytest.mark.parametrize("version", [3, 2])
+def test_a_note_label_the_toc_copied_from_a_heading_is_not_spoken_in_the_title(
+    tmp_path: Path, version: Literal[2, 3]
 ) -> None:
     """Gutenberg's The Prince (pg1232) has a note link in a chapter's heading, and its table
-    of contents copies the label into the title. The heading is the title, so it isn't read a
-    second time."""
-    heading = (
-        '<h2><a id="chap18"/>CHAPTER XVIII.<a href="book.xhtml#fn-18.1" id="fnref-18.1"'
-        ' class="pginternal"><sup>[1]</sup></a><br/>CONCERNING THE WAY IN WHICH PRINCES SHOULD'
-        " KEEP FAITH</h2>"
-    )
-    body = f"{heading}<p>Every one admits how praiseworthy it is.</p>"
-    title = "CHAPTER XVIII.[1] CONCERNING THE WAY IN WHICH PRINCES SHOULD KEEP FAITH"
-    toc = [NavPoint(title, "book.xhtml#chap18")]
+    of contents (nav and NCX, as plain text) copies the label into the title. The heading
+    shows "[1]" is a note's label, so it goes the way of note references: not spoken ("CHAPTER
+    eighteen.[one]" was), and the heading, which is the title, isn't read a second time."""
+    body = f"{PRINCE_HEADING}<p>Every one admits how praiseworthy it is.</p>{PRINCE_NOTE}"
+    toc = [NavPoint(PRINCE_TITLE, "book.xhtml#chap18")]
 
+    book = read_epub(
+        build_epub(tmp_path / "book.epub", [Page("book.xhtml", body)], toc=toc, version=version)
+    )
+
+    assert spoken(book) == [PRINCE_SPOKEN_TITLE, "Every one admits how praiseworthy it is."]
+    assert book.chapters[0].title == PRINCE_TITLE  # the title as found keeps it
+    prepared = TextPrep.for_language("en").chapter(clean(book).book.chapters[0])
+    assert prepared[0].startswith("CHAPTER eighteen. CONCERNING")
+
+
+def test_a_note_label_in_a_title_loses_no_text(tmp_path: Path) -> None:
+    """With the footnote-markers switch off, the label is read in the title as it would be in
+    the text, and the note itself follows the footnotes switch: every word is still there."""
+    body = f"{PRINCE_HEADING}<p>Every one admits how praiseworthy it is.</p>{PRINCE_NOTE}"
+    toc = [NavPoint(PRINCE_TITLE, "book.xhtml#chap18")]
     book = read_epub(build_epub(tmp_path / "book.epub", [Page("book.xhtml", body)], toc=toc))
 
-    assert spoken(book) == [title, "Every one admits how praiseworthy it is."]
+    kept = clean(book, CleanupOptions(footnote_markers=False, footnotes="keep")).book.chapters
+    assert [kept[0].title, *kept[0].paragraphs] == [
+        PRINCE_TITLE,
+        "Every one admits how praiseworthy it is.",
+        "[1] The present chapter has given greater offence than any other.",
+    ]
+    read = spoken(book, footnotes="end")
+    assert read[:2] == [PRINCE_SPOKEN_TITLE, "Every one admits how praiseworthy it is."]
+    assert read[2].endswith("The present chapter has given greater offence than any other.")
+
+
+@pytest.mark.parametrize(
+    "noteref",
+    [
+        '<a epub:type="noteref" href="book.xhtml#n1">[1]</a>',
+        '<a role="doc-noteref" href="book.xhtml#n1">[1]</a>',
+        '<a href="book.xhtml#n1">[1]</a>',
+        '<sup><a href="book.xhtml#n1">1</a></sup>',
+    ],
+)
+def test_a_note_link_in_a_nav_label_is_not_spoken(tmp_path: Path, noteref: str) -> None:
+    """A nav document that copies a heading's markup keeps its note link in the label."""
+    body = '<h2 id="c18">CHAPTER XVIII. TITLE</h2><p>Every one admits it.</p>'
+    toc = [NavPoint("CHAPTER XVIII.NOTE TITLE", "book.xhtml#c18")]
+    epub_path = build_epub(tmp_path / "book.epub", [Page("book.xhtml", body)], toc=toc)
+    replace_in_file(epub_path, "OEBPS/nav.xhtml", "XVIII.NOTE", f"XVIII.{noteref}")
+
+    book = read_epub(epub_path)
+
+    assert spoken(book) == ["CHAPTER XVIII. TITLE", "Every one admits it."]
+    kept = clean(book, CleanupOptions(footnote_markers=False)).book.chapters
+    assert kept[0].title == f"CHAPTER XVIII.{'[1]' if '[1]' in noteref else '1'} TITLE"
+
+
+def test_a_raised_note_number_in_a_nav_label_never_runs_into_the_word_before(
+    tmp_path: Path,
+) -> None:
+    body = f'<h2 id="rose">The Rose</h2><p>{ROSE}</p>'
+    toc = [NavPoint("The RoseNOTE", "book.xhtml#rose")]
+    epub_path = build_epub(tmp_path / "book.epub", [Page("book.xhtml", body)], toc=toc)
+    noteref = '<sup><a href="book.xhtml#n3">3</a></sup>'
+    replace_in_file(epub_path, "OEBPS/nav.xhtml", "NOTE", noteref)
+
+    book = read_epub(epub_path)
+
+    assert spoken(book) == ["The Rose", ROSE]
+    kept = clean(book, CleanupOptions(footnote_markers=False)).book.chapters
+    assert kept[0].title == "The Rose 3"
+
+
+@pytest.mark.parametrize("version", [3, 2])
+def test_a_note_label_glued_to_a_title_word_is_not_spoken(
+    tmp_path: Path, version: Literal[2, 3]
+) -> None:
+    body = f'<h2 id="rose">The Rose<a epub:type="noteref" href="#n3">3</a></h2><p>{ROSE}</p>'
+    toc = [NavPoint("The Rose3", "book.xhtml#rose")]
+
+    book = read_epub(
+        build_epub(tmp_path / "book.epub", [Page("book.xhtml", body)], toc=toc, version=version)
+    )
+
+    assert spoken(book) == ["The Rose", ROSE]
+
+
+@pytest.mark.parametrize("version", [3, 2])
+@pytest.mark.parametrize(
+    ("title", "heading"),
+    [
+        # Brackets of the title's own, with no note reference anywhere.
+        ("[Untitled]", "[Untitled]"),
+        ("Book [II]", "Book [II]"),
+        ("Book [II]", "Book [II]<span>.</span>"),
+        # A note reference in the heading whose label the title doesn't hold.
+        ("Book [II]", 'Book [II]<a epub:type="noteref" href="#n1">[1]</a>'),
+        ("Chapter 18", 'CHAPTER XVIII.<a epub:type="noteref" href="#n1">[1]</a>'),
+        # The same label in the title, but not after the heading's words.
+        ("Note [1] on Faith", 'Faith<a epub:type="noteref" href="#n1">[1]</a>'),
+        ("Faith [1]s", 'Faith<a epub:type="noteref" href="#n1">[1]</a>'),
+        ("Faith [12]", 'Faith<a epub:type="noteref" href="#n1">[1]</a>'),
+    ],
+)
+def test_a_title_keeps_text_that_is_not_its_headings_note_label(
+    tmp_path: Path, version: Literal[2, 3], title: str, heading: str
+) -> None:
+    body = f'<h2 id="c">{heading}</h2><p>Every one admits it.</p>'
+    toc = [NavPoint(title, "book.xhtml#c")]
+
+    book = read_epub(
+        build_epub(tmp_path / "book.epub", [Page("book.xhtml", body)], toc=toc, version=version)
+    )
+
+    assert spoken(book)[0] == title
+    assert book.raw[0].title == title  # nothing in it is marked
+
+
+def test_brackets_in_a_nav_label_without_a_note_link_are_kept(tmp_path: Path) -> None:
+    body = '<h2 id="c">Book II</h2><p>Every one admits it.</p>'
+    toc = [NavPoint("Book NOTE", "book.xhtml#c")]
+    epub_path = build_epub(tmp_path / "book.epub", [Page("book.xhtml", body)], toc=toc)
+    replace_in_file(epub_path, "OEBPS/nav.xhtml", "NOTE", "<span>[II]</span> <sup>2</sup>")
+
+    book = read_epub(epub_path)
+
+    assert spoken(book)[0] == "Book [II] 2"
 
 
 def test_a_note_reference_glued_to_a_word_leaves_no_gap_when_removed(tmp_path: Path) -> None:
