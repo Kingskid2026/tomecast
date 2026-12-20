@@ -3051,10 +3051,10 @@ class _LosesAWord(EnglishRules):
 def test_an_initial_cut_from_its_name_is_never_a_number() -> None:
     # A paragraph that loses a word is prepared a sentence at a time, and the cuts leave
     # "V." and "X." on their own. One letter there is an initial, not a section number; a
-    # longer numeral is still a number.
+    # longer numeral is still a number, with a capital where it starts a sentence (#140).
     paragraph = "A note by J. V. Smith. X. A word lost here. II. Then more."
     prepared = TextPrep(_LosesAWord()).body(paragraph)
-    assert prepared == "A note by J. V. Smith. X. A word lost here. two. Then more."
+    assert prepared == "A note by J. V. Smith. X. A word lost here. Two. Then more."
     assert words_lost(paragraph, prepared, english.consumed_words) == []
 
 
