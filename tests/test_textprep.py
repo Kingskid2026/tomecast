@@ -1025,9 +1025,11 @@ def test_a_short_months_full_stop_still_ends_its_sentence(
          ["It snowed in December.", "The snow lay deep."]),
         ("She came in Dec. The snow had fallen.",
          ["She came in December.", "The snow had fallen."]),
-        ("He waited until Sept. Then he left.", ["He waited until September.", "Then he left."]),
-        ("It was cold by the end of Jan. Nobody went out.",
-         ["It was cold by the end of January.", "Nobody went out."]),
+        ("He waited until Oct. Then he left.", ["He waited until October.", "Then he left."]),
+        ("It was cold all through Feb. Nobody went out.",
+         ["It was cold all through February.", "Nobody went out."]),
+        ("It rained every day last Nov. The fields flooded.",
+         ["It rained every day last November.", "The fields flooded."]),
         ("They met in mid-Oct. It rained.", ["They met in mid-October.", "It rained."]),
         ('"It was in Feb." She smiled.', ['"It was in February."', "She smiled."]),
         ("(It was in Nov.) He left.", ["(It was in November.)", "He left."]),
@@ -1070,6 +1072,35 @@ def test_a_short_month_on_its_own_is_said_in_full_and_ends_its_sentence(
 )  # fmt: skip
 def test_a_short_month_is_only_said_in_full_where_it_is_one(written: str, spoken: str) -> None:
     assert _prepared_whole(written) == spoken
+
+
+# A short month that is also a name, a place or a book, or a lead word that comes before a
+# name as often as before a time, could swap a real word for a month (review of #140): "Jan"
+# the given name, "Mar" the earldom, "Aug." for Augustus, "Sept." for the Septuagint. The rule
+# leaves all of these as written.
+@pytest.mark.parametrize(
+    "written",
+    [
+        "She had been very cruel to Jan. The sea was rough that night.",
+        "Rob Roy joined the Earl of Mar. Many clans followed.",
+        "He wrote to Sept. The answer came back.",
+        "as observed by Aug. Young in his notes",
+        "He wrote a letter to Aug. Hare in London.",
+        "This is the reading of Sept. Compare the Hebrew.",
+        "The word is left out in Sept. Compare the Hebrew.",
+        "He had great faith in Jan. Nobody else trusted him.",
+        "The clans gathered in Mar. Many came from the north.",
+        "He was born in Sep. Young men often are.",
+        "The letter came from Dec. Brutus was pleased.",
+        "He stood before Oct. Nobody spoke.",
+        "He ran after Jun. The boy was fast.",
+        "The book was written by Nov. Little is known of him.",
+    ],
+)
+def test_a_short_month_that_may_be_a_name_stays_as_written(written: str) -> None:
+    prepared = _prepared_whole(written)
+    assert prepared == written
+    assert words_lost(written, prepared, english.consumed_words) == []
 
 
 @pytest.mark.parametrize(
@@ -3344,6 +3375,12 @@ PINNED_SENTENCES += [
     ("He served in the Govt. 5 years.", 1),
 ]
 
+# A law cited in a code, in Milman's Gibbon: "leg." is "lex", not the word (review of #140).
+PINNED_SENTENCES += [
+    ("See the Codex Theodos. l. xiii. tit. iv. leg. 1. This law is dated in the year 334.", 2),
+    ("So the code says, l. vi. tit. iv. leg. 21. The senators paid it.", 2),
+]
+
 
 @pytest.mark.parametrize(("written", "sentences"), PINNED_SENTENCES)
 def test_no_sentence_is_split_where_0_2_0_keeps_it_whole(written: str, sentences: int) -> None:
@@ -3404,6 +3441,9 @@ def test_only_letters_the_rules_wrote_are_capitalised() -> None:
     assert prep.body("He left. The 21st of May was warm.") == (
         "He left. The twenty-first of May was warm."
     )
+    # A number in the book's brackets, such as a footnote mark, gets its capital inside them:
+    # the rules wrote the word, and the sentence before it clearly ended.
+    assert prep.body("He left. [12] and then he came.") == "He left. [Twelve] and then he came."
 
 
 def test_a_paragraph_already_holding_the_mark_is_left_unmarked() -> None:

@@ -481,7 +481,9 @@ def _mark_sentence_starts(text: str) -> str:
 def _capitalise_sentence_starts(text: str) -> str:
     """``text`` with a lowercase letter right after each :data:`_SENTENCE_START` (past any
     opening quotes and signs) made a capital, and each mark a space again. Only ``a``-``z``
-    change: a word the rules or a fix wrote ("five", "minus", "number", "the", "dell-uh")."""
+    change, in the word the rules or a fix wrote where the number or sign was ("five", "minus",
+    "number", "the", "dell-uh"). That word may sit inside the book's own brackets: "He left.
+    [12] and" gives "He left. [Twelve] and"."""
     return _MARKED.sub(lambda match: " " + match[1] + match[2].upper(), text)
 
 

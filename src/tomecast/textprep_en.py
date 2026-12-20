@@ -242,10 +242,18 @@ _FIRST_LISTED_DAY = re.compile(r"\d{1,2}(?:st|nd|rd|th)?\D*")  # the day and its
 _MONTH_BEFORE = re.compile(rf"\b(?:{_MONTH_FULL}|(?:{_MONTH_SHORT})\b\.?)\s+$")
 # A short month with its full stop and no day or year, after a word that says a month follows:
 # "It snowed in Dec. The snow lay deep." Without such a word it may be something else ("Dec.
-# Brutus" is Decimus, "John Smith, Jun." a junior), so it stays as written.
+# Brutus" is Decimus, "John Smith, Jun." a junior), so it stays as written. The lead is a word
+# that comes before a time, not a person or a place: "to", "of", "by", "from", "before" and
+# "after" come before a name just as often ("cruel to Jan.", "the Earl of Mar.", "a letter to
+# Aug. Hare"). The short months that are also a name or a book are left out for the same reason:
+# "Jan" (a given name), "Mar" (the earldom), "Aug." (Augustus, Augustine) and "Sep."/"Sept."
+# (Septimus, the Septuagint: "the reading of Sept.").
+_BARE_MONTH_SHORT = "|".join(
+    sorted(set(_MONTH_ABBREVIATIONS) - {"Jan", "Mar", "Aug", "Sep", "Sept"}, key=len, reverse=True)
+)
 _BARE_MONTH = re.compile(
-    r"\b(?P<lead>(?i:in|of|since|until|till|by|during|from|to|through|throughout|before|after"
-    rf"|early|late|mid|last|next|this|each|every)(?:\s+|-))(?P<month>{_MONTH_SHORT})\.(?!\w)"
+    r"\b(?P<lead>(?i:in|since|until|till|during|through|throughout|early|late|mid|last|next"
+    rf"|this|each|every)(?:\s+|-))(?P<month>{_BARE_MONTH_SHORT})\.(?!\w)"
 )
 # The word after a short month's full stop, past closing quotes, spaces and opening quotes.
 _NEXT_TOKEN = re.compile(rf"[{re.escape(_CLOSERS)}]*(?:$|\s+[{re.escape(_OPENERS)}]*(?P<word>\S*))")
@@ -298,8 +306,8 @@ def _bare_month_ends_sentence(match: re.Match[str]) -> bool:
     Dec. The snow", "in Dec. Nobody came"), and the month doesn't open the sentence.
 
     Anything else may go on with the sentence, so the month is left as written: a name or a
-    year after it ("the twentieth day of Nov. Anni Domino 1861", "in Dec. A.D. 1861", "in
-    Dec. Eighteen hundred"), a small letter ("in Jan. we left"), or a month that opens the
+    year after it ("in Nov. Anni Domino 1861", "in Dec. A.D. 1861", "in Dec. Eighteen
+    hundred"), a small letter ("in Feb. we left"), or a month that opens the
     sentence ("In Dec. Smith left for London")."""
     text, start = match.string, match.start()
     if _SENTENCE_START_BEFORE.search(text, max(0, start - 40), start) is not None:
@@ -2949,6 +2957,8 @@ NOT_SENTENCE_ENDS = frozenset(
         "apt ext tel govt assn bros univ coll soc inst hosp natl regt batt inf cav lieut secr "
         # dictionaries and prescriptions: "adj. 2", "obs. 3", "Vinegar, camp. 381"
         "adj adv pron conj prep fem masc neut plur esp incl misc abbr camp "
+        # a law in a code, cited before its number: "Codex Theodos. l. xiii. tit. iv. leg. 1"
+        "leg "
         # words that don't end a sentence, so a full stop after one is a slip: "from. 1 to 2"
         "the and nor than from"
     ).split()
