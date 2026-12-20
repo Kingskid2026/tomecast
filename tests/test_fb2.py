@@ -832,6 +832,39 @@ def test_a_file_that_defines_entities_is_refused_even_with_html_names(tmp_path: 
         read_fb2(_write(tmp_path, _fb2_with(body, doctype=doctype)))
 
 
+@pytest.mark.parametrize(
+    "subset",
+    [
+        '<!ENTITY other "hidden words">',  # its own definitions, even of other names
+        '<!ENTITY % outside SYSTEM "file:///etc/passwd"> %outside;',  # an outside file's
+    ],
+)
+def test_html_entities_are_left_alone_where_the_doctype_defines_entities(
+    tmp_path: Path, subset: str
+) -> None:
+    doctype = f"<!DOCTYPE FictionBook [{subset}]>"
+    body = "<section><title><p>T</p></title><p>Alice&nbsp;ran.</p></section>"
+
+    with pytest.raises(InvalidEbookError, match=r"(?i)entit"):
+        read_fb2(_write(tmp_path, _fb2_with(body, doctype=doctype)))
+
+
+def test_html_entities_are_read_where_the_doctype_only_declares_elements(
+    tmp_path: Path,
+) -> None:
+    # Declarations of elements and attributes define no entities, so HTML's are read as their
+    # characters, as they are without a DOCTYPE.
+    doctype = (
+        "<!DOCTYPE FictionBook [<!-- &nbsp; --><!ELEMENT p ANY>"
+        "<!ATTLIST p id CDATA #IMPLIED><?note &nbsp;?>]>"
+    )
+    body = "<section><title><p>T</p></title><p>Down&mdash;down&nbsp;down.</p></section>"
+
+    book = read_fb2(_write(tmp_path, _fb2_with(body, doctype=doctype)))
+
+    assert paragraphs_of(book) == [["Down—down down."]]
+
+
 def test_a_file_of_unclosed_comments_is_refused_quickly(tmp_path: Path) -> None:
     # Entities aren't expanded in comments, so each one's end is looked for once, not again
     # from every "<!--" after it.

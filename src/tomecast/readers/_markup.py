@@ -1678,16 +1678,20 @@ def expand_html_entities(text: str) -> str:
     own, as ``_HTML_ENTITIES``). A reference to any other entity is left to the parser, which
     refuses it, so no text is ever silently lost.
 
-    A document with an internal subset (definitions of its own in its DOCTYPE) is left as it
-    is, since it may define these names itself. References in comments, processing
+    A document whose DOCTYPE defines entities of its own (or names a parameter entity) is left
+    as it is, since it may define these names itself. Other declarations in a DOCTYPE (of
+    elements or attributes) don't stop it. References in comments, processing
     instructions and CDATA sections are left alone too, because XML never expands them there.
     A character that would be markup (``&LT;`` is "<") is put in as a reference XML knows.
     The text is looked through once, so a file can't make this slow.
     """
+    if "&" not in text:
+        return text
     try:
-        if "&" not in text or _internal_subset(text, "") is not None:
-            return text
+        subset = _internal_subset(text, "")
     except InvalidEbookError:  # a damaged DOCTYPE, which the parser refuses
+        return text
+    if subset is not None and any(item.startswith(("<!ENTITY", "%")) for item in subset[1]):
         return text
     if _NAMED_REFERENCE.search(text) is None:
         return text
