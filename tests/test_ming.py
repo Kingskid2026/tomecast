@@ -249,6 +249,45 @@ def test_auto_ming_uses_the_card_like_kokoro(
     assert config["models"][0]["id"] == "ming"
 
 
+def test_a_card_that_doesnt_answer_keeps_the_premium_voice_for_the_whole_book(
+    tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # On a busy machine the card list didn't answer in time. That used to count as a dead
+    # card: Kokoro's George read the whole book, and its 24 kHz pieces kept every later run
+    # in Kokoro too (kokoro_took_over). Now the card is tried anyway, and Ming reads it all.
+    monkeypatch.setenv("FAKE_LIST_FAIL", "1")
+    monkeypatch.setenv("FAKE_GGML_DEVICES", json.dumps(["NVIDIA GeForce RTX 3090"]))
+    path = build_epub(
+        tmp_path / "story.epub",
+        [
+            Page("one.xhtml", f"<h1>Chapter One</h1><p>{LONG} {LONG}</p>"),
+            Page("two.xhtml", "<h1>Chapter Two</h1><p>It ended without a period</p>"),
+        ],
+        toc=[NavPoint("Chapter One", "one.xhtml"), NavPoint("Chapter Two", "two.xhtml")],
+        title="A Story",
+    )
+    book = read_book(path)
+    work = tmp_path / "work"
+    engine = AutoMing(tmp_path / "data", voice="UK_George", executable=fake_server)
+    engine.resume_from(work)
+    with engine:
+        assert (engine.backend, engine.device) == ("vulkan", None)
+        assert engine.switched_to is None and engine.voice == "UK_George"
+        assert engine.warning is None and engine.fell_back is False
+        assert engine.gpu_description == "NVIDIA GeForce RTX 3090"
+        result = convert_book(book, engine, tmp_path / "story.m4b", workdir=work)
+
+    assert result.output.is_file()
+    voiced = " ".join(_voiced(tmp_path))
+    for chunks in plan_chunks(book, ming.MAX_CHARS, list(range(len(book.chapters)))):
+        for chunk in chunks:
+            assert chunk.text in voiced  # every piece, in the premium voice
+    assert {event["model"] for event in _events(tmp_path, "voiced")} == {"ming"}
+    assert {event["backend"] for event in _events(tmp_path, "voiced")} == {"vulkan"}
+    assert {wav_info(wav).sample_rate for wav in (work / "chunks").glob("*.wav")} == {44_100}
+    assert not ming.kokoro_took_over(work)  # the next run isn't locked into Kokoro
+
+
 def test_with_if_card_fails_cpu_auto_ming_falls_back_to_the_cpu_like_kokoro(
     tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

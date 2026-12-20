@@ -8,7 +8,9 @@ Tomecast never installs, updates or configures a graphics driver. It asks two qu
   expose, so Tomecast needs no detection code of its own.
 
 :func:`pick_device` chooses among them. Nothing here raises on a broken driver: the answer is
-"no graphics card" or "couldn't tell", and the caller uses the CPU.
+"no graphics card" or "couldn't tell". With no card the caller uses the CPU; when it couldn't
+tell, the engine tries the card anyway and lets its start decide
+(:class:`tomecast.engines.audiocpp.AutoKokoro`).
 """
 
 from __future__ import annotations
@@ -28,6 +30,14 @@ from pathlib import Path
 MIN_IGPU_FREE_BYTES = 2_000_000_000
 
 _DEVICE_NODES = ("/dev/dri/renderD*", "/dev/nvidia0")
+
+# How long the card list may take. It's usually under a second, but on a busy machine the
+# driver kept audio.cpp waiting 12-50 s, and sometimes over a minute, while it used almost no
+# CPU (ambrose-omarchy at load average 90-130, two RTX 3090s). Giving up there made a working
+# card look like a dead one. A stop (``cancelled``) still ends the wait at once.
+LIST_TIMEOUT = 120.0
+# After this long, ``slow`` is called once, so whoever is waiting can say why.
+SLOW_LISTING_SECS = 5.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,20 +66,24 @@ def vulkan_possible() -> bool:
 
 def list_devices(
     executable: Path | str,
-    timeout: float = 20,
+    timeout: float = LIST_TIMEOUT,
     cancelled: Callable[[], bool] | None = None,
+    slow: Callable[[], None] | None = None,
 ) -> list[GpuDevice] | None:
     """The Vulkan devices ``executable`` (audio.cpp's Vulkan build) can see.
 
     ``[]`` means it answered and there's no device. ``None`` means it couldn't tell: the
     program is missing, crashed before printing the list, hung past ``timeout``, printed
     nothing usable, or ``cancelled`` said the user stopped. A card that doesn't answer isn't
-    "no card", so callers must not treat ``None`` as one. Never raises. The server logs on
-    stderr and prints one JSON object on stdout; the last stdout line that parses as JSON is
-    used, even if the program then fails (a driver that crashes as it shuts down, after
-    printing the list): the self-check and the engine's start catch a card that doesn't work.
-    An empty list followed by a failure isn't an answer (``None``): a driver that failed to
-    start up lists no cards.
+    "no card", nor a card that doesn't work, so callers must not treat ``None`` as either.
+    ``cancelled`` is asked every 0.2 s, so a stop ends the wait at once. If the answer takes
+    longer than :data:`SLOW_LISTING_SECS`, ``slow`` is called once. Never raises.
+
+    The server logs on stderr and prints one JSON object on stdout; the last stdout line that
+    parses as JSON is used, even if the program then fails (a driver that crashes as it shuts
+    down, after printing the list): the self-check and the engine's start catch a card that
+    doesn't work. An empty list followed by a failure isn't an answer (``None``): a driver
+    that failed to start up lists no cards.
     """
     try:
         process = subprocess.Popen(
@@ -80,15 +94,20 @@ def list_devices(
         )
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
-    deadline = time.monotonic() + timeout
+    started = time.monotonic()
+    deadline = started + timeout
     try:
         while True:
             try:
                 stdout, _ = process.communicate(timeout=0.2)
                 break
             except subprocess.TimeoutExpired:
-                if time.monotonic() >= deadline or (cancelled is not None and cancelled()):
+                now = time.monotonic()
+                if now >= deadline or (cancelled is not None and cancelled()):
                     return None
+                if slow is not None and now - started >= SLOW_LISTING_SECS:
+                    slow()
+                    slow = None  # once
     finally:
         # Out early (timeout, stop, Ctrl-C): kill it and reap it, but don't wait for the end of
         # stdout, which a child process it started may still hold open.

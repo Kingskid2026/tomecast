@@ -5,9 +5,11 @@ import sys
 import textwrap
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from tomecast import hardware
 from tomecast.hardware import (
     GpuDevice,
     cards_missing,
@@ -195,7 +197,7 @@ def test_listing_stops_early_when_the_user_stops(tmp_path: Path) -> None:
     stop_at = started + 0.3
 
     assert list_devices(script, cancelled=lambda: time.monotonic() > stop_at) is None
-    assert time.monotonic() - started < 3  # not the 20 s time limit
+    assert time.monotonic() - started < 3  # not the 120 s time limit
 
 
 @pytest.mark.posix_only
@@ -207,6 +209,64 @@ def test_missing_memory_counts_as_zero(tmp_path: Path) -> None:
         """,
     )
     assert list_devices(script) == [GpuDevice(2, "Vulkan2", "Vulkan2", "gpu", 0, 0)]
+
+
+_SPEED_UP = 40.0  # one real second is 40 on the listing's clock
+
+
+def _fast_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make list_devices' clock run 40 times faster than real time, so a listing that takes
+    1.5 real seconds counts as one that took a minute, without the test waiting a minute."""
+    start = time.monotonic()
+    fast = SimpleNamespace(monotonic=lambda: start + (time.monotonic() - start) * _SPEED_UP)
+    monkeypatch.setattr(hardware, "time", fast)
+
+
+def _slow_to_answer(tmp_path: Path, seconds: float) -> Path:
+    """A build whose driver keeps it waiting ``seconds`` (real) before it lists one card."""
+    return _executable(
+        tmp_path,
+        f"""
+        import time
+        time.sleep({seconds})
+        print({_LISTING!r})
+        """,
+    )
+
+
+@pytest.mark.posix_only
+def test_a_card_slow_to_answer_on_a_busy_machine_is_waited_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # On ambrose-omarchy at load average 90-130 the listing took 12-50 s, sometimes over 60 s,
+    # while using about 0.03 s of CPU (waiting on the driver). The old 20 s limit returned
+    # None, and the whole book ran on the CPU as if the card were broken.
+    _fast_clock(monkeypatch)
+    script = _slow_to_answer(tmp_path, 1.5)  # a minute on the listing's clock
+    told: list[float] = []
+
+    devices = list_devices(script, slow=lambda: told.append(time.monotonic()))
+
+    assert hardware.LIST_TIMEOUT >= 120
+    assert devices is not None and [d.name for d in devices] == ["Vulkan0", "Vulkan1"]
+    assert len(told) == 1  # "slow" is said once, however long it waits
+
+
+@pytest.mark.posix_only
+def test_a_quick_answer_isnt_called_slow(tmp_path: Path) -> None:
+    told: list[bool] = []
+    assert list_devices(_slow_to_answer(tmp_path, 0), slow=lambda: told.append(True))
+    assert told == []
+
+
+@pytest.mark.posix_only
+def test_a_stop_still_ends_a_slow_listing_at_once(tmp_path: Path) -> None:
+    script = _slow_to_answer(tmp_path, 30)
+    started = time.monotonic()
+    stop_at = started + 0.3
+
+    assert list_devices(script, cancelled=lambda: time.monotonic() > stop_at) is None
+    assert time.monotonic() - started < 3  # not the 120 s time limit
 
 
 # --- pick_device ------------------------------------------------------------------------------

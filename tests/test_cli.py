@@ -822,7 +822,7 @@ def test_doctor_lists_devices_when_the_vulkan_engine_is_installed(
     monkeypatch.setattr(
         cli,
         "list_devices",
-        lambda executable: [
+        lambda executable, **_: [
             GpuDevice(0, "Vulkan0", "NVIDIA RTX PRO 1000", "gpu", 7 * 2**30, 8 * 2**30)
         ],
     )
@@ -832,6 +832,29 @@ def test_doctor_lists_devices_when_the_vulkan_engine_is_installed(
     out = capsys.readouterr().out
     assert "0: NVIDIA RTX PRO 1000 (gpu, 7.0 of 8.0 GiB free)" in out
     assert "(graphics card): yes" in out
+
+
+def test_doctor_says_why_it_waits_when_the_card_is_slow_to_answer(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(
+        cli,
+        "build_in_use",
+        lambda asset, root: root / "engines" / "vulkan" if "graphics" in asset.name else None,
+    )
+
+    def slow_listing(executable: Path, *, slow: Callable[[], None] | None = None) -> None:
+        assert slow is not None  # the doctor asks to be told
+        slow()  # a busy machine: the driver keeps it waiting
+        return None  # and in the end it didn't answer
+
+    monkeypatch.setattr(cli, "list_devices", slow_listing)
+
+    assert cli.main(["doctor"]) == 0
+
+    out = capsys.readouterr().out
+    waiting = out.index("Waiting for the graphics card to answer")
+    assert waiting < out.index("Vulkan devices: couldn't tell")
 
 
 # --- text prep and pronunciation lists --------------------------------------------------------
