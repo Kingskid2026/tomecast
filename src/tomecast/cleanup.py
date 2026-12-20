@@ -809,6 +809,8 @@ _PRODUCED_BY = re.compile(
     r"(?:produced|prepared|transcribed|digiti[sz]ed|scanned|proofread|editing)\s+by\b",
     re.IGNORECASE,
 )
+# An editor's note in brackets: "[Redactor's Note—Some endnotes are by Poe…]", "[Note: …]".
+_BRACKETED_NOTE = re.compile(r"^\s*\[\s*(?:[\w'\u2019]+\s+)?notes?\b", re.IGNORECASE)
 # A title and its credit on one line (see _is_title_and_credit).
 _TITLE_AND_CREDIT = re.compile(r"^(.+?)\s+(by\s+.+)$", re.IGNORECASE | re.DOTALL)
 # Where a book's title gives way to its subtitle (see _main_title).
@@ -829,7 +831,7 @@ _COPYRIGHT_NOTICE = re.compile(
 # Words a copyright page's prose uses, notice or not: Standard Ebooks' "Uncopyright" and
 # "Imprint" talk of copyright, the public domain and licenses (see _holds_other_prose).
 _RIGHTS_WORDS = re.compile(
-    r"copyright|\brights?\b|\bpublic\s+domain\b|\blicen[cs]|\bpermission|\breproduc|"
+    r"copyright|\brights\b|\bpublic\s+domain\b|\blicen[cs]|\bpermission|\breproduc|"
     r"\btrademark|\bISBN\b|\u00a9",
     re.IGNORECASE,
 )
@@ -1109,22 +1111,67 @@ def _is_title_line(paragraph: str) -> bool:
     )
 
 
+def _strongly_listed(paragraph: str, titles: Container[str]) -> bool:
+    """Whether a line has a mark only a list's line has: it's an entry ("Chapter IV. In
+    which…") or entries run together, it names a section of the book ("Down the Rabbit-Hole
+    1") or is a label and its number ("VOLUME I"), or it has dot leaders before a page number.
+    A number alone ("1819."), a short line with a year in it ("Winchester, 1819.", "September
+    19, 1819") or a speech ending in "I." has the other marks of a list's line (see
+    :func:`_is_listed`), and so has a poem's date or a preface's signature."""
+    if _is_entry(paragraph) or _entries_run_together(paragraph) or _has_leaders(paragraph):
+        return True
+    if not _names_a_section(paragraph, titles):
+        return False
+    return bool(_entry_key(paragraph)) or not _BARE_NUMBER.match(_plain(paragraph))
+
+
+def _is_note_line(paragraph: str) -> bool:
+    """Whether a line is an e-book producer's (a transcriber's note) or an editor's note in
+    brackets ("[Redactor's Note—Some endnotes are by Poe…]"): a list's apparatus, not a poem's
+    or a scene's line."""
+    return bool(_PRODUCER_NOTE.search(paragraph) or _BRACKETED_NOTE.match(paragraph))
+
+
 def _ends_with_its_list(chapter: Chapter, titles: Container[str]) -> bool:
-    """Whether a contents section ends with its list: after the last line with the marks of a
-    list (see :func:`_is_listed`), the lines that don't read as titles (see
-    :func:`_is_title_line`) or an e-book producer's (a transcriber's note) hold fewer than
-    CONTENTS_TAIL_WORDS words. A heading swallows what comes after it, so a poem or a scene
-    the reader filed under "Contents" follows the list, and its lines aren't a list's. A
-    synopsis between the entries is the list's own."""
+    """Whether a contents section ends with its list: after the list's last line, the lines
+    that don't read as titles (see :func:`_is_title_line`) or a note (see
+    :func:`_is_note_line`) hold fewer than CONTENTS_TAIL_WORDS words. A heading swallows what
+    comes after it, so a poem or a scene the reader filed under "Contents" follows the list,
+    and its lines aren't a list's. A synopsis between the entries is the list's own.
+
+    A line with a list's marks (see :func:`_is_listed`) ends the list only if it closes one
+    (see :func:`_closes_a_list`). A poem's date ("1819.", "September 19, 1819"), a preface's
+    place and date ("Winchester, 1819.") or a speech ending in "I." after the poem or the
+    scene has a list's marks too, but no list before it: it adds nothing to the tail, and the
+    poem or scene before it is the tail, so the section is read."""
+    paragraphs = chapter.paragraphs
     tail = 0
-    for paragraph in reversed(chapter.paragraphs):
+    for index in range(len(paragraphs) - 1, -1, -1):
+        paragraph = paragraphs[index]
         if _is_listed(paragraph, titles):
-            return True
-        if not _is_title_line(paragraph) and not _PRODUCER_NOTE.search(paragraph):
+            if _closes_a_list(paragraphs, index, titles):
+                return True
+        elif not _is_title_line(paragraph) and not _is_note_line(paragraph):
             tail += len(paragraph.split())
             if tail >= CONTENTS_TAIL_WORDS:
                 return False
     return True
+
+
+def _closes_a_list(paragraphs: Sequence[str], index: int, titles: Container[str]) -> bool:
+    """Whether the line at ``index``, which has a list's marks, is the last of a list: the
+    lines with a list's marks that end there (titles and notes between them aside) are
+    RUN_TOGETHER_ENTRIES or more, or one of them has a mark only a list's line has (see
+    :func:`_strongly_listed`). A poem's date, or its place and its date, doesn't close one."""
+    listed = 0
+    for paragraph in reversed(paragraphs[: index + 1]):
+        if _is_listed(paragraph, titles):
+            listed += 1
+            if listed >= RUN_TOGETHER_ENTRIES or _strongly_listed(paragraph, titles):
+                return True
+        elif not _is_title_line(paragraph) and not _is_note_line(paragraph):
+            return False
+    return False
 
 
 def _is_a_list(chapter: Chapter, titles: Container[str]) -> bool:
@@ -1376,16 +1423,19 @@ def _front_by_look(
     if any(_PRODUCED_BY.match(paragraph) for paragraph in chapter.paragraphs):
         return Matter.FRONT  # "Produced by volunteers."
     # A title page without a heading: it opens with the book's title or author ("The Great
-    # Gatsby by F. Scott Fitzgerald"), or one of its first lines is the title, the author, a
-    # credit line, or a title and its credit ("THE ADVENTURES OF SHERLOCK HOLMES by ARTHUR
-    # CONAN DOYLE", in a file that doesn't give the book's title).
+    # Gatsby by F. Scott Fitzgerald"), or one of its first lines is the title, the author or
+    # a credit line. In a file that names no author (and so, most often, not the book's title
+    # either: the title is the file's name), a title and its credit naming another book count
+    # too, under the section's opening titles ("THE ADVENTURES OF SHERLOCK HOLMES by ARTHUR
+    # CONAN DOYLE"). In a book that names its author, an epigraph's "Paradise Lost by John
+    # Milton" is the epigraph's.
     main = _word_list(_main_title(book_title))
     lines = [_word_list(paragraph) for paragraph in chapter.paragraphs[1:3]]
     if (
         _names_the_book(opening, book_title, names)
         or any(line and (line in (book, main, *names) or _within(line, book)) for line in lines)
         or any(_is_credit(paragraph) for paragraph in chapter.paragraphs[1:3])
-        or any(_is_title_and_credit(paragraph) for paragraph in chapter.paragraphs[:3])
+        or (not names and _opens_with_title_and_credit(chapter.paragraphs[:3]))
     ):
         return Matter.FRONT
     return None
@@ -1403,6 +1453,18 @@ def _is_title_and_credit(line: str) -> bool:
         and _is_title_line(match.group(1))
         and _is_credit(match.group(2))
     )
+
+
+def _opens_with_title_and_credit(lines: Sequence[str]) -> bool:
+    """Whether one of ``lines`` is a title and its credit (see :func:`_is_title_and_credit`)
+    with only titles and credits before it: a title page's, not an epigraph's attribution
+    after its quote."""
+    for line in lines:
+        if _is_title_and_credit(line):
+            return True
+        if not (_is_title_line(line) or _is_credit(line)):
+            return False
+    return False
 
 
 def _has_lines_of_text(chapter: Chapter, titles: Container[str]) -> bool:
@@ -1439,9 +1501,12 @@ def _names_the_book(line: str, book_title: str, names: Sequence[Sequence[str]]) 
     words = _word_list(line)
     book = _word_list(book_title)
     main = _word_list(_main_title(book_title))
+    # A line opening with "(" or "[" has no main title: it doesn't name a book whose own
+    # main title is empty ("(Untitled)").
+    line_main = _word_list(_main_title(line))
     return bool(words) and (
         words in (book, main)
-        or _word_list(_main_title(line)) in (book, main)
+        or (bool(line_main) and line_main in (book, main))
         or _within(words, book)
         or _within(book, words)
         or any(words == list(name) or _within(name, words) for name in names)
@@ -1635,13 +1700,16 @@ def _find_matter(
     # subtitle's ("BOOK ONE", "The Arrival") is read with it. The first section must be
     # numbered as a part: otherwise it's the book's own heading over the rest ("<h1>The
     # Book</h1>"). A short preface or untitled piece in the opening run isn't the book yet:
-    # the title page's last piece may come before it.
+    # the title page's last piece may come before it. But a title numbered as a part ("ACT
+    # I", "BOOK ONE") over one heads its part: the piece is the part's opening (a scene's
+    # setting, a stage direction).
     for index in range(count - 2, -1, -1):
+        numbered_part = _PART_HEADING.match(chapters[index].title) is not None
         if (
             kinds[index] is Matter.FRONT
             and kinds[index + 1] is None
-            and index + 1 not in prefaces
-            and (index > 0 or _PART_HEADING.match(chapters[index].title))
+            and (index + 1 not in prefaces or numbered_part)
+            and (index > 0 or numbered_part)
             and _is_part_heading(chapters[index], book_title, authors)
         ):
             kinds[index] = None

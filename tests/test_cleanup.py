@@ -1791,8 +1791,32 @@ def _kept_titles(result: CleanupResult) -> list[str]:
             ("ACT II", ()),
             ("SCENE I. A room in Polonius’s house.", _prose("Ophelia", 2)),
         ),
+        # A stage direction or a scene's setting without a title under the first act.
+        (
+            ("ACT I", ()),
+            ("", ("A room in the castle. Enter HAMLET and HORATIO.",)),
+            ("Scene 1", _prose("Horatio", 2)),
+            ("ACT II", ()),
+            ("Scene 2", _prose("Ophelia", 2)),
+        ),
+        (
+            ("The Play", ()),
+            ("ACT I", ()),
+            ("", ("SCENE: Morning-room in Algernon’s flat in Half-Moon Street.",)),
+            ("Scene 1", _prose("Algernon", 2)),
+            ("ACT II", ()),
+            ("Scene 2", _prose("Lane", 2)),
+        ),
     ],
-    ids=["acts", "acts-and-placed-scenes", "ordinal-parts", "prologue-and-acts", "cast-and-acts"],
+    ids=[
+        "acts",
+        "acts-and-placed-scenes",
+        "ordinal-parts",
+        "prologue-and-acts",
+        "cast-and-acts",
+        "act-and-stage-direction",
+        "heading-act-and-setting",
+    ],
 )
 def test_the_first_parts_heading_is_read_like_the_others(
     sections: tuple[tuple[str, tuple[str, ...]], ...],
@@ -1800,9 +1824,11 @@ def test_the_first_parts_heading_is_read_like_the_others(
     """#111: a title with no text before the first numbered chapter was front matter, so
     the first act's or part's heading was skipped and the later ones were read."""
     result = clean(_book(*sections, title="Hamlet"))
+    # The book's own heading over the rest ("The Play") is still front matter.
+    heading = 1 if sections[0][0] == "The Play" else 0
 
-    assert result.matter == (None,) * len(sections)
-    assert _kept_titles(result) == [title for title, _ in sections]
+    assert result.matter == (Matter.FRONT,) * heading + (None,) * (len(sections) - heading)
+    assert _kept_titles(result) == [title for title, _ in sections[heading:]]
     _assert_planned(result, *(paragraph for _, text in sections for paragraph in text))
 
 
@@ -1931,6 +1957,27 @@ def test_prose_a_copyright_heading_swallowed_is_read(title: str) -> None:
         _assert_planned(result, SCARLET_PREFACE_LONG)
 
 
+def test_a_swallowed_preface_that_says_right_is_read() -> None:
+    """finish #146 review: "right" ("was right about it") isn't "rights", so a preface a
+    "Copyright" heading swallowed that says it is still read."""
+    preface = f"{SCARLET_PREFACE_LONG} He was right about it, and he knew it."
+    for book in (
+        _book(
+            ("Copyright", (preface,)),
+            ("Chapter 1", _prose("Ada", 2)),
+            ("Chapter 2", _prose("Bea", 2)),
+        ),
+        _book(
+            ("Chapter 1", _prose("Ada", 2)),
+            ("Chapter 2", _prose("Bea", 2)),
+            ("Copyright", (preface,)),
+        ),
+    ):
+        result = clean(book)
+        assert result.matter == (None, None, None)
+        _assert_planned(result, preface)
+
+
 @pytest.mark.parametrize(
     "paragraphs",
     [
@@ -2007,15 +2054,7 @@ def test_short_text_without_a_title_before_the_first_title_is_read(
         (("Illustrated by Henry Holiday",), Matter.FRONT),
         (("Produced by volunteers.",), Matter.FRONT),
         (("(Additional editing by Jose Menendez)",), Matter.FRONT),
-        # A title and its credit on one line, naming another book than the file says.
-        (
-            (
-                "THE ADVENTURES OF SHERLOCK HOLMES by ARTHUR CONAN DOYLE",
-                "A Scandal in Bohemia The Red-headed League The Man with the Twisted Lip",
-                "ADVENTURE I. A SCANDAL IN BOHEMIA",
-            ),
-            Matter.FRONT,
-        ),
+        (("The Millennium Fulcrum Edition, 1991",), Matter.FRONT),  # a producer's note
         (("This eBook is for the use of anyone anywhere at no cost.",), Matter.FRONT),
         ((), Matter.FRONT),
         # A contents list that lost its heading.
@@ -2041,6 +2080,78 @@ def test_a_title_page_without_a_title_is_still_front_matter(
         ),
     )
     assert find_matter(book)[0] is kind
+
+
+def test_a_title_and_its_credit_is_front_matter_in_a_file_without_an_author() -> None:
+    """An old Project Gutenberg TXT file (advsh10.txt) gives neither its title nor its
+    author: the book is titled by the file's name, and its title page is one line."""
+    opening = (
+        "THE ADVENTURES OF SHERLOCK HOLMES by ARTHUR CONAN DOYLE",
+        "A Scandal in Bohemia The Red-headed League The Man with the Twisted Lip",
+        "ADVENTURE I. A SCANDAL IN BOHEMIA",
+    )
+    book = _book(
+        ("", opening),
+        ("I.", _prose("Holmes", 2)),
+        ("II.", _prose("Watson", 2)),
+        ("III.", _prose("Irene", 2)),
+        title="files_1661_old_advsh10",
+    )
+    assert find_matter(book)[0] is Matter.FRONT
+
+
+PARADISE_LOST = (
+    "Of Man’s first disobedience, and the fruit of that forbidden tree whose mortal taste "
+    "brought death into the World, and all our woe."
+)
+
+
+@pytest.mark.parametrize(
+    "attribution",
+    ["Paradise Lost by John Milton", "From Paradise Lost by John Milton"],
+)
+@pytest.mark.parametrize("authors", [("Henry David Thoreau",), ()], ids=["author", "no-author"])
+def test_an_epigraphs_title_and_credit_doesnt_make_it_front_matter(
+    attribution: str, authors: tuple[str, ...]
+) -> None:
+    """finish #146 review: an untitled epigraph whose attribution is another book's title
+    and its author was taken for a title page and skipped."""
+    book = Book(
+        "Walden",
+        authors,
+        "en",
+        (
+            Chapter("", (PARADISE_LOST, attribution)),
+            Chapter("Economy", _prose("Thoreau", 2)),
+            Chapter("Chapter 1", _prose("Thoreau", 2)),
+            Chapter("Chapter 2", _prose("Thoreau", 2)),
+        ),
+    )
+    result = clean(book)
+
+    assert result.matter == (None, None, None, None)
+    _assert_planned(result, PARADISE_LOST, attribution)
+
+
+def test_a_bracketed_line_doesnt_name_a_book_without_a_main_title() -> None:
+    """finish #146 review: a book titled "(Untitled)" has no main title, and a line opening
+    with "(" has none either, so a bracketed stage direction counted as naming the book."""
+    direction = "(The scene is laid in London, in the year eighteen ninety.)"
+    result = clean(
+        Book(
+            "(Untitled)",
+            (),
+            "en",
+            (
+                Chapter("", (direction,)),
+                Chapter("Act I", _prose("Ada", 2)),
+                Chapter("Act II", _prose("Bea", 2)),
+            ),
+        )
+    )
+
+    assert result.matter == (None, None, None)
+    _assert_planned(result, direction)
 
 
 def test_a_short_untitled_piece_doesnt_end_the_opening_run() -> None:
@@ -2106,8 +2217,46 @@ _ACTS = (("SECOND ACT", _prose("Algernon", 2)), ("THIRD ACT", _prose("Lane", 2))
         ),
         # The first act of a play.
         (("FIRST ACT", "SECOND ACT", "THIRD ACT"), EARNEST, _ACTS),
+        # The poem's date or place on its last line, which has a list's marks alone.
+        (
+            ("Ode on a Grecian Urn", "To Autumn", "Ode to a Nightingale"),
+            (*GRECIAN_URN, "1819."),
+            _ODES,
+        ),
+        (
+            ("Ode on a Grecian Urn", "To Autumn", "Ode to a Nightingale"),
+            (*GRECIAN_URN, "May, 1819."),
+            _ODES,
+        ),
+        (
+            ("Ode on a Grecian Urn", "To Autumn", "Ode to a Nightingale"),
+            (*GRECIAN_URN, "September 19, 1819"),
+            _ODES,
+        ),
+        (
+            ("ODE ON A GRECIAN URN ..... 1", "TO AUTUMN ..... 3", "ODE TO A NIGHTINGALE ..... 5"),
+            (*GRECIAN_URN, "Winchester,", "September 19, 1819."),
+            _ODES,
+        ),
+        (
+            ("Ode on a Grecian Urn", "To Autumn", "Ode to a Nightingale"),
+            (*GRECIAN_URN, "Winchester", "1819"),
+            _ODES,
+        ),
+        # A speech ending in "I." ("I." looks like a numeral).
+        (("FIRST ACT", "SECOND ACT", "THIRD ACT"), (*EARNEST, "ALGERNON. Not I."), _ACTS),
     ],
-    ids=["poem", "poem-after-page-numbers", "scene"],
+    ids=[
+        "poem",
+        "poem-after-page-numbers",
+        "scene",
+        "poem-and-year",
+        "poem-and-month",
+        "poem-and-date",
+        "poem-place-and-date-after-page-numbers",
+        "poem-place-and-year",
+        "scene-ending-in-I",
+    ],
 )
 @pytest.mark.parametrize("heading", ["Contents", ""], ids=["titled", "untitled"])
 def test_a_poem_or_a_scene_a_contents_heading_swallowed_is_read(
@@ -2146,8 +2295,33 @@ def test_a_poem_or_a_scene_a_contents_heading_swallowed_is_read(
         ),
         ("PART ONE PART TWO PART THREE",),
         ("Curvature of Curves . . . . 109 XIII. Other Useful Dodges . . . . 120",),
+        # Unfound titles with page numbers: no line has a mark only a list's has, but they
+        # make a run.
+        ("The Ode 1", "The Sonnet 5", "The Elegy 9"),
+        ("The Ode 1", "The Sonnet 5", "The Elegy 9", "Index 312"),
+        # Found titles, and a page number alone after the last.
+        ("To Autumn", "Ode to a Nightingale", "312"),
+        # An editor's note in brackets after the list (Poe's Works, vol. 2).
+        (
+            "To Autumn",
+            "Ode to a Nightingale",
+            "NOTES TO THE SECOND VOLUME",
+            "[Redactor’s Note—Some endnotes are by Poe and some were added by Griswold. In "
+            "this volume the notes are at the end.]",
+        ),
     ],
-    ids=["unfound-titles", "found-titles", "synopses", "transcribers-note", "parts", "leaders"],
+    ids=[
+        "unfound-titles",
+        "found-titles",
+        "synopses",
+        "transcribers-note",
+        "parts",
+        "leaders",
+        "unfound-titles-and-pages",
+        "unfound-titles-and-index",
+        "found-titles-and-page",
+        "redactors-note",
+    ],
 )
 def test_a_contents_list_that_ends_its_section_is_still_contents(
     contents: tuple[str, ...],
