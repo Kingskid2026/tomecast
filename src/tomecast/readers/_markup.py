@@ -1679,19 +1679,14 @@ def expand_html_entities(text: str) -> str:
     refuses it, so no text is ever silently lost.
 
     A document whose DOCTYPE defines entities of its own (or names a parameter entity) is left
-    as it is, since it may define these names itself. Other declarations in a DOCTYPE (of
+    as it is, since it may define these names itself, and so is one whose DOCTYPE can't be read
+    to its end (see :func:`_may_define_entities`). Other declarations in a DOCTYPE (of
     elements or attributes) don't stop it. References in comments, processing
     instructions and CDATA sections are left alone too, because XML never expands them there.
     A character that would be markup (``&LT;`` is "<") is put in as a reference XML knows.
     The text is looked through once, so a file can't make this slow.
     """
-    if "&" not in text:
-        return text
-    try:
-        subset = _internal_subset(text, "")
-    except InvalidEbookError:  # a damaged DOCTYPE, which the parser refuses
-        return text
-    if subset is not None and any(item.startswith(("<!ENTITY", "%")) for item in subset[1]):
+    if "&" not in text or _may_define_entities(text):
         return text
     if _NAMED_REFERENCE.search(text) is None:
         return text
@@ -1708,6 +1703,24 @@ def expand_html_entities(text: str) -> str:
         position = end
     expanded.write(_with_html_entities(text[position:]))
     return expanded.getvalue()
+
+
+def _may_define_entities(text: str) -> bool:
+    """Whether an XML document's DOCTYPE may define entities: it has definitions of its own
+    or names a parameter entity (which pulls in an outside file's), or it can't be read to its
+    end, so what it holds isn't known.
+
+    It's read as XML reads it (see :func:`doctype_subset`), in one pass, so a DOCTYPE of many
+    comments that never end can't make this slow. A byte-order mark before it doesn't hide it.
+    """
+    text = text.lstrip("\ufeff")
+    position = 0
+    while (prolog := _PROLOG_ITEM.match(text, position)) is not None:
+        position = prolog.end()
+    if _DOCTYPE.match(text, position) is None:
+        return False
+    items = doctype_subset(text)
+    return items is None or any(item.startswith(("<!ENTITY", "%")) for item in items)
 
 
 def _with_html_entities(text: str) -> str:

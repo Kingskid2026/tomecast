@@ -865,6 +865,31 @@ def test_html_entities_are_read_where_the_doctype_only_declares_elements(
     assert paragraphs_of(book) == [["Down—down down."]]
 
 
+def test_a_doubled_byte_order_mark_doesnt_hide_the_doctype(tmp_path: Path) -> None:
+    # Decoding takes off one byte-order mark and the parser skips another. The DOCTYPE after
+    # them still defines &nbsp; as "hidden words", which a no-break space would silently lose.
+    doctype = '<!DOCTYPE FictionBook [<!ENTITY nbsp "hidden words">]>'
+    body = "<section><title><p>T</p></title><p>Alice&nbsp;ran.</p></section>"
+    data = b"\xef\xbb\xbf" * 2 + _fb2_with(body, doctype=doctype)
+
+    with pytest.raises(InvalidEbookError, match="entit"):
+        read_fb2(_write(tmp_path, data))
+
+
+def test_a_doctype_of_unclosed_comments_is_refused_quickly(tmp_path: Path) -> None:
+    # The DOCTYPE is read as XML reads it, where "<!--" always starts a comment. Read as a
+    # declaration up to its ">", each one looked for "-->" to the end of the file again: 50,000
+    # of them took a minute.
+    doctype = "<!DOCTYPE FictionBook [" + "<!--a>" * 50_000 + "]>"
+    body = "<section><title><p>T</p></title><p>A&nbsp;B</p></section>"
+
+    started = time.monotonic()
+    with pytest.raises(InvalidEbookError):
+        read_fb2(_write(tmp_path, _fb2_with(body, doctype=doctype)))
+
+    assert time.monotonic() - started < 5
+
+
 def test_a_file_of_unclosed_comments_is_refused_quickly(tmp_path: Path) -> None:
     # Entities aren't expanded in comments, so each one's end is looked for once, not again
     # from every "<!--" after it.
