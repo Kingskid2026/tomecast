@@ -20,12 +20,13 @@ the book from where the characters are:
    ("III" after "II"), is a section number, so it's a heading in the chapter instead (or,
    right over a chapter's title, the chapter's number: see 7).
 3. **Margins:** line numbers and sidenotes printed in the margin beside the text are kept
-   apart from the lines they sit beside: numbers as page furniture, sidenotes as notes.
-   Words in the margin set on the baselines of the text's lines (a speaker's name, a stage
-   direction) are labels, read with the line they're on, and so are numbers there that
-   don't count up with the lines (a date or a chronology's years: line numbers that skip
-   lines count in fives) or that mostly start entries (a list's numbers). A label before a
-   line starts a block.
+   apart from the lines they sit beside: numbers as page furniture, sidenotes as paragraphs
+   of their own, read after the paragraph they start beside (always read: they aren't
+   footnotes). Words in the margin set on the baselines of the text's lines (a speaker's
+   name, a stage direction) are labels, read with the line they're on, and so are numbers
+   there that don't count up with the lines (a date or a chronology's years: line numbers
+   that skip lines count in fives) or that mostly start entries (a list's numbers). A label
+   before a line starts a block.
 4. **Columns:** clear vertical gaps that hardly any narrow segment covers split the page into
    columns, two or more. Lines that cross a gap (a title over the columns, a short heading
    centred over the gutter) split the page into bands that are read in turn; within a band
@@ -159,6 +160,8 @@ LINE_NUMBER_STEP = 5  # line numbers not on every line come every fifth line (5,
 EVERY_LINE_RUN = 3  # line numbers on every line come at least this many in a row
 YEAR_LIKE = 1000  # a number this big may be a year, so it's held to more (see _counting_up)
 FULL_LINE = 0.8  # a line that reaches this share of the text's width across is a full line
+MARGIN_OPEN_RUNS = 64  # a margin with more lines than this within reach of each other at once
+# is a table or a page made to be slow, not notes: it's read with the text (see _margin_runs)
 
 # Characters to read as something else, or not at all.
 _HYPHEN_CODES = {0x02, 0xFFFE}  # PDFium's marks for a hyphen at the end of a line
@@ -495,8 +498,8 @@ def _lost_pages(pages: Sequence[_Page], blocks: Sequence[_PageBlock]) -> list[in
     lost: list[int] = []
     previous: _PageBlock | None = None
     for block in blocks:
-        if block.band is not None or block.role is not Role.BODY:
-            continue
+        if block.band is not None or block.role is not Role.BODY or block.sidenote:
+            continue  # a sidenote is read after its paragraph: it doesn't carry one on
         if previous is not None and block.page > previous.page + 1:
             between = range(previous.page + 1, block.page)
             if (
@@ -1326,7 +1329,7 @@ class _PageBlock:
     document_index: bool = False  # a layout model marked it as a contents list or index
     section: bool = False  # a bare numeral that numbers a section (see _number_sections)
     centred: bool = False  # a short centred title over flush text (see _unit_blocks)
-    sidenote: bool = False  # a note from the margin, with no label of its own (see _margin)
+    sidenote: bool = False  # a note from the margin, read after its paragraph (see _margin)
 
     @property
     def size(self) -> float:
@@ -1457,7 +1460,8 @@ def _picture_share(page: Any, width: float, height: float) -> float:
 def _page_blocks(
     segments: list[_Segment], page: int, width: float, height: float
 ) -> list[_PageBlock]:
-    """Turn a page's segments into blocks in reading order: header, columns, margin, footer."""
+    """Turn a page's segments into blocks in reading order: header, columns (with the
+    sidenotes after the paragraphs they're beside), line numbers, footer."""
     if not segments:
         return []
     segments = _join_drop_caps(segments)
@@ -1486,7 +1490,8 @@ def _page_blocks(
         blocks.extend(_column_blocks(unit, page, number))
     if table_rows and table_unit > len(units):
         blocks.append(_table_block(table_rows, page, 0))
-    blocks.extend(_margin_blocks(margin, page, len(units) + 1))
+    numbers, notes = _margin_blocks(margin, page, len(units) + 1)
+    blocks = _place_sidenotes([*blocks, *numbers], notes)
     if bottom is not None:
         blocks.append(_PageBlock([bottom], page, len(units) + 2, Band.BOTTOM))
     return blocks
@@ -1572,30 +1577,37 @@ def _margin(segments: list[_Segment]) -> tuple[list[list[_Segment]], list[_Segme
     * line numbers printed every few lines beside verse, even where other lines on the page
       reach that far: see :func:`_line_numbers`.
 
+    Only line numbers are ever left out (as page furniture). A sidenote is read, as a
+    paragraph of its own after the paragraph it starts beside (see :func:`_place_sidenotes`):
+    it isn't a footnote, and what looks like one may be a sidebar, a summary of the
+    paragraph or a heading set in the margin. Whatever this step gets wrong about a note
+    only changes where its words are read, never whether they are.
+
     A sidenote is judged as a whole, all its lines together: each must be beside the text
     and narrow (no wider than three tenths of the text), or the whole note stays in the
-    text, read with the lines it sits beside, as if it weren't in the margin. Judged line
-    by line, a note's long lines would be read with the text and its short ones (often a
-    sentence's last words) left out with the notes. A note's lines may be set flush left,
-    flush right or centred (see :func:`_margin_runs`); whatever else in the margin is
-    near a note that stays in the text stays in it too (see :func:`_near_in_margin`), so
-    no note is split between the text and the notes. A number on a line of its own over
-    a note (a year) that isn't a line number is the note's first line.
+    text, read with the lines it sits beside, as if it weren't in the margin. A note's lines
+    may be set flush left, flush right or centred (see :func:`_margin_runs`); whatever else
+    in the margin is near a note that stays in the text stays in it too (see
+    :func:`_near_in_margin`), so no note is read half in the text and half after it. A
+    number on a line of its own over a note (a year) that isn't a line number is the note's
+    first line.
 
     Words in the margin set on the baselines of the text's lines are labels, not sidenotes:
     a speaker's name hanging before a speech (in small capitals made by shrinking the type),
     a stage direction set flush right beside a short line of verse. They're read with the
     line they're on. A sidenote that runs over several lines is set closer than the text
     (its type is smaller), so its lines drift off the text's baselines; a note whose every
-    line sits on one can't be told from a label, and is read with its lines too, so no text
-    is lost when notes are dropped. So is a number in the margin that isn't a line number
-    (a date beside a history's text), and a number hanging before its line's text that
-    isn't one (a chronology's year, a numbered list's item number). Whatever is read with
-    the text is marked as a label, so it doesn't move where its line starts or ends, and a
-    label before a line (a speaker's name, an entry's number) starts a new block.
+    line sits on one can't be told from a label, and is read with its lines too. So is a
+    number in the margin that isn't a line number (a date beside a history's text), and a
+    number hanging before its line's text that isn't one (a chronology's year, a numbered
+    list's item number). Whatever is read with the text is marked as a label, so it doesn't
+    move where its line starts or ends, and a label before a line (a speaker's name, an
+    entry's number) starts a new block.
 
     Small type outside the text that holds more than a fifth of the page's characters is a
-    column of its own, not notes.
+    column of its own, not notes. A margin crowded with more than MARGIN_OPEN_RUNS lines
+    within reach of each other (see :func:`_margin_runs`) is a table or a page made to be
+    slow: the page has no margin step, and reads as it would without one.
     """
     if len(segments) < 2:
         return [], segments
@@ -1614,6 +1626,8 @@ def _margin(segments: list[_Segment]) -> tuple[list[list[_Segment]], list[_Segme
         and any(char.text.isalnum() for char in segment.chars)
     ]  # fmt: skip
     runs = _margin_runs(outside)
+    if runs is None:
+        return [], segments  # too crowded to be notes: read with the text
     in_text = {
         id(run) for run in runs
         if not all(
@@ -1696,8 +1710,10 @@ def _number_notes(numbers: Sequence[_Segment], notes: list[list[_Segment]]) -> N
     and a note takes one number at most. ``numbers`` go top to bottom.
 
     Only the notes whose first line is near enough below a number are looked at (found by
-    bisecting on the first lines' baselines), so a margin full of numbers and notes costs
-    about as much as its count, not numbers times notes."""
+    bisecting on the first lines' baselines). A margin has few notes that near each other
+    (see :func:`_margin_runs`, which gives up on a margin crowded with more), so a number
+    looks at a few notes at most, and a margin full of numbers and notes costs about as
+    much as its count, not numbers times notes."""
     if not numbers or not notes:
         return
     order = sorted(range(len(notes)), key=lambda n: (-notes[n][0].baseline, n))
@@ -1930,7 +1946,7 @@ def _heading_over(
     )
 
 
-def _margin_runs(segments: Sequence[_Segment]) -> list[list[_Segment]]:
+def _margin_runs(segments: Sequence[_Segment]) -> list[list[_Segment]] | None:
     """The margin's segments in runs, top to bottom: each line number on its own, and the
     lines of each note, every one a line or less below the one above it and lined up with
     it (see :func:`_lined_up`): starting where it does, ending where it does (a note set
@@ -1939,7 +1955,13 @@ def _margin_runs(segments: Sequence[_Segment]) -> list[list[_Segment]]:
     line of words under it, but a note doesn't start with one: two numbers a line apart
     are two runs, as line numbers on every line are. (A year on a line of its own over a
     note is joined to it later, once it's known not to be a line number: see
-    :func:`_margin`.)"""
+    :func:`_margin`.)
+
+    None if more than MARGIN_OPEN_RUNS runs are open at once (their last lines within reach
+    of the next line down): a margin holds a note or two and a line number beside each
+    line, and one crowded like that is a table, or a page made to be slow, whose every line
+    would be checked against every other. Each line is checked against that many runs at
+    most, so the margin costs about as much as its count of lines."""
     if not segments:
         return []
     reach = 1.8 * max(segment.size for segment in segments)
@@ -1948,6 +1970,8 @@ def _margin_runs(segments: Sequence[_Segment]) -> list[list[_Segment]]:
     open_runs: list[list[_Segment]] = []  # runs the next lines down may still carry on
     for segment in sorted(segments, key=lambda s: (-s.baseline, s.x0)):
         open_runs = [run for run in open_runs if run[-1].baseline - segment.baseline <= reach]
+        if len(open_runs) > MARGIN_OPEN_RUNS:
+            return None
         for run in reversed(open_runs):
             last = run[-1]
             if (
@@ -2005,17 +2029,85 @@ def _lined_up(a: _Segment, b: _Segment) -> bool:
     )
 
 
-def _margin_blocks(runs: Sequence[Sequence[_Segment]], page: int, unit: int) -> list[_PageBlock]:
-    """The margin's blocks: each line number on its own, as page furniture (cleanup's page
-    numbers rule), and the sidenotes as notes, a block for each (see :func:`_margin`)."""
-    blocks: list[_PageBlock] = []
+def _margin_blocks(
+    runs: Sequence[Sequence[_Segment]], page: int, unit: int
+) -> tuple[list[_PageBlock], list[_PageBlock]]:
+    """The margin's blocks, ``(line numbers, sidenotes)``: each line number on its own, as
+    page furniture (cleanup's page numbers rule), and a paragraph of text for each sidenote,
+    top to bottom (see :func:`_margin`)."""
+    numbers: list[_PageBlock] = []
+    notes: list[_PageBlock] = []
     for run in runs:
         lines = [_make_line([segment]) for segment in run]
         if len(lines) == 1 and lines[0].text.isdigit():
-            blocks.append(_PageBlock(lines, page, unit, Band.MARGIN))
+            numbers.append(_PageBlock(lines, page, unit, Band.MARGIN))
         else:
-            blocks.append(_PageBlock(lines, page, unit, role=Role.FOOTNOTE, sidenote=True))
-    return blocks
+            notes.append(_PageBlock(lines, page, unit, sidenote=True))
+    return numbers, notes
+
+
+def _place_sidenotes(blocks: Sequence[_PageBlock], notes: Sequence[_PageBlock]) -> list[_PageBlock]:
+    """The page's ``blocks`` in reading order, with its sidenotes (``notes``, top to bottom)
+    among them: each after the paragraph it starts beside, so it's read once that paragraph
+    is, never in the middle of it, and before the text further down the page (a chapter
+    that starts there).
+
+    The paragraph a note starts beside is the last block of the text beside it, in reading
+    order, that starts no lower than half a line below the note's first line (or the first
+    block beside it, if they all start lower). The text beside a note in the left margin is
+    the page's first column and what's read across the page (whose blocks start within a
+    quarter of the text's width of its left edge); in the right margin, the last column
+    and what's read across. So on a page of columns a note beside the first column isn't
+    read after the last. Notes beside the same paragraph keep their order. A paragraph that
+    runs on past a note, into the next column or page, is joined across it by cleanup, and
+    the note is read after the whole paragraph (see
+    :func:`tomecast.cleanup._join_fragments`). The blocks are swept from the top of the
+    page down, so placing the notes costs about as much as their count and the blocks'.
+    """
+    text = [n for n, block in enumerate(blocks) if block.band is None]
+    if not text or not notes:
+        return [*blocks, *notes]
+    spans: dict[int, tuple[float, float]] = {}  # each unit's (column's) left and right edges
+    for n in text:
+        block = blocks[n]
+        x0 = min(line.x0 for line in block.lines)
+        x1 = max(line.x1 for line in block.lines)
+        old = spans.get(block.unit, (x0, x1))
+        spans[block.unit] = (min(old[0], x0), max(old[1], x1))
+    left = min(x0 for x0, _ in spans.values())
+    right = max(x1 for _, x1 in spans.values())
+    near = 0.25 * (right - left)
+    beside = {
+        True: [n for n in text if spans[blocks[n].unit][0] <= left + near],  # the left margin's
+        False: [n for n in text if spans[blocks[n].unit][1] >= right - near],  # the right's
+    }
+
+    def reach(note: _PageBlock) -> float:  # how low a block may start and still be above it
+        first = note.lines[0]
+        return first.baseline - 0.5 * first.size
+
+    def on_left(note: _PageBlock) -> bool:
+        middle = min(line.x0 for line in note.lines) + max(line.x1 for line in note.lines)
+        return middle < left + right
+
+    anchors: dict[int, int] = {}  # each note's (by id) paragraph, its index in blocks
+    for side, candidates in beside.items():
+        tops = sorted(((blocks[n].lines[0].baseline, n) for n in candidates), reverse=True)
+        seen = 0
+        last = -1  # the last block, in reading order, of those that start above the note
+        mine = [note for note in notes if on_left(note) is side]
+        for note in sorted(mine, key=reach, reverse=True):
+            lowest = reach(note)
+            while seen < len(tops) and tops[seen][0] >= lowest:
+                last = max(last, tops[seen][1])
+                seen += 1
+            anchors[id(note)] = last if last >= 0 else candidates[0]
+    after: dict[int, list[_PageBlock]] = {}
+    for note in notes:
+        anchor = anchors[id(note)]
+        note.unit = blocks[anchor].unit
+        after.setdefault(anchor, []).append(note)
+    return [placed for n, block in enumerate(blocks) for placed in (block, *after.get(n, ()))]
 
 
 def _overlap(a: _Segment, b: _Segment) -> float:
@@ -2610,7 +2702,7 @@ def _classify(pages: Sequence[_Page], body: float) -> list[_PageBlock]:
                     block.band = None  # big text at the top of a page is a heading
             unfinished_note = _mark_footnotes(page, body, unfinished_note)
         for block in page.blocks:
-            if block.role is Role.BODY and _is_heading(block, body):
+            if block.role is Role.BODY and not block.sidenote and _is_heading(block, body):
                 block.role = Role.HEADING
         _settle_raised(page)
         result.extend(page.blocks)
@@ -2730,6 +2822,7 @@ def _is_bare_numeral(block: _PageBlock) -> bool:
     return (
         block.band is None
         and block.role in (Role.BODY, Role.HEADING)
+        and not block.sidenote
         and len(block.lines) == 1
         and _SECTION_NUMBER.fullmatch(block.text) is not None
     )
@@ -2755,11 +2848,13 @@ def _mark_footnotes(page: _Page, body: float, unfinished: bool) -> bool:
     more evidence: see :func:`_first_note`). After a page whose last note didn't end, a block
     without a label carries that note on if a rule is drawn over it, or if it opens the foot
     and starts in lowercase (mid-sentence). Every block after the first note is a note too.
+    A sidenote from the margin is never a footnote: it's read where it was put (see
+    :func:`_place_sidenotes`).
     """
     last_note: _PageBlock | None = None
     units: dict[int, list[_PageBlock]] = {}
     for block in page.blocks:
-        if block.band is None and block.role is Role.BODY:
+        if block.band is None and block.role is Role.BODY and not block.sidenote:
             units.setdefault(block.unit, []).append(block)
     feet: dict[int, list[_PageBlock]] = {}
     for unit, blocks in units.items():
@@ -2887,13 +2982,13 @@ def _ruled(block: _PageBlock, above: _Line | None, left: float, rules: Sequence[
 def _settle_raised(page: _Page) -> None:
     """Decide the page's raised numbers that could be footnote markers or exponents ("x²
     then", "1905¹ and"): markers if one of the page's notes has that label and no marker in
-    its text points at that note already, else exponents."""
+    its text points at that note already, else exponents. A sidenote isn't a note here: a
+    number it opens with ("2 dollars a week") may be its text, and taken for a label it
+    would turn "x² then" into "x then"."""
     labels = {
         label[0]
         for block in page.blocks
-        if block.role is Role.FOOTNOTE
-        and not block.sidenote
-        and (label := _note_label(block)) is not None
+        if block.role is Role.FOOTNOTE and (label := _note_label(block)) is not None
     } - {
         key
         for block in page.blocks
@@ -3017,6 +3112,8 @@ def _block_at(
     """
     for index in first_on_page.get(page, []):
         block = blocks[index]
+        if block.sidenote:
+            continue  # read after the paragraph it's beside: no chapter starts with one
         if top is None or block.top <= top + 2 + DEST_SLACK_EMS * block.lines[0].size:
             return index
     later = [p for p in first_on_page if p > page]

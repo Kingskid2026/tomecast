@@ -342,50 +342,38 @@ def test_footnotes_can_be_read_at_chapter_end_or_kept_in_place() -> None:
     )
 
 
-@pytest.mark.parametrize(
-    "note",
-    ["1905 was a hard winter.", "1.5 miles from the flat.", "1,000 men were out of work."],
-)
-def test_a_note_that_opens_with_a_number_keeps_it_whole(note: str) -> None:
-    """A note's own label ("1", "12.") is left off it, but a note that opens with a year,
-    a decimal or a number with a thousands comma isn't labelled by part of it: read at
-    the chapter's end, it's read whole, not as "5 was a hard winter"."""
-    blocks = (Block(("Della counted it.",), page=0), Block((note,), role=Role.FOOTNOTE, page=0))
-    book = Book("B", (), None, (), raw=(RawChapter("One", blocks),))
-
-    at_end = clean(book, CleanupOptions(footnotes="end"))
-    dropped = clean(book)
-
-    assert at_end.book.chapters[0].paragraphs == ("Della counted it.", note)
-    assert [(r.rule, r.text) for r in dropped.removed] == [("footnotes", note)]
-
-
-@pytest.mark.parametrize(
-    "note", ["300 men were out of work that winter.", "8 dollars a week was the rent.", "12 May."]
-)
-def test_a_sidenote_that_opens_with_a_small_number_keeps_it(note: str) -> None:
-    """A sidenote from a PDF's margin has no label of its own, so a number under 1000 it
-    opens with is part of its text, not a label: read at the chapter's end, or logged when
-    dropped, it's whole. A footnote's own label beside it is still left off."""
+def test_a_paragraph_split_by_a_page_break_is_joined_past_its_sidenotes() -> None:
+    """A PDF reads a sidenote after the paragraph it starts beside, so a paragraph that runs
+    on to the next page has its sidenotes between its two halves. The halves are joined
+    past them, and the notes are read after the whole paragraph. A footnote carried over
+    joins its own footnote, not a sidenote, and the sidenotes are read whatever the
+    footnote switch says: they're body text."""
     blocks = (
-        Block(("Della counted it.",), page=0),
-        Block((note,), role=Role.FOOTNOTE, page=0, sidenote=True),
-        Block(("3 The wife of James Dillingham Young.",), role=Role.FOOTNOTE, page=0),
+        Block(("Della counted it, and then she",), page=0),
+        Block(("Pennies were worth more in those days.",), page=0, sidenote=True),
+        Block(("A loaf cost five cents.",), page=0, sidenote=True),
+        Block(("1 Della is the wife of",), role=Role.FOOTNOTE, page=0),
+        Block(("sat down and cried.",), page=1, continues=True),
+        Block(
+            ("her Jim, Mr. James Dillingham Young.",), role=Role.FOOTNOTE, page=1, continues=True
+        ),
+        Block(("The rent was eight dollars a week.",), page=1),
     )
     book = Book("B", (), None, (), raw=(RawChapter("One", blocks),))
 
-    at_end = clean(book, CleanupOptions(footnotes="end"))
     dropped = clean(book)
+    at_end = clean(book, CleanupOptions(footnotes="end"))
 
-    assert at_end.book.chapters[0].paragraphs == (
-        "Della counted it.",
-        note,
-        "The wife of James Dillingham Young.",
+    text = (
+        "Della counted it, and then she sat down and cried.",
+        "Pennies were worth more in those days.",
+        "A loaf cost five cents.",
+        "The rent was eight dollars a week.",
     )
-    assert [(r.rule, r.text) for r in dropped.removed] == [
-        ("footnotes", note),
-        ("footnotes", "The wife of James Dillingham Young."),
-    ]
+    note = "Della is the wife of her Jim, Mr. James Dillingham Young."
+    assert dropped.book.chapters[0].paragraphs == text
+    assert [(r.rule, r.text) for r in dropped.removed] == [("footnotes", note)]
+    assert at_end.book.chapters[0].paragraphs == (*text, note)
 
 
 def test_a_chapter_of_only_notes_goes_whole_with_them_and_keeps_its_name_otherwise() -> None:

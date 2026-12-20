@@ -15,10 +15,9 @@ The rules (see "Cleanup" in docs/architecture.md):
 ``footnote-markers``
     Superscript footnote markers ("Della¹ counted" reads "Della counted").
 ``footnotes``
-    Footnote text, and sidenotes in the margin: dropped (the default), read at the end of
-    its chapter, or kept where it was printed. A chapter that is nothing but notes (an
-    "Endnotes" section) is dropped whole, title and all, when its notes are, unless its
-    title refers to a note.
+    Footnote text: dropped (the default), read at the end of its chapter, or kept where
+    it was printed. A chapter that is nothing but notes (an "Endnotes" section) is dropped
+    whole, title and all, when its notes are, unless its title refers to a note.
 ``links``
     Web addresses and email addresses.
 ``captions``
@@ -283,7 +282,7 @@ def _clean_chapter(
                     own_text.append(paragraph)
     for note in _join_fragments(notes):
         text = join_lines(note.lines, words)
-        if options.footnote_markers and not note.sidenote:
+        if options.footnote_markers:
             text = _strip_note_label(text)
         if options.footnotes == "end":
             paragraph = _finish(text, options, log, note.page)
@@ -521,29 +520,35 @@ def _join_fragments(blocks: Sequence[Block]) -> list[Block]:
 
     A block that ``continues`` (it starts flush at the top of a column, or in lowercase)
     joins the body block before it, unless that one ended a sentence and this one starts a
-    new one. Headings, headers and footers never join.
+    new one. Headings, headers and footers never join. Sidenotes read between the two
+    halves (a PDF reads a sidenote after the paragraph it starts beside) are passed over:
+    the paragraph is joined, and they're read after it. A sidenote never joins anything,
+    and nothing joins one.
     """
     result: list[Block] = []
+    at = -1  # where the last block in result that isn't a sidenote is
     for block in blocks:
-        previous = result[-1] if result else None
+        previous = result[at] if at >= 0 else None
         if (
             previous is not None
             and block.continues
+            and not block.sidenote
             and block.role is previous.role
             and block.role in (Role.BODY, Role.FOOTNOTE)
             and previous.band is None
             and block.band is None
             and carries_on(previous.lines, block.lines)
         ):
-            result[-1] = Block(
+            result[at] = Block(
                 (*previous.lines, *block.lines),
                 previous.role,
                 previous.page,
                 None,
                 previous.continues,
-                sidenote=previous.sidenote,
             )
         else:
+            if not block.sidenote:
+                at = len(result)
             result.append(block)
     return result
 

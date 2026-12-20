@@ -74,9 +74,9 @@ class Block:
     # "document index"), so cleanup can tell a contents section by it, not only by its lines'
     # page numbers. The block is still read unless that section is left out.
     document_index: bool = False
-    # A note printed in the margin beside the text (a sidenote), not at the foot of the page.
-    # It has no label of its own, so cleanup never takes a number it opens with ("300 men
-    # were") for one.
+    # A note printed in the margin beside the text (a sidenote). It's body text, read as a
+    # paragraph of its own after the paragraph it starts beside, so cleanup joins a
+    # paragraph that a page or column break split past it (see cleanup._join_fragments).
     sidenote: bool = False
 
 

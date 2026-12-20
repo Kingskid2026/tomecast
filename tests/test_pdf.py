@@ -51,6 +51,7 @@ from tomecast.readers import FORMATS, SUFFIXES, InvalidEbookError, read_book
 from tomecast.readers import pdf as pdf_reader
 from tomecast.readers.pdf import (
     DROP_CAP_LOOKS,
+    MARGIN_OPEN_RUNS,
     _Char,
     _character,
     _combine_accents,
@@ -59,6 +60,8 @@ from tomecast.readers.pdf import (
     _join_drop_caps,
     _Line,
     _lined_up,
+    _margin,
+    _margin_runs,
     _number_notes,
     _page_chars,
     _page_list,
@@ -2885,20 +2888,24 @@ MARGIN_PROSE = (
 
 
 def test_line_numbers_and_sidenotes_in_the_margin_stay_out_of_the_text(tmp_path: Path) -> None:
+    """Line numbers in the margin are left out, as page furniture. A sidenote isn't read in
+    the middle of the lines it's beside: it's a paragraph of its own, read after the
+    paragraph it starts beside. It isn't a footnote, so the footnote switch doesn't decide
+    it: it's read whatever that says (it may be a sidebar or a heading set in the margin)."""
     path = _margin_page(tmp_path)
 
     result = clean(read_pdf(path))
     at_end = clean(read_pdf(path), CleanupOptions(footnotes="end"))
 
     paragraphs = result.book.chapters[0].paragraphs
-    assert " ".join(paragraphs[:-1]) == " ".join(TYGER_LINES)
-    assert paragraphs[-1] == " ".join(MARGIN_PROSE)
+    assert " ".join(paragraphs[:-2]) == " ".join(TYGER_LINES)
+    assert paragraphs[-2:] == (" ".join(MARGIN_PROSE), "Della’s savings.")
     assert [(r.rule, r.text) for r in result.removed] == [
-        ("page-numbers", "5"), ("page-numbers", "10"), ("footnotes", "Della’s savings."),
-    ]  # fmt: skip
-    # A sidenote is a note: read at the end of its chapter if footnotes are.
-    assert at_end.book.chapters[0].paragraphs == (*paragraphs, "Della’s savings.")
-    _assert_nothing_lost(path, *TYGER_LINES, " ".join(MARGIN_PROSE), "5", "10", "Della’s savings.")
+        ("page-numbers", "5"),
+        ("page-numbers", "10"),
+    ]
+    assert at_end.book.chapters[0].paragraphs == paragraphs
+    _assert_nothing_lost(path, *TYGER_LINES, " ".join(MARGIN_PROSE), "Della’s savings.", "5", "10")
 
 
 def test_a_number_beside_one_line_only_is_not_a_line_number(tmp_path: Path) -> None:
@@ -3147,6 +3154,15 @@ def test_a_list_s_numbers_in_small_type_in_the_margin_are_read_with_its_items(
 SIDENOTE = "Pennies were worth more in 1905 than they are now: a loaf of bread cost five cents."
 
 
+def _assert_read_after(paragraphs: Sequence[str], note: str, beside: str, body: str) -> None:
+    """``note`` is a paragraph of its own, read right after the paragraph that holds the
+    line it starts ``beside``, and the other paragraphs are ``body``, every word of it."""
+    at = paragraphs.index(note)
+    assert at > 0, paragraphs
+    assert beside in paragraphs[at - 1], paragraphs
+    assert " ".join(p for n, p in enumerate(paragraphs) if n != at) == body
+
+
 @pytest.mark.parametrize(
     ("note", "line_of_text"),
     [
@@ -3157,16 +3173,14 @@ SIDENOTE = "Pennies were worth more in 1905 than they are now: a loaf of bread c
     ],
     ids=["wider-than-a-sidenote", "running-below-the-text", "a-number-inside", "a-number-last"],
 )
-def test_a_sidenote_is_read_or_left_out_whole(
-    tmp_path: Path, note: list[str], line_of_text: int
-) -> None:
+def test_a_sidenote_is_read_whole(tmp_path: Path, note: list[str], line_of_text: int) -> None:
     """A note in small type beside the text is judged as a whole, all its lines together. A
     note with a line wider than three tenths of the text isn't a sidenote: it's read with
     the text, every line of it, as if it weren't in the margin, and so is a note that runs
     on below the text. Judged line by line, the short lines (often a sentence's last words)
-    were left out with the notes and the rest read. A line of digits alone ("1809") carries
-    on the note it's under, so the note is left out whole, or read whole at the chapter's
-    end."""
+    were taken apart from the rest. A line of digits alone ("1809") carries on the note
+    it's under, so the note is read whole, as a paragraph of its own after the one it's
+    beside. Nothing is left out, whatever the footnote switch says."""
     body = wrap(" ".join(STORY[:2]), 50)
     page = PageBuilder(width=260)
     for line in body:
@@ -3180,21 +3194,20 @@ def test_a_sidenote_is_read_or_left_out_whole(
     result = clean(read_pdf(path))
     at_end = clean(read_pdf(path), CleanupOptions(footnotes="end"))
 
-    spoken = " ".join(result.book.chapters[0].paragraphs)
-    whole = " ".join(note)
+    paragraphs = result.book.chapters[0].paragraphs
+    spoken = " ".join(paragraphs)
+    assert result.removed == ()
+    assert at_end.book.chapters[0].paragraphs == paragraphs
     if note[-1].endswith("cents."):
-        assert result.removed == ()
         assert all(line in spoken for line in (*body, *note))
         assert len(spoken) == len(" ".join((*body, *note)))
     else:
-        assert spoken == " ".join(STORY[:2])
-        assert [(r.rule, r.text) for r in result.removed] == [("footnotes", whole)]
-        assert at_end.book.chapters[0].paragraphs == (*result.book.chapters[0].paragraphs, whole)
+        _assert_read_after(paragraphs, " ".join(note), body[line_of_text], " ".join(STORY[:2]))
 
 
 @pytest.mark.parametrize("align", ["right", "centre"])
 @pytest.mark.parametrize(
-    ("note", "left_out"),
+    ("note", "apart"),
     [
         (["Pennies were worth more", "in 1905;", "a loaf of", "bread cost five", "cents."], False),
         (
@@ -3204,16 +3217,16 @@ def test_a_sidenote_is_read_or_left_out_whole(
     ],
     ids=["wider-than-a-sidenote", "narrow"],
 )
-def test_a_sidenote_set_flush_right_or_centred_is_read_or_left_out_whole(
-    tmp_path: Path, note: list[str], left_out: bool, align: str
+def test_a_sidenote_set_flush_right_or_centred_is_read_whole(
+    tmp_path: Path, note: list[str], apart: bool, align: str
 ) -> None:
     """A note in the left margin set flush right (toward the text) or centred: its lines
     start in different places, but they end in one place, or are centred on one, so they're
     one note, judged whole. With a line wider than three tenths of the text, every line of
-    it is read with the text. Narrow, it's left out whole, or read whole at the chapter's
-    end, though one of its lines ("worth") falls on a line of the text. Taken line by line,
-    or by where each line starts, its short lines (the middle or end of its sentence) were
-    left out with the notes and the rest read with the text."""
+    it is read with the text. Narrow, it's read whole after the paragraph it's beside,
+    though one of its lines ("worth") falls on a line of the text. Taken line by line, or by
+    where each line starts, its short lines (the middle or end of its sentence) were taken
+    apart from the rest. Nothing is left out, whatever the footnote switch says."""
     body = wrap(" ".join(STORY[:2]), 52)
     page = PageBuilder(x=MARGIN + 80, width=260)
     for line in body:
@@ -3230,14 +3243,13 @@ def test_a_sidenote_set_flush_right_or_centred_is_read_or_left_out_whole(
     result = clean(read_pdf(path))
     at_end = clean(read_pdf(path), CleanupOptions(footnotes="end"))
 
-    spoken = " ".join(result.book.chapters[0].paragraphs)
-    whole = " ".join(note)
-    if left_out:
-        assert spoken == " ".join(STORY[:2])
-        assert [(r.rule, r.text) for r in result.removed] == [("footnotes", whole)]
-        assert at_end.book.chapters[0].paragraphs == (*result.book.chapters[0].paragraphs, whole)
+    paragraphs = result.book.chapters[0].paragraphs
+    spoken = " ".join(paragraphs)
+    assert result.removed == ()
+    assert at_end.book.chapters[0].paragraphs == paragraphs
+    if apart:
+        _assert_read_after(paragraphs, " ".join(note), body[1], " ".join(STORY[:2]))
     else:
-        assert result.removed == ()
         assert all(line in spoken for line in (*body, *note))
         assert len(spoken) == len(" ".join((*body, *note)))
 
@@ -3265,10 +3277,10 @@ def test_margin_text_near_a_note_read_with_the_text_is_read_too(tmp_path: Path) 
     assert len(spoken) == len(" ".join((*body, "Pennies were worth much more then in 1905.")))
 
 
-def test_a_year_over_a_sidenote_is_left_out_with_it(tmp_path: Path) -> None:
+def test_a_year_over_a_sidenote_is_read_with_it(tmp_path: Path) -> None:
     """A note in the margin that starts with a year on a line of its own: the year isn't a
-    line number (it's alone), so it carries on into the note below it, and the note is left
-    out whole, year and all, or read whole at the chapter's end."""
+    line number (it's alone), so it carries on into the note below it, and the note is read
+    whole, year and all, after the paragraph it's beside."""
     body = wrap(" ".join(STORY[:2]), 50)
     page = PageBuilder(width=260)
     for line in body:
@@ -3283,10 +3295,10 @@ def test_a_year_over_a_sidenote_is_left_out_with_it(tmp_path: Path) -> None:
     result = clean(read_pdf(path))
     at_end = clean(read_pdf(path), CleanupOptions(footnotes="end"))
 
-    whole = " ".join(note)
-    assert " ".join(result.book.chapters[0].paragraphs) == " ".join(STORY[:2])
-    assert [(r.rule, r.text) for r in result.removed] == [("footnotes", whole)]
-    assert at_end.book.chapters[0].paragraphs == (*result.book.chapters[0].paragraphs, whole)
+    paragraphs = result.book.chapters[0].paragraphs
+    _assert_read_after(paragraphs, " ".join(note), body[3], " ".join(STORY[:2]))
+    assert result.removed == ()
+    assert at_end.book.chapters[0].paragraphs == paragraphs
 
 
 @pytest.mark.parametrize(
@@ -3301,10 +3313,10 @@ def test_a_year_over_a_sidenote_is_left_out_with_it(tmp_path: Path) -> None:
 def test_a_sidenote_that_opens_with_a_small_number_keeps_it(
     tmp_path: Path, note: list[str]
 ) -> None:
-    """A sidenote has no label of its own, so a number under 1000 it opens with ("300 men
-    were") isn't taken for a footnote's label and left off: read at the chapter's end it's
-    whole, and dropped, it's logged whole. Taken for a label, "300" and "8" were lost. A
-    year over such a note is its first line, and the number under it is kept too."""
+    """A sidenote isn't a footnote, so a number under 1000 it opens with ("300 men were")
+    isn't taken for a footnote's label and left off: the note is read whole. Taken for a
+    label, "300" and "8" were lost. A year over such a note is its first line, and the
+    number under it is kept too."""
     body = wrap(" ".join(STORY[:2]), 50)
     page = PageBuilder(width=260)
     for line in body:
@@ -3318,11 +3330,181 @@ def test_a_sidenote_that_opens_with_a_small_number_keeps_it(
     result = clean(read_pdf(path))
     at_end = clean(read_pdf(path), CleanupOptions(footnotes="end"))
 
-    whole = " ".join(note)
-    assert " ".join(result.book.chapters[0].paragraphs) == " ".join(STORY[:2])
-    assert [(r.rule, r.text) for r in result.removed] == [("footnotes", whole)]
-    assert at_end.book.chapters[0].paragraphs == (*result.book.chapters[0].paragraphs, whole)
+    paragraphs = result.book.chapters[0].paragraphs
+    _assert_read_after(paragraphs, " ".join(note), body[3], " ".join(STORY[:2]))
+    assert result.removed == ()
+    assert at_end.book.chapters[0].paragraphs == paragraphs
     assert [block.sidenote for block in read_pdf(path).raw[0].blocks].count(True) == 1
+
+
+PENNIES = ("Pennies were", "worth more", "in those days")
+LATER = "Della finished her cry and attended to her cheeks with the powder rag."
+
+
+def _sidenote(page: PageBuilder, note: Sequence[str], line_of_text: int, x: float) -> None:
+    """Set ``note`` at ``x`` in 8-point type, closer than the text (10 points a line), its
+    first line a little below the baseline of the page's line ``line_of_text`` (0 is the
+    first)."""
+    y = PAGE_HEIGHT - MARGIN - BODY_SIZE - LEADING * line_of_text - 3
+    for line in note:
+        page.line(line, size=8, x=x, y=y)
+        y -= 10
+
+
+def test_a_footnote_carried_over_joins_its_own_note_not_a_sidenote(tmp_path: Path) -> None:
+    """A page with a sidenote beside its paragraph and a footnote at its foot that runs on
+    to the next page. The footnote's second half joins the footnote, not the sidenote: the
+    sidenote is body text, read after its paragraph, and the footnote is dropped, or read
+    at the chapter's end, whole. When sidenotes were notes too, the second half joined the
+    sidenote ("Pennies were worth more in those days her Jim, Mr. James Dillingham
+    Young.") and the footnote lost it."""
+    lines = wrap(NOTE_PAGE_TEXT, 48)
+    lines[-1] = lines[-1].replace("Della", "Della^1^")
+    one = PageBuilder(width=260)
+    for line in lines:
+        one.line(line)
+    _sidenote(one, PENNIES, 3, MARGIN + 280)
+    one.footnotes(["^1^ Della is the wife of"]).footer("1")
+    two = PageBuilder(width=260)
+    for line in wrap(LATER, 48):
+        two.line(line)
+    two.footnotes(["her Jim, Mr. James Dillingham Young."]).footer("2")
+    path = build_pdf(tmp_path / "carried-note.pdf", [one.page, two.page])
+
+    result = clean(read_pdf(path))
+    at_end = clean(read_pdf(path), CleanupOptions(footnotes="end"))
+
+    paragraphs = (NOTE_PAGE_TEXT, " ".join(PENNIES), LATER)
+    note = "Della is the wife of her Jim, Mr. James Dillingham Young."
+    assert result.book.chapters[0].paragraphs == paragraphs
+    assert ("footnotes", note) in [(r.rule, r.text) for r in result.removed]
+    assert at_end.book.chapters[0].paragraphs == (*paragraphs, note)
+
+
+def test_a_paragraph_carried_over_past_a_sidenote_is_read_whole_before_it(tmp_path: Path) -> None:
+    """A paragraph that runs on to the next page, with a sidenote beside it: the note is
+    read after the whole paragraph, which is joined across it and the page break as it
+    would be with no note. Read where it was put, the note would cut the paragraph in
+    two."""
+    lines = wrap(NOTE_PAGE_TEXT, 48)
+    assert not lines[3].endswith(".") and lines[4][0].islower()  # broken mid-sentence
+    one = PageBuilder(width=260)
+    for line in lines[:4]:
+        one.line(line)
+    _sidenote(one, PENNIES, 1, MARGIN + 280)
+    one.footer("1")
+    two = PageBuilder(width=260)
+    for line in lines[4:]:
+        two.line(line)
+    two.footer("2")
+    path = build_pdf(tmp_path / "carried-paragraph.pdf", [one.page, two.page])
+
+    result = clean(read_pdf(path))
+
+    assert result.book.chapters[0].paragraphs == (NOTE_PAGE_TEXT, " ".join(PENNIES))
+    assert [(r.rule, r.text) for r in result.removed] == [
+        ("page-numbers", "1"), ("page-numbers", "2"),
+    ]  # fmt: skip
+
+
+def test_sidenotes_beside_columns_are_read_after_the_column_they_are_beside(
+    tmp_path: Path,
+) -> None:
+    """Two columns, a paragraph in each, with a sidenote in each outer margin beside the
+    column's second line. Each note is read after the paragraph in the column it's beside:
+    the one in the left margin after the first column's, though the second column's
+    paragraph starts above it too."""
+    first, second = wrap(STORY[0], 22), wrap(STORY[1], 22)
+    page = PageBuilder()
+    top = page.y
+    for column, lines in ((140, first), (252, second)):
+        for row, line in enumerate(lines):
+            page.line(line, x=column, y=top - row * LEADING)
+    left_note, right_note = ("Della’s", "savings"), ("A loaf", "of bread")
+    _sidenote(page, left_note, 1, MARGIN)
+    _sidenote(page, right_note, 1, 362)
+    path = build_pdf(tmp_path / "column-notes.pdf", [page.page])
+
+    result = clean(read_pdf(path))
+
+    assert result.book.chapters[0].paragraphs == (
+        STORY[0], " ".join(left_note), STORY[1], " ".join(right_note),
+    )  # fmt: skip
+    assert result.removed == ()
+
+
+@pytest.mark.parametrize(
+    ("marked", "read", "removed"),
+    [
+        ("Della^1^ counted it.", "Della counted it.", [("footnote-markers", "1")]),
+        ("Della counted it in 1905^1^.", "Della counted it in 1905^1.", []),
+    ],
+    ids=["after-a-word", "after-a-year"],
+)
+def test_a_numbered_sidenote_loses_nothing(
+    tmp_path: Path, marked: str, read: str, removed: list[tuple[str, str]]
+) -> None:
+    """A sidenote numbered like a footnote, with a raised number in the text pointing at it,
+    as Tufte sets them. A sidenote isn't a footnote, so its number isn't taken for a label:
+    the note keeps it. A raised number after a word is a marker, as ever, and left out;
+    after a year it's read as a power ("1905^1"), as it is when no note on the page has
+    that label. That's a number too many read, not a word lost: taken for a footnote's
+    label, a number a note opens with ("2 dollars a week") would be lost, and so would a
+    power ("x²") that matches it."""
+    lines = wrap(NOTE_PAGE_TEXT, 48)
+    lines[-1] = lines[-1].replace("Della counted it.", marked)
+    page = PageBuilder(width=260)
+    for line in lines:
+        page.line(line)
+    note = ("1 Della is the", "wife of James", "Dillingham Young.")
+    _sidenote(page, note, 4, MARGIN + 280)
+    path = build_pdf(tmp_path / "numbered-sidenote.pdf", [page.page])
+
+    result = clean(read_pdf(path))
+
+    assert result.book.chapters[0].paragraphs == (
+        NOTE_PAGE_TEXT.replace("Della counted it.", read), " ".join(note),
+    )  # fmt: skip
+    assert [(r.rule, r.text) for r in result.removed] == removed
+
+
+def test_a_margin_too_crowded_for_notes_is_read_with_the_text_quickly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A margin with more lines within reach of each other at once than notes ever have
+    (MARGIN_OPEN_RUNS) is a table, or a page made to be slow: sorting it into notes checked
+    every line against every other line still open (a page of 360 columns of small type
+    took 97 s, against 44 s without the margins step). Such a page has no margins step:
+    every segment is read with the text, as it would be without one, and the margin is
+    given up on after a few checks."""
+    text = [_cell("x" * 100, 100, 4200 - row * 14, 11) for row in range(300)]
+    margin = [
+        _cell("ab", 700 + column * 30, 4200 - row * 9, 8)
+        for row in range(40)
+        for column in range(300)
+    ]
+    calls = 0
+    real = pdf_reader._lined_up
+
+    def counted(a: _Segment, b: _Segment) -> bool:
+        nonlocal calls
+        calls += 1
+        return real(a, b)
+
+    monkeypatch.setattr(pdf_reader, "_lined_up", counted)
+
+    assert _margin_runs(margin) is None
+    found, rest = _margin([*text, *margin])
+    assert found == []
+    assert [id(segment) for segment in rest] == [id(segment) for segment in (*text, *margin)]
+    assert calls < 2 * MARGIN_OPEN_RUNS**2  # each line against every open one: millions
+    # As many columns as that is still a margin of notes: a run for each column.
+    columns = [
+        _cell("ab", 700 + column * 30, 4200 - row * 9, 8)
+        for row in range(3)
+        for column in range(MARGIN_OPEN_RUNS)
+    ]
+    assert [len(run) for run in _margin_runs(columns) or []] == [3] * MARGIN_OPEN_RUNS
 
 
 def _old_number_notes(numbers: Sequence[_Segment], notes: list[list[_Segment]]) -> None:
