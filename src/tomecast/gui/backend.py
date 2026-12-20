@@ -1393,6 +1393,9 @@ class Backend(QObject):
         self._update("loading", False)
         if self._screen == "converting":
             return
+        # The scan replaces the book that was open, as any book opened does: its question
+        # (and Choose another book after it) shows on the drop screen, with no book behind.
+        self._close_book()
         self._scan_offer = offer
         if offer.done == len(offer.pages) and offer.download == 0:
             self._start_scan(offer)  # read before: the pages come from the cache at once
