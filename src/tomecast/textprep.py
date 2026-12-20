@@ -402,11 +402,12 @@ def _has_content(text: str) -> bool:
 # clear sentence end is swapped for _SENTENCE_START; after them, a lowercase letter right after
 # it (past opening quotes and signs) is made a capital, and it is a space again.
 #
-# Only a clear end counts, judged on the text as written: "!" or "?" with no closing quote
-# after it ('"Stop!" 5 men cried.' is one sentence), or a full stop after an ordinary English
-# word in lowercase. Lowercase abbreviations are an open class ("[4th cent. B.C.]", "cf.
-# Alcaeus frag. 18", "lib. 33", "pop. 5,000"), so an ordinary word is one on the common-word
-# list (tomecast.names.common_words) and not a known abbreviation. A word the list doesn't
+# Only a clear end counts, judged on the text as written: "!" or "?" right after a word, with
+# no closing quote after it ('"Stop!" 5 men cried.' and the factorials in "2! 3! 4!" are one
+# sentence), or a full stop after an ordinary English word in lowercase. Lowercase
+# abbreviations are an open class ("[4th cent. B.C.]", "cf. Alcaeus frag. 18", "lib. 33",
+# "pop. 5,000"), so an ordinary word is one on the common-word list
+# (tomecast.names.common_words) and not a known abbreviation. A word the list doesn't
 # know, a capitalised word ("Rom. 8:28", "Govt. 5"), a number, an initial, a dotted form
 # ("U.S.", "p.m.") or an ellipsis is never a clear end: there the number stays lowercase and
 # the sentence whole, as it always was. So a capital is only added where the chunker would
@@ -444,13 +445,22 @@ def _clearly_ends_sentence(text: str, match: re.Match[str]) -> bool:
     """True if the marks of ``match`` (from :data:`_SENTENCE_GAP`) end a sentence for sure."""
     marks = match["marks"]
     if set(marks) <= {"!", "?"}:
-        return not match["closers"]  # '"Stop!" 5 men cried.' is one sentence
+        # After a word, with no closing quote: '"Stop!" 5 men cried.' is one sentence, and so
+        # is "The values are 2! 3! 4! in turn.", where "!" is a factorial. A quote may close
+        # before the mark: 'or his "Stand, I say"? 284 What cares he'.
+        before = text[max(0, match.start() - 40) : match.start()].rstrip(_CLOSERS)
+        return not match["closers"] and before[-1:].isalpha()
     if marks != ".":
         return False  # an ellipsis or a dot leader often doesn't end the sentence
     before = text[max(0, match.start() - 40) : match.start()]
     if not before or before[-1].isspace():
         return False  # a full stop set apart from the word, as in a table: "precipitated . 24"
-    word = before.split()[-1].strip(_OPENERS + _CLOSERS)
+    words = before.split()
+    word = words[-1].strip(_OPENERS + _CLOSERS)
+    if len(words) > 1 and words[-2].rstrip(_CLOSERS).endswith("."):
+        # A word in a run of abbreviations, as in a citation ("tom. ii. part. 79", "Euc. post.
+        # 12"), where it is one too. "a twentieth part. 170" still ends its sentence.
+        return False
     return (
         _ORDINARY_WORD.fullmatch(word) is not None
         and word in _ordinary_words()

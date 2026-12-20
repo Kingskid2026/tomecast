@@ -1021,10 +1021,19 @@ def test_a_short_months_full_stop_still_ends_its_sentence(
 @pytest.mark.parametrize(
     ("written", "sentences"),
     [
-        ("It snowed in Dec. The snow lay deep.",
-         ["It snowed in December.", "The snow lay deep."]),
-        ("She came in Dec. The snow had fallen.",
-         ["She came in December.", "The snow had fallen."]),
+        ("It snowed in Nov. The snow lay deep.",
+         ["It snowed in November.", "The snow lay deep."]),
+        ("She came in Feb. The snow had fallen.",
+         ["She came in February.", "The snow had fallen."]),
+        # "Jun" and "Dec" are names too, so they are months only after a lead no person comes
+        # after.
+        ("It snowed every Dec. The snow lay deep.",
+         ["It snowed every December.", "The snow lay deep."]),
+        ("We met last Jun. The day was fine.", ["We met last June.", "The day was fine."]),
+        ("It was cold throughout Dec. Nobody went out.",
+         ["It was cold throughout December.", "Nobody went out."]),
+        ("They sailed in mid-Jun. The sea was calm.",
+         ["They sailed in mid-June.", "The sea was calm."]),
         ("He waited until Oct. Then he left.", ["He waited until October.", "Then he left."]),
         ("It was cold all through Feb. Nobody went out.",
          ["It was cold all through February.", "Nobody went out."]),
@@ -1033,9 +1042,10 @@ def test_a_short_months_full_stop_still_ends_its_sentence(
         ("They met in mid-Oct. It rained.", ["They met in mid-October.", "It rained."]),
         ('"It was in Feb." She smiled.', ['"It was in February."', "She smiled."]),
         ("(It was in Nov.) He left.", ["(It was in November.)", "He left."]),
-        ("It snowed in Dec.", ["It snowed in December."]),
+        ("It snowed in Oct.", ["It snowed in October."]),
+        ("It snowed early Dec.", ["It snowed early December."]),
         # An ordinary word with a capital starts the next sentence, even one that is also a name.
-        ("It came in Dec. Smith was there.", ["It came in December.", "Smith was there."]),
+        ("It came in Oct. Smith was there.", ["It came in October.", "Smith was there."]),
     ],
 )  # fmt: skip
 def test_a_short_month_on_its_own_is_said_in_full_and_ends_its_sentence(
@@ -1095,6 +1105,19 @@ def test_a_short_month_is_only_said_in_full_where_it_is_one(written: str, spoken
         "He stood before Oct. Nobody spoke.",
         "He ran after Jun. The boy was fast.",
         "The book was written by Nov. Little is known of him.",
+        # "Jun" and "Dec" are given names ("Dec" for Declan), and "Jun." is short for junior.
+        # "in", "through", "since", "until", "till" and "late" come before a person as well as a
+        # time, so after them these two stay as written.
+        "She confided in Jun. He listened without a word.",
+        "She had always believed in Jun. Nobody else did.",
+        "I put my trust in Dec. He never let me down.",
+        "It snowed in Dec. The snow lay deep.",
+        "She heard of it through Jun. Nobody else knew.",
+        "Nothing was the same since Dec. He had been our leader.",
+        "Say nothing until Jun. He must hear it first.",
+        "We waited till Dec. He came at last.",
+        "It was a gift from the late Dec. His widow kept it.",
+        "This belonged to John Smith, Jun. The house was his.",
     ],
 )
 def test_a_short_month_that_may_be_a_name_stays_as_written(written: str) -> None:
@@ -3252,6 +3275,13 @@ SENTENCE_STARTS = [
     ("He left. #5 was next.", "He left. Number five was next."),
     ("He left. A.D. 476 was the year.", "He left. Eh dee four hundred seventy-six was the year."),
     ("He left. [5] The men came.", "He left. [Five] The men came."),
+    # A quote may close before "?" or "!" (a line number in Venus and Adonis).
+    ("Or his \u201cStand, I say\u201d? 284 What cares he now?",
+     "Or his \u201cStand, I say\u201d? Two hundred eighty-four What cares he now?"),
+    # A word right before the full stop is enough: only a run of abbreviations rules it out.
+    ("He gave a twentieth part. 170 more came.",
+     "He gave a twentieth part. One hundred seventy more came."),
+    ("And he answered not. 12 And they came.", "And he answered not. Twelve And they came."),
 ]  # fmt: skip
 
 
@@ -3422,6 +3452,15 @@ def test_a_full_stop_after_anything_but_an_ordinary_word_is_no_clear_end(word: s
         "Antimony, precipitated . 24 grains.",  # a full stop set apart from its word
         "Cut along the line from. 1 to 2, then round.",  # a full stop that is a slip
         "He left. \u00a7 5 says so.",  # a space between the sign and its number
+        # "!" or "?" after a digit is a factorial, not a sentence end.
+        "The values are 2! 3! 4! in turn.",
+        "The terms are 1/2! 1/3! and so on.",
+        "Is it 5? 6 or 7 would do.",
+        # A word in a run of abbreviations is one too, as in a citation (review of #140).
+        "See tom. ii. part. 79. The next.",
+        "(De Guignes, Hist. des Huns, tom. ii. part. 79.)",
+        "Euc. post. 12",
+        "Cicero, de Off. lib. iii. cap. 5.",
     ],
 )
 def test_a_number_after_an_unclear_end_stays_lowercase(written: str) -> None:

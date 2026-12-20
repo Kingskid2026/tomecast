@@ -241,13 +241,17 @@ _FIRST_LISTED_DAY = re.compile(r"\d{1,2}(?:st|nd|rd|th)?\D*")  # the day and its
 # A month right before a list of days: in "April 2 - 3 May" the 2 is April's.
 _MONTH_BEFORE = re.compile(rf"\b(?:{_MONTH_FULL}|(?:{_MONTH_SHORT})\b\.?)\s+$")
 # A short month with its full stop and no day or year, after a word that says a month follows:
-# "It snowed in Dec. The snow lay deep." Without such a word it may be something else ("Dec.
+# "It snowed in Nov. The snow lay deep." Without such a word it may be something else ("Dec.
 # Brutus" is Decimus, "John Smith, Jun." a junior), so it stays as written. The lead is a word
 # that comes before a time, not a person or a place: "to", "of", "by", "from", "before" and
 # "after" come before a name just as often ("cruel to Jan.", "the Earl of Mar.", "a letter to
 # Aug. Hare"). The short months that are also a name or a book are left out for the same reason:
 # "Jan" (a given name), "Mar" (the earldom), "Aug." (Augustus, Augustine) and "Sep."/"Sept."
 # (Septimus, the Septuagint: "the reading of Sept.").
+# "Jun" and "Dec" are given names too ("Jun." is also short for junior, and "Dec" for Declan),
+# and "in", "through", "since", "until", "till" and "late" come before a person as well as a
+# time: "She confided in Jun.", "I put my trust in Dec.", "the late Dec.". So these two are
+# months only after a lead no person comes after (_TIME_ONLY_LEADS): "every Dec.", "last Jun.".
 _BARE_MONTH_SHORT = "|".join(
     sorted(set(_MONTH_ABBREVIATIONS) - {"Jan", "Mar", "Aug", "Sep", "Sept"}, key=len, reverse=True)
 )
@@ -255,6 +259,10 @@ _BARE_MONTH = re.compile(
     r"\b(?P<lead>(?i:in|since|until|till|during|through|throughout|early|late|mid|last|next"
     rf"|this|each|every)(?:\s+|-))(?P<month>{_BARE_MONTH_SHORT})\.(?!\w)"
 )
+_NAME_MONTHS = frozenset(("Jun", "Dec"))
+_TIME_ONLY_LEADS = frozenset(
+    "during throughout early mid last next each every".split()
+)  # fmt: skip
 # The word after a short month's full stop, past closing quotes, spaces and opening quotes.
 _NEXT_TOKEN = re.compile(rf"[{re.escape(_CLOSERS)}]*(?:$|\s+[{re.escape(_OPENERS)}]*(?P<word>\S*))")
 _DASHES = ("-", "\u2013")
@@ -303,13 +311,17 @@ def _number_words() -> frozenset[str]:
 def _bare_month_ends_sentence(match: re.Match[str]) -> bool:
     """True if the full stop of a short month on its own (:data:`_BARE_MONTH`) clearly ends a
     sentence too: the paragraph ends there, or an ordinary word with a capital follows ("in
-    Dec. The snow", "in Dec. Nobody came"), and the month doesn't open the sentence.
+    Nov. The snow", "every Dec. Nobody came"), and the month doesn't open the sentence.
 
     Anything else may go on with the sentence, so the month is left as written: a name or a
     year after it ("in Nov. Anni Domino 1861", "in Dec. A.D. 1861", "in Dec. Eighteen
     hundred"), a small letter ("in Feb. we left"), or a month that opens the
-    sentence ("In Dec. Smith left for London")."""
+    sentence ("In Dec. Smith left for London"). So is a month that is also a name after a
+    lead that may come before a person ("She confided in Jun. He listened.")."""
     text, start = match.string, match.start()
+    lead = match["lead"].strip().rstrip("-").lower()
+    if match["month"] in _NAME_MONTHS and lead not in _TIME_ONLY_LEADS:
+        return False
     if _SENTENCE_START_BEFORE.search(text, max(0, start - 40), start) is not None:
         return False
     following = _NEXT_TOKEN.match(text, match.end())
