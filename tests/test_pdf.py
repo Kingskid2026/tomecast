@@ -435,7 +435,10 @@ def test_short_pages_before_the_first_chapter_are_sections(tmp_path: Path) -> No
     dedication.line("For Della and Jim.", indent=100)
     story = _story_page("Chapter One", [["One dollar and eighty-seven cents."]])
     path = build_pdf(
-        tmp_path / "front.pdf", [title_page.page, copyright_page.page, dedication.page, story]
+        tmp_path / "front.pdf",
+        [title_page.page, copyright_page.page, dedication.page, story],
+        title="A Christmas Story",
+        author="O. Henry",
     )
 
     result = clean(read_pdf(path))
@@ -446,8 +449,10 @@ def test_short_pages_before_the_first_chapter_are_sections(tmp_path: Path) -> No
         ("", ("For Della and Jim.",)),
         ("Chapter One", ("One dollar and eighty-seven cents.",)),
     ]
-    assert result.matter == (Matter.FRONT, Matter.COPYRIGHT, Matter.FRONT, None)
-    assert result.kept == [3]
+    # The title page names the book. Nothing on the dedication's page says it isn't the
+    # book's own text, so it's read: a short untitled page is kept unless it says otherwise.
+    assert result.matter == (Matter.FRONT, Matter.COPYRIGHT, None, None)
+    assert result.kept == [2, 3]
 
 
 @pytest.mark.parametrize("cap_height", [0.69, 0.84])

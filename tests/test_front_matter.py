@@ -324,22 +324,25 @@ def test_a_title_page_titled_with_a_credit_line_is_front_matter() -> None:
 
 
 @pytest.mark.parametrize(
-    ("title", "front"),
+    ("title", "text", "front"),
     [
-        ("by Lewis Carroll", True),
-        ("Translated by Isabel F. Hapgood", True),
-        ("BY MARK TWAIN", True),  # the author
-        ("BY THE SEA", False),
-        ("By Moonlight", False),
-        ("BY MOONLIGHT", False),
+        ("by Lewis Carroll", "LONDON: MACMILLAN AND CO. 1865.", True),
+        ("Translated by Isabel F. Hapgood", "New York: Thomas Y. Crowell & Co.", True),
+        ("BY MARK TWAIN", "Illustrated", True),  # the author
+        # A title page's credit with an epigraph under it: the epigraph is the book's.
+        ("by Lewis Carroll", BY_THE_SEA, False),
+        ("BY THE SEA", BY_THE_SEA, False),
+        ("By Moonlight", BY_THE_SEA, False),
+        ("BY MOONLIGHT", BY_THE_SEA, False),
     ],
 )
-def test_a_short_section_titled_with_a_credit_line(title: str, front: bool) -> None:
+def test_a_short_section_titled_with_a_credit_line(title: str, text: str, front: bool) -> None:
     """A credit line as a title marks a title page when it can't be a poem's title: "by" in
-    lowercase, as Project Gutenberg sets it, a translator's credit, or the author's name."""
+    lowercase, as Project Gutenberg sets it, a translator's credit, or the author's name. A
+    sentence of the book's own under it (an epigraph, a poem) is read, title page and all."""
     book = _book(
         ("Titlepage", ()),
-        (title, (BY_THE_SEA,)),
+        (title, (text,)),
         ("Chapter 1", (LONG,)),
         title="Poems",
         authors=("Mark Twain",),
@@ -349,12 +352,13 @@ def test_a_short_section_titled_with_a_credit_line(title: str, front: bool) -> N
 
     assert result.matter == (Matter.FRONT, Matter.FRONT if front else None, None)
     if not front:
-        _assert_voiced(result, BY_THE_SEA)
+        _assert_voiced(result, text)
 
 
 def test_short_sections_are_front_matter_only_in_the_first_few_sections() -> None:
+    # Short untitled pages that look like a title page's (a credit line).
     book = _book(
-        *[("", ("A short untitled page.",))] * 12,
+        *[("", ("by A. Writer",))] * 12,
         ("Chapter 1", (LONG,)),
     )
 
@@ -508,7 +512,8 @@ def test_untitled_fb2_sections_under_the_books_title_are_voiced(tmp_path: Path) 
 
 def test_a_title_page_with_a_list_of_chapters_is_contents() -> None:
     """Moby-Dick (Project Gutenberg): the section named like the book is its title page and
-    a list of its chapters, too long for a title page."""
+    a list of its chapters, too long for a title page. The "ETYMOLOGY." heading right before
+    the book is read, as a part's heading would be."""
     chapters = [f"CHAPTER {n}. The Chapter Called Number {n}." for n in range(1, 101)]
     book = _book(
         ("MOBY-DICK; or, THE WHALE.", ("By Herman Melville", "CONTENTS", *chapters)),
@@ -522,7 +527,7 @@ def test_a_title_page_with_a_list_of_chapters_is_contents() -> None:
         ("Chapter I", (LONG,)),
     )
 
-    assert find_matter(book) == (Matter.CONTENTS, Matter.FRONT, None)
+    assert find_matter(book) == (Matter.CONTENTS, None, None)
     assert find_matter(preface) == (None, None)
 
 

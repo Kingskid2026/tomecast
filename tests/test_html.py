@@ -19,7 +19,7 @@ from format_factory import (
 )
 
 from tomecast.book import Book, Chapter
-from tomecast.cleanup import CleanupOptions, CleanupResult, clean
+from tomecast.cleanup import CleanupOptions, CleanupResult, Matter, clean
 from tomecast.readers import InvalidEbookError, read_html
 from tomecast.readers._markup import Block, DocumentWalker, parse_document
 
@@ -997,6 +997,114 @@ def test_chapters_in_parts_start_chapters(
 
     assert titles_of(book) == [parts[0], *chapters[:4], parts[1], *chapters[4:]]
     assert paragraphs_of(book) == [[], *texts[:4], [], *texts[4:]]
+
+
+@pytest.mark.parametrize(
+    ("parts", "chapters"),
+    [
+        (("Act I", "Act II"), [f"Scene {n}" for n in (1, 2, 3, 4, 1, 2, 3, 4)]),
+        (("ACT I", "ACT II"), [f"SCENE {n}. The {name}." for n, name in enumerate(_NAMES[:8])]),
+        (("The First Part", "The Second Part"), list(_NAMES[:8])),
+        (("FIRST PART", "SECOND PART"), list(_NAMES[:8])),
+        (("Part One", "Part Two"), list(_NAMES[:8])),
+        (("Book the First", "Book the Second"), list(_NAMES[:8])),
+    ],
+    ids=["acts", "acts-in-capitals", "the-first-part", "first-part", "part-one", "book-the-first"],
+)
+def test_the_first_parts_heading_is_read(
+    tmp_path: Path, parts: tuple[str, str], chapters: list[str]
+) -> None:
+    """#111: cleanup skipped the first part's heading ("Act I") as front matter, and read
+    the others."""
+    body = "".join(
+        f"<h2>{escape(part)}</h2>"
+        + "".join(
+            f"<h3>{escape(title)}</h3><p>{escape(ALICE_1)}</p><p>{escape(ALICE_2)}</p>"
+            for title in chapters[4 * i : 4 * i + 4]
+        )
+        for i, part in enumerate(parts)
+    )
+    book = read_html(_write(tmp_path, _page(body)))
+
+    result = clean(book)
+
+    titles = [parts[0], *chapters[:4], parts[1], *chapters[4:]]
+    assert titles_of(book) == titles
+    assert [book.chapters[index].title for index in result.kept] == titles
+    assert not set(sentences_of([*titles, ALICE_1, ALICE_2])) - _voiced(book)
+
+
+# The Gold-Bug (Poe, 1843): its motto and the opening of its first part.
+GOLD_BUG_MOTTO = (
+    "What ho! what ho! this fellow is dancing mad! He hath been bitten by the Tarantula.",
+    "All in the Wrong.",
+)
+LEGRAND = (
+    "Many years ago, I contracted an intimacy with a Mr. William Legrand. He was of an ancient "
+    "Huguenot family, and had once been wealthy; but a series of misfortunes had reduced him to "
+    "want. To avoid the mortification consequent upon his disasters, he left New Orleans, the "
+    "city of his forefathers, and took up his residence at Sullivan\u2019s Island, near "
+    "Charleston, South Carolina."
+)
+
+
+def _gold_bug(tmp_path: Path, under_title: tuple[str, ...], title: str) -> Book:
+    body = "<h2>The Gold-Bug</h2>" + "".join(f"<p>{escape(line)}</p>" for line in under_title)
+    body += "".join(
+        f"<h3>{part}</h3><p>{escape(LEGRAND)}</p><p>{escape(ALICE_2)}</p>"
+        for part in ("I", "II", "III")
+    )
+    return read_html(_write(tmp_path, _page(body, head=f"<title>{escape(title)}</title>")))
+
+
+@pytest.mark.parametrize("title", ["The Gold-Bug", "Tales"])
+def test_a_motto_under_the_books_own_heading_is_read(tmp_path: Path, title: str) -> None:
+    """finish #94: a heading with the book's title over its motto and its numbered parts was
+    taken for a half-title page, and the motto was skipped with it."""
+    book = _gold_bug(tmp_path, GOLD_BUG_MOTTO, title)
+
+    result = clean(book)
+
+    assert titles_of(book) == ["The Gold-Bug", "I", "II", "III"]
+    assert result.matter == (None, None, None, None)
+    assert not set(sentences_of([*GOLD_BUG_MOTTO, LEGRAND, ALICE_2])) - _voiced(book)
+
+
+@pytest.mark.parametrize(
+    "under_title",
+    [(), ("by Edgar Allan Poe",), ("Edgar Allan Poe",), ("A Tale",), ("Philadelphia, 1843.",)],
+    ids=["alone", "credit", "author", "subtitle", "publisher"],
+)
+def test_a_half_title_page_is_still_skipped(tmp_path: Path, under_title: tuple[str, ...]) -> None:
+    book = _gold_bug(tmp_path, under_title, "The Gold-Bug")
+
+    result = clean(book)
+
+    assert result.matter == (Matter.FRONT, None, None, None)
+    assert not set(sentences_of([LEGRAND, ALICE_2])) - _voiced(book)
+
+
+# Walden's epigraph (Thoreau, 1854).
+WALDEN_EPIGRAPH = (
+    "I do not propose to write an ode to dejection, but to brag as lustily as chanticleer in "
+    "the morning, standing on his roost, if only to wake my neighbors up."
+)
+
+
+def test_a_short_epigraph_without_a_heading_before_the_first_chapter_is_read(
+    tmp_path: Path,
+) -> None:
+    """#129: short text before the first heading was front matter by its size alone."""
+    body = f"<p>{escape(WALDEN_EPIGRAPH)}</p>" + "".join(
+        f"<h2>Chapter {n}</h2><p>{escape(ALICE_1)}</p><p>{escape(ALICE_2)}</p>" for n in (1, 2)
+    )
+    book = read_html(_write(tmp_path, _page(body, head="<title>Walden</title>")))
+
+    result = clean(book)
+
+    assert titles_of(book) == ["", "Chapter 1", "Chapter 2"]
+    assert result.matter == (None, None, None)
+    assert not set(sentences_of([WALDEN_EPIGRAPH, ALICE_1, ALICE_2])) - _voiced(book)
 
 
 def test_an_interlude_between_parts_does_not_stop_their_chapters(tmp_path: Path) -> None:
