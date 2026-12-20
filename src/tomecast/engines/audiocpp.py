@@ -218,6 +218,10 @@ _PINNED_MEMORY = re.compile(r"pinned memory", re.IGNORECASE)
 # check ("ggml_vulkan: ... error ErrorDeviceLost at .../ggml-vulkan.cpp:<line>", then it exits).
 # VK_ERROR_DEVICE_LOST is Vulkan's C name for it, which drivers and layers print.
 _DEVICE_LOST = re.compile(r"ErrorDeviceLost|VK_ERROR_DEVICE_LOST|DeviceLostError")
+# How ggml's Vulkan backend names each device as the server starts (audio.cpp 0.9.8 on an
+# RTX 3090): "ggml_vulkan: 0 = NVIDIA GeForce RTX 3090 (NVIDIA) | uma: 0 | fp16: 1 | ...".
+# The last bracket is the driver's name; the rest is the card list's description.
+_GGML_DEVICE = re.compile(r"ggml_vulkan: (\d+) = (.+) \([^()]*\) \| uma:")
 
 
 def out_of_graphics_memory(message: str) -> bool:
@@ -1055,7 +1059,10 @@ class AutoKokoro(KokoroServer):
     it (or reports another backend), it starts again on the CPU with the same build and sets
     :attr:`warning`. So does a crash restart partway through a book that comes back up on
     another backend, or won't start on the card again: the rest of the book, from the piece
-    that failed, is voiced on the CPU.
+    that failed, is voiced on the CPU. If the build doesn't answer when asked which devices
+    there are (it waits up to :data:`~tomecast.hardware.LIST_TIMEOUT`: a busy machine's driver
+    can take minutes), that isn't a card that doesn't work: it starts on the card anyway, on
+    audio.cpp's own choice of device, and only that start failing moves it to the CPU.
     After :meth:`start`, :attr:`device_label` says what is in use ("CPU" or the card's name),
     :attr:`gpu_description` is the card's full description (or ``""``), and
     :attr:`fell_back` is True if the card was wanted and there is one, but the CPU is used
@@ -1089,6 +1096,8 @@ class AutoKokoro(KokoroServer):
         self.device_lost = False
         self.device_label = "CPU"
         self.gpu_description = ""
+        # Called once if the card list is slow to answer (hardware.SLOW_LISTING_SECS).
+        self.on_slow_listing: Callable[[], None] | None = None
         super().__init__(root, backend="vulkan" if use_gpu else "cpu", **kwargs)  # type: ignore[arg-type]
 
     def __enter__(self) -> AutoKokoro:
@@ -1105,17 +1114,19 @@ class AutoKokoro(KokoroServer):
             super().start()
             return
         devices = self._list_devices()
-        if devices is None:  # the card didn't answer: that's not "no card"
-            self._use_cpu(CPU_FALLBACK_NOTE)
-            return
-        device = pick_device(devices)
-        if device is None:
-            # No usable card: the CPU side of this build, as on a machine without one, so
-            # this isn't falling back, and a finished book proves the build. (The self-check
-            # made sure the build sees every card the build in use sees.)
-            self._use_cpu(NO_DEVICE_NOTE, fell_back=False)
-            return
-        self.backend, self.device = "vulkan", device.index
+        device = None
+        if devices is not None:
+            device = pick_device(devices)
+            if device is None:
+                # No usable card: the CPU side of this build, as on a machine without one, so
+                # this isn't falling back, and a finished book proves the build. (The
+                # self-check made sure the build sees every card the build in use sees.)
+                self._use_cpu(NO_DEVICE_NOTE, fell_back=False)
+                return
+        # The card didn't answer when asked what it is (``None``: a busy machine's driver can
+        # keep it waiting for minutes). That's neither "no card" nor a card that doesn't work,
+        # so it's tried anyway, on audio.cpp's own choice of device, and the start decides.
+        self.backend, self.device = "vulkan", device.index if device is not None else None
         try:
             super().start()
         except GpuOutOfMemory:
@@ -1129,17 +1140,34 @@ class AutoKokoro(KokoroServer):
         except GpuUnavailable:
             self._use_cpu(CPU_FALLBACK_NOTE)
             return
-        self.device_label = short_name(device.description)
-        self.gpu_description = device.description
+        description = device.description if device is not None else self._card_started_on()
+        self.device_label = short_name(description)
+        self.gpu_description = description
+
+    def _card_started_on(self) -> str:
+        """The card the server started on, when it was started without a device index (the
+        card list didn't answer): the description ggml logged for the device the voice model
+        is loaded on (:meth:`loaded_device`, else audio.cpp's default, device 0). It's the
+        same description the card list gives, so speeds are kept under the same name. If the
+        log doesn't say, the device's name as the card list would give it ("Vulkan0")."""
+        loaded = self.loaded_device()
+        index = loaded if loaded is not None else 0
+        for line in self._log_since(self._log_offset).splitlines():
+            if (found := _GGML_DEVICE.match(line.strip())) and int(found[1]) == index:
+                return found[2].strip()
+        return f"Vulkan{index}"
 
     def _list_devices(self) -> list[GpuDevice] | None:
         """The cards the build sees. Listed in :data:`_RUNNING`, so closing the window
         (:func:`stop_all_engines`) stops the listing at once instead of waiting it out; that
-        raises :class:`~tomecast.downloads.Cancelled`, as a stopped start does."""
+        raises :class:`~tomecast.downloads.Cancelled`, as a stopped start does. If the answer
+        is slow, :attr:`on_slow_listing` is called once (the command line says why it waits)."""
         with _RUNNING_LOCK:
             _RUNNING.add(self)
         try:
-            devices = list_devices(self.executable, cancelled=self._stopped)
+            devices = list_devices(
+                self.executable, cancelled=self._stopped, slow=self.on_slow_listing
+            )
             self._stop_if_asked()
         finally:
             with _RUNNING_LOCK:
@@ -1321,7 +1349,7 @@ def self_check(
                     # The build in use answered and this one didn't (it crashed or hung
                     # listing them, twice): that's this build failing, not the card. Every
                     # run lists the cards first, so it would never use the card even if it
-                    # voices on it. Recorded, so it isn't asked again (up to 20 s) before
+                    # voices on it. Recorded, so it isn't asked again (up to 120 s) before
                     # every book until the failure expires.
                     doubtful.add(new_engine)
                     return (

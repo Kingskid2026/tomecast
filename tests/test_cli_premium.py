@@ -646,7 +646,7 @@ def _doctor_sees(monkeypatch: pytest.MonkeyPatch, cards: list[GpuDevice] | None)
         "build_in_use",
         lambda asset, root: root / "vulkan" if asset == audiocpp.AUDIOCPP_VULKAN else None,
     )
-    monkeypatch.setattr(cli, "list_devices", lambda executable: cards)
+    monkeypatch.setattr(cli, "list_devices", lambda executable, **_: cards)
 
 
 def _premium_line(capsys: pytest.CaptureFixture[str]) -> str:

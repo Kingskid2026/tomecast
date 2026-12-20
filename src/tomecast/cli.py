@@ -912,8 +912,8 @@ def _engine(
     if_card_fails: ming.CardPolicy = ming.DEFAULT_CARD_POLICY,
 ) -> AutoKokoro:
     """The engine for ``voice`` (:func:`tomecast.voices.make_engine`, with this module's
-    engine classes), not started."""
-    return voices.make_engine(
+    engine classes), not started. If the card is slow to say what it is, it says so."""
+    engine = voices.make_engine(
         root,
         voice,
         speed=speed,
@@ -924,6 +924,15 @@ def _engine(
         if_card_fails=if_card_fails,
         kokoro=AutoKokoro,
         premium=AutoMing,
+    )
+    engine.on_slow_listing = _slow_listing
+    return engine
+
+
+def _slow_listing() -> None:
+    """The graphics card is slow to say what it is (a busy computer): say why nothing moves."""
+    print(
+        "Waiting for the graphics card to answer (a busy computer can take a minute)…", flush=True
     )
 
 
@@ -994,7 +1003,7 @@ def _doctor() -> int:
     vulkan = build_in_use(AUDIOCPP_VULKAN, root)
     devices: list[GpuDevice] | None = None
     if vulkan is not None:
-        devices = list_devices(vulkan / EXECUTABLE)
+        devices = list_devices(vulkan / EXECUTABLE, slow=_slow_listing)
         if devices is None:
             print("Vulkan devices: couldn't tell (the graphics-card engine didn't answer)")
         elif devices:
