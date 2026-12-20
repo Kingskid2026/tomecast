@@ -93,6 +93,7 @@ from tomecast.readers.scanned import (
     survey,
     trim_loop,
     unboxed_text,
+    without_no_text_mark,
 )
 from tomecast.textprep import rules_for
 
@@ -481,6 +482,79 @@ def test_a_box_grown_over_the_gutter_stops_short_of_the_next_column() -> None:
     lower = Region(Label.TEXT, 0.9, 396, 300, 720, 420)
     planned, _ = plan_page([first, across, lower])
     assert planned[0].region == Region(Label.TEXT, 0.9, 54, 300, 410, 600)
+
+
+# torture-scan.pdf page 5: Heron gave the rows of a table of logarithms two boxes with the
+# same outline, a section header and a table, and both were read and spoken.
+LOG_TITLE = Region(Label.SECTION_HEADER, 0.79, 75.5, 542.7, 319.8, 555.9)
+LOG_HEADER = Region(Label.SECTION_HEADER, 0.54, 72.2, 186.6, 339.4, 528.1)
+LOG_TABLE = Region(Label.TABLE, 0.51, 72.2, 186.6, 339.4, 528.1)
+LOG_FOOTER = Region(Label.PAGE_FOOTER, 0.65, 195.5, 32.4, 199.9, 40.8)
+LOG_ROWS = (
+    "10 0000 0043 0086 0128 0170 0212 0253 0294 0334 0374\n"
+    "11 0414 0453 0492 0531 0569 0607 0645 0682 0719 0755\n"
+    "12 0792 0828 0864 0899 0934 0969 1004 1038 1072 1106"
+)
+
+
+@pytest.mark.parametrize("order", ["header-first", "table-first"])
+def test_twin_boxes_are_read_once_as_the_more_text_like_one(order: str) -> None:
+    twins = [LOG_HEADER, LOG_TABLE] if order == "header-first" else [LOG_TABLE, LOG_HEADER]
+    planned, left = plan_page([LOG_TITLE, *twins, LOG_FOOTER])
+    assert left == []
+    assert [(item.region, item.role) for item in planned] == [
+        (LOG_TITLE, Role.HEADING),
+        (LOG_HEADER, Role.HEADING),  # the section header's label, not the table's
+        (LOG_FOOTER, Role.BODY),
+    ]
+    # Two twins of one label are one read too: the first is kept.
+    again = Region(Label.TEXT, 0.6, 72.2, 186.6, 339.4, 528.1)
+    first = Region(Label.TEXT, 0.7, 72.2, 186.6, 339.4, 528.1)
+    assert [item.region for item in plan_page([first, again])[0]] == [first]
+
+
+def test_nearly_identical_boxes_are_read_once_over_both_outlines() -> None:
+    # The table's box is a little bigger on every side: before, it took in the paragraph's
+    # box and its label. Now the text box is kept, grown to the table's outline, so no strip
+    # is left unread.
+    text = Region(Label.TEXT, 0.8, 74, 189, 338, 526)
+    table = Region(Label.TABLE, 0.6, 72, 187, 340, 528)
+    for regions in ([text, table], [table, text]):
+        planned, _ = plan_page(regions)
+        assert [(item.region, item.role) for item in planned] == [
+            (Region(Label.TEXT, 0.8, 72, 187, 340, 528), Role.BODY)
+        ]
+    # A caption and a section header over the same line: the header is kept.
+    caption = Region(Label.CAPTION, 0.7, 54, 300, 378, 316)
+    heading = Region(Label.SECTION_HEADER, 0.5, 54, 300.5, 377, 316)
+    assert [item.region.label for item in plan_page([caption, heading])[0]] == [
+        Label.SECTION_HEADER
+    ]
+
+
+def test_boxes_that_overlap_but_are_not_twins_are_planned_as_before() -> None:
+    upper = Region(Label.TEXT, 0.9, 54, 300, 378, 600)
+    lower = Region(Label.TABLE, 0.9, 54, 250, 378, 400)  # 67% inside the text box
+    assert [item.region for item in plan_page([upper, lower])[0]] == [upper, lower]
+    # A box 90% the size of a bigger one isn't its twin: it's read with the bigger one, with
+    # the bigger one's label, as any box mostly inside another is.
+    table = Region(Label.TABLE, 0.9, 54, 300, 378, 600)
+    inside = Region(Label.TEXT, 0.9, 54, 330, 378, 600)
+    assert [item.region for item in plan_page([inside, table])[0]] == [table]
+
+
+def test_twin_boxes_on_a_scanned_page_are_read_and_spoken_once(tmp_path: Path) -> None:
+    path = build_pdf(tmp_path / "logs.pdf", [_scan()])
+    reader = FakeReader(["TABLE OF COMMON LOGARITHMS", LOG_ROWS, LOG_ROWS])
+    document = pdfium.PdfDocument(path)
+    try:
+        page = read_page(document, 0, FakeDetector([[LOG_TITLE, LOG_HEADER, LOG_TABLE]]), reader)
+    finally:
+        document.close()
+    assert len(reader.calls) == 2 and page.problem is None
+    spoken = _spoken(path, ScannedText({0: page}))
+    assert spoken.count("0000 0043 0086") == 1
+    assert _words(spoken) == _words("TABLE OF COMMON LOGARITHMS\n" + LOG_ROWS)
 
 
 # --- The loop guard --------------------------------------------------------------------------
@@ -1003,6 +1077,107 @@ def test_an_empty_reply_for_a_short_printed_line_is_read_again_then_flagged() ->
     assert (text, attempts, problem) == ("", 2, "it read nothing in a box with printed lines")
 
 
+# Real MiniCPM-OCR replies from the December 2026 3090 runs: its mark for no text, then the
+# box's text (the box also held a rule or an ornament).
+@pytest.mark.parametrize(
+    ("reply", "text"),
+    [
+        ("[Non-Text]\nCHAPTER I. Down the Rabbit-Hole", "CHAPTER I. Down the Rabbit-Hole"),
+        ("[Non-Text]\nTHE END", "THE END"),
+        ("[Non-Text]\nTABLE OF COMMON LOGARITHMS", "TABLE OF COMMON LOGARITHMS"),
+        ("[Non-Text] It did so indeed, and much sooner", "It did so indeed, and much sooner"),
+        ("It did so indeed.\n[Non-Text]", "It did so indeed."),
+        ("Alice.\n  [non-text]  \nThe Rabbit.", "Alice.\nThe Rabbit."),
+        ("[Non-Text]", ""),
+        ("[Non-Text]\n[Non-Text]", ""),
+        # The words inside a line of the book's text are the book's.
+        ("The jar was labelled [non-text] in red.", "The jar was labelled [non-text] in red."),
+        ("Not [Non-Text]\nhere", "Not [Non-Text]\nhere"),
+    ],
+)
+def test_the_no_text_mark_is_taken_out_and_nothing_else(reply: str, text: str) -> None:
+    assert without_no_text_mark(reply).strip() == text
+    assert _words(without_no_text_mark(reply)) == _words(text)
+
+
+def test_a_reply_with_the_no_text_mark_is_read_without_it() -> None:
+    image = _lines_image(1)
+    box = (0, 0, image.width, image.height)
+    reply = "[Non-Text]\nCHAPTER I. Down the Rabbit-Hole"
+    assert read_block(FakeReader([reply]), image, box, 500, 1) == (
+        "CHAPTER I. Down the Rabbit-Hole",
+        2.0,
+        1,
+        None,
+    )
+
+
+def test_a_reply_of_only_the_no_text_mark_is_read_again_then_flagged() -> None:
+    """In a box with printed lines, the model's "[Non-Text]" alone is an empty reply: read
+    again, and its page flagged if it stays empty, never spoken."""
+    heading = Region(Label.SECTION_HEADER, 0.9, 100, 500, 260, 516)
+    least = fewest_chars(heading, 1, 14.0, 1.0)
+    image = _lines_image(1)
+    box = (0, 0, image.width, image.height)
+    assert read_block(FakeReader(["[Non-Text]", "CHAPTER IV"]), image, box, 500, least) == (
+        "CHAPTER IV",
+        4.0,
+        2,
+        None,
+    )
+    text, _, attempts, problem = read_block(
+        FakeReader(["[Non-Text]", " [Non-Text]\n"]), image, box, 500, least
+    )
+    assert (text, attempts, problem) == ("", 2, "it read nothing in a box with printed lines")
+
+
+def test_a_text_box_read_only_as_the_no_text_mark_names_its_page(tmp_path: Path) -> None:
+    title = "CHAPTER I. Down the Rabbit-Hole"
+    path = build_pdf(tmp_path / "printed.pdf", [PageBuilder().paragraph([title], indent=0).page])
+    box = Region(Label.TEXT, 0.9, 54, 594 - 14 - 4, 378, 594)
+    document = pdfium.PdfDocument(path)
+    try:
+        flagged = read_page(
+            document, 0, FakeDetector([[box]]), FakeReader(["[Non-Text]", "[Non-Text]"])
+        )
+        read = read_page(document, 0, FakeDetector([[box]]), FakeReader([f"[Non-Text]\n{title}"]))
+    finally:
+        document.close()
+    assert flagged.blocks[0].attempts == 2 and flagged.blocks[0].text == ""
+    assert flagged.problem == "it read nothing in a box with printed lines"
+    with pytest.raises(OcrProblem, match=r"\(page 1\)"):
+        ScannedText({0: flagged})
+    assert [block.text for block in read.blocks] == [title] and read.problem is None
+    book = clean(read_pdf(path, scanned=ScannedText({0: read}))).book
+    spoken = [text for chapter in book.chapters for text in chapter.spoken_paragraphs()]
+    assert _words(" ".join(spoken)) == _words(title)
+
+
+def test_header_and_footer_lines_read_as_the_no_text_mark_are_read_on_their_own() -> None:
+    image = _lines_image(2, gap=12)
+    boxes = [(0, 0, 30, 10), (0, 12, 30, 24)]
+    # Two lines, but one is the mark: not one line for each box, so they're read apart.
+    assert read_together(FakeReader(["[Non-Text]\nTHE END"]), image, boxes) is None
+    assert read_together(FakeReader(["[Non-Text]\nTHE END\n5"]), image, boxes) == (
+        ["THE END", "5"],
+        2.0,
+    )
+
+
+def test_a_page_cached_with_the_no_text_mark_speaks_only_its_text() -> None:
+    page = ScannedPage(
+        0,
+        (
+            _block("[Non-Text]\nTHE END", (54, 500, 378, 594)),
+            _block("[Non-Text]\n5", (190, 30, 210, 42), label=Label.PAGE_FOOTER,
+                   band=Band.BOTTOM, column=2),
+        ),
+    )  # fmt: skip
+    blocks = page_blocks(page, PAGE_HEIGHT)
+    lines = [line.text for block in blocks for line in block.lines]
+    assert lines == ["THE END", "5"]
+
+
 def test_header_and_footer_lines_are_read_together_when_the_model_keeps_them_apart() -> None:
     image = _lines_image(3)
     boxes = [(0, 3, 30, 10), (0, 21, 30, 28)]
@@ -1291,13 +1466,15 @@ def test_a_mottled_background_outside_the_boxes_is_not_named(
 
 def test_a_left_out_heading_the_model_says_has_no_text_flags_its_page(tmp_path: Path) -> None:
     """Lines drawn in strokes, as type is, that the model says hold no text ("[Non-Text]"):
-    nothing is spoken for them, and the page is named."""
+    nothing is spoken for them, they're read again as an empty reply is, and the page is
+    named."""
     document = pdfium.PdfDocument(_ink_page(tmp_path))
     try:
-        page = read_page(document, 0, FakeDetector([[PARAGRAPH]]), FakeReader(["[Non-Text]", _TEN]))
+        reader = FakeReader(["[Non-Text]", "[Non-Text]", _TEN])
+        page = read_page(document, 0, FakeDetector([[PARAGRAPH]]), reader)
     finally:
         document.close()
-    assert [block.text for block in page.blocks] == ["", _TEN]
+    assert [(block.text, block.attempts) for block in page.blocks] == [("", 2), (_TEN, 1)]
     assert page.problem == (
         "printed lines the layout model left out of its boxes: "
         "it read nothing in a box with printed lines"
@@ -1443,7 +1620,9 @@ def test_heavy_ink_with_many_marks_that_reads_as_no_text_names_the_page(
         heading = [
             line for line in unboxed_text(image, [pixel_box(to_pixel, PARAGRAPH, CROP_MARGIN)], 2.0)
         ]
-        page = read_page(document, 0, FakeDetector([[PARAGRAPH]]), FakeReader(["[Non-Text]", _TEN]))
+        # With many marks, "[Non-Text]" is a failed read: it's read again first.
+        replies = ["[Non-Text]"] * (2 if named else 1) + [_TEN]
+        page = read_page(document, 0, FakeDetector([[PARAGRAPH]]), FakeReader(replies))
     finally:
         document.close()
     assert [(line.marks, line.stroked) for line in heading] == [(marks, False)]
@@ -1545,7 +1724,8 @@ def test_a_clipped_word_the_model_can_t_read_names_the_page(tmp_path: Path) -> N
     box = Region(Label.TEXT, 0.95, 50, 388, 54 + 25 * 8 + 1, 512)
     document = pdfium.PdfDocument(build_pdf(tmp_path / "clipped.pdf", [builder.page]))
     try:
-        page = read_page(document, 0, FakeDetector([[box]]), FakeReader([_TEN, "[Non-Text]"]))
+        reader = FakeReader([_TEN, "[Non-Text]", "[Non-Text]"])  # the word is read twice
+        page = read_page(document, 0, FakeDetector([[box]]), reader)
     finally:
         document.close()
     assert page.problem == (
