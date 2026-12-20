@@ -243,18 +243,6 @@ _LETTERS_BEFORE_A_HYPHEN = (
 )
 
 
-# The blocks whose letters a hyphen-minus can follow (see _joins_hyphen): Latin-1 and Latin
-# Extended-A, Greek, Cyrillic, Hiragana and Katakana, CJK ideographs and Hangul syllables.
-_LETTERS_BEFORE_A_HYPHEN = (
-    (0x00C0, 0x017F),
-    (0x0370, 0x03FF),
-    (0x0400, 0x04FF),
-    (0x3041, 0x30FF),
-    (0x4E00, 0x9FFF),
-    (0xAC00, 0xD7A3),
-)
-
-
 def _joins_hyphen(character: str) -> bool:
     """True for a character that a hyphen-minus can follow without crashing eSpeak NG 1.52,
     whatever comes after it: an ASCII letter or digit, a Devanagari letter or vowel sign
@@ -292,8 +280,8 @@ def hyphens_spaced(text: str) -> str:
     that doesn't come right after a plain letter or digit (see :func:`_joins_hyphen`) and
     comes before a character of another script later in the same word (up to the next
     space): ``'"-नमस्ते'`` -> ``'"- नमस्ते'``, ``"★️-中"`` -> ``"★️- 中"``, ``",-park-नमस्ते"``
-    -> ``",- park-नमस्ते"``, ``"धीरे-धीरे"`` -> ``"धीरे- धीरे"``. eSpeak reads the hyphen the
-    same either way. A word with nothing but ASCII, Latin-1, Latin Extended-A and punctuation
+    -> ``",- park-नमस्ते"``, while ``"धीरे-धीरे"`` stays as it is. eSpeak reads the hyphen
+    the same either way. A word with nothing but ASCII, Latin-1, Latin Extended-A and punctuation
     after the hyphen is left as it is, so English reads as written (``"“U.S.-led”"``).
     Nothing else changes, and nothing is removed."""
 
