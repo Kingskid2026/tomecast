@@ -33,7 +33,7 @@ from pdf_factory import (
 
 from tomecast.book import MARKER_END, MARKER_START, Band, Role
 from tomecast.cleanup import CleanupOptions, clean
-from tomecast.ocr_latex import plain_text
+from tomecast.ocr_latex import plain_text, raised_as_text
 from tomecast.readers.errors import InvalidEbookError, ScannedPdfError
 from tomecast.readers.pdf import read_pdf
 from tomecast.readers.pdf_layout import Label, Region, label_role
@@ -2208,55 +2208,56 @@ def test_a_page_this_build_cached_is_loaded_as_it_was_saved(tmp_path: Path) -> N
     assert OcrCache(tmp_path / "cache", "key").get(4) == page
 
 
-def test_a_footnote_marker_ending_a_reply_is_taken_out_too(tmp_path: Path) -> None:
-    """The math ends the reply, so nothing follows it: still a marker, not a power that
-    would be spoken "axiom dot one"."""
+def test_a_raised_number_ending_a_reply_is_spoken_as_the_number(tmp_path: Path) -> None:
+    """The math ends the reply, so nothing follows it: the number, a word of its own, neither
+    a power that would be spoken "axiom dot one" nor a marker that's taken out."""
     path = build_pdf(tmp_path / "scan.pdf", [_scan()])
     read = "John Stuart Mill asserted that every definition contains an axiom.\\(^{1}\\)"
     pages = {0: ScannedPage(0, (_block(plain_text(read).text, (54, 400, 378, 594)),))}
-    spoken = _spoken(path, ScannedText(pages))
-    assert "Mill asserted that every definition contains an axiom." in spoken
-    assert "^" not in spoken and "axiom.1" not in spoken
-
-
-def test_a_footnote_marker_the_model_raised_is_taken_out_like_a_text_pdfs(
-    tmp_path: Path,
-) -> None:
-    path = build_pdf(tmp_path / "scan.pdf", [_scan()])
-    read = "John Stuart Mill asserted\\(^{1}\\) that every definition contains an axiom."
-    pages = {0: ScannedPage(0, (_block(plain_text(read).text, (54, 400, 378, 594)),))}
-    spoken = _spoken(path, ScannedText(pages))
-    assert "Mill asserted that every definition contains an axiom." in spoken
-    kept = _spoken(path, ScannedText(pages), CleanupOptions.keep_everything())
-    assert "asserted1 that" in kept  # with cleanup off, the marker is spoken, as in a text PDF
+    for options in (None, CleanupOptions.keep_everything()):
+        spoken = _spoken(path, ScannedText(pages), options)
+        assert "Mill asserted that every definition contains an axiom. 1" in spoken
+        assert "^" not in spoken and MARKER_START not in spoken
 
 
 @pytest.mark.parametrize(
     ("read", "said"),
     [
-        # The sixth review: these were said as powers ("lived in to the power of one", "et al
-        # squared"). A marker is taken out; a number that may be a power is kept as printed.
+        # A footnote marker the model raised with nothing to raise can't be told from a power:
+        # it's the number, never removed and never run into the word before it.
+        (
+            "John Stuart Mill asserted\\(^{1}\\) that every definition contains an axiom.",
+            "John Stuart Mill asserted 1 that every definition contains an axiom.",
+        ),
+        # The sixth and seventh reviews: these were said as powers ("lived in to the power of
+        # one", "et al squared"), taken out as markers ("120 cm"), or lost digits ("diary
+        # two"). Each is the number the model raised.
         (
             "The house he lived in\\(^{1}\\) is still there.",
-            "The house he lived in is still there.",
+            "The house he lived in 1 is still there.",
         ),
         (
             "John Stuart Mill asserted \\( ^{1} \\) that every definition contains an axiom.",
-            "John Stuart Mill asserted that every definition contains an axiom.",
+            "John Stuart Mill asserted 1 that every definition contains an axiom.",
         ),
-        ("There were 300 men\\(^{1}\\) in the army.", "There were 300 men in the army."),
+        ("There were 300 men\\(^{1}\\) in the army.", "There were 300 men 1 in the army."),
         (
             "As Smith et al\\(^{2}\\) showed, a plate of 6 in\\(^{2}\\) holds 10\\(^{6}\\) grains.",
-            "As Smith et al² showed, a plate of 6 in² holds 10^6 grains.",
+            "As Smith et al 2 showed, a plate of 6 in 2 holds 10 6 grains.",
+        ),
+        (
+            "It is 120 cm\\(^{4}\\), as he wrote (in his diary)\\(^{12}\\) in 1859\\(^{1}\\).",
+            "It is 120 cm 4, as he wrote (in his diary) 12 in 1859 1.",
         ),
     ],
 )
-def test_a_raised_number_the_model_wrote_alone_is_a_marker_or_kept_as_printed(
+def test_a_raised_number_the_model_wrote_alone_is_spoken_as_the_number(
     tmp_path: Path, read: str, said: str
 ) -> None:
     path = build_pdf(tmp_path / "scan.pdf", [_scan()])
     pages = {0: ScannedPage(0, (_block(plain_text(read).text, (54, 400, 378, 594)),))}
-    assert said in _spoken(path, ScannedText(pages))
+    for options in (None, CleanupOptions(footnotes="end"), CleanupOptions.keep_everything()):
+        assert said in _spoken(path, ScannedText(pages), options)
 
 
 def test_the_cache_key_names_the_pdf_the_pipeline_and_the_settings(tmp_path: Path) -> None:
@@ -2865,7 +2866,8 @@ def test_a_marker_in_marker_brackets_keeps_a_note_out_of_a_word_split_over_the_p
     word, hyphenated over the page: it's left out by default and read at the chapter's end
     on request, and the word is joined whole. (On Science and Hypothesis, page 16, with the
     marker missed, "re-" / "1 Logic, c. viii.…" / "flections" was spoken "re-one Logic…
-    flections".)"""
+    flections".) The marker itself is then spoken as the number it is ("asserted 1 that"):
+    nothing tells it from a power the model raised with nothing to raise."""
     above = (
         f"John Stuart Mill asserted{MARKER_START}1{MARKER_END} that every definition "
         "contains an axiom. Other definitions may give rise to no less important re-"
@@ -2877,7 +2879,7 @@ def test_a_marker_in_marker_brackets_keeps_a_note_out_of_a_word_split_over_the_p
     assert page_blocks(pages[0], PAGE_HEIGHT)[-1].role is Role.FOOTNOTE
     path = build_pdf(tmp_path / "bracketed.pdf", [_scan(), _scan()])
     text = (
-        "John Stuart Mill asserted that every definition contains an axiom. Other definitions "
+        "John Stuart Mill asserted 1 that every definition contains an axiom. Other definitions "
         "may give rise to no less important reflections, such as, for example, that of the "
         "equality of two figures."
     )
@@ -2887,6 +2889,63 @@ def test_a_marker_in_marker_brackets_keeps_a_note_out_of_a_word_split_over_the_p
     paragraphs = [p for c in book.chapters for p in c.paragraphs]
     assert paragraphs[0] == text  # the note read after it, without its label
     assert _words(paragraphs[1]) == _words(note.removeprefix("1 "))
+
+
+_LOGIC = "Logic, c. viii., cf. Definitions."
+
+
+@pytest.mark.parametrize(
+    ("marker", "note", "at_the_end"),
+    [
+        ("\\(^{1}\\)", f"\\(^{{1}}\\) {_LOGIC}", _LOGIC),
+        ("\\( ^{1} \\)", f"\\(^{{1}}\\){_LOGIC}", _LOGIC),
+        ("\\(^{a}\\)", f"\\( ^{{a}} \\) {_LOGIC}", f"a {_LOGIC}"),
+        ("\\(^{\\dagger}\\)", "\\( ^{\\dagger} \\) See Appendix, p. 136.", "See Appendix, p. 136."),
+        ("\\(^{1}\\)", "\\(^{1}\\)\u201cLogic,\u201d c. viii.", "\u201cLogic,\u201d c. viii."),
+    ],
+)
+def test_a_note_the_model_raised_is_found_as_in_its_reply_and_its_marker_is_spoken(
+    tmp_path: Path, marker: str, note: str, at_the_end: str
+) -> None:
+    """A formula of nothing but a raised label, as plain_text leaves it (in marker brackets),
+    proves the note as the reply's own markup did, for a letter or a mark too, and so does
+    the note's raised label. The note is left out by default; the marker is then spoken as
+    the number or the mark it is. With notes at the chapter's end, the note is read there
+    and its label taken off, as cleanup takes off any note's (a letter is no label to it).
+    A label written right before a quote ("1\u201cLogic") is a proven note's run-in label,
+    which the reader puts in marker brackets for cleanup."""
+    text = f"John Stuart Mill asserted{marker} that every definition contains an axiom."
+    for read in (lambda reply: reply, lambda reply: plain_text(reply).text):
+        page = _noted_page(0, (read(text), *_TEXT), (read(note), *_NOTE))
+        assert page_blocks(page, PAGE_HEIGHT)[-1].role is Role.FOOTNOTE
+    path = build_pdf(tmp_path / "noted.pdf", [_scan()])
+    raised = raised_as_text(plain_text(marker).text)
+    said = f"John Stuart Mill asserted{' ' if raised[0].isalnum() else ''}{raised} that every"
+    for options in (None, CleanupOptions.keep_everything()):
+        spoken = _spoken(path, ScannedText({0: page}), options)
+        assert said in spoken and MARKER_START not in spoken
+        assert ("Logic" in spoken or "Appendix" in spoken) == (options is not None)
+    spoken = _spoken(path, ScannedText({0: page}), CleanupOptions(footnotes="end"))
+    assert said in spoken and spoken.split("\n")[-1] == at_the_end
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "the isotope \\(^{3}\\mathrm{He}\\) decays",
+        "so that \\(a = ^{3}\\) here",
+        "as \\(\\text{Smith}^{3}\\) said",
+    ],
+)
+def test_a_raised_part_in_a_longer_formula_proves_no_note(text: str) -> None:
+    """Only a formula of nothing but a raised label is a note's marker to the note finder, as
+    in the model's reply before plain_text: one that starts a longer formula, or follows a
+    sign or a "\\text" word in one, never was, so plain_text writes it as plain text. The
+    numbered line at the page's foot is read."""
+    body, note = f"It was {text}, and so on.", "\\(^{3}\\) See the table of the elements."
+    for read in (lambda reply: reply, lambda reply: plain_text(reply).text):
+        page = _noted_page(0, (read(body), *_TEXT), (read(note), *_NOTE))
+        assert page_blocks(page, PAGE_HEIGHT)[-1].role is Role.BODY
 
 
 @pytest.mark.parametrize(

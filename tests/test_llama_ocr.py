@@ -22,7 +22,7 @@ from tomecast.book import MARKER_END, MARKER_START, Book, Chapter
 from tomecast.cleanup import clean
 from tomecast.engines.llamacpp import LlamaServer, LlamaServerError, server_command
 from tomecast.llama_ocr import PROMPT, LlamaOcrReader, minicpm_ocr, request_body
-from tomecast.ocr_latex import PlainText, plain_text
+from tomecast.ocr_latex import PlainText, plain_text, raised_as_text
 from tomecast.readers.scanned import Crop, OcrUnavailable, loop_reason
 from tomecast.textprep_en import EnglishRules
 
@@ -185,10 +185,10 @@ REAL_REPLIES = [
         "\\left[ a + (b + \\gamma) \\right] + 1;\n\\]",
         "[ (a + b) + γ ] + 1 = [ a + (b + γ) ] + 1;",
     ),
+    # A footnote marker and its note's label: the numbers, as the scanned reader writes them.
     (
         "John Stuart Mill asserted\\(^{1}\\) that every definition contains an axiom",
-        f"John Stuart Mill asserted{MARKER_START}1{MARKER_END} that every definition contains "
-        "an axiom",
+        "John Stuart Mill asserted 1 that every definition contains an axiom",
     ),
     (
         "\\(^{1}\\) Logic, c. viii., cf. Definitions, §5–6.—[TR.]",
@@ -201,10 +201,16 @@ REAL_REPLIES = [
 ]
 
 
+def _read(reply: str) -> PlainText:
+    """``reply`` as the scanned reader ends up with it: through plain_text, then raised_as_text,
+    which writes a raised part plain_text left in marker brackets as plain text."""
+    plain = plain_text(reply)
+    return replace(plain, text=raised_as_text(plain.text))
+
+
 @pytest.mark.parametrize(("reply", "plain"), REAL_REPLIES)
 def test_the_latex_in_real_replies_becomes_plain_text(reply: str, plain: str) -> None:
-    result = plain_text(reply)
-    assert (result.text, result.unresolved) == (plain, ())
+    assert _read(reply) == PlainText(plain)
 
 
 def _characters(text: str) -> str:
@@ -245,7 +251,7 @@ def test_no_word_or_number_of_a_reply_is_lost(reply: str) -> None:
     A line break's extra space ("\\\\[4pt]") is markup too. A top limit written before the
     bottom one ("\\int^{1}_{0}") is read after it ("∫_0 to 1"), so either order counts."""
     markup = r"\\(?:begin|end)\{[^}]*\}(?:\{c+\})?|\\\\ *\[[-\d. ]+[a-z]{2} *\]|\\[A-Za-z]+|\\."
-    plain = _characters(plain_text(reply).text)
+    plain = _characters(_read(reply).text)
     script = r"(\{[^{}]*\}|[^\s{}\\])"
     bottom_first = re.sub(rf"\^{script}\s*_{script}", r"_\2^\1", reply)
     assert any(
@@ -319,9 +325,11 @@ SAID_IN_WORDS = [
     # "\circ" is degrees only raised or after a number.
     ("\\(f \\circ g\\)", "f composed with g"),
     ("\\(90^{\\circ}\\) and \\(45^\\circ\\)", "90° and 45°"),
-    # A raised dot between two digits is an old book's decimal point; a row of them is dots.
-    ("The weight was 2\\(\\cdot\\)5 lb.", "The weight was 2.5 lb."),
-    ("\\(2\\cdot5\\)", "2.5"),
+    # A raised dot between two digits stays the dot the book printed: an old book's decimal
+    # point or a product, and nothing tells which (it was "2.5"). Between letters or spaced
+    # out it's "times"; a row of them is dots.
+    ("The weight was 2\\(\\cdot\\)5 lb.", "The weight was 2·5 lb."),
+    ("\\(2\\cdot5\\)", "2·5"),
     ("\\(a \\cdot b\\) and \\(2 \\cdot 5\\)", "a × b and 2 × 5"),
     ("\\( \\cdot \\quad \\cdot \\quad \\cdot \\)", "· · ·"),
     # Book marks, not unknown commands (which would read the block again and flag the page).
@@ -353,15 +361,25 @@ def test_symbols_the_voice_skips_are_words_and_nothing_is_flagged(reply: str, pl
     assert plain_text(reply) == PlainText(plain)
 
 
-def test_a_raised_number_after_a_word_or_a_full_stop_is_a_footnote_marker() -> None:
-    marker = f"{MARKER_START}1{MARKER_END}"
+def test_only_a_formula_of_nothing_but_a_raised_part_keeps_marker_brackets() -> None:
+    """The scanned reader's note finder counts a formula of nothing but a raised label as a
+    note's marker, as it does in a reply that wasn't read this way, so plain_text leaves that
+    one in marker brackets; the reader writes it as plain text after (raised_as_text). Any
+    other raised part with nothing to raise is plain text already: the note finder never took
+    one for a marker, and nor does it now."""
     real = "will be true for \\( a = \\gamma + 1 \\).\\( ^{1} \\) Now, it is true"
-    assert plain_text(real).text == f"will be true for a = γ + 1.{marker} Now, it is true"
-    assert plain_text("\\( a = \\gamma + 1.^{1} \\) Now").text == f"a = γ + 1.{marker} Now"
-    assert plain_text("word\\(^{\\dagger}\\) next").text == f"word{MARKER_START}†{MARKER_END} next"
-    # A note's own label, starting a line, is just the number.
-    assert plain_text("\\( ^{1} \\) For the proof").text == "1 For the proof"
-    # A sign or a letter stuck on after it makes it a power.
+    assert plain_text(real).text == f"will be true for a = γ + 1.{_marker('1')} Now, it is true"
+    assert plain_text("word\\(^{\\dagger}\\) next").text == f"word{_marker('†')} next"
+    assert plain_text("\\( ^{1} \\) For the proof").text == f"{_marker('1')} For the proof"
+    assert plain_text("asserted\\({}^{1}\\,\\) that").text == f"asserted{_marker('1')} that"
+    assert plain_text("by \\(^{^{1}}\\)").text == f"by {_marker('1')}"  # one raised part
+    # After a stop or a sign in the formula, before more of it, or after a "\\text" word.
+    assert plain_text("\\( a = \\gamma + 1.^{1} \\) Now").text == "a = γ + 1. 1 Now"
+    assert plain_text("\\(a = ^{1}\\)").text == "a = 1"
+    assert plain_text("the isotope \\(^{3}\\mathrm{He}\\)").text == "the isotope 3 He"
+    assert plain_text("\\(\\text{Smith}^{2}\\) said").text == "Smith 2 said"
+    # An ordinal's ending stays with its number, and a power's base is in the formula.
+    assert plain_text("the 4\\(^{th}\\) day").text == "the 4th day"
     assert plain_text("\\(word^{2} = 4\\)").text == "word squared = 4"
 
 
@@ -391,15 +409,15 @@ SECOND_REVIEW = [
     ("\\(\\text{the students'}\\) books", "the students' books"),
     # A prime is still a prime in a formula, and in a math font's argument.
     ("\\(f'(x)\\) and \\(\\mathrm{f'}\\)", "f prime (x) and f prime"),
-    ("as Mill said.\\(^{1}\\)", f"as Mill said.{MARKER_START}1{MARKER_END}"),
-    ("by Smith\\(^{1}\\)", f"by Smith{MARKER_START}1{MARKER_END}"),
-    ("said.\\(^{*}\\)", f"said.{MARKER_START}*{MARKER_END}"),
-    # A 2 after a word the size of a unit is kept, raised as printed, never dropped. It isn't
-    # said as a power: the same shape is a footnote marker after "et al" or "of" (the sixth
-    # review). Inside the formula, with its base, it's a power.
-    ("an area of 5 cm\\(^{2}\\).", "an area of 5 cm²."),
-    ("an area of 10 cm\\(^{2}\\) and", "an area of 10 cm² and"),
-    ("energy mc\\(^{2}\\) is", "energy mc² is"),
+    # A raised part with nothing to raise is its plain text, a number of its own (see
+    # SIXTH_REVIEW): never a power, and never removed. Inside the formula, with its base, it's
+    # a power.
+    ("as Mill said.\\(^{1}\\)", "as Mill said. 1"),
+    ("by Smith\\(^{1}\\)", "by Smith 1"),
+    ("said.\\(^{*}\\)", "said.*"),
+    ("an area of 5 cm\\(^{2}\\).", "an area of 5 cm 2."),
+    ("an area of 10 cm\\(^{2}\\) and", "an area of 10 cm 2 and"),
+    ("energy mc\\(^{2}\\) is", "energy mc 2 is"),
     ("the product \\(xy^{2}\\).", "the product xy squared."),
     # A line over a formula's points (a segment, an arc) has primes, never apostrophes, and so
     # does a math font's argument: "\overline{A'B'}" was "A'B prime", said "A tick B prime".
@@ -428,7 +446,7 @@ SECOND_REVIEW = [
 def test_words_in_text_commands_notes_at_the_end_and_units_keep_their_meaning(
     reply: str, plain: str
 ) -> None:
-    assert plain_text(reply) == PlainText(plain)
+    assert _read(reply) == PlainText(plain)
 
 
 @pytest.mark.parametrize("reply", [reply for reply, _ in SECOND_REVIEW])
@@ -485,13 +503,13 @@ THIRD_REVIEW = [
     # Outside delimiters: spacing that's never a word, and "\left" and "\right" at a bracket.
     ("A B B C A C\nA = B, \\quad B = C, \\quad A < C.", "A B B C A C\nA = B,   B = C,   A < C."),
     ("a \\left[ x \\right] b", "a [ x ] b"),
-    # A footnote marker after a possessive or a prose command's word; a unit's power after a
-    # number is kept as printed (the sixth review: not said as a power, which "et al" isn't).
-    ("in Mill's\\(^{1}\\) Logic", f"in Mill's{MARKER_START}1{MARKER_END} Logic"),
-    ("\\(\\text{Euler's}\\)\\(^{1}\\) formula", f"Euler's{MARKER_START}1{MARKER_END} formula"),
-    ("\\(\\text{Smith}^{2}\\) said", f"Smith{MARKER_START}2{MARKER_END} said"),
-    ("a plate of 6 in\\(^{2}\\) is", "a plate of 6 in² is"),
-    ("1 mi\\(^{2}\\) of land", "1 mi² of land"),
+    # Nothing to raise after a possessive, a prose command's word or a unit after a number:
+    # the number, a word of its own (see SIXTH_REVIEW).
+    ("in Mill's\\(^{1}\\) Logic", "in Mill's 1 Logic"),
+    ("\\(\\text{Euler's}\\)\\(^{1}\\) formula", "Euler's 1 formula"),
+    ("\\(\\text{Smith}^{2}\\) said", "Smith 2 said"),
+    ("a plate of 6 in\\(^{2}\\) is", "a plate of 6 in 2 is"),
+    ("1 mi\\(^{2}\\) of land", "1 mi 2 of land"),
     ("\\(x y^{2}\\) and \\(\\mathrm{d}x^{2}\\)", "x y squared and d x squared"),
     # A name's argument stays a word apart from the letter after it.
     ("\\(\\phi=\\operatorname{am}u,(\\operatorname{mod.}\\kappa)\\)", "\u03c6=am u,(mod.\u03ba)"),
@@ -500,7 +518,7 @@ THIRD_REVIEW = [
 
 @pytest.mark.parametrize(("reply", "plain"), THIRD_REVIEW)
 def test_minus_signs_primes_spacing_and_notes_read_as_meant(reply: str, plain: str) -> None:
-    assert plain_text(reply) == PlainText(plain)
+    assert _read(reply) == PlainText(plain)
 
 
 @pytest.mark.parametrize("reply", [reply for reply, _ in THIRD_REVIEW + SECOND_REVIEW])
@@ -613,14 +631,13 @@ FOURTH_REVIEW = [
     ("\\(n!\\) and \\(5! = 120\\)", "n factorial and 5 factorial = 120"),
     ("\\(\\left< x \\right>\\)", "( x )"),
     ("\\(\\text{Hello!}\\) and \\(\\text{a < b}\\)", "Hello! and a < b"),
-    # A short word that follows a number: a raised 1 after it is a footnote marker. A 2 or 3
-    # may be a unit's square or cube ("6 in^{2}"), so since the sixth review it's kept as
-    # printed and said as the number ("of three"), never as a power ("is cubed").
-    ("in 1859 he\\(^{1}\\) wrote", f"in 1859 he{MARKER_START}1{MARKER_END} wrote"),
-    ("on page 12 of\\(^{3}\\) the book", "on page 12 of³ the book"),
-    ("the treaty of 1783 is\\(^{3}\\) well", "the treaty of 1783 is³ well"),
-    ("born in 1850 at\\(^{1}\\) Paris", f"born in 1850 at{MARKER_START}1{MARKER_END} Paris"),
-    ("a plate of 6 in\\(^{2}\\) is", "a plate of 6 in² is"),
+    # A short word that follows a number, which a guess took for a unit: the raised number is
+    # said as the number ("of three"), never as a power ("is cubed"), and never removed.
+    ("in 1859 he\\(^{1}\\) wrote", "in 1859 he 1 wrote"),
+    ("on page 12 of\\(^{3}\\) the book", "on page 12 of 3 the book"),
+    ("the treaty of 1783 is\\(^{3}\\) well", "the treaty of 1783 is 3 well"),
+    ("born in 1850 at\\(^{1}\\) Paris", "born in 1850 at 1 Paris"),
+    ("a plate of 6 in\\(^{2}\\) is", "a plate of 6 in 2 is"),
     # An operator's name keeps a hyphen, as LaTeX sets it there; "\operatorname*" is the name.
     ("\\(\\operatorname{arg-max} f\\)", "arg-max f"),
     ("\\(\\operatorname*{arg\\,max}_{x} f(x)\\)", "arg max_x f(x)"),
@@ -634,7 +651,7 @@ FOURTH_REVIEW = [
 
 @pytest.mark.parametrize(("reply", "plain"), FOURTH_REVIEW)
 def test_math_fonts_roots_relations_and_units_read_as_meant(reply: str, plain: str) -> None:
-    assert plain_text(reply) == PlainText(plain)
+    assert _read(reply) == PlainText(plain)
     test_no_word_or_number_of_a_reply_is_lost(reply)
     test_plain_text_is_already_plain(reply)
 
@@ -656,8 +673,8 @@ def test_a_formula_that_never_closes_is_read_again(
 # gone. So a power is written in words, as text prep says one, and the top of an integral, a sum
 # or an evaluation bracket is its upper limit ("∫_4^5" was "four to the power of five"). A raised
 # part that's no power (a label, a mark, a derivative's order) keeps its text. A unit's raised
-# number is kept, not taken for a marker, which cleanup removes ("5 kg^{2}" lost its 2); since
-# the sixth review, as printed ("kg²"), not as a power (see SIXTH_REVIEW).
+# number with nothing to raise is kept, not taken for a marker, which cleanup removes ("5
+# kg^{2}" lost its 2): as the number it is (see SIXTH_REVIEW).
 FIFTH_REVIEW = [
     ("\\(x^{-1}\\)", "x to the power of \u22121"),
     ("\\(10^{-6}\\)", "10 to the power of \u22126"),
@@ -688,15 +705,15 @@ FIFTH_REVIEW = [
     ("\\(z^{*}\\) and \\(x^{+}\\)", "z∗ and x+"),
     ("the \\(n^{th}\\) term", "the nth term"),
     ("Paris\\(^{a}\\) is", "Paris a is"),
-    # A unit after a number, or a product of two letters: kept as printed. A word: a marker.
-    ("a mass of 5 kg\\(^{2}\\) here", "a mass of 5 kg² here"),
+    # Nothing to raise, after a unit, a product of two letters or a word: the number.
+    ("a mass of 5 kg\\(^{2}\\) here", "a mass of 5 kg 2 here"),
     (
         "10 lb\\(^{2}\\), 2 cc\\(^{3}\\), 5 ha\\(^{2}\\) and 2 sq\\(^{2}\\)",
-        "10 lb², 2 cc³, 5 ha² and 2 sq²",
+        "10 lb 2, 2 cc 3, 5 ha 2 and 2 sq 2",
     ),
-    ("3 sec\\(^{2}\\) and 10mol\\(^{2}\\)", "3 sec² and 10mol²"),
-    ("by xy\\(^{2}\\) and", "by xy² and"),
-    ("the law\\(^{2}\\) of", f"the law{MARKER_START}2{MARKER_END} of"),
+    ("3 sec\\(^{2}\\) and 10mol\\(^{2}\\)", "3 sec 2 and 10mol 2"),
+    ("by xy\\(^{2}\\) and", "by xy 2 and"),
+    ("the law\\(^{2}\\) of", "the law 2 of"),
     # A word a formula starts or ends with stays apart from the word it's stuck to.
     ("x\\(\\in\\)A and f\\(\\circ\\)g", "x in A and f composed with g"),
 ]
@@ -704,7 +721,7 @@ FIFTH_REVIEW = [
 
 @pytest.mark.parametrize(("reply", "plain"), FIFTH_REVIEW)
 def test_a_raised_part_is_a_power_a_limit_or_its_text(reply: str, plain: str) -> None:
-    assert plain_text(reply) == PlainText(plain)
+    assert _read(reply) == PlainText(plain)
     test_no_word_or_number_of_a_reply_is_lost(reply)
     test_plain_text_is_already_plain(reply)
 
@@ -713,89 +730,75 @@ def _marker(label: str) -> str:
     return f"{MARKER_START}{label}{MARKER_END}"
 
 
-# A raised number kept as printed right after a digit: an exponent, as the PDF reader writes one.
-_KEPT_EXPONENT = re.compile(r"(?<=\d)\^\u2212?\d+")
-
-# The sixth review. A formula that's nothing but a raised part ("lived in\(^{1}\)") has nothing
-# in it to raise, and nothing in the markup tells a footnote marker there from a power. A guess
-# from the word before it, against lists of units and English words, was wrong for some word in
-# every review: "lived in\(^{1}\)" was "lived in to the power of one", "et al\(^{2}\)" "et al
-# squared", "M\(^{lle}\)" a power of "lle". So it's never written as a power. A raised number
-# there is a footnote marker, which cleanup takes out, unless it may be a power: that one is kept
-# as printed, never dropped, and text prep reads it as it reads a book typed with it.
+# The sixth review and after. A formula that's nothing but a raised part ("lived in\(^{1}\)") has
+# nothing in it to raise, and nothing in the markup tells a footnote marker there from a power.
+# Every guess from the word before it was wrong for some word in some review: "lived in\(^{1}\)"
+# was "lived in to the power of one", "et al\(^{2}\)" "et al squared", "M\(^{lle}\)" a power of
+# "lle". So it's never written as a power, nor taken for a marker, which cleanup removes: it's
+# the plain text it holds, a number or a word of its own, kept a space apart from a word, a
+# number or a stop before it and from a letter or a digit after it. A letter on its own stays
+# joined to a number after it, as an EPUB's raised number after one is: "x2" is "x two".
 SIXTH_REVIEW = [
-    # Footnote markers: a raised 1 anywhere, and a number after any other word.
-    ("the house he lived in\\(^{1}\\).", f"the house he lived in{_marker('1')}."),
-    ("the faith he believed in\\(^{1}\\) was", f"the faith he believed in{_marker('1')} was"),
-    ("some 3 men\\(^{1}\\) came", f"some 3 men{_marker('1')} came"),
-    ("There were 300 men\\(^{1}\\) in the army.", f"There were 300 men{_marker('1')} in the army."),
-    ("The year 1859 saw\\(^{1}\\) a war.", f"The year 1859 saw{_marker('1')} a war."),
-    ("the id\\(^{1}\\) and ego", f"the id{_marker('1')} and ego"),
-    ("cf. ch\\(^{1}\\)", f"cf. ch{_marker('1')}"),
-    ("Fig. 3 top\\(^{1}\\)", f"Fig. 3 top{_marker('1')}"),
-    ("by Jones et al\\(^{12}\\).", f"by Jones et al{_marker('12')}."),
-    ("He died in 1859\\(^{1}\\), and", f"He died in 1859{_marker('1')}, and"),
-    (
-        "page 45\\(^{1}\\) and the year 1000\\(^{1}\\)",
-        f"page 45{_marker('1')} and the year 1000{_marker('1')}",
-    ),
-    (
-        "I\\(^{2}\\) said, and NATO\\(^{2}\\) did",
-        f"I{_marker('2')} said, and NATO{_marker('2')} did",
-    ),
-    (
-        "Mill's\\(^{2}\\) Logic and don't\\(^{3}\\)",
-        f"Mill's{_marker('2')} Logic and don't{_marker('3')}",
-    ),
-    ("Mill\\(^{*}\\) and Mill\\(^{\\dagger}\\)", f"Mill{_marker('*')} and Mill{_marker('†')}"),
-    # The real ones with a space before the formula, which were said "asserted one that". Spaces
-    # and empty groups in the formula raise nothing either.
+    # Footnote markers, after any word, number or stop.
+    ("the house he lived in\\(^{1}\\).", "the house he lived in 1."),
+    ("the faith he believed in\\(^{1}\\) was", "the faith he believed in 1 was"),
+    ("some 3 men\\(^{1}\\) came", "some 3 men 1 came"),
+    ("There were 300 men\\(^{1}\\) in the army.", "There were 300 men 1 in the army."),
+    ("The year 1859 saw\\(^{1}\\) a war.", "The year 1859 saw 1 a war."),
+    ("the id\\(^{1}\\) and ego", "the id 1 and ego"),
+    ("cf. ch\\(^{1}\\)", "cf. ch 1"),
+    ("Fig. 3 top\\(^{1}\\)", "Fig. 3 top 1"),
+    ("by Jones et al\\(^{12}\\).", "by Jones et al 12."),
+    ("He died in 1859\\(^{1}\\), and", "He died in 1859 1, and"),
+    ("page 45\\(^{1}\\) and the year 1000\\(^{1}\\)", "page 45 1 and the year 1000 1"),
+    ("I\\(^{2}\\) said, and NATO\\(^{2}\\) did", "I2 said, and NATO 2 did"),
+    ("Mill's\\(^{2}\\) Logic and don't\\(^{3}\\)", "Mill's 2 Logic and don't 3"),
+    ("Mill\\(^{*}\\) and Mill\\(^{\\dagger}\\)", "Mill* and Mill†"),
+    # The real ones with a space before the formula. Spaces and empty groups in the formula
+    # raise nothing either.
     (
         "John Stuart Mill asserted \\( ^{1} \\) that every definition contains an axiom",
-        f"John Stuart Mill asserted {_marker('1')} that every definition contains an axiom",
+        "John Stuart Mill asserted 1 that every definition contains an axiom",
     ),
     (
         "17. Multiple Roots. \\( ^{1} \\)  Equalities may occur",
-        f"17. Multiple Roots. {_marker('1')}  Equalities may occur",
+        "17. Multiple Roots. 1  Equalities may occur",
     ),
+    ("asserted\\(^{1}\\,\\) and asserted\\({}^{1}\\)", "asserted 1 and asserted 1"),
+    # What may be a power, after a unit, a number, a letter or a formula's word: the number
+    # too, never words for a power, and never removed.
     (
-        "asserted\\(^{1}\\,\\) and asserted\\({}^{1}\\)",
-        f"asserted{_marker('1')} and asserted{_marker('1')}",
+        "as shown by Smith et al\\(^{2}\\) in their paper",
+        "as shown by Smith et al 2 in their paper",
     ),
-    # May be a power: kept as printed. Right after a digit as an exponent, which text prep says
-    # ("ten to the power of six", but "1859^2" after a year is "eighteen fifty-nine two"), and
-    # elsewhere as superscript digits ("x²" is "x squared", "in²" "in two"). A 2 or 3 after a
-    # word the size of a unit may be its square or cube, and the same word may be one a note
-    # follows ("et al"), so it's the number that's said, not a power.
-    ("as shown by Smith et al\\(^{2}\\) in their paper", "as shown by Smith et al² in their paper"),
-    ("et al\\(^{3}\\) wrote", "et al³ wrote"),
-    ("lived in\\(^{2}\\) here", "lived in² here"),
-    ("a plate of 6 in\\(^{2}\\)", "a plate of 6 in²"),
-    ("10\\(^{6}\\) miles and 10\\(^{-6}\\) m", "10^6 miles and 10^\u22126 m"),
-    ("In 1859\\(^{2}\\) Darwin published", "In 1859^2 Darwin published"),
-    ("1000\\(^{2}\\) and 1859\\(^{0}\\)", "1000^2 and 1859^0"),
-    ("where x\\(^{2}\\) is", "where x² is"),
-    ("a speed of 3 m s\\(^{-1}\\) here", "a speed of 3 m s⁻¹ here"),
-    # After what the PDF reader takes for a formula: a bracket, capitals naming points, a Greek
-    # letter, a function.
-    ("(a+b)\\(^{2}\\) and the side AB\\(^{2}\\)", "(a+b)² and the side AB²"),
-    ("the area πr\\(^{2}\\) and cos\\(^{2}\\) x", "the area πr² and cos² x"),
+    ("et al\\(^{3}\\) wrote", "et al 3 wrote"),
+    ("lived in\\(^{2}\\) here", "lived in 2 here"),
+    ("a plate of 6 in\\(^{2}\\)", "a plate of 6 in 2"),
+    ("10\\(^{6}\\) miles and 10\\(^{-6}\\) m", "10 6 miles and 10 \u22126 m"),
+    ("In 1859\\(^{2}\\) Darwin published", "In 1859 2 Darwin published"),
+    ("1000\\(^{2}\\) and 1859\\(^{0}\\)", "1000 2 and 1859 0"),
+    ("where x\\(^{2}\\) is", "where x2 is"),
+    ("a speed of 3 m s\\(^{-1}\\) here", "a speed of 3 m s\u22121 here"),
+    ("(a+b)\\(^{2}\\) and the side AB\\(^{2}\\)", "(a+b) 2 and the side AB 2"),
+    ("the area πr\\(^{2}\\) and cos\\(^{2}\\) x", "the area πr 2 and cos 2 x"),
+    ("5 kg\\( ^{2} \\)", "5 kg 2"),
     # Letters are a word of their own; an ordinal's ending stays with its number.
     ("t. II., 3\\(^{me}\\) Cahier", "t. II., 3 me Cahier"),
     ("le 1\\(^{er}\\) janvier", "le 1 er janvier"),
     ("M\\(^{lle}\\) Dupont", "M lle Dupont"),
     ("the XIX\\(^{e}\\) siècle", "the XIX e siècle"),
     ("the 4\\(^{th}\\) of July", "the 4th of July"),
-    # A prescript keeps its text: before what it's on in the same formula, or apart from the
-    # word before it and stuck to the one after it.
-    ("the isotope \\(^{3}\\mathrm{He}\\) and \\({}^{14}\\mathrm{C}\\)", "the isotope 3He and 14C"),
-    ("the isotope \\(^{14}\\)C and \\( ^{235} \\)U decay", "the isotope 14C and 235U decay"),
+    # A prescript is its number, a word apart from the one after it.
+    (
+        "the isotope \\(^{3}\\mathrm{He}\\) and \\({}^{14}\\mathrm{C}\\)",
+        "the isotope 3 He and 14 C",
+    ),
+    ("the isotope \\(^{14}\\)C and \\( ^{235} \\)U decay", "the isotope 14 C and 235 U decay"),
     # A word written for markup is kept apart from a letter or a digit it touches: they ran
     # together ("a squaredb").
     ("\\(a^{2}\\)\\(b\\)", "a squared b"),
     ("\\(x^{2}\\)\\(y^{3}\\)", "x squared y cubed"),
     ("x\\( \\in \\)A and \\(a\\)\\(\\in B\\)", "x in A and a in B"),
-    ("5 kg\\( ^{2} \\)", "5 kg²"),
     # Integrals eSpeak says nothing for, which were flagged as unknown, and limits with the
     # bottom one written last ("∫ to 1 _0 f").
     (
@@ -807,14 +810,80 @@ SIXTH_REVIEW = [
     ("\\(\\|x\\|^{2}_{2}\\)", "double bar x double bar squared _2"),
 ]
 
+# The seventh review. Kept as printed, a raised number lost digits or its reading: "(in his
+# diary)\(^{12}\)" was "two" (eSpeak says one superscript digit), "(1859)\(^{14}\)" and
+# "AB\(^{10}\)" nothing, "14th\(^{2}\)" "fourteen T H two", "300\(^{2}\)" "three hundred
+# squared". Taken for a marker, it was removed: "120 cm\(^{4}\)" lost its 4, "2\(^{1}\) = 2" its
+# 1. As plain text, each is the number it is.
+SEVENTH_REVIEW = [
+    ("as he wrote (in his diary)\\(^{12}\\) that day", "as he wrote (in his diary) 12 that day"),
+    ("born in Paris (1859)\\(^{14}\\) he", "born in Paris (1859) 14 he"),
+    ("the AB\\(^{10}\\) side and the πr\\(^{10}\\) term", "the AB 10 side and the πr 10 term"),
+    ("the cos\\(^{12}\\) term", "the cos 12 term"),
+    ("p. 45 \\(^{12}\\) for", "p. 45 12 for"),
+    (
+        "he wrote\\(^{1000}\\) that and he wrote\\(^{1859}\\) that",
+        "he wrote 1000 that and he wrote 1859 that",
+    ),
+    ("the meeting on the 14th\\(^{2}\\).", "the meeting on the 14th 2."),
+    ("on May 2nd\\(^{3}\\) he", "on May 2nd 3 he"),
+    ("the 21st\\(^{2}\\) of May", "the 21st 2 of May"),
+    ("there were 300\\(^{2}\\) soldiers", "there were 300 2 soldiers"),
+    ("version 3.5\\(^{2}\\) is", "version 3.5 2 is"),
+    ("the moment of inertia is 120 cm\\(^{4}\\).", "the moment of inertia is 120 cm 4."),
+    ("is 120 in\\(^{4}\\).", "is 120 in 4."),
+    ("I = 8.33 × 10\\(^{6}\\) mm\\(^{4}\\)", "I = 8.33 × 10 6 mm 4"),
+    (
+        "6 mm\\(^{5}\\), 4 kg\\(^{4}\\), 10 mm\\(^{10}\\), xy\\(^{4}\\), ab\\(^{5}\\)",
+        "6 mm 5, 4 kg 4, 10 mm 10, xy 4, ab 5",
+    ),
+    ("so 2\\(^{1}\\) = 2 and 2\\(^{2}\\) = 4", "so 2 1 = 2 and 2 2 = 4"),
+    ("the powers 10\\(^{0}\\), 10\\(^{1}\\), 10\\(^{2}\\)", "the powers 10 0, 10 1, 10 2"),
+    ("page 12 of\\(^{3}\\) the book", "page 12 of 3 the book"),
+    ("he said so\\(^{2}\\) and it is in us\\(^{2}\\).", "he said so 2 and it is in us 2."),
+    ("32 ft per sec\\(^{2}\\)", "32 ft per sec 2"),
+    # Never run into a number next to it, which would change it ("18591", "1.5", "32,000").
+    (
+        "in 1859\\(^{1}\\)2 and \\(^{1}\\).5 and 3\\(^{2}\\),000",
+        "in 1859 1 2 and 1 .5 and 3 2 ,000",
+    ),
+]
 
-@pytest.mark.parametrize(("reply", "plain"), SIXTH_REVIEW)
-def test_a_raised_part_with_nothing_to_raise_is_a_marker_or_kept_as_printed(
+
+@pytest.mark.parametrize(("reply", "plain"), SIXTH_REVIEW + SEVENTH_REVIEW)
+def test_a_raised_part_with_nothing_to_raise_is_the_number_or_the_word_it_holds(
     reply: str, plain: str
 ) -> None:
-    assert plain_text(reply) == PlainText(plain)
+    assert _read(reply) == PlainText(plain)
     test_no_word_or_number_of_a_reply_is_lost(reply)
     test_plain_text_is_already_plain(reply)
+
+
+@pytest.mark.parametrize(
+    ("text", "written"),
+    [
+        (f"in 1859{_marker('1')}, he", "in 1859 1, he"),
+        (f"he said.{_marker('1')}", "he said. 1"),
+        (f"{_marker('1')}See", "1 See"),
+        (f"{_marker('1')} Logic, c. viii.", "1 Logic, c. viii."),
+        (f"in 1859{_marker('1')}2", "in 1859 1 2"),
+        (f"{_marker('1')}.5 and {_marker('3')},000", "1 .5 and 3 ,000"),
+        (f"Mill's{_marker('2')} Logic", "Mill's 2 Logic"),
+        (f"where x{_marker('2')} and (a{_marker('1')}", "where x2 and (a1"),
+        (f"({_marker('1')}) and “{_marker('2')}", "(1) and “2"),
+        (f"word{_marker('*')} next, and{_marker('†')}", "word* next, and†"),
+        (f"3{_marker('me')} Cahier", "3 me Cahier"),
+        ("10" + _marker("\u22126") + " m", "10 \u22126 m"),
+        (f"both{_marker('1')}{_marker('2')}", "both 1 2"),
+        ("no brackets here", "no brackets here"),
+    ],
+)
+def test_raised_as_text_writes_each_raised_part_whole_and_apart(text: str, written: str) -> None:
+    """Every character in the brackets is kept, in order, and a raised number is never run
+    into a number or a word next to it: "1859" and "1" stay two numbers."""
+    assert raised_as_text(text) == written
+    assert _characters(written) == _characters(text)
+    assert MARKER_START not in written and MARKER_END not in written
 
 
 @pytest.mark.parametrize(
@@ -829,14 +898,14 @@ def test_a_raised_part_with_nothing_to_raise_is_a_marker_or_kept_as_printed(
         + FOURTH_REVIEW
         + FIFTH_REVIEW
         + SIXTH_REVIEW
+        + SEVENTH_REVIEW
     ]
     + MORE,
 )
 def test_no_power_is_left_for_the_voice_to_skip(reply: str) -> None:
-    """eSpeak says nothing for "^": a formula's power is in words, so none is left. Only a
-    raised number kept as printed right after a digit ("10^6") has one, as the PDF reader
-    writes it, and text prep reads it."""
-    assert "^" not in _KEPT_EXPONENT.sub("", plain_text(reply).text)
+    """eSpeak says nothing for "^": a formula's power is in words, and a raised part with
+    nothing to raise is its plain text, so no "^" is left."""
+    assert "^" not in _read(reply).text
 
 
 def test_text_prep_says_each_power_the_review_found() -> None:
@@ -862,6 +931,8 @@ _PROSE_ENDS = [
     "(see above)",
     "in 1859",
     "on page 45",
+    "version 3.5",
+    "the 14th",
     "some 3 men",
     "a plate of 6 in",
     "of 5 cm",
@@ -877,71 +948,83 @@ _PROSE_ENDS = [
     "\\(a = 1\\)",
     "\\(\\text{Smith}\\)",
 ]
-_SUPERSCRIPT_DIGITS = str.maketrans("0123456789-", "⁰¹²³⁴⁵⁶⁷⁸⁹⁻")
 
 
 @pytest.mark.parametrize("prose", _PROSE_ENDS)
 @pytest.mark.parametrize("space", ["", " "])
-def test_a_raised_number_after_prose_is_never_written_as_a_power_nor_lost(
-    prose: str, space: str
-) -> None:
-    """Whatever it follows, a formula of nothing but a raised number is a footnote marker or
-    the number as printed: never words for a power, and never gone. A 1 is always a marker,
-    and a number no note has (0, four digits, a minus) never is."""
+def test_a_raised_number_after_prose_is_the_number_and_never_lost(prose: str, space: str) -> None:
+    """Whatever it follows, a formula of nothing but a raised number is left in marker
+    brackets by plain_text, for the note finder, and written by raised_as_text as the number
+    itself: never words for a power, never gone, and never run into the word or the number
+    before it (a letter on its own aside: "x2")."""
     for number in ("1", "2", "3", "4", "9", "12", "123", "0", "1000", "-1", "-12"):
         reply = f"{prose}{space}\\(^{{{number}}}\\) and so on"
-        text = plain_text(reply).text
-        assert not re.search("squared|cubed|power", text), reply
         before = plain_text(prose).text + space
-        assert text.startswith(before) and text.endswith(" and so on"), reply
-        raised = text[len(before) : -len(" and so on")]
-        if raised == _marker(number):
-            assert re.fullmatch(r"[1-9]\d{0,2}", number), reply
-        else:
-            assert number != "1", reply
-            exponent = "^" + number.replace("-", "\u2212")
-            assert raised in (exponent, number.translate(_SUPERSCRIPT_DIGITS)), reply
+        raised = number.replace("-", "\u2212")
+        assert plain_text(reply).text == f"{before}{_marker(raised)} and so on", reply
+        text = _read(reply).text
+        assert not re.search("squared|cubed|power", text), reply
+        assert text.endswith(f"{raised} and so on"), reply
+        head = text[: -len(f"{raised} and so on")]
+        assert head.rstrip() == before.rstrip(), reply  # nothing lost, at most a space added
+        last = head[-1:]
+        assert last == " " or (last.isalpha() and not head[-2:-1].strip()), reply
         test_no_word_or_number_of_a_reply_is_lost(reply)
 
 
-def test_no_footnote_marker_the_sixth_review_found_is_said_as_a_power() -> None:
-    """Through cleanup, which takes the markers out, and text prep: what the review found said
-    as a power is said without one, and a number kept as printed is said."""
+def test_text_prep_says_each_raised_number_as_the_number_it_is() -> None:
+    """As the scanned reader writes them (raised_as_text), through cleanup and text prep: what
+    a review found said as a power, taken out as a marker, or said with digits missing is said
+    as the number the model raised."""
     rules = EnglishRules()
     for reply, said in (
         (
             "The house he lived in\\(^{1}\\) is still there.",
-            "The house he lived in is still there.",
+            "The house he lived in one is still there.",
         ),
         (
             "John Stuart Mill asserted \\( ^{1} \\) that every definition contains an axiom.",
-            "John Stuart Mill asserted that every definition contains an axiom.",
+            "John Stuart Mill asserted one that every definition contains an axiom.",
         ),
-        ("There were 300 men\\(^{1}\\) in the army.", "There were three hundred men in the army."),
+        (
+            "There were 300 men\\(^{1}\\) in the army.",
+            "There were three hundred men one in the army.",
+        ),
         (
             "He died in 1859\\(^{1}\\), and was buried.",
-            "He died in eighteen fifty-nine, and was buried.",
+            "He died in eighteen fifty-nine one, and was buried.",
         ),
         (
             "As Smith et al\\(^{2}\\) showed, by Jones et al\\(^{12}\\).",
-            "As Smith et al² showed, by Jones and others.",
+            "As Smith et al two showed, by Jones et al twelve.",
         ),
         (
             "A plate of 6 in\\(^{2}\\) holds 10\\(^{6}\\) grains.",
-            "A plate of six in² holds ten to the power of six grains.",
-        ),
-        (
-            "Here x\\(^{2}\\) is less than 5 cm\\(^{2}\\) and 3 m s\\(^{-1}\\).",
-            "Here x squared is less than five cm² and three m s to the power of minus one.",
-        ),
-        (
-            "The year 1859 saw\\(^{1}\\) a war, cf. ch\\(^{1}\\) and Fig. 3 top\\(^{1}\\).",
-            "The year eighteen fifty-nine saw a war, compare ch and figure three top.",
+            "A plate of six in two holds ten six grains.",
         ),
         (
             "He wrote of the id\\(^{1}\\) and ego, and I\\(^{2}\\) said so.",
-            "He wrote of the id and ego, and I said so.",
+            "He wrote of the id one and ego, and I2 said so.",
         ),
+        (
+            "As he wrote (in his diary)\\(^{12}\\) that day, the AB\\(^{10}\\) side and the "
+            "cos\\(^{12}\\) term.",
+            "As he wrote (in his diary) twelve that day, the AB ten side and the cos twelve term.",
+        ),
+        (
+            "He wrote\\(^{1000}\\) that the moment of inertia is 120 cm\\(^{4}\\).",
+            "He wrote one thousand that the moment of inertia is one hundred twenty centimetres "
+            "four.",
+        ),
+        (
+            "The meeting on the 14th\\(^{2}\\) was on May 2nd\\(^{3}\\).",
+            "The meeting on the fourteenth two was on May second three.",
+        ),
+        (
+            "So 2\\(^{1}\\) = 2 and the powers 10\\(^{0}\\), 10\\(^{1}\\).",
+            "So two one = two and the powers ten zero, ten one.",
+        ),
+        ("Page 12 of\\(^{3}\\) the book.", "Page twelve of three the book."),
     ):
-        book = clean(Book("B", (), "en", (Chapter("One", (plain_text(reply).text,)),))).book
+        book = clean(Book("B", (), "en", (Chapter("One", (_read(reply).text,)),))).book
         assert rules.body(book.chapters[0].paragraphs[0]) == said

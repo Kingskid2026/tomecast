@@ -22,7 +22,7 @@ from tomecast.cleanup import clean
 from tomecast.downloads import data_dir, local_path
 from tomecast.manifest import ESPEAK_NG
 from tomecast.marks import APOSTROPHE_LIKE, speakable
-from tomecast.ocr_latex import _MULTI_WORD, _SYMBOLS, plain_text
+from tomecast.ocr_latex import _MULTI_WORD, _SYMBOLS, plain_text, raised_as_text
 from tomecast.textprep import TextPrep
 
 pytestmark = pytest.mark.integration
@@ -375,30 +375,45 @@ def test_a_raised_part_is_said_as_a_power_or_a_limit(
 
 
 def _spoken(reply: str) -> str:
-    """A reply as the voice gets it: plain text, through cleanup (which takes the footnote
-    markers out) and text prep."""
-    book = clean(Book("B", (), "en", (Chapter("One", (plain_text(reply).text,)),))).book
+    """A reply as the voice gets it from the scanned reader: plain text with each raised part
+    written as plain text (raised_as_text), through cleanup and text prep."""
+    text = raised_as_text(plain_text(reply).text)
+    book = clean(Book("B", (), "en", (Chapter("One", (text,)),))).book
     return TextPrep.for_language("en").body(book.chapters[0].paragraphs[0])
 
 
-# The sixth review: a formula of nothing but a raised number was said as a power after a word a
-# guess took for a unit ("lived in to the power of one", "et al squared"). It's a footnote marker,
-# or the number as printed, said as the number. eSpeak said nothing for "∮", "∭" or "∐".
+# The sixth and seventh reviews: a formula of nothing but a raised number was said as a power
+# after a word a guess took for a unit ("lived in to the power of one", "et al squared"), taken
+# out as a footnote marker ("120 cm"), or kept as printed, which lost digits ("(in his diary)¹²"
+# was "two", "AB¹⁰" nothing). It's the number the model raised, said as the number. eSpeak
+# said nothing for "∮", "∭" or "∐".
 @pytest.mark.parametrize(
     ("reply", "said"),
     [
-        ("The house he lived in\\(^{1}\\) is still there.", "lˈɪvd ɪn ɪz stˈɪl"),
-        ("There were 300 men\\(^{1}\\) in the army.", "hˈʌndɹɪd mˈɛn ɪnðɪ"),
-        ("He died in 1859\\(^{1}\\), and was buried.", "fˈɪftinˈaɪn ænd"),
+        ("The house he lived in\\(^{1}\\) is still there.", "lˈɪvd ɪn wˈʌn ɪz stˈɪl"),
+        ("John Stuart Mill asserted\\(^{1}\\) that every", "ɐsˈɜːɾᵻd wˈʌn ðæt ˈɛvɹi"),
+        ("There were 300 men\\(^{1}\\) in the army.", "hˈʌndɹɪd mˈɛn wˈʌn ɪnðɪ"),
+        ("He died in 1859\\(^{1}\\), and was buried.", "fˈɪftinˈaɪn wˌʌn ænd"),
         ("by Smith et al\\(^{2}\\) in their paper", "ˈæl tˈuː ɪn"),
         ("a plate of 6 in\\(^{2}\\) is", "sˈɪks ɪn tˈuː ɪz"),
-        ("a mass of 5 kg\\(^{2}\\) here", "fˈaɪv kˌeɪdʒˈiː tˈuː hˈɪɹ"),
+        ("a mass of 5 kg\\(^{2}\\) here", "fˈaɪv kˈɪləɡɹˌæmz tˈuː hˈɪɹ"),
         ("In 1859\\(^{2}\\) Darwin published", "fˈɪftinˈaɪn tˈuː dˈɑːɹwɪn"),
-        ("10\\(^{6}\\) miles", "tˈɛn tə ðə pˈaʊɚɹ ʌv sˈɪks mˈaɪlz"),
+        ("10\\(^{6}\\) miles", "tˈɛn sˈɪks mˈaɪlz"),
+        ("as he wrote (in his diary)\\(^{12}\\) that day", "dˈaɪɚɹi twˈɛlv ðæt"),
+        ("born in Paris (1859)\\(^{14}\\) he", "fˈɪftinˈaɪn fˈɔːɹtiːn hiː"),
+        ("the AB\\(^{10}\\) side", "ˌeɪbˈiː tˈɛn sˈaɪd"),
+        ("the cos\\(^{12}\\) term", "kˈɑːs twˈɛlv tˈɜːm"),
+        ("he wrote\\(^{1000}\\) that", "ɹˈoʊt wˈʌn θˈaʊzənd"),
+        ("the meeting on the 14th\\(^{2}\\).", "fˈɔːɹtiːnθ tˈuː"),
+        ("on May 2nd\\(^{3}\\) he", "sˈɛkənd θɹˈiː hiː"),
+        ("the moment of inertia is 120 cm\\(^{4}\\).", "sˈɛntɪmˌiːɾɚz fˈɔːɹ"),
+        ("so 2\\(^{1}\\) = 2 and", "tˈuː wˈʌn ˈiːkwəlz tˈuː"),
         ("\\(\\oint_{C} f\\)", "kˈɑːntʊɹ ˈɪntᵻɡɹəl"),
         ("\\(\\iiint h\\)", "tɹˈɪpəl ˈɪntᵻɡɹəl"),
         ("\\(\\coprod G\\)", "kˈoʊpɹədˌʌkt"),
         ("\\(\\int^{1}_{0} f\\)", "ˈɪntᵻɡɹəl zˈiəɹoʊ tə wˈʌn"),
+        # A raised dot between two digits is the dot as printed, which eSpeak passes over.
+        ("The weight was 2\\(\\cdot\\)5 lb.", "tˈuː fˈaɪv pˈaʊndz"),
     ],
 )
 def test_a_raised_number_in_prose_is_never_said_as_a_power_it_is_not(
@@ -406,8 +421,7 @@ def test_a_raised_number_in_prose_is_never_said_as_a_power_it_is_not(
 ) -> None:
     spoken = phonemes(_spoken(reply))
     assert said in spoken
-    if "10" not in reply:
-        assert "pˈaʊɚ" not in spoken and "skwˈɛɹd" not in spoken
+    assert "pˈaʊɚ" not in spoken and "skwˈɛɹd" not in spoken
 
 
 def test_a_minus_in_a_formula_is_said_each_time(phonemes: Callable[[str], str]) -> None:

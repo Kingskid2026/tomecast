@@ -5,7 +5,14 @@ MiniCPM-OCR sometimes writes a fraction, an accent or a formula as LaTeX: "9.30\
 out, so every reply goes through :func:`plain_text` before it's returned
 (:class:`tomecast.llama_ocr.LlamaOcrReader`). A page an older build saved in the OCR cache
 goes through it as it's loaded (:class:`tomecast.readers.scanned.OcrCache`), so it's spoken
-without markup too, whatever the cache's pipeline version says. Pure functions, no model.
+without markup too, whatever the cache's pipeline version says.
+
+A raised part with nothing in its formula to raise is never guessed to be a power or a
+footnote marker: it's written as the plain text it holds, a number or a word of its own
+("asserted 1 that"). A formula of nothing but one ("asserted\\(^{1}\\)") is the one thing
+:func:`plain_text` leaves marked, in marker brackets, so the scanned reader's note finder sees
+it was raised; the reader then writes it as plain text too (:func:`raised_as_text`). Pure
+functions, no model.
 """
 
 from __future__ import annotations
@@ -65,8 +72,9 @@ _SYMBOLS: dict[str, str] = {
     # Operators and relations eSpeak reads.
     "times": "×",
     # eSpeak says nothing for "·"; a raised dot between terms is "times". Between two digits
-    # with no space (an old British book's decimal point, "2\cdot5") it's a point, and a
-    # formula of nothing but them (a row of dots for a break) is the dots (see plain_text).
+    # with no space ("2\cdot5", which an old British book prints for 2.5) it's the raised dot
+    # as printed, and a formula of nothing but them (a row of dots for a break) is the dots
+    # (see plain_text).
     "cdot": "×",
     "div": "÷",
     "pm": "±",
@@ -394,47 +402,38 @@ _WHOLE_WORD = re.compile(r"[\w′'∗*.]+")
 # dots, which the voice passes over as it does printed ones, not "times times times".
 _SPACING = re.compile(r"\\(?:quad|qquad|[,;: ])|~")
 _ONLY_DOTS = re.compile(r"(?:\s|\\cdot(?![A-Za-z])|\\[lc]?dots(?![A-Za-z])|[.·…])*")
-# A raised footnote label: a number (not "0", and not four digits, which is a power) or the
-# marks a book uses for its notes.
-_NOTE_LABEL = re.compile(r"[1-9]\d{0,2}|[*∗†‡§¶]{1,3}")
 # Ordinals raised after their number: "4^{th}" is "4th". After a letter or a bracket, "th" and
 # the like: "n^{th}" is "nth", "(n+1)^{th}" "(n+1)th".
 _ORDINAL_ENDINGS = frozenset(("st", "nd", "rd", "th", "d"))
 _LETTER_ORDINAL = re.compile(r"(?:(?<![^\W\d_])[^\W\d_]|\))$")
-# Signs after which a raised number is a power: "x^{2} + 1".
+# Signs after which a power's words take no space: "x squared+1".
 _OPERATORS = frozenset("=+-\u2212\u00d7\u00b7\u00f7/<>\u2264\u2265\u00b1\u2213\u2260\u2248\u2261~")
 # A number on its own at the end of the text before a mark, not a subscript's ("c_1") or a
 # power's ("x^2") digits, nor a word's ("x5"): a prime after it is feet or minutes ("5′").
 _BARE_NUMBER_END = re.compile(r"(?<![\w.,^])\d+(?:[.,]\d+)*$")
-# A raised part with nothing in its formula to raise ("asserted\(^{1}\)", "3 \( ^{me} \)"):
-# what it raises, if anything, is the prose before the formula, and nothing in the markup
-# tells a footnote marker there from a power. MiniCPM-OCR writes a power with its base, inside
-# the formula ("\(10^{6}\)", "\(x^{2}\)"), and a footnote marker as a formula of its own: all
-# 33 such formulas in 11,678 real reply blocks are markers, a note's own label, or "3 \( ^{me}
-# \)". Guessing a power from the word before it, against lists of units and English words, was
-# wrong for some word in every review ("lived in", "et al", "3 men"), so nothing is guessed
-# (_Markup.raised_in_prose): it's never written as a power. A raised number there is a footnote
-# marker, as the PDF reader takes a raised number after a word or punctuation, unless it may be
-# a power (_may_be_a_power). That one is kept as it was printed, never dropped (_kept_raised).
-_WHOLE_NUMBER = re.compile(r"[\u2212-]?\d+")
-# What a formula's raised part can have around it and still raise nothing: spaces and empty
-# groups ("\({}^{1}\)", "\(^{1}\,\)").
-_NOTHING = re.compile(r"(?:\s|~|\{\s*\}|\\(?:[,;:! ]|q?quad(?![A-Za-z])))*")
-# What the PDF reader takes for a formula's last word (its _is_formula), after which it leaves a
-# raised number for the page to settle: a function's name, and the letters ending a word.
-_FUNCTIONS = frozenset(
-    "sin cos tan cot sec csc sinh cosh tanh coth sech csch arcsin arccos arctan log ln lg "
-    "exp".split()
-)
-_TRAILING_LETTERS = re.compile(r"[^\W\d_]+$")
-# A unit's size: a lowercase word of two letters, or of three right after a number ("cm",
-# "kg", "in", "3 sec", "10mol"). The same shape is a word a note follows ("et al", "of"): a 2 or
-# 3 after it is kept and said as the number, not dropped, and not said as a power.
-_UNIT_SIZED_END = re.compile(r"(?<![^\W\d_'\u2019])[a-zµμ]{2}$|\d ?[a-zµμ]{3}$")
-# A raised number kept after a letter or a space, as the superscript digits a book typed as text
-# has: text prep says a power after one letter ("x²" is "x squared", "s⁻¹" "s to the power of
-# minus one") and the number elsewhere ("cm²" is "C M two"), as it reads such a book.
-_SUPERSCRIPTS = str.maketrans("0123456789\u2212-", "⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁻")
+# A raised part with nothing in its formula to raise: a formula of nothing but it
+# ("asserted\(^{1}\)", "3 \( ^{me} \)"), one that starts a formula ("\(^{3}\mathrm{He}\)"),
+# one after punctuation or a sign in the formula ("\(a = 1.^{1}\)"), or one after a prose
+# command's word ("\text{Smith}^{2}"). Nothing in the markup tells a footnote marker there from
+# a power of the word before it, and every guess from that word (against lists of units and
+# English words, or the PDF reader's test for a formula) lost or changed real numbers in some
+# review: "2\(^{1}\) = 2" lost its 1, "120 cm\(^{4}\)" its 4, "(in his diary)\(^{12}\)" was
+# said "two", "et al\(^{2}\)" "et al squared". So it's what the model raised, as plain text: a
+# number or a word of its own, never a power, and never removed (_Markup.unraised, _written).
+# While a reply is read it's in these brackets (in the private-use area, as the marker
+# brackets are). A formula of nothing but it keeps marker brackets instead, which the scanned
+# reader's note finder counts as a note's marker, as it counts such a formula in a reply that
+# wasn't read this way, before the reader writes it as plain text (raised_as_text). Any other
+# is written as plain text before plain_text returns: the note finder never took one for a
+# marker, and nor does it now.
+_LONE_START = "\ue002"
+_LONE_END = "\ue003"
+_LONE = re.compile(f"{_LONE_START}([^{_LONE_START}{_LONE_END}]*){_LONE_END}")
+_RAISED = re.compile(f"{MARKER_START}([^{MARKER_START}{MARKER_END}]*){MARKER_END}")
+_BRACKETS = str.maketrans(dict.fromkeys(MARKER_START + MARKER_END + _LONE_START + _LONE_END))
+# What a raised part kept as plain text isn't kept apart from: an opening bracket or quote mark
+# just before it.
+_OPENERS = frozenset("([{\u2018\u201c")
 _PRIMES = {1: "prime", 2: "double prime", 3: "triple prime"}
 # eSpeak says nothing for "^", so a power is written in words, as text prep says one ("x^2" is
 # "x squared"): "x^{2}" is "x squared", "x^{-1}" "x to the power of −1", "x^{n+1}" "x to the
@@ -493,19 +492,18 @@ def plain_text(reply: str) -> PlainText:
     "∫_0 to 1"), ``a_{1}`` is "a_1", "-" is the minus sign "−", which the voice says (a hyphen
     it skips or reads as a range), and "'" is "prime". A symbol the voice names in more than
     one word ("√", "≤", "±") is kept apart from any bracket or sign by a space, or the voice
-    says only its first word. A formula that's nothing but a raised part
-    (``asserted\\(^{1}\\)``) has nothing in it to raise, so it's never written as a power: a
-    raised number there is a footnote marker, in marker brackets as the PDF reader writes one,
-    so cleanup takes it out, unless it may be a power (a number other than 1 after what the PDF
-    reader takes for a formula, such as a number, a letter or a bracket, or a 2 or 3 right after
-    a word the size of a unit), which is kept as printed ("10^6", "x²", "5 cm²"), never
-    dropped. A raised label or mark that's no power
-    (``f^{(n)}``, ``z^{*}``) keeps its text. A command it doesn't know keeps the text of its
-    arguments and loses only its name (``\\foo{bar}`` is "bar"), so no letter is lost. One
-    accented letter on its own between delimiters (the model's ``\\(\\hat{a}\\) priori`` for "à
-    priori") loses its accent, which the voice would name ("a circumflex"). A word written for
-    markup is kept a space apart from a letter or a digit it touches ("x\\(\\in\\)A" is "x in
-    A").
+    says only its first word. A raised part with nothing in its formula to raise
+    (``\\(a = 1.^{1}\\)``, ``\\text{Smith}^{2}``) is never written as a power, nor guessed to be
+    a footnote marker: it's the plain text it holds, kept a space apart from a word or a number
+    around it ("a = 1. 1", "Smith 2"; see :func:`raised_as_text`). A formula of nothing but one
+    (``asserted\\(^{1}\\)``) is kept in marker brackets, for the scanned reader's note finder:
+    :func:`raised_as_text` writes it as plain text after that. A raised label or mark that's no
+    power (``f^{(n)}``, ``z^{*}``) keeps its text. A command it doesn't know keeps
+    the text of its arguments and loses only its name (``\\foo{bar}`` is "bar"), so no letter is
+    lost. One accented letter on its own between delimiters (the model's ``\\(\\hat{a}\\)
+    priori`` for "à priori") loses its accent, which the voice would name ("a circumflex"). A
+    word written for markup is kept a space apart from a letter or a digit it touches
+    ("x\\(\\in\\)A" is "x in A").
 
     An argument is read as LaTeX reads it: a text command's (``\\text{Euler's}``) is prose and
     keeps its apostrophes, hyphens and signs, a math font's or a fraction's is math wherever it
@@ -533,6 +531,43 @@ def plain_text(reply: str) -> PlainText:
         return PlainText(reply, (_TOO_DEEP,))
 
 
+def raised_as_text(text: str) -> str:
+    """``text`` from :func:`plain_text` with each raised part it left in marker brackets (a
+    formula of nothing but a raised part, "asserted\\(^{1}\\)") written as the plain text it
+    holds, as an EPUB's raised number without a note link is read: kept a space apart from a
+    number or a word before it, so it's a number or a word of its own ("1859\\(^{1}\\)" is
+    "1859 1", never "18591", and "300\\(^{2}\\)" is "300 2"), and from a punctuation mark
+    ("said. 1", never "said.1"), and a space apart from a letter or a digit after it. A single
+    letter stays joined to a number after it ("x2", "a1"), which eSpeak says with the letter's
+    name, and a mark stays joined to the word before it ("word*", as a book prints one).
+    Nothing is removed: every character in the brackets is kept, in order."""
+    return _written(text, _RAISED) if MARKER_START in text else text
+
+
+def _written(text: str, brackets: re.Pattern[str]) -> str:
+    """``text`` with each raised part in ``brackets`` written as plain text, kept apart from
+    what's around it as :func:`raised_as_text` says."""
+
+    def written(match: re.Match[str]) -> str:
+        raised = match.group(1)
+        before = match.string[max(0, match.start() - 2) : match.start()]
+        after = match.string[match.end() : match.end() + 2]
+        first, last = raised[:1], raised[-1:]
+        number = first.isdigit() or (first in "\u2212-" and raised[1:2].isdigit())
+        lead = ""
+        if (first.isalnum() or number) and before[-1:] and not before[-1:].isspace():
+            # A letter on its own ("x", "(a"), not a word's last ("Mill's", "kg").
+            alone = not before[:-1].strip() or before[:-1] in _OPENERS
+            if before[-1:] not in _OPENERS and not (number and before[-1:].isalpha() and alone):
+                lead = " "
+        trail = ""
+        if after[:1].isalnum() or (last.isdigit() and after[:1] in ".,:/" and after[1:].isdigit()):
+            trail = " "
+        return f"{lead}{raised}{trail}"
+
+    return brackets.sub(written, text)
+
+
 def _plain_text(reply: str) -> PlainText:
     unresolved: list[str] = []
     parts: list[str] = []
@@ -555,7 +590,10 @@ def _plain_text(reply: str) -> PlainText:
         for line in text.split("\n")
         if not (_GONE in line and not line.replace(_GONE, "").strip())
     ]
-    return PlainText("\n".join(lines), tuple(dict.fromkeys(unresolved)))
+    text = "\n".join(lines)
+    if _LONE_START in text:  # a raised part that isn't a formula of its own: plain text
+        text = _written(text, _LONE)
+    return PlainText(text, tuple(dict.fromkeys(unresolved)))
 
 
 def _formula(
@@ -580,6 +618,8 @@ def _formula(
     converted = _lone_letter(_tidy(words), before, after)
     if not converted:
         return _GONE, _NO_EDGES
+    if (lone := _LONE.fullmatch(converted)) is not None:  # "asserted\(^{1}\)": for the note finder
+        converted = f"{MARKER_START}{lone.group(1)}{MARKER_END}"
     return converted, (words[:1].isspace(), words[-1:].isspace())
 
 
@@ -626,13 +666,14 @@ def _spaced(text: str) -> str:
 
 
 def _dots(math: str, before: str, after: str) -> str:
-    """A formula of nothing but raised dots and spaces, as the dots: "· · ·". One dot
-    between two digits is a decimal point ("2\\(\\cdot\\)5" is "2.5"), and between two
-    letters "times"."""
+    """A formula of nothing but raised dots and spaces, as the dots: "· · ·". One dot between
+    two letters is "times"; between two digits ("2\\(\\cdot\\)5") it stays the raised dot
+    the book printed, which the voice passes over ("two five"), as nothing tells a decimal
+    point from a product there."""
     dots = re.sub(r"\\[lc]?dots", "…", re.sub(r"\\cdot", "·", _SPACING.sub(" ", math)))
     dots = " ".join(dots.split())
     if dots == "·" and before.isalnum() and after.isalnum():
-        return "." if before.isdigit() and after.isdigit() else _SYMBOLS["cdot"]
+        return "·" if before.isdigit() and after.isdigit() else _SYMBOLS["cdot"]
     return dots
 
 
@@ -657,54 +698,6 @@ def _raisable(math: str) -> bool:
     letter, a digit or a closing bracket, not punctuation ("\\(a = 1.^{1}\\)")."""
     end = math.rstrip()[-1:]
     return end.isalnum() or end in ")]}"
-
-
-def _may_be_a_power(number: str, prose: str) -> bool:
-    """Whether a raised whole ``number`` with nothing in its formula to raise may be a power of
-    what ends ``prose``, the text before it (see _WHOLE_NUMBER): a number no note has ("−1",
-    "0", "1000"); one other than 1 after a word the PDF reader leaves for the page to settle
-    (:func:`_is_formula`: "10", "x", "(a+b)", "AB"); or a 2 or 3 after a word the size of a unit
-    ("5 cm", "3 sec", but also "et al", which is why it's kept as printed and not said as a
-    power). Anywhere else it's a footnote marker: after any other word ("asserted", "men"),
-    after punctuation ("said."), and a raised 1 anywhere, as no book writes a power of one."""
-    if not _NOTE_LABEL.fullmatch(number):
-        return True
-    if number == "1":
-        return False
-    end = prose.rstrip()
-    if end and _is_formula(end.split()[-1]):
-        return True
-    return number in ("2", "3") and _UNIT_SIZED_END.search(end) is not None
-
-
-def _is_formula(token: str) -> bool:
-    """Whether a word can be raised to a power, as the PDF reader decides it: a number,
-    something in brackets, a lone letter ("x", "2x"), two or three capitals naming points
-    ("AB"), up to three letters with a Greek one ("πr"), or a function ("cos"). The word "I"
-    is a word, and so is the letter after an apostrophe ("Mill's", "don't")."""
-    if token[-1].isdigit() or token[-1] in ")]}":
-        return True
-    letters = _TRAILING_LETTERS.search(token)
-    if letters is None:
-        return False
-    word = letters.group(0)
-    if word == "I" and not any(char.isalnum() for char in token[: letters.start()]):
-        return False
-    if token[: letters.start()][-2:-1].isalpha() and token[letters.start() - 1] in "'\u2019":
-        return False
-    greek = any("\u0370" <= letter <= "\u03ff" for letter in word)
-    return len(word) == 1 or (len(word) <= 3 and (word.isupper() or greek)) or word in _FUNCTIONS
-
-
-def _kept_raised(number: str, after_a_digit: bool) -> str:
-    """A raised whole ``number`` that may be a power, kept as it was printed, never dropped.
-    Right after a digit, as the PDF reader writes an exponent: "10^6", which text prep says
-    "ten to the power of six", or after a year, a year and its note ("1859^2" is "eighteen
-    fifty-nine two"). Anywhere else as superscript digits ("x²", "cm²", "s⁻¹"), which text prep
-    reads as a book typed with them: a power after one letter, the number after a word."""
-    if after_a_digit:
-        return "^" + number.replace("-", MINUS)
-    return number.translate(_SUPERSCRIPTS)
 
 
 def _grouped(part: str) -> str:
@@ -883,16 +876,16 @@ class _Markup:
         return "" if not spaced and (after in _OPERATORS or after in ",.;:!?)]}") else " "
 
     def script(self, mark: str, before: str, *, after_prose: bool = False) -> str:
-        """A subscript ("a_1") or a superscript. A raised part is said for what it is: a power
-        in words ("x squared", "x to the power of n"), as eSpeak says nothing for "^"; the top
-        of an integral or a sum, its upper limit ("∫_0 to 1"); a prime, a degree or an ordinal's
-        ending ("f prime", "90°", "4th"). After punctuation in the formula, a raised number is a
-        footnote marker (``is_note``), and a mark or a label in brackets ("x^{*}", "f^{(n)}")
-        isn't a power, so it's kept as written. A formula that's nothing but a raised part
-        ("asserted\\(^{1}\\)"), and one after a prose command's word (``after_prose``,
-        "\\text{Smith}^{2}"), has nothing in it to raise: :meth:`raised_in_prose`. One that
-        starts a longer formula is a prescript, kept as written ("\\(^{3}\\mathrm{He}\\)" is
-        "3He")."""
+        """A subscript ("a_1") or a superscript. A raised part is said for what it is: a prime
+        or a degree ("f prime", "90°"); the top of an integral or a sum, its upper limit ("∫_0
+        to 1"); an ordinal's ending ("4th", "nth"); a mark or a label in brackets, kept as
+        written ("z∗", "f(n)"); and otherwise a power of what the formula has before it, in
+        words ("x squared", "x to the power of n"), as eSpeak says nothing for "^". One with
+        nothing in its formula to raise is :meth:`unraised`: a formula of nothing but it
+        ("asserted\\(^{1}\\)", "\\({}^{1}\\)"), one that starts a formula
+        ("\\(^{3}\\mathrm{He}\\)"), one after punctuation or a sign in the formula ("\\(a =
+        1.^{1}\\)"), and one after a prose command's word (``after_prose``,
+        "\\text{Smith}^{2}")."""
         mark_at = self.at - 1
         reach = max(0, mark_at - _LIMIT_REACH)
         limits = mark == "^" and _LIMITS_BEFORE.search(self.source, reach, mark_at) is not None
@@ -916,25 +909,15 @@ class _Markup:
         if content in ("°", "∘"):
             return "°"
         if after_prose:
-            return self.raised_in_prose(content, before[before.rfind("\n") + 1 :])
+            return self.unraised(content, before[before.rfind("\n") + 1 :])
         if not before.strip():
-            if _NOTHING.fullmatch(self.source[:mark_at]) and _NOTHING.fullmatch(
-                self.source[self.at :]
-            ):
-                if self.line_before[-1:].isspace() and self.following[-1:].isalnum():
-                    # Apart from the word before it and stuck to the one after the formula: a
-                    # prescript ("the isotope \(^{14}\)C" is "14C"), as at the start of a
-                    # longer formula.
-                    return content
-                return self.raised_in_prose(content, self.line_before)
-            return content
+            return self.unraised(content, self.line_before)
         if limits or (bracket and self.source[self.at :].lstrip().startswith("_")):
             # An integral's or a sum's top, or an evaluation bracket's with its bottom limit
             # after it ("\right|^{b}_{a}", as "\right|_{a}^{b}" is).
             return self.upper_limit(content, before)
-        tail = self.tail()
-        if _NOTE_LABEL.fullmatch(content) and (not content.strip("†‡§¶") or self.is_note(before)):
-            return f"{MARKER_START}{content}{MARKER_END}"  # "†" is always a note's mark
+        if not _raisable(before):
+            return self.unraised(content, before)
         if content in _ORDINAL_ENDINGS and (
             before[-1:].isdigit() or (content != "d" and _LETTER_ORDINAL.search(before))
         ):
@@ -943,9 +926,8 @@ class _Markup:
             # "x^{*}", "f^{(n)}": a mark or a label, not a power. A star is "∗", which eSpeak
             # says; text prep takes a "*" after a letter for a note's mark and drops it.
             return content.replace("*", "∗")
-        if not _raisable(before):
-            return f" {content}{tail}"  # after punctuation in the formula: not a power
-        return f" {_POWER_WORDS.get(content) or 'to the power of ' + _grouped(content)}{tail}"
+        words = _POWER_WORDS.get(content) or "to the power of " + _grouped(content)
+        return f" {words}{self.tail()}"
 
     def upper_limit(self, content: str, before: str) -> str:
         """The top of an integral, a sum or an evaluation bracket: its upper limit, " to 1"
@@ -958,42 +940,19 @@ class _Markup:
             lower = self.script("_", before)
         return f"{lower} to {_grouped(content)}{self.tail()}"
 
-    def raised_in_prose(self, content: str, prose: str) -> str:
-        """A raised part with nothing in its formula to raise ("asserted\\(^{1}\\)", "3 \\(
-        ^{me} \\)", "\\text{Smith}^{2}"), after ``prose``, the text before it on its line. It's
-        never written as a power (see _WHOLE_NUMBER). At a line's start it's the note's label.
-        A raised number is a footnote marker, as the PDF reader takes one after a word or
-        punctuation, unless it may be a power (:func:`_may_be_a_power`): then it's kept as
-        printed (:func:`_kept_raised`). Letters are a word of their own ("3 me Cahier", "M lle
-        Dupont"), and an ordinal's ending stays with its number ("4th")."""
-        if not prose.strip():
-            return content  # the note's own label, starting a line: "1 Logic, c. viii."
-        glued = not prose[-1:].isspace()
-        if _WHOLE_NUMBER.fullmatch(content):
-            if _may_be_a_power(content, prose):
-                return _kept_raised(content, glued and prose[-1:].isdigit())
-            return f"{MARKER_START}{content}{MARKER_END}"
-        if _NOTE_LABEL.fullmatch(content):  # a note's mark: "*", "†"
-            return f"{MARKER_START}{content}{MARKER_END}"
+    def unraised(self, content: str, before: str) -> str:
+        """A raised part with nothing in its formula to raise, after ``before``, the text
+        before it on its line: what the model raised, in the brackets that make it plain text
+        (see _LONE), never a power and never taken out. An ordinal's ending raised right after
+        its number or a letter stays with it ("4\\(^{th}\\)" is "4th")."""
+        content = content.translate(_BRACKETS)  # "^{^{1}}": one raised part
         if (
-            glued
+            before[-1:].strip()
             and content in _ORDINAL_ENDINGS
-            and (prose[-1:].isdigit() or (content != "d" and _LETTER_ORDINAL.search(prose)))
+            and (before[-1:].isdigit() or (content != "d" and _LETTER_ORDINAL.search(before)))
         ):
-            return content  # "4\(^{th}\)" is "4th", "n\(^{th}\)" "nth"
-        if not any(char.isalnum() for char in content) or _BRACKETED.fullmatch(content):
-            return content.replace("*", "∗")  # "f\(^{(n)}\)" is "f(n)", "Na\(^{+}\)" "Na+"
-        return f" {content} "  # "3 me Cahier", "Paris a is"
-
-    def is_note(self, before: str) -> bool:
-        """Whether a raised label after ``before``, the formula's text so far, is a footnote
-        marker: after punctuation ("\\(a = 1.^{1}\\)"), with no sign and nothing stuck on after
-        it. After a letter, a digit or a bracket in a formula it's a power ("x^{2} + 1")."""
-        after, spaced = self.after_script()
-        stuck = after.isalnum() or after in ("(", "[")  # "" (the reply's end) isn't stuck
-        if after in _OPERATORS or (not spaced and stuck):
-            return False
-        return not _raisable(before)
+            return content
+        return f"{_LONE_START}{content}{_LONE_END}"
 
     def prime(self, count: int, before: str) -> str:
         """``count`` primes: kept after a number ("5′", feet or minutes, as text prep reads
@@ -1059,8 +1018,9 @@ class _Markup:
             return "′" if self.raised else self.prime(1, self.source[:start])
         if name == "circ":  # raised or after a number, degrees; else composition
             return "°" if self.raised or before.isdigit() else " composed with "
-        # A dot between two digits with no space is an old book's decimal point: "2·5" is 2.5.
-        return "." if before.isdigit() and self.peek().isdigit() else _SYMBOLS["cdot"]
+        # A dot between two digits with no space ("2\\cdot5") stays the raised dot as printed:
+        # an old book's decimal point or a product, and nothing tells which.
+        return "·" if before.isdigit() and self.peek().isdigit() else _SYMBOLS["cdot"]
 
     def known(self, name: str) -> str | None:
         """A command it knows, as text, or ``None``. In plain text, a command that takes an

@@ -58,7 +58,10 @@ A scanned PDF's pages are pictures. Tomecast reads them like this:
    marker is (raised, or in marker brackets), or is set right under such a note
    (:func:`_page_notes`); the layout model calls the opening line of a paragraph at a page's
    foot a footnote now and then. Any other is the text's, read where it was printed: no box
-   is ever moved. Every word the model returns ends up in the book (tested).
+   is ever moved. A raised part the model wrote with nothing in its formula to raise
+   ("asserted\\(^{1}\\)") is then written as the number or the word it is ("asserted 1 that",
+   :func:`~tomecast.ocr_latex.raised_as_text`), never a power and never removed. Every word
+   the model returns ends up in the book (tested).
 """
 
 from __future__ import annotations
@@ -82,7 +85,7 @@ import pypdfium2.raw as pdfium_c
 
 from tomecast.book import MARKER_END, MARKER_START, Band, Role
 from tomecast.cleanup import carries_on
-from tomecast.ocr_latex import plain_text
+from tomecast.ocr_latex import plain_text, raised_as_text
 from tomecast.readers.errors import InvalidEbookError
 from tomecast.readers.pdf import (
     _SECTION_NUMBER,
@@ -1973,7 +1976,7 @@ class Furniture:
         seen: dict[str, set[int]] = {}
         for page in pages:
             for block in page.blocks:
-                text = without_no_text_mark(block.text).strip()
+                text = raised_as_text(without_no_text_mark(block.text)).strip()
                 if not text or "\n" in text:
                     continue
                 key, number = head_key(text)
@@ -2153,6 +2156,15 @@ def page_blocks(
         or [0.0]
     )
     labelled, rests = _page_notes(page)
+    # A raised part the OCR LaTeX reader left in marker brackets for the note finder
+    # ("asserted\\(^{1}\\)") is plain text from here: spoken as the number it is, never removed.
+    page = replace(
+        page,
+        blocks=tuple(
+            replace(block, text=raised_as_text(block.text)) if MARKER_START in block.text else block
+            for block in page.blocks
+        ),
+    )
     blocks: list[_PageBlock] = []
     numerals: list[_PageBlock] = []  # lone capital numerals in header and footer boxes
     column_starts: set[int] = set()  # id() of the first block of each column
@@ -2231,13 +2243,15 @@ _RAISED = rf"\^\s*\{{?\s*(\d{{1,3}}|[a-z]|{_ANY_SYMBOL})\s*\}}?"
 # it's put in marker brackets, so cleanup knows it for a label (see _mark_run_in_label).
 _RUN_IN_LABEL = re.compile(r"^\s*(\d{1,3})(?=[\"'\u2018\u201c]?[A-Z\u00c0-\u00d6\u00d8-\u00de])")
 # A note's label at the start of a box's text, before the note's words: raised in LaTeX
-# ("\(^{1}\) See", "$^{a}$ See", "^{2} See"), a raised number ("¹ See"), a number ("1 See",
+# ("\(^{1}\) See", "$^{a}$ See", "^{2} See") or in marker brackets (as the OCR LaTeX reader
+# writes "\(^{1}\)"), a raised number ("¹ See"), a number ("1 See",
 # "12. See", "3) See", "[2] See", "(2) See", or run into a capital, "1See", as a text layer
 # writes a raised one and the OCR LaTeX reader a raised one that starts a line), or one or
 # two symbols ("* See", "†See", "[*] See", "** See"). The group is the label. Symbols
 # spaced out or three in a row ("* * *", "***") are a break between sections, not a label.
 _LABELS = (
     re.compile(rf"^\s*(?:\\\(|\$)\s*(?:\{{\s*\}})?\s*{_RAISED}\s*(?:\\\)|\$)\s*(?=\S)"),
+    re.compile(rf"^\s*{MARKER_START}\s*(\d{{1,3}}|[a-z]|{_ANY_SYMBOL})\s*{MARKER_END}\s*(?=\S)"),
     re.compile(rf"^\s*{_RAISED}\s*(?=\S)"),
     re.compile(rf"^\s*([{_SUPERSCRIPTS}]+)\s*(?=\S)"),
     re.compile(r"^\s*(\d{1,3})[.)]?\s+(?=\S)"),
