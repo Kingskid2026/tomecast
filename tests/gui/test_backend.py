@@ -627,6 +627,9 @@ def test_back_or_another_book_stops_a_pdf_being_read(
         pdf.release.set()
 
     qtbot.waitUntil(lambda: backend.bookTitle == "Short Book" and not backend.loading)
+    # The window can show the book before the test's own connection hears the worker.
+    # Anything sent about the stopped PDF would have come first, on the same thread.
+    qtbot.waitUntil(lambda: "Short Book" in sent)
     assert backend.screen == "chapters"
     assert pdf.read == [0, 1]  # it stopped before the third page
     assert sent == ["Short Book"]
@@ -640,14 +643,18 @@ def test_closing_the_window_stops_a_pdf_being_read(
     worker's thread ends at once instead of reading the rest."""
     backend = make_backend()
     pdf = _SlowPdf(tmp_path, monkeypatch)
+    stop = backend._worker.stop
+
+    def stop_then_release() -> None:
+        stop()
+        pdf.release.set()  # only once shutdown() has stopped the worker
+
+    monkeypatch.setattr(backend._worker, "stop", stop_then_release)
     backend.openBook(_url(pdf.path))
     assert pdf.waiting.wait(10)
-    release = threading.Timer(0.2, pdf.release.set)  # once shutdown() has stopped the worker
-    release.start()
     try:
         backend.shutdown()
     finally:
-        release.cancel()
         pdf.release.set()
 
     assert backend.worker_thread.isFinished()

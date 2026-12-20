@@ -111,7 +111,9 @@ class DiskFull(DownloadError):
 
 class Cancelled(Exception):
     """The user stopped the run (Cancel, or closing the window) while Tomecast was waiting
-    for, installing or checking an engine build. Nothing is recorded as failed."""
+    for, installing or checking an engine build. Nothing is recorded as failed. Reading a
+    PDF raises it too when the read is stopped (Back, another book, or closing the window),
+    and then no part of the book is returned."""
 
 
 @dataclass(frozen=True, slots=True)
