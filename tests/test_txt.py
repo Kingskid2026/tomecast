@@ -2459,6 +2459,36 @@ def test_a_half_title_before_the_first_title_may_be_skipped(
     _assert_no_words_lost(text.split("***")[-1], book)
 
 
+def test_the_books_title_listed_over_the_first_chapter_is_read_after_an_epigraph(
+    tmp_path: Path,
+) -> None:
+    """Laid out as Walden (pg205.txt): the list names the book's title, which stands alone
+    over the first chapter, after an epigraph. Cleanup reads the epigraph and keeps looking
+    for front matter after it, so it would skip "WALDEN" as a half-title. The title is only
+    a matter name, so its heading starts no section: it's read with the epigraph, and
+    "Economy" keeps its title."""
+    epigraph = (
+        '    _"I do not propose to write an ode to dejection, but to brag as\n'
+        "    lustily as chanticleer in the morning, standing on his roost,\n"
+        '    if only to wake my neighbors up."_'
+    )
+    story = f"{epigraph}\n\n\n\n\nWALDEN\n\nEconomy\n\n{_wrap(PREFACE, 70)}\n\n\n\nReading\n\n"
+    text = (
+        "Title: Walden\n\n*** START OF THE PROJECT GUTENBERG EBOOK WALDEN ***\n\n"
+        "WALDEN\n\nby Henry David Thoreau\n\n\n"
+        "Contents\n\n\n WALDEN\n\n Economy\n Reading\n\n\n\n\n"
+        f"{story}{_wrap(PREFACE, 70)}\n"
+    )
+    book = read_txt(_write(tmp_path, text))
+    result = clean(book)
+
+    assert titles_of(book) == ["", "Contents", "", "Economy", "Reading"]
+    assert book.chapters[2].paragraphs[-1] == "WALDEN"
+    assert result.matter == (Matter.FRONT, Matter.CONTENTS, None, None, None)
+    assert _letters(f"{story}{PREFACE}") in _letters(_spoken(text, tmp_path))
+    _assert_no_words_lost(text.split("***")[-1], book)
+
+
 def test_an_index_that_holds_more_than_its_entries_is_read(tmp_path: Path) -> None:
     """An "INDEX" the list names runs to the end of the book. Only one that holds nothing but
     entries may be skipped (the essays above). One with a poem after it, whose heading the
