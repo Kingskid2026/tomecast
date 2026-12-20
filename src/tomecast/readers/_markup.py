@@ -1349,6 +1349,11 @@ _SUBSET_ITEM = re.compile(
     r"""\s+|<!--.*?-->|<\?.*?\?>|%[^\s%;]+;|<!(?:[^>"']|"[^"]*"|'[^']*')*>""", re.DOTALL
 )
 _SUBSET_END = re.compile(r"\]\s*>")
+# The same items, read strictly, as XML reads them (see doctype_subset): a declaration can't
+# start "<!--", which always starts a comment.
+_DOCTYPE_ITEM = re.compile(
+    r"""\s+|<!--.*?-->|<\?.*?\?>|%[^\s%;]+;|<!(?!--)(?:[^>"']|"[^"]*"|'[^']*')*>""", re.DOTALL
+)
 _ENTITY = re.compile(r"""<!ENTITY\s+(%\s+)?([^\s%&;<>"']+)""")
 _EXTERNAL_ENTITY = re.compile(r"""<!ENTITY\s+(?:%\s+)?[^\s%&;<>"']+\s+(?:SYSTEM|PUBLIC)\b""")
 _TEXT_ENTITY = re.compile(r"""<!ENTITY\s+[^\s%&;<>"']+\s+(?:"([^"]*)"|'([^']*)')\s*>""")
@@ -1602,6 +1607,44 @@ def _subset_start(text: str, position: int) -> int | None:
             return None
         position = close + 1
     return None
+
+
+def doctype_subset(text: str) -> list[str] | None:
+    """The items of the internal subset of the DOCTYPE an XML document starts with, in order:
+    its declarations, comments, processing instructions and parameter entity references. []
+    if the DOCTYPE has no internal subset.
+
+    None if the document doesn't start with a DOCTYPE (after its XML declaration, comments and
+    processing instructions), or this can't find where the DOCTYPE ends as XML does, so a
+    DOCTYPE that can't be read is never taken for one with nothing in it. Quoted strings,
+    comments and processing instructions end where XML ends them (at the first closing quote,
+    "-->" and "?>"), so an item can't hide another. A comment that never ends is an error in
+    XML, and here it ends the items, so the DOCTYPE isn't read to its end. (Read as a
+    declaration instead, each such item would look for "-->" to the end of the text, and a
+    subset of many would take time that grows with the square of its size.)
+    """
+    position = 0
+    while (prolog := _PROLOG_ITEM.match(text, position)) is not None:
+        position = prolog.end()
+    if not text.startswith("<!DOCTYPE", position):
+        return None
+    position += len("<!DOCTYPE")
+    while (part := _DOCTYPE_PART.search(text, position)) is not None and part.group() != "[":
+        if part.group() == ">":
+            return []
+        close = text.find(part.group(), part.end())  # the end of a quoted string
+        if close < 0:
+            return None
+        position = close + 1
+    if part is None:
+        return None
+    position = part.end()
+    items: list[str] = []
+    while (item := _DOCTYPE_ITEM.match(text, position)) is not None:
+        if not item.group().isspace():
+            items.append(item.group())
+        position = item.end()
+    return items if _SUBSET_END.match(text, position) else None
 
 
 def looks_like_markup(data: bytes) -> bool:

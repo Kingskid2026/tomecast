@@ -24,12 +24,14 @@ one records the book in :attr:`~tomecast.book.Book.raw` and fills ``chapters`` w
 everything as found.
 
 DOCX files are untrusted input: the zip is checked for sizes that suggest a zip bomb before
-anything is decompressed, XML entities are never expanded, and a part whose XML isn't laid out
-as a DOCX's should be raises :class:`InvalidEbookError` instead of crashing.
+anything is decompressed, XML entities are never expanded, a part whose DOCTYPE could change
+its text is refused, and a part whose XML isn't laid out as a DOCX's should be raises
+:class:`InvalidEbookError` instead of crashing.
 """
 
 from __future__ import annotations
 
+import codecs
 import io
 import re
 import zipfile
@@ -57,6 +59,7 @@ from tomecast.readers._markup import (
     DocumentWalker,
     MarkupBudget,
     chapter_level,
+    doctype_subset,
     image_type,
     local_name,
     parse_document,
@@ -88,8 +91,19 @@ _TEXT_PART_SUFFIXES = (".xml", ".rels", ".htm", ".html", ".xhtml", ".txt")
 _MEDIA_TYPES = ("image/", "audio/", "video/", "font/")
 _READ_CHUNK = 1024 * 1024
 _PROLOG_CHUNK = 4096
+# What may come before a DOCTYPE: whitespace, the XML declaration, comments and processing
+# instructions, read as XML reads them in UTF-8.
+_PROLOG_ITEM = re.compile(rb"[ \t\r\n]+|<\?.*?\?>|<!--.*?-->", re.DOTALL)
 # libxml2's warning for a reference to an entity the DOCTYPE doesn't define.
 _UNDECLARED_ENTITY = etree.ErrorTypes.WAR_UNDECLARED_ENTITY
+# The encoding an XML declaration names. A DOCTYPE is read only in UTF-8 (or ASCII), which is
+# what Word writes: in another encoding, a byte that looks like "<" or a quote may not be one.
+_DECLARED_ENCODING = re.compile(
+    rb"""\A(?:\xef\xbb\xbf)?<\?xml\s[^>]*?\bencoding\s*=\s*["']([^"']*)"""
+)
+_UTF8_NAMES = frozenset({b"utf-8", b"utf8", b"us-ascii", b"ascii"})
+# A DOCTYPE's declaration of a general entity (not a parameter entity, whose name starts "%").
+_GENERAL_ENTITY = re.compile(r"<!ENTITY\s+[^\s%]")
 # The content types python-docx parses as XML when it opens the file: the document, its styles,
 # numbering, settings, headers, footers and comments, and the core properties. It keeps every
 # other part as bytes (pictures, imported files, custom XML, charts), and the reader parses
@@ -202,9 +216,9 @@ class _Checked:
     source: str | io.BytesIO  # the file's path, or a copy in memory without its damaged parts
     markup: MarkupBudget  # with every part that may hold text counted once
     counted: frozenset[str]  # those parts, by their names in the zip
-    # Those of them checked for entities: the ones python-docx parses as XML (see
+    # Those of them whose DOCTYPE was checked: the ones python-docx parses as XML (see
     # _parsed_as_xml). The reader checks the notes it parses itself as it reads them.
-    entities_checked: frozenset[str]
+    doctypes_checked: frozenset[str]
 
 
 def _check_zip(path: Path) -> _Checked:
@@ -215,13 +229,11 @@ def _check_zip(path: Path) -> _Checked:
     read once, and the book is refused if:
 
     - its parts that hold text have more markup in all than is safe (see :class:`MarkupBudget`);
-    - a part python-docx parses as XML (see :func:`_parsed_as_xml`) uses an XML entity in a
-      way that would lose text (see :func:`_loses_entities`). Word never writes one, and
-      python-docx doesn't expand entities, so it would silently lose the text of each one. A
-      DOCTYPE alone loses nothing, so it doesn't refuse the book. Other parts aren't checked:
-      python-docx keeps them as bytes, so an entity in them can't lose text. Of those, the
+    - a part python-docx parses as XML (see :func:`_parsed_as_xml`) has a DOCTYPE that could
+      change its text (see :func:`_refuse_doctype`). Word never writes one. Other parts aren't
+      checked: python-docx keeps them as bytes, so their DOCTYPE changes nothing. Of those, the
       reader parses notes as XML itself, and checks them then (:meth:`_Reader._blob`), and
-      imported HTML, whose entities the markup reader expands itself;
+      imported HTML, whose DOCTYPE the markup reader reads itself;
     - a part that holds text is damaged (it fails its checksum, say), which is named.
 
     A damaged picture (or other part that isn't text) doesn't stop the text being read: the
@@ -266,7 +278,7 @@ def _check_zip(path: Path) -> _Checked:
                 continue
             markup.take(info.filename, data)
             if info.filename in parsed:
-                _refuse_entities(path.name, info.filename, data)
+                _refuse_doctype(path.name, info.filename, data)
     source = _without(path, damaged) if damaged else str(path)
     return _Checked(source, markup, frozenset(text), frozenset(parsed))
 
@@ -371,10 +383,55 @@ def _damaged(name: str, member: str, error: Exception) -> str:
     return f"{name} is damaged: {member} can't be decompressed"
 
 
-def _refuse_entities(book: str, name: str, data: bytes) -> None:
-    """Refuse a part whose text would lose an XML entity (see :func:`_loses_entities`)."""
+def _refuse_doctype(book: str, name: str, data: bytes) -> None:
+    """Refuse a part whose DOCTYPE could change the text python-docx and this reader see in it.
+
+    Word never writes a DOCTYPE. python-docx and this reader parse a part with its DOCTYPE in
+    force, though they load no DTD and expand no entity, so its text can change without a word:
+    an entity used in the text is kept as a reference, whose text is never read, and libxml2
+    still applies the rest of the DOCTYPE. That can give an attribute a default value
+    (``<!ATTLIST w:footnote w:type CDATA "separator">`` makes every note a separator line,
+    which isn't read), declare a namespace for an element, or declare an element that holds
+    only elements, so python-docx drops the space between two words in it as if it were layout.
+
+    So a part with a DOCTYPE is read only if the DOCTYPE does nothing but define entities (see
+    :func:`_only_defines_entities`) and none is used in a way that loses text (see
+    :func:`_loses_entities`). A plain DOCTYPE, one that defines entities the part never uses, or
+    one that names an outside DTD (which isn't loaded) changes nothing, and is read in full.
+    Only a part with a DOCTYPE can do any of this, so the others are only read to their start.
+    """
+    if not _declares_doctype(data):
+        return
+    if not _only_defines_entities(data):
+        raise InvalidEbookError(
+            f"{book} has a DOCTYPE in {name} that could change its text, which Tomecast "
+            "doesn't read"
+        )
     if _loses_entities(data):
         raise InvalidEbookError(f"{book} uses XML entities in {name}, which Tomecast doesn't read")
+
+
+def _only_defines_entities(data: bytes) -> bool:
+    """Whether a part's DOCTYPE does nothing but define general entities: it has no internal
+    subset, or one with nothing but their definitions, comments and processing instructions.
+
+    Anything else in it could change how the XML is read: an attribute list, an element, a
+    notation, or a parameter entity, which can stand for any of them (so a "%" anywhere in a
+    definition refuses it too). Nothing is taken for harmless that isn't known to be. That
+    includes a DOCTYPE this can't read to its end as XML does (see
+    :func:`~tomecast.readers._markup.doctype_subset`), and one in a part that isn't UTF-8, where
+    a byte that looks like "<" or a quote may not be one.
+    """
+    declared = _DECLARED_ENCODING.match(data)
+    if declared is not None and declared.group(1).strip().lower() not in _UTF8_NAMES:
+        return False
+    items = doctype_subset(data.decode("utf-8", errors="replace").removeprefix("\ufeff"))
+    return items is not None and all(
+        (item.startswith("<!--") and item.endswith("-->"))
+        or item.startswith("<?")
+        or (_GENERAL_ENTITY.match(item) is not None and "%" not in item)
+        for item in items
+    )
 
 
 def _loses_entities(data: bytes) -> bool:
@@ -382,14 +439,10 @@ def _loses_entities(data: bytes) -> bool:
     do, would lose text: the part refers to an entity in its text (kept as a reference, whose
     text is never read), or to one its DOCTYPE doesn't define in an attribute (left out).
 
-    Only a part that declares a DOCTYPE can refer to an entity at all; in any other, a
-    reference is an error python-docx raises. So the rest are only checked to their start. A
-    DOCTYPE that defines no entities, or defines ones the part never uses, loses nothing. An
-    entity the DOCTYPE defines is expanded in an attribute, so it loses nothing there either. A
-    part that isn't XML is python-docx's to refuse.
+    For a part whose DOCTYPE only defines entities (see :func:`_only_defines_entities`): one it
+    defines is expanded in an attribute, so it loses nothing there. A part that isn't XML is
+    python-docx's to refuse.
     """
-    if not _declares_doctype(data):
-        return False
     parser = xml_parser()
     try:
         root = etree.fromstring(data, parser)
@@ -401,22 +454,35 @@ def _loses_entities(data: bytes) -> bool:
 
 
 def _declares_doctype(data: bytes) -> bool:
-    """Whether an XML part declares a DOCTYPE before its root element.
+    """Whether an XML part declares a DOCTYPE before its root element, as python-docx's parser
+    reads it.
 
-    Only the start is parsed, a little at a time, since the parser builds a tree of all it's
-    given. A part that isn't XML is python-docx's to refuse.
+    In UTF-8, as Word writes, it's found by reading what comes before it as XML does. Otherwise
+    libxml2 parses the start of the part, a little at a time, since the parser builds a tree of
+    all it's given. Its push parser fails on some DOCTYPEs python-docx reads (one with "]>" in a
+    processing instruction, say), so then the whole part is parsed, as python-docx parses it. A
+    part that isn't XML is python-docx's to refuse.
     """
+    position = len(codecs.BOM_UTF8) if data.startswith(codecs.BOM_UTF8) else 0
+    while (item := _PROLOG_ITEM.match(data, position)) is not None:
+        position = item.end()
+    if data.startswith(b"<!DOCTYPE", position):
+        return True
     parser = etree.XMLPullParser(
         events=("start",), resolve_entities=False, load_dtd=False, no_network=True
     )
-    for start in range(0, len(data), _PROLOG_CHUNK):
-        try:
+    try:
+        for start in range(0, len(data), _PROLOG_CHUNK):
             parser.feed(data[start : start + _PROLOG_CHUNK])
-        except etree.XMLSyntaxError:
-            return False
-        for _, root in parser.read_events():
-            return bool(root.getroottree().docinfo.doctype)
-    return False
+            for _, root in parser.read_events():
+                return bool(root.getroottree().docinfo.doctype)
+    except etree.XMLSyntaxError:
+        pass
+    try:
+        root = etree.fromstring(data, xml_parser())
+    except etree.XMLSyntaxError:
+        return False
+    return bool(root.getroottree().docinfo.doctype)
 
 
 def _without(path: Path, damaged: Collection[str]) -> io.BytesIO:
@@ -503,9 +569,9 @@ class _Reader:
         self._name = name
         self._markup = checked.markup
         # The parts counted before python-docx opened the book that nothing has parsed yet, and
-        # the parts checked for entities then.
+        # the parts whose DOCTYPE was checked then.
         self._unparsed = set(checked.counted)
-        self._entities_checked = checked.entities_checked
+        self._doctypes_checked = checked.doctypes_checked
         with _python_docx(name):
             body = document.element.body
             # The document's other parts (imported files, pictures), by relationship ID.
@@ -619,9 +685,9 @@ class _Reader:
         that's the document itself, say), one used twice (an imported file a thousand
         ``w:altChunk`` point to would otherwise be read a thousand times for the count of one),
         or one that wasn't counted (notes in a part whose type says it's a picture). A part
-        parsed as XML that wasn't checked for entities (it wasn't counted, or python-docx
-        doesn't parse its type, as with notes) is checked here. Imported HTML expands its own
-        entities.
+        parsed as XML whose DOCTYPE wasn't checked (it wasn't counted, or python-docx doesn't
+        parse its type, as with notes) is checked here (see :func:`_refuse_doctype`). The
+        markup reader reads imported HTML's DOCTYPE itself.
         """
         name = str(part.partname).lstrip("/")
         with _python_docx(self._name):
@@ -630,8 +696,8 @@ class _Reader:
             self._unparsed.discard(name)
         else:
             self._markup.take(name, blob)
-        if xml and name not in self._entities_checked:
-            _refuse_entities(self._name, name, blob)
+        if xml and name not in self._doctypes_checked:
+            _refuse_doctype(self._name, name, blob)
         return blob
 
     def _imported(self, chunk: etree._Element) -> Iterator[_Paragraph]:

@@ -2,6 +2,7 @@
 
 import io
 import re
+import time
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
@@ -934,6 +935,11 @@ _UNUSED_DOCTYPES = [
     pytest.param("<!DOCTYPE {root}>", id="plain"),
     pytest.param('<!DOCTYPE {root} [<!ENTITY hero "the hero">]>', id="unused-entity"),
     pytest.param('<!DOCTYPE {root} SYSTEM "outside.dtd">', id="outside-dtd"),
+    pytest.param(
+        '<!DOCTYPE {root} PUBLIC "-//Tomecast//DTD Test//EN" "test.dtd" '
+        "[ <!ENTITY hero SYSTEM 'hero.txt'> <!-- Who rides out. --> <?tool keep?> ]>",
+        id="unused-file-entity-and-comments",
+    ),
 ]
 
 
@@ -946,8 +952,9 @@ _UNUSED_DOCTYPES = [
 def test_a_doctype_that_no_text_uses_doesnt_refuse_the_book(
     tmp_path: Path, doctype: str, part: str, root: str
 ) -> None:
-    """A DOCTYPE alone loses no text, so a book whose parts have one, but use no entity, is
-    read in full. (They were refused as "defines XML entities", though nothing did.)"""
+    """A DOCTYPE that only defines entities, or names an outside DTD, changes nothing, so a
+    book whose parts have one, but use no entity, is read in full. (They were refused as
+    "defines XML entities", though nothing did.)"""
     path = tmp_path / "book.docx"
     document = Document()
     document.add_heading("Chapter 1", level=1)
@@ -971,8 +978,8 @@ def test_a_doctype_that_no_text_uses_doesnt_refuse_the_book(
 def test_notes_with_a_doctype_that_no_text_uses_are_read_in_full(
     tmp_path: Path, doctype: str
 ) -> None:
-    """The reader checks the notes it parses itself the same way: a DOCTYPE alone doesn't
-    refuse the book, and every note is read."""
+    """The reader checks the notes it parses itself the same way: a DOCTYPE that only defines
+    entities doesn't refuse the book, and every note is read."""
     path = _book_with_notes(tmp_path)
     expected = _all_text(read_docx(path))
     _rewrite_part(
@@ -1006,6 +1013,246 @@ def test_an_entity_a_doctype_defines_is_expanded_in_an_attribute(tmp_path: Path)
 
     assert titles_of(book) == ["Chapter 1"]
     assert paragraphs_of(book) == [["Text."]]
+
+
+def _with_doctype(root: str, subset: str) -> Callable[[bytes], bytes]:
+    """Put a DOCTYPE with an internal subset before a part's root element."""
+    return lambda xml: xml.replace(
+        f"<{root}".encode(), f"<!DOCTYPE {root} [{subset}]>\n<{root}".encode(), 1
+    )
+
+
+_NOT_READ = "that could change its text, which Tomecast doesn't read$"
+
+
+@pytest.mark.parametrize(
+    ("part", "kind", "note_type"),
+    [
+        ("word/footnotes.xml", "footnote", "separator"),
+        ("word/footnotes.xml", "footnote", "continuationNotice"),
+        ("word/endnotes.xml", "endnote", "separator"),
+    ],
+)
+def test_a_doctype_that_gives_every_note_a_type_is_refused(
+    tmp_path: Path, part: str, kind: str, note_type: str
+) -> None:
+    """libxml2 gives an attribute the default its DOCTYPE declares, though it loads no DTD, so
+    every note without a w:type was taken for a separator line, which isn't read: the notes
+    were lost without a word, while the text kept their markers."""
+    path = _book_with_notes(tmp_path)
+    _rewrite_part(
+        path,
+        part,
+        _with_doctype(f"w:{kind}s", f'<!ATTLIST w:{kind} w:type CDATA "{note_type}">'),
+    )
+
+    with pytest.raises(
+        InvalidEbookError, match=rf"^notes\.docx has a DOCTYPE in {re.escape(part)} {_NOT_READ}"
+    ):
+        read_docx(path)
+
+
+@pytest.mark.parametrize(
+    ("part", "root", "subset"),
+    [
+        # The text after each note reference was taken for the note's own mark, and dropped.
+        pytest.param(
+            "word/document.xml",
+            "w:document",
+            '<!ATTLIST w:footnoteReference w:customMarkFollows CDATA "1">',
+            id="default-in-the-document",
+        ),
+        # Every note was put in another namespace, where its w:id isn't, so none was found.
+        pytest.param(
+            "word/footnotes.xml",
+            "w:footnotes",
+            '<!ATTLIST w:footnote xmlns:w CDATA "urn:elsewhere">',
+            id="namespace",
+        ),
+        pytest.param(
+            "word/footnotes.xml",
+            "w:footnotes",
+            "<!ENTITY % separator \"<!ATTLIST w:footnote w:type CDATA 'separator'>\"> %separator;",
+            id="parameter-entity",
+        ),
+        # libxml2 still applies the declarations after one it can't read.
+        pytest.param(
+            "word/footnotes.xml",
+            "w:footnotes",
+            '%outside; <!ATTLIST w:footnote w:type CDATA "separator">',
+            id="after-an-outside-parameter-entity",
+        ),
+        pytest.param(
+            "word/_rels/document.xml.rels",
+            "Relationships",
+            '<!ATTLIST Relationship TargetMode CDATA "External">',
+            id="relationships",
+        ),
+        pytest.param(
+            "[Content_Types].xml",
+            "Types",
+            '<!ATTLIST Override ContentType CDATA "image/png">',
+            id="content-types",
+        ),
+        # Harmless, but only what is known to be harmless is read.
+        pytest.param(
+            "word/styles.xml", "w:styles", '<!NOTATION gif SYSTEM "image/gif">', id="notation"
+        ),
+        pytest.param(
+            "word/footnotes.xml",
+            "w:footnotes",
+            '<!ENTITY hero "the %hero;">',
+            id="parameter-entity-in-an-entity",
+        ),
+    ],
+)
+def test_a_doctype_that_does_more_than_define_entities_is_refused(
+    tmp_path: Path, part: str, root: str, subset: str
+) -> None:
+    """A DOCTYPE may do more than define entities, and libxml2 applies it all as python-docx
+    and the reader parse a part, so anything else in one refuses the book."""
+    path = _book_with_notes(tmp_path)
+    _rewrite_part(path, part, _with_doctype(root, subset))
+
+    with pytest.raises(
+        InvalidEbookError, match=rf"^notes\.docx has a DOCTYPE in {re.escape(part)} {_NOT_READ}"
+    ):
+        read_docx(path)
+
+
+def test_a_doctype_that_makes_the_space_between_words_layout_is_refused(tmp_path: Path) -> None:
+    """python-docx drops the whitespace between elements as layout, and a DOCTYPE that says
+    w:t holds only elements makes a space run that: "Alpha rode out at dawn." was read as
+    "Alpharode out at dawn." """
+    path = build_docx(tmp_path / "book.docx", [("Normal", "Text.")])
+    _with_body(
+        path,
+        "<w:p><w:r><w:t>Alpha</w:t></w:r><w:r><w:t> </w:t></w:r>"
+        "<w:r><w:t>rode out at dawn.</w:t></w:r></w:p>",
+    )
+    assert paragraphs_of(read_docx(path)) == [["Alpha rode out at dawn."]]
+    _rewrite_part(path, "word/document.xml", _with_doctype("w:document", "<!ELEMENT w:t (w:x)*>"))
+
+    with pytest.raises(InvalidEbookError, match=r"^book\.docx has a DOCTYPE in word/document"):
+        read_docx(path)
+
+
+@pytest.mark.parametrize(
+    ("subset", "read"),
+    [("<!ENTITY hero 'the hero'>", True), ('<!ATTLIST w:p w:rsidR CDATA "00A1">', False)],
+    ids=["entity", "attribute-list"],
+)
+def test_a_doctype_after_a_byte_order_mark_is_checked_like_any_other(
+    tmp_path: Path, subset: str, *, read: bool
+) -> None:
+    """A byte-order mark before the XML declaration neither hides a DOCTYPE from the check nor
+    makes one that only defines entities refused."""
+    path = build_docx(tmp_path / "book.docx", [("Normal", "The river ran fast.")])
+    change = _with_doctype("w:document", subset)
+    _rewrite_part(path, "word/document.xml", lambda xml: b"\xef\xbb\xbf" + change(xml))
+
+    if read:
+        assert paragraphs_of(read_docx(path)) == [["The river ran fast."]]
+    else:
+        with pytest.raises(InvalidEbookError, match=_NOT_READ):
+            read_docx(path)
+
+
+def test_a_doctype_in_a_part_that_isnt_utf8_is_refused(tmp_path: Path) -> None:
+    """Word writes every part in UTF-8. In another encoding, the bytes of a DOCTYPE may not be
+    the characters they look like, so it can't be checked, and is refused. Without one, the
+    part is read as before."""
+    path = build_docx(tmp_path / "book.docx", [("Normal", "The river ran fast.")])
+
+    def utf16(xml: bytes) -> bytes:
+        text = xml.decode("utf-8").replace("encoding='UTF-8'", "encoding='UTF-16'", 1)
+        return text.encode("utf-16")
+
+    _rewrite_part(path, "word/document.xml", utf16)
+    assert paragraphs_of(read_docx(path)) == [["The river ran fast."]]
+    _rewrite_part(
+        path,
+        "word/document.xml",
+        lambda xml: utf16(_with_doctype("w:document", "")(xml.decode("utf-16").encode("utf-8"))),
+    )
+
+    with pytest.raises(InvalidEbookError, match=_NOT_READ):
+        read_docx(path)
+
+
+@pytest.mark.parametrize(
+    ("text", "items"),
+    [
+        ("<?xml version='1.0'?>\n<!DOCTYPE a>\n<a/>", []),
+        ('<!DOCTYPE a SYSTEM "x[y>z.dtd"><a/>', []),
+        ('<!DOCTYPE a [ <!ENTITY e "]>"> ]><a/>', ['<!ENTITY e "]>">']),
+        (
+            '<!-- <!DOCTYPE x> --><?pi <!DOCTYPE y>?><!DOCTYPE a [<!ATTLIST b c CDATA "d">]><a/>',
+            ['<!ATTLIST b c CDATA "d">'],
+        ),
+        (
+            '<!DOCTYPE a [<!-- <!ATTLIST b c CDATA "d"> --> %p; <?pi?>]><a/>',
+            ['<!-- <!ATTLIST b c CDATA "d"> -->', "%p;", "<?pi?>"],
+        ),
+        ("<a/>", None),  # no DOCTYPE
+        ('<!DOCTYPE a [<!ENTITY e "x">', None),  # not ended
+        ('<!DOCTYPE a SYSTEM "x.dtd', None),  # a quoted string not ended
+        ('<!DOCTYPE a [<!ENTITY e "x"> junk ]><a/>', None),  # not a declaration
+        ('<!DOCTYPE a [<!--x> <!ENTITY e "x">]><a/>', None),  # a comment not ended
+    ],
+)
+def test_the_doctype_subset_is_read_as_xml_reads_it(text: str, items: list[str] | None) -> None:
+    """Quoted strings, comments and processing instructions end where XML ends them, so no
+    item can hide another, and a DOCTYPE that can't be read isn't taken for an empty one."""
+    assert _markup.doctype_subset(text) == items
+
+
+def test_a_doctype_full_of_comments_that_never_end_is_refused_quickly(tmp_path: Path) -> None:
+    """Each "<!--x>" was read as a declaration once it was found to be a comment that never
+    ends, after looking for its end to the end of the part, so 100,000 of them (600 KB) took
+    minutes, and the time grew with the square of their number."""
+    path = build_docx(tmp_path / "book.docx", [("Normal", "The river ran fast.")])
+    _rewrite_part(path, "word/document.xml", _with_doctype("w:document", "<!--x>" * 100_000))
+    started = time.monotonic()
+
+    with pytest.raises(InvalidEbookError, match=_NOT_READ):
+        read_docx(path)
+    assert time.monotonic() - started < 5
+
+
+# A processing instruction in a DOCTYPE holding "]>", long enough to end past libxml2's first
+# 4 KB: its push parser fails there, though a parse of the whole part, as python-docx does it,
+# doesn't.
+_LONG_INSTRUCTION = f"<?note {'x' * 5000}]>{'x' * 5000}?>"
+
+
+def test_a_doctype_the_quick_look_cant_parse_is_still_checked(tmp_path: Path) -> None:
+    """A part was checked for a DOCTYPE by parsing only its start, a little at a time, and that
+    parser failed on this one, so the part wasn't checked: "Alpha &hero; rode out at dawn." was
+    read as "Alpha"."""
+    path = build_docx(tmp_path / "book.docx", [("Normal", "PLACEHOLDER")])
+    _rewrite_part(
+        path,
+        "word/document.xml",
+        lambda xml: _with_doctype("w:document", f'{_LONG_INSTRUCTION}<!ENTITY hero "the hero">')(
+            xml
+        ).replace(b"PLACEHOLDER", b"Alpha &hero; rode out at dawn."),
+    )
+
+    with pytest.raises(InvalidEbookError, match=r"^book\.docx uses XML entities in word/document"):
+        read_docx(path)
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16"])
+def test_a_doctype_is_found_where_the_quick_look_fails(encoding: str) -> None:
+    """In UTF-8 the DOCTYPE is found by reading what comes before it. In another encoding,
+    libxml2 looks, and parses the whole part when its quick look fails."""
+    declaration = f'<?xml version="1.0" encoding="{encoding.upper()}"?>'
+    doctype = f"<!DOCTYPE w:document [{_LONG_INSTRUCTION}]>"
+    root = f'<w:document xmlns:w="{_W_NAMESPACE}"/>'
+
+    assert docx._declares_doctype(f"{declaration}{doctype}{root}".encode(encoding))
+    assert not docx._declares_doctype(f"{declaration}{root}".encode(encoding))
 
 
 def _notes_under_an_html_root(note: bytes) -> Callable[[bytes], bytes]:
@@ -1482,9 +1729,9 @@ def test_notes_in_a_part_whose_type_says_it_is_a_picture_still_count(
 def test_entities_in_notes_whose_type_says_they_are_a_picture_are_refused(
     tmp_path: Path,
 ) -> None:
-    """The notes aren't checked for entities with the parts that hold text, since their type
-    says they're a picture, so they're checked when they're read: the text after "&hero;"
-    would be lost."""
+    """The notes' DOCTYPE isn't checked with the parts that hold text, since their type says
+    they're a picture, so it's checked when they're read: the text after "&hero;" would be
+    lost."""
     path = _notes_typed_as_a_picture(_book_with_notes(tmp_path))
     _rewrite_part(
         path,
@@ -1500,6 +1747,38 @@ def test_entities_in_notes_whose_type_says_they_are_a_picture_are_refused(
     with pytest.raises(
         InvalidEbookError,
         match=r"^notes\.docx uses XML entities in word/footnotes\.xml, which Tomecast",
+    ):
+        read_docx(path)
+
+
+@pytest.mark.parametrize("media_type", ["image/png", "text/html"])
+def test_notes_python_docx_doesnt_parse_are_checked_for_any_doctype_as_they_are_read(
+    tmp_path: Path, media_type: str
+) -> None:
+    """Notes typed as a picture or as HTML are parsed only by the reader, and their DOCTYPE is
+    checked then, for all it can do, not only for entities: one that makes every note a
+    separator line lost them all."""
+    path = _book_with_notes(tmp_path)
+    _rewrite_part(
+        path,
+        "[Content_Types].xml",
+        lambda xml: re.sub(
+            rb'(PartName="/word/footnotes.xml" ContentType=")[^"]*"',
+            rb"\g<1>" + media_type.encode() + b'"',
+            xml,
+        ),
+    )
+    with zipfile.ZipFile(path) as archive:
+        types = archive.read("[Content_Types].xml")
+    assert f'/word/footnotes.xml" ContentType="{media_type}"'.encode() in types
+    _rewrite_part(
+        path,
+        "word/footnotes.xml",
+        _with_doctype("w:footnotes", '<!ATTLIST w:footnote w:type CDATA "separator">'),
+    )
+
+    with pytest.raises(
+        InvalidEbookError, match=rf"^notes\.docx has a DOCTYPE in word/footnotes\.xml {_NOT_READ}"
     ):
         read_docx(path)
 
