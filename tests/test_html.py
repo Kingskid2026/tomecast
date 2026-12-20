@@ -1,6 +1,7 @@
 """Tests for the single-file HTML reader. Every page is built here from public-domain text."""
 
 import base64
+import contextlib
 import random
 import time
 from html import escape
@@ -533,6 +534,186 @@ def test_entities_that_swell_into_too_much_text_are_refused_quickly(
         read_html(_write(tmp_path, page, "book.xhtml"))
 
     assert time.monotonic() - started < 5
+
+
+def _fastest_parse(source: bytes) -> float:
+    """The fastest of three parses, in seconds, so a moment of load on the machine can't skew
+    it. A parse may refuse the file: only its time counts here."""
+    times = []
+    for _ in range(3):
+        started = time.perf_counter()
+        with contextlib.suppress(InvalidEbookError):
+            parse_document(source, "book.xhtml")
+        times.append(time.perf_counter() - started)
+    return min(times)
+
+
+@pytest.mark.parametrize("where", ["subset", "body"])
+def test_unended_comments_beside_a_doctype_subset_take_linear_time(where: str) -> None:
+    # Each "<!--" with no "-->" after it made the subset and entity scans look for "-->" to the
+    # end of the text again, so the time grew with the square of the size: 48 KB took 3.4 s,
+    # and 1 MB would take about 25 minutes. 16 times the size should take about 16 times as
+    # long, never anything near the 256 times a square gives. Compared, not timed against a
+    # clock, so a busy machine doesn't fail it.
+    def page(size: int) -> bytes:
+        comments = "<!--x>" * (size // len("<!--x>"))
+        subset, body = (comments, "") if where == "subset" else ("", comments)
+        return (
+            f'<?xml version="1.0"?><!DOCTYPE html [<!ENTITY a "Alice">{subset}]>'
+            '<html xmlns="http://www.w3.org/1999/xhtml"><body><p>x &a; '
+            f"{body}</p></body></html>"
+        ).encode()
+
+    small = _fastest_parse(page(64_000))
+    large = _fastest_parse(page(1_000_000))
+
+    assert large < 64 * max(small, 0.001)
+
+
+def test_a_comment_that_never_ends_is_an_error_not_silently_lost(tmp_path: Path) -> None:
+    # HTML reads everything after a "<!--" with no "-->" as one comment, and the HTML parser
+    # did that without a word: this was read as "Alice was" alone.
+    markup = "<p>Alice was <!-- beginning to get very tired.</p><p>Down the Rabbit-Hole.</p>"
+
+    with pytest.raises(InvalidEbookError, match=r"book\.html has a comment that never ends"):
+        read_html(_write(tmp_path, _page(markup)))
+
+
+@pytest.mark.parametrize(
+    "tail", ["", "-", "--", "--!", "\n--", "\r\n--", "---", "<!-", "<!--", "<!", "--\n", "a-"]
+)
+def test_a_cut_off_file_whose_comment_never_ends_is_an_error_whatever_its_last_characters(
+    tmp_path: Path, tail: str
+) -> None:
+    # At the end of the file the HTML parser leaves a "-", "--" or "--!" out of the comment, so
+    # the comment didn't match the rest of the file, and this was read as "Alice was" alone.
+    markup = "<html><body><p>Alice was <!-- beginning to get very tired.</p><p>Down the Rabbit"
+
+    with pytest.raises(InvalidEbookError, match=r"book\.html has a comment that never ends"):
+        read_html(_write(tmp_path, markup + tail))
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        pytest.param("<!--</body></html>\n", id="end-tags"),
+        pytest.param("<!--</body>\n</html>--", id="end-tags-and-dashes"),
+        pytest.param("<!-- <br/> </body></html>", id="a-bare-tag"),
+    ],
+)
+def test_a_comment_that_never_ends_with_only_bare_tags_in_it_loses_nothing(
+    tmp_path: Path, tail: str
+) -> None:
+    book = read_html(_write(tmp_path, "<html><body><p>Alice was here.</p>" + tail))
+
+    assert book.chapters[0].paragraphs == ("Alice was here.",)
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        pytest.param("<!-- end of chapter</body></html>", id="words"),
+        pytest.param('<!-- <img alt="The White Rabbit"/></body></html>', id="an-alt-text"),
+        pytest.param("<!--&nbsp;</body></html>", id="an-entity"),
+        pytest.param("<!--</body></html", id="a-broken-tag"),
+    ],
+)
+def test_a_comment_that_never_ends_with_anything_but_bare_tags_in_it_is_an_error(
+    tmp_path: Path, tail: str
+) -> None:
+    # Words in it may be the book's own, so a doubtful comment is refused, never dropped.
+    with pytest.raises(InvalidEbookError, match=r"book\.html has a comment that never ends"):
+        read_html(_write(tmp_path, "<html><body><p>Alice was here.</p>" + tail))
+
+
+@pytest.mark.parametrize(
+    "markup",
+    [
+        pytest.param("<p>Alice <!-- a note --> was here.</p>", id="a-comment-that-ends"),
+        pytest.param("<p>Alice <!--> was here.</p>", id="an-empty-comment"),
+        pytest.param("<p>Alice <!-- a note --!> was here.</p>", id="ended-the-html-way"),
+        pytest.param('<p>Alice <img alt="<!--"/> was here.</p>', id="in-an-attribute"),
+        pytest.param('<script>var a = "<!--";</script><p>Alice was here.</p>', id="in-a-script"),
+    ],
+)
+def test_a_comment_mark_that_takes_no_text_is_read(tmp_path: Path, markup: str) -> None:
+    book = read_html(_write(tmp_path, _page(markup + "<p>Down the Rabbit-Hole.</p>")))
+
+    assert [" ".join(p.split()) for p in book.chapters[0].paragraphs] == [
+        "Alice was here.",
+        "Down the Rabbit-Hole.",
+    ]
+
+
+def test_a_comment_that_never_ends_with_only_space_after_it_loses_nothing(
+    tmp_path: Path,
+) -> None:
+    book = read_html(_write(tmp_path, _page("<p>Alice was here.</p>") + "<!-- \n "))
+
+    assert book.chapters[0].paragraphs == ("Alice was here.",)
+
+
+@pytest.mark.parametrize(
+    "markup",
+    [
+        pytest.param("<!-- c\n<html><body><p>Alice was here.</p></body></html>", id="before-html"),
+        pytest.param(
+            "<!DOCTYPE html>\n<!-- c\n<html><body><p>Alice was here.</p></body></html>",
+            id="after-a-doctype",
+        ),
+        pytest.param(
+            "<html><body><p>Intro.</p></body></html>\n<!-- c\n<p>More text here.</p>",
+            id="after-html",
+        ),
+        pytest.param("<html><body><p>Hi</p></body></html><!-- trailing note", id="a-note-after"),
+        pytest.param("<!-- Alice was here.", id="the-only-content"),
+    ],
+)
+def test_a_comment_that_never_ends_outside_the_html_element_is_an_error(markup: str) -> None:
+    # The check looked only inside <html>: a comment after it was lost without a word, and one
+    # before it made the whole file one comment, read as an empty page.
+    with pytest.raises(InvalidEbookError, match=r"book\.xhtml has a comment that never ends"):
+        parse_document(markup.encode(), "book.xhtml")
+
+
+@pytest.mark.parametrize(
+    "markup",
+    [
+        pytest.param("<html><body><p>Hi</p></body></html><!-- </body></html>\n", id="after-html"),
+        pytest.param("<!DOCTYPE html>\n<!-- \n", id="the-only-content"),
+    ],
+)
+def test_a_comment_that_never_ends_outside_the_html_element_with_no_text_loses_nothing(
+    markup: str,
+) -> None:
+    root = parse_document(markup.encode(), "book.xhtml")
+
+    assert "<!--" not in "".join(root.itertext())
+
+
+@pytest.mark.parametrize("start", ["<!-", "<!", "<?", "</", "</3", "<![CDATA["])
+def test_a_cut_off_file_whose_bogus_comment_never_ends_is_an_error(start: str) -> None:
+    # HTML reads "<!" without "--", "<?" and "</" before something that isn't a letter as a
+    # comment up to the next ">". With no ">" after it, the rest of the file was lost without
+    # a word: this was read as "Intro. Down" alone.
+    markup = f"<p>Intro.</p><p>Down {start} the Rabbit-Hole, and Alice was tired"
+
+    with pytest.raises(InvalidEbookError, match=r"book\.xhtml has a comment that never ends"):
+        parse_document(markup.encode(), "book.xhtml")
+
+
+@pytest.mark.parametrize(
+    "markup",
+    [
+        pytest.param("<p>Alice was here.</p><![if !supportLists]>.<![endif]>", id="word-html"),
+        pytest.param("<p>Alice was here, x < y", id="a-less-than-sign"),
+        pytest.param("<p>Alice was here.</p><? a note ?>", id="an-ended-instruction"),
+    ],
+)
+def test_a_bogus_comment_that_ends_or_a_lone_less_than_sign_is_read(markup: str) -> None:
+    root = parse_document(markup.encode(), "book.xhtml")
+
+    assert "Alice was here" in "".join(root.itertext())
 
 
 def test_xhtml_and_sloppy_html_both_parse(tmp_path: Path) -> None:

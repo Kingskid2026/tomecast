@@ -38,7 +38,7 @@ from __future__ import annotations
 import io
 import re
 import unicodedata
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from html import escape
 from html.entities import html5
@@ -1349,10 +1349,10 @@ _PROLOG_ITEM = re.compile(r"\s+|<\?.*?\?>|<!--.*?-->", re.DOTALL)
 _DOCTYPE = re.compile(r"<!DOCTYPE\b", re.IGNORECASE)
 _DOCTYPE_PART = re.compile(r"""["'\[>]""")  # a quoted string, the internal subset, or the end
 # What an internal subset holds: whitespace, comments, processing instructions, parameter
-# entity references and declarations (which may hold quoted strings).
-_SUBSET_ITEM = re.compile(
-    r"""\s+|<!--.*?-->|<\?.*?\?>|%[^\s%;]+;|<!(?:[^>"']|"[^"]*"|'[^']*')*>""", re.DOTALL
-)
+# entity references and declarations (which may hold quoted strings). Comments and processing
+# instructions are found by _subset_item_end, which looks for each end only once (see _Ends);
+# these are the other items.
+_SUBSET_OTHER_ITEM = re.compile(r"""\s+|%[^\s%;]+;|<!(?:[^>"']|"[^"]*"|'[^']*')*>""")
 _SUBSET_END = re.compile(r"\]\s*>")
 # The same items, read strictly, as XML reads them (see doctype_subset): a declaration can't
 # start "<!--", which always starts a comment.
@@ -1365,11 +1365,10 @@ _TEXT_ENTITY = re.compile(r"""<!ENTITY\s+[^\s%&;<>"']+\s+(?:"([^"]*)"|'([^']*)')
 # Text without markup or entity references, apart from character references and the five
 # predefined entities, so its expansion can't nest or hide anything.
 _PLAIN_ENTITY_TEXT = re.compile(r"(?:[^&<%]|&#[0-9]+;|&#x[0-9a-fA-F]+;|&(?:amp|lt|gt|quot|apos);)*")
-# An entity reference, or a comment, processing instruction or CDATA section, where XML never
-# expands one (and a comment is never read), so a reference there is left alone.
-_ENTITY_REFERENCE_OR_UNEXPANDED = re.compile(
-    r"""<!--.*?-->|<\?.*?\?>|<!\[CDATA\[.*?\]\]>|&([^\s#%&;<>"'=/]+);""", re.DOTALL
-)
+# An entity reference, or the start of a comment, processing instruction or CDATA section,
+# where XML never expands one (and a comment is never read), so a reference there is left alone.
+# Where each of those ends is found by _Ends.
+_REFERENCE_OR_UNEXPANDED_START = re.compile(r"""<!--|<\?|<!\[CDATA\[|&([^\s#%&;<>"'=/]+);""")
 # The entities the HTML parser knows, by name: HTML's own list, which takes in the W3C's XHTML
 # entity sets ("xhtml-lat1.ent", "xhtml-symbol.ent" and "xhtml-special.ent").
 _HTML_ENTITIES = frozenset(entity.removesuffix(";") for entity in html5)
@@ -1441,7 +1440,78 @@ def parse_document(data: bytes, name: str) -> etree._Element:
     fatal = next((e for e in parser.error_log if e.level == etree.ErrorLevels.FATAL), None)
     if fatal is not None:
         raise InvalidEbookError(_unparsed(name, fatal))
+    if _comment_takes_the_rest(source):
+        raise InvalidEbookError(
+            f'{name} has a comment that never ends (a "<!--" with no "-->" after it, or a '
+            '"<!" or "<?" with no ">"), so the text after it can\'t be read'
+        )
     return readable_tree(root)
+
+
+def _comment_takes_the_rest(source: bytes) -> bool:
+    """Whether the HTML parser reads the rest of a file, words and all, as a comment that never
+    ends.
+
+    HTML reads everything after a "<!--" with no "-->" as one comment, and the HTML parser
+    does that without a word, so "Two <!--x> and more.</p><p>Three." loses "and more. Three."
+    A "bogus" comment (a "<!" without "--", a "<?", or a "</" before something that isn't a
+    letter) ends at the next ">", so in a cut-off file one with no ">" after it takes the rest
+    too. Such a comment starts at the last "<!--" in the file, with no "-->" after it, or after
+    the last ">", so a file with neither isn't parsed again. One with one is parsed again with
+    its comments kept, to see whether a comment really holds the rest (a "<!--" in a script or
+    an attribute is no comment). The comment may be anywhere: in the root element, before it
+    or after it (after "</html>"), or the whole file, with no element at all (see
+    :func:`_all_comments`). At the end of the file the parser leaves out a "-", "--" or "--!"
+    (which could have started the comment's end) from the comment, so the rest is compared
+    without one too. A comment that holds nothing but space and bare tags (like
+    "</body></html>") loses nothing (see :func:`_holds_text`).
+    """
+    last = source.rfind(b"<!--")
+    unended = last >= 0 and source.find(b"-->", last + len(b"<!--")) < 0
+    if not unended and b"<" not in source[source.rfind(b">") + 1 :]:
+        return False
+    rest = source.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    rests = [rest] + [
+        rest.removesuffix(end) for end in _UNENDED_COMMENT_TAILS if rest.endswith(end)
+    ]
+    return any(
+        comment.text and _holds_text(comment.text) and any(r.endswith(comment.text) for r in rests)
+        for comment in _all_comments(source)
+    )
+
+
+def _all_comments(source: bytes) -> Iterator[etree._Element]:
+    """Every comment the HTML parser reads in a file: in its root element, and before and after
+    it.
+
+    A file that holds nothing but comments (and its XML declaration and DOCTYPE) has no root
+    element, so there's no tree to find them in. It's parsed again inside an ``<html>``, which
+    the parser reads the comments into. That changes nothing in a comment, which ends where
+    it ended before.
+    """
+    parser = lxml.html.HTMLParser(
+        encoding="utf-8", no_network=True, huge_tree=False, remove_comments=False, remove_pis=True
+    )
+    root = etree.fromstring(source, parser)
+    if root is None:
+        root = etree.fromstring(b"<html>" + source, parser)
+    yield from root.itersiblings(etree.Comment, preceding=True)
+    yield from root.iter(etree.Comment)
+    yield from root.itersiblings(etree.Comment)
+
+
+# What the HTML parser leaves out of a comment that never ends, at the end of the file: the
+# start of a "-->" or "--!>" it never got to.
+_UNENDED_COMMENT_TAILS = ("-", "--", "--!")
+# A tag with no attributes, like "</p>" or "<br/>", which holds no text.
+_BARE_TAG = re.compile(r"</?[A-Za-z][A-Za-z0-9:-]*\s*/?>")
+
+
+def _holds_text(markup: str) -> bool:
+    """Whether markup holds anything but space and bare tags: any text, entity, attribute (an
+    ``alt`` is read) or broken tag counts, so a doubtful case is taken to hold text."""
+    left = _BARE_TAG.sub("", markup)
+    return left != "" and not left.isspace()
 
 
 def _unparsed(name: str, error: etree._LogEntry) -> str:
@@ -1544,11 +1614,8 @@ def _expand_internal_subset(text: str, name: str) -> str:
             refused.add(entity_name)
     added = 0
 
-    def expand(reference: re.Match[str]) -> str:
+    def expand(entity_name: str) -> str:
         nonlocal added
-        entity_name = reference.group(1)
-        if entity_name is None:
-            return reference.group()  # a comment, processing instruction or CDATA section
         if entity_name in refused:
             raise InvalidEbookError(
                 f"{name} uses the XML entity &{entity_name};, whose text Tomecast can't read "
@@ -1563,7 +1630,7 @@ def _expand_internal_subset(text: str, name: str) -> str:
                     f"{name} uses the XML entity &{entity_name};, which it may define through "
                     "a parameter entity, whose definitions Tomecast doesn't read"
                 )
-            return reference.group()  # an HTML entity like &nbsp;, for the parsers
+            return f"&{entity_name};"  # an HTML entity like &nbsp;, for the parsers
         added += len(value)
         if added > _MAX_ENTITY_TEXT:
             raise InvalidEbookError(
@@ -1571,8 +1638,63 @@ def _expand_internal_subset(text: str, name: str) -> str:
             )
         return value
 
-    body = _ENTITY_REFERENCE_OR_UNEXPANDED.sub(expand, text[end:])
+    body = _expand_references(text[end:], expand)
     return text[:open_bracket].rstrip() + ">" + body
+
+
+def _expand_references(text: str, expand: Callable[[str], str]) -> str:
+    """Put ``expand(name)`` in place of each entity reference (``&name;``) in the text, except
+    in comments, processing instructions and CDATA sections, which are left as they are.
+
+    One that never ends ("<!--" with no "-->" after it) isn't one: the references after it are
+    expanded all the same, as they always have been (the parsers then refuse or recover from
+    the damaged markup). The text is looked through once (see :class:`_Ends`).
+    """
+    ends = _Ends(text)
+    expanded = io.StringIO()  # written as it goes, so a text of many references can't swell
+    written = 0  # how much of the text is written
+    position = 0  # where to look on from
+    while (found := _REFERENCE_OR_UNEXPANDED_START.search(text, position)) is not None:
+        entity_name = found.group(1)
+        if entity_name is not None:
+            expanded.write(text[written : found.start()])
+            expanded.write(expand(entity_name))
+            written = position = found.end()
+            continue
+        end = ends.end(found.group(), found.start())
+        position = found.start() + 1 if end < 0 else end  # left as it is
+    expanded.write(text[written:])
+    return expanded.getvalue()
+
+
+class _Ends:
+    """Where the comments, processing instructions and CDATA sections in a text end, with each
+    end looked for only once.
+
+    A regular expression like ``<!--.*?-->`` looks to the end of the text for "-->" each time a
+    comment that never ends starts, so a text of many of those took time that grows with the
+    square of its size (a 1 MB file, about 25 minutes). An end mark that isn't found after one
+    place isn't found after any later place either, so that's remembered; and an end that is
+    found closes its item, which is never looked through again.
+    """
+
+    def __init__(self, text: str) -> None:
+        self._text = text
+        self._missing: dict[str, int] = {}  # each end mark, and a place it isn't found after
+
+    def end(self, start_mark: str, start: int) -> int:
+        """Where the item that starts with ``start_mark`` ("<!--", "<?" or "<![CDATA[") at
+        ``start`` ends (just past its end mark), or -1 if it never ends."""
+        end_mark = _UNEXPANDED_ENDS[start_mark]
+        position = start + len(start_mark)
+        missing = self._missing.get(end_mark)
+        if missing is not None and position >= missing:
+            return -1
+        end = self._text.find(end_mark, position)
+        if end < 0:
+            self._missing[end_mark] = position
+            return -1
+        return end + len(end_mark)
 
 
 def _internal_subset(text: str, name: str) -> tuple[int, list[str], int] | None:
@@ -1589,14 +1711,33 @@ def _internal_subset(text: str, name: str) -> tuple[int, list[str], int] | None:
         return None
     position = open_bracket + 1
     items: list[str] = []
-    while (item := _SUBSET_ITEM.match(text, position)) is not None:
-        if not item.group().isspace():
-            items.append(item.group())
-        position = item.end()
+    ends = _Ends(text)
+    while (item_end := _subset_item_end(text, position, ends)) is not None:
+        item = text[position:item_end]
+        if not item.isspace():
+            items.append(item)
+        position = item_end
     end = _SUBSET_END.match(text, position)
     if end is None:
         raise InvalidEbookError(f"{name} has a damaged DOCTYPE, so its XML entities can't be read")
     return open_bracket, items, end.end()
+
+
+def _subset_item_end(text: str, position: int, ends: _Ends) -> int | None:
+    """Where the internal subset item at ``position`` ends, or None if there's none there.
+
+    A comment or processing instruction ends at its first "-->" or "?>". A "<!--" that never
+    ends is read as a declaration if it can be (up to its first ">", as it always has been),
+    and a "<?" that never ends ends the items.
+    """
+    for start_mark in ("<!--", "<?"):
+        if text.startswith(start_mark, position):
+            end = ends.end(start_mark, position)
+            if end >= 0:
+                return end
+            break
+    item = _SUBSET_OTHER_ITEM.match(text, position)
+    return None if item is None else item.end()
 
 
 def _subset_start(text: str, position: int) -> int | None:
