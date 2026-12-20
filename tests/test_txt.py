@@ -1557,8 +1557,11 @@ def test_titles_a_contents_list_names_start_chapters(tmp_path: Path) -> None:
 def test_cleanup_skips_the_title_page_and_contents_of_titled_stories(tmp_path: Path) -> None:
     result = clean(read_txt(_write(tmp_path, GRIMM)))
 
-    assert result.matter[:4] == (Matter.FRONT, Matter.CONTENTS, Matter.FRONT, None)
-    assert [result.book.chapters[i].title for i in result.kept][:2] == [
+    # The line over the first story isn't the book's title ("Grimms' Fairy Tales"), so
+    # cleanup reads it as the heading over the stories.
+    assert result.matter[:4] == (Matter.FRONT, Matter.CONTENTS, None, None)
+    assert [result.book.chapters[i].title for i in result.kept][:3] == [
+        "",
         "THE GOLDEN BIRD",
         "HANS IN LUCK",
     ]
@@ -1929,57 +1932,69 @@ def test_text_before_the_first_title_is_titled_by_a_line_standing_alone_over_it(
 
 
 @pytest.mark.parametrize(
-    "opening",
+    ("opening", "joined"),
     [
         # Walden's epigraph runs over lines, so no line of it stands alone.
         pytest.param(
             '    _"I do not propose to write an ode to dejection, but to brag as\n'
             "    lustily as chanticleer in the morning, standing on his roost,\n"
             '    if only to wake my neighbors up."_',
+            False,
             id="epigraph",
         ),
         # A line in quotation marks is an epigraph, not a title.
         pytest.param(
             '"I do not propose to write an ode to dejection."\n\nHenry David Thoreau',
+            False,
             id="quoted-line",
         ),
         # Poe's redactor's note.
         pytest.param(
             "[Redactor\u2019s Note\u2014Some endnotes are by Poe and some were added by\n"
             "Griswold. In this volume the notes are at the end.]",
+            False,
             id="note",
         ),
-        pytest.param("[Illustration]\n\nThe golden bird in its cage.", id="illustration"),
-        pytest.param("these are the tales\n\nThe Golden Bird is first.", id="lowercase"),
-        # A title cleanup takes for front or back matter could get the section skipped by
-        # itself, and a numbered one would change how cleanup reads the whole book.
+        pytest.param("[Illustration]\n\nThe golden bird in its cage.", False, id="illustration"),
+        pytest.param("these are the tales\n\nThe Golden Bird is first.", False, id="lowercase"),
+        # A numbered title would change how cleanup reads the whole book, so it titles
+        # nothing.
+        pytest.param("IV.\n\nThe golden bird in its cage.", False, id="numbered"),
+        # A title cleanup takes for front matter could get the section skipped by itself.
+        # Untitled, cleanup still takes a copyright notice or a dedication for front matter.
         pytest.param(
             "Copyright, 1905, by Charles Scribner\u2019s Sons\n\nAll rights reserved.",
+            True,
             id="copyright",
         ),
-        pytest.param("DEDICATION\n\nTo my mother.", id="dedication"),
-        pytest.param("IV.\n\nThe golden bird in its cage.", id="numbered"),
+        pytest.param("DEDICATION\n\nTo my mother.", True, id="dedication"),
     ],
 )
-def test_short_untitled_text_before_the_first_title_is_read_with_the_first_story(
-    tmp_path: Path, opening: str
+def test_short_untitled_text_before_the_first_title_is_read(
+    tmp_path: Path, opening: str, joined: bool
 ) -> None:
-    """Short and untitled, the text between the list and the first title would be front
-    matter to cleanup. On its own it could be an epigraph, a note or a first poem whose
-    heading wasn't found, so it isn't a section of its own: the first story's section starts
-    with it, and its heading stays a line where it was printed."""
+    """The text between the list and the first title could be an epigraph, a note or a first
+    poem whose heading wasn't found. Cleanup reads short untitled text unless its text says
+    it's front matter, so that text is a section of its own. When cleanup would skip it, it
+    isn't: the first story's section starts with it, and the story's heading stays a line
+    where it was printed. Either way, all of it is read."""
     text = _opening_then_titles(opening)
 
     book = read_txt(_write(tmp_path, text))
     result = clean(book)
 
-    assert titles_of(book) == ["Contents", "", "HANS IN LUCK"]
-    assert book.chapters[1].paragraphs[-2:] == ("THE GOLDEN BIRD", GOLDEN_BIRD)
-    assert result.matter == (Matter.CONTENTS, None, None)
-    assert result.book.chapters[1].paragraphs[-2:] == ("THE GOLDEN BIRD", GOLDEN_BIRD)
-    assert _letters(" ".join(result.book.chapters[1].paragraphs)) in _letters(
-        _spoken(text, tmp_path)
-    )
+    if joined:
+        assert titles_of(book) == ["Contents", "", "HANS IN LUCK"]
+        assert book.chapters[1].paragraphs[-2:] == ("THE GOLDEN BIRD", GOLDEN_BIRD)
+        assert result.matter == (Matter.CONTENTS, None, None)
+        assert result.book.chapters[1].paragraphs[-2:] == ("THE GOLDEN BIRD", GOLDEN_BIRD)
+    else:
+        assert titles_of(book) == ["Contents", "", "THE GOLDEN BIRD", "HANS IN LUCK"]
+        assert result.matter == (Matter.CONTENTS, None, None, None)
+        assert result.book.chapters[2].paragraphs == (GOLDEN_BIRD,)
+    spoken = _letters(_spoken(text, tmp_path))
+    assert _letters(" ".join(result.book.chapters[1].paragraphs)) in spoken
+    assert _letters(GOLDEN_BIRD) in spoken
     _assert_no_words_lost(text, book)
 
 
@@ -2023,7 +2038,9 @@ def test_a_copyright_line_over_a_long_preface_doesnt_title_it(tmp_path: Path, li
 
     assert titles_of(book) == ["", "CONTENTS:", "", "THE GOLDEN BIRD", "HANS IN LUCK", "THE WOLF"]
     assert book.chapters[2].paragraphs == (line, PREFACE)
-    assert result.matter[:3] == (Matter.FRONT, Matter.CONTENTS, None)
+    # With no "Title:" header and no author's line, cleanup can't tell the title page's one
+    # line is the book's title, so it reads it.
+    assert result.matter[:3] == (None, Matter.CONTENTS, None)
     assert PREFACE in _spoken(text, tmp_path)
     _assert_no_words_lost(text, book)
 
@@ -2148,9 +2165,8 @@ def _poems(header: str, entries: Sequence[str], bodies: Sequence[str], end: str 
 
 def test_a_short_first_poem_titled_like_the_book_is_read(tmp_path: Path) -> None:
     """The review's first case: in "The Lake Swans and Other Poems", the 61-word title poem
-    comes first. As a section of its own, cleanup would take it for a title page (its title
-    is part of the book's) and skip it. So it isn't one: it takes in the next poem, whose
-    heading stays a line where it was printed."""
+    comes first. Its title is part of the book's, but it holds lines of the book's own, so
+    cleanup doesn't take it for a title page. It's a section of its own, and read."""
     text = _poems(
         "Title: The Lake Swans and Other Poems",
         ["The Lake Swans", "The Old Mill", "Evening"],
@@ -2163,9 +2179,9 @@ def test_a_short_first_poem_titled_like_the_book_is_read(tmp_path: Path) -> None
     book = read_txt(_write(tmp_path, text))
     result = clean(book)
 
-    assert titles_of(book) == ["", "CONTENTS", "THE LAKE SWANS", "EVENING"]
-    assert paragraphs_of(book)[2] == [*_stanzas(THE_SHEPHERD), "THE OLD MILL", PREFACE]
-    assert result.matter == (Matter.FRONT, Matter.CONTENTS, None, None)
+    assert titles_of(book) == ["", "CONTENTS", "THE LAKE SWANS", "THE OLD MILL", "EVENING"]
+    assert paragraphs_of(book)[2] == _stanzas(THE_SHEPHERD)
+    assert result.matter == (Matter.FRONT, Matter.CONTENTS, None, None, None)
     spoken = _spoken(text, tmp_path)
     for stanza in _stanzas(THE_SHEPHERD):
         assert stanza in spoken
@@ -2254,8 +2270,8 @@ def test_a_short_first_poem_whose_heading_isnt_found_is_read(
 ) -> None:
     """The review's case from Blake: the first poem's heading isn't found as one, so the
     poem is the text between the list and the first title found. A line that says a title
-    the list names titles it, even with no blank line under it. Untitled, it would be short
-    front matter, so it takes in the next poem instead of being skipped."""
+    the list names titles it, even with no blank line under it. A title cleanup could skip a
+    poem by titles nothing, and cleanup reads the poem untitled, heading and all."""
     entry = first.split("\n")[0].title()
     text = _poems(
         "Title: Songs of Innocence",
@@ -2265,8 +2281,7 @@ def test_a_short_first_poem_whose_heading_isnt_found_is_read(
     book = read_txt(_write(tmp_path, text))
     result = clean(book)
 
-    expected = ["", "CONTENTS", title, "INFANT JOY", "NIGHT"]
-    assert titles_of(book) == (expected if title else [*expected[:3], "NIGHT"])
+    assert titles_of(book) == ["", "CONTENTS", title, "INFANT JOY", "NIGHT"]
     assert result.matter[:2] == (Matter.FRONT, Matter.CONTENTS)
     assert set(result.matter[2:]) == {None}
     spoken = _spoken(text, tmp_path)
@@ -2355,9 +2370,9 @@ def test_a_section_titled_dedication_is_read_whatever_it_holds(
 def test_a_short_first_poem_titled_just_like_the_book_is_read(
     tmp_path: Path, header: str, poem: str
 ) -> None:
-    """A title poem whose title is the whole of the book's title: cleanup would take it for a
-    half-title page and skip it under 100 words. It's a poem the list names, so it takes in
-    the next poem, and all of it is read."""
+    """A title poem whose title is the whole of the book's title, under 100 words. It holds
+    lines of the book's own, so cleanup doesn't take it for a half-title page. It's a
+    section of its own, and all of it is read."""
     text = _poems(
         header,
         ["The Lake Swans", "The Old Mill", "Evening"],
@@ -2365,8 +2380,8 @@ def test_a_short_first_poem_titled_just_like_the_book_is_read(
     )
     book = read_txt(_write(tmp_path, text))
 
-    assert titles_of(book) == ["", "CONTENTS", "THE LAKE SWANS", "EVENING"]
-    assert clean(book).matter == (Matter.FRONT, Matter.CONTENTS, None, None)
+    assert titles_of(book) == ["", "CONTENTS", "THE LAKE SWANS", "THE OLD MILL", "EVENING"]
+    assert clean(book).matter == (Matter.FRONT, Matter.CONTENTS, None, None, None)
     _all_spoken(text, tmp_path)
     _assert_no_words_lost(text.split("***")[-1], book)
 
@@ -2387,7 +2402,7 @@ def test_a_line_in_capitals_before_the_first_title_is_read_unless_its_the_books_
 ) -> None:
     """A lone line in capitals between the list and the first title is a half-title, which
     cleanup may skip, only when it repeats the book's title. An epigraph or a motto in
-    capitals is read with the first poem."""
+    capitals is read, as a section of its own."""
     text = _poems(
         "Title: Hill Songs",
         ["The Old Mill", "Evening", "Swans"],
@@ -2400,7 +2415,8 @@ def test_a_line_in_capitals_before_the_first_title_is_read_unless_its_the_books_
     book = read_txt(_write(tmp_path, text))
     result = clean(book)
 
-    assert titles_of(book)[3:] == ["EVENING", "SWANS"]
+    assert titles_of(book) == ["", "CONTENTS", "", "THE OLD MILL", "EVENING", "SWANS"]
+    assert book.chapters[2].paragraphs == (line,)
     assert result.matter[:2] == (Matter.FRONT, Matter.CONTENTS)
     assert set(result.matter[2:]) == {None}
     assert _letters(line) in _letters(_spoken(text, tmp_path))
@@ -2409,19 +2425,24 @@ def test_a_line_in_capitals_before_the_first_title_is_read_unless_its_the_books_
 
 
 @pytest.mark.parametrize(
-    ("header", "line"),
+    ("header", "line", "kind"),
     [
+        # Not the book's title word for word, so cleanup reads it as the heading over the
+        # stories. It's still a section of its own: the reader would let cleanup skip it.
         pytest.param(
-            "Title: Grimms\u2019 Fairy Tales", "THE BROTHERS GRIMM FAIRY TALES", id="grimm"
+            "Title: Grimms\u2019 Fairy Tales",
+            "THE BROTHERS GRIMM FAIRY TALES",
+            None,
+            id="grimm",
         ),
-        pytest.param("Title: Utopia", "UTOPIA", id="utopia"),
-        pytest.param("Title: Utopia", "UTOPIA.", id="full-stop"),
+        pytest.param("Title: Utopia", "UTOPIA", Matter.FRONT, id="utopia"),
+        pytest.param("Title: Utopia", "UTOPIA.", Matter.FRONT, id="full-stop"),
         # With no Gutenberg header, the title page's first line is the book's title.
-        pytest.param("", "THE BROTHERS GRIMM FAIRY TALES", id="no-header"),
+        pytest.param("", "THE BROTHERS GRIMM FAIRY TALES", None, id="no-header"),
     ],
 )
 def test_a_half_title_before_the_first_title_may_be_skipped(
-    tmp_path: Path, header: str, line: str
+    tmp_path: Path, header: str, line: str, kind: Matter | None
 ) -> None:
     title = header.removeprefix("Title: ") or "Grimms\u2019 Fairy Tales"
     text = (
@@ -2434,7 +2455,7 @@ def test_a_half_title_before_the_first_title_may_be_skipped(
 
     assert titles_of(book) == ["", "CONTENTS", "", "THE GOLDEN BIRD", "HANS IN LUCK"]
     assert book.chapters[2].paragraphs == (line,)
-    assert result.matter == (Matter.FRONT, Matter.CONTENTS, Matter.FRONT, None, None)
+    assert result.matter == (Matter.FRONT, Matter.CONTENTS, kind, None, None)
     _assert_no_words_lost(text.split("***")[-1], book)
 
 
