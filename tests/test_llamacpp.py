@@ -262,6 +262,51 @@ def test_the_card_is_the_voice_engine_s_matched_by_name_not_number() -> None:
     assert device_for(replace(NVIDIA, description="Intel Arc A770"), devices) is None
 
 
+RTX_3090 = "NVIDIA GeForce RTX 3090"
+
+
+def _twin(index: int, free_gb: int, description: str = RTX_3090, kind: str = "gpu") -> GpuDevice:
+    return GpuDevice(index, f"Vulkan{index}", description, kind, free_gb * 10**9, 26 * 10**9)
+
+
+def test_two_of_the_same_card_are_told_apart() -> None:
+    """Two RTX 3090s: the voice engine picked Vulkan1 (the most free memory), so OCR goes
+    there too, not to the first card of that name, which may be nearly full."""
+    devices = [
+        LlamaDevice("Vulkan0", RTX_3090, 24822, 2000),
+        LlamaDevice("Vulkan1", RTX_3090, 24822, 22800),
+    ]
+    voice = _twin(1, 23)
+    # The bug report's repro: no listing from the voice engine to line them up with.
+    assert device_for(voice, devices) == devices[1]
+    # With it, by place among the cards of that model, whatever their free memory says.
+    listed = [_twin(0, 2), voice]
+    assert device_for(voice, devices, listed) == devices[1]
+    assert device_for(listed[0], devices, listed) == devices[0]
+    roomy_first = [LlamaDevice("Vulkan0", RTX_3090, 24822, 22800), devices[0]]
+    assert device_for(voice, roomy_first, listed) == roomy_first[1]
+
+
+def test_twin_cards_are_matched_by_place_when_the_builds_number_them_differently() -> None:
+    """audio.cpp lists a built-in GPU first, llama.cpp skips it: the second 3090 is Vulkan2
+    to one and Vulkan1 to the other. Its place among the 3090s says which it is."""
+    listed = [_twin(0, 14, "AMD Radeon 860M Graphics", "igpu"), _twin(1, 20), _twin(2, 23)]
+    devices = [
+        LlamaDevice("Vulkan0", RTX_3090, 24822, 20000),
+        LlamaDevice("Vulkan1", RTX_3090, 24822, 23000),
+    ]
+    assert device_for(listed[2], devices, listed) == devices[1]
+    assert device_for(listed[1], devices, listed) == devices[0]
+    # Not as many as the voice engine lists: they can't be lined up, so the most free memory.
+    assert device_for(listed[1], devices[:1] + devices, listed) == devices[1]
+
+
+def test_a_single_card_still_matches_by_its_name() -> None:
+    devices = parse_devices(LISTING)
+    assert device_for(NVIDIA, devices, [NVIDIA]) == devices[0]
+    assert device_for(NVIDIA, devices[1:], [NVIDIA]) is None
+
+
 def test_the_vulkan_build_is_downloaded_for_the_card_and_the_cpu_build_otherwise() -> None:
     assert llamacpp.build_for(True) is manifest.LLAMACPP_VULKAN
     assert llamacpp.build_for(False) is manifest.LLAMACPP_CPU
@@ -278,25 +323,84 @@ def _builds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, cpu: bool, vulka
     monkeypatch.setattr(llamacpp, "executable", lambda asset, root: programs[asset])
 
 
+def _voice_lists(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cards: list[GpuDevice] | None
+) -> None:
+    """The voice engine's Vulkan build is installed and lists ``cards``."""
+    monkeypatch.setattr(llamacpp, "build_in_use", lambda asset, root: tmp_path / "audiocpp")
+    monkeypatch.setattr(llamacpp, "list_devices", lambda *args, **kwargs: cards)
+
+
 def test_placement_follows_the_voice_engine_s_card(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _builds(tmp_path, monkeypatch, cpu=False, vulkan=True)
-    monkeypatch.setattr(llamacpp, "voice_card", lambda root, use_gpu: NVIDIA if use_gpu else None)
-    monkeypatch.setattr(llamacpp, "llama_devices", lambda program: parse_devices(LISTING))
+    _voice_lists(monkeypatch, tmp_path, [NVIDIA])
+    monkeypatch.setattr(llamacpp, "llama_devices", lambda *args: parse_devices(LISTING))
     vulkan = tmp_path / "vulkan" / "llama-server"
     assert llamacpp.placement(tmp_path, True) == Placement(vulkan, "Vulkan0", NVIDIA.description)
-    # Not wanted, or no card the voice engine would use: the CPU, with the build that's there.
+    # Not wanted: the CPU, with the build that's there, and nothing to explain.
     assert llamacpp.placement(tmp_path, False) == Placement(vulkan)
-    monkeypatch.setattr(llamacpp, "voice_card", lambda root, use_gpu: None)
-    assert llamacpp.placement(tmp_path, True) == Placement(vulkan)
+    # No card the voice engine would use: the CPU, and why.
+    _voice_lists(monkeypatch, tmp_path, [])
+    assert llamacpp.placement(tmp_path, True) == Placement(vulkan, reason=llamacpp.NO_CARD_NOTE)
+
+
+def test_placement_says_why_the_card_wanted_isn_t_used(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _builds(tmp_path, monkeypatch, cpu=True, vulkan=True)
+    cpu = tmp_path / "cpu" / "llama-server"
+    monkeypatch.setattr(llamacpp, "llama_devices", lambda *args: parse_devices(LISTING))
+    _voice_lists(monkeypatch, tmp_path, None)  # the voice engine's listing failed at once
+    assert llamacpp.placement(tmp_path, True) == Placement(
+        cpu, reason=llamacpp.CARD_NOT_LISTED_NOTE
+    )
+    _voice_lists(monkeypatch, tmp_path, [replace(NVIDIA, description="Intel Arc A770")])
+    assert llamacpp.placement(tmp_path, True) == Placement(cpu, reason=llamacpp.CARD_NOT_SEEN_NOTE)
+    monkeypatch.setattr(llamacpp, "build_in_use", lambda asset, root: None)
+    assert llamacpp.placement(tmp_path, True) == Placement(cpu, reason=llamacpp.NO_VOICE_BUILD_NOTE)
+    _builds(tmp_path, monkeypatch, cpu=True, vulkan=False)
+    assert llamacpp.placement(tmp_path, True) == Placement(cpu, reason=llamacpp.NO_LLAMA_BUILD_NOTE)
+
+
+def test_a_card_listing_past_its_time_limit_reads_on_the_cpu_and_says_why(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On a busy machine llama-server took 41-76 s to list the cards: past the limit, the
+    CPU is used and the reason is given, instead of a silent fall back."""
+    _builds(tmp_path, monkeypatch, cpu=False, vulkan=True)
+    _voice_lists(monkeypatch, tmp_path, [NVIDIA])
+    monkeypatch.setattr(llamacpp, "LISTING_TIMEOUT", 0.3)
+    monkeypatch.setenv("FAKE_DEVICES", LISTING)
+    monkeypatch.setenv("FAKE_LIST_DELAY", "30")
+    began = time.monotonic()
+    where = llamacpp.placement(tmp_path, True)
+    assert time.monotonic() - began < 10  # stopped at the limit, not after 30 s
+    vulkan = tmp_path / "vulkan" / "llama-server"
+    assert where == Placement(vulkan, reason=llamacpp.CARD_NO_ANSWER_NOTE)
+    # The same listing in time: the card.
+    monkeypatch.setenv("FAKE_LIST_DELAY", "0")
+    monkeypatch.setattr(llamacpp, "LISTING_TIMEOUT", 60.0)
+    assert llamacpp.placement(tmp_path, True) == Placement(vulkan, "Vulkan0", NVIDIA.description)
+
+
+def test_the_card_listing_waits_long_enough_for_a_busy_machine() -> None:
+    assert llamacpp.LISTING_TIMEOUT >= 100  # 76 s was seen at a load average of ~120
+
+
+def test_a_cancel_stops_the_card_listing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    program = fake_server(tmp_path)
+    monkeypatch.setenv("FAKE_LIST_DELAY", "30")
+    began = time.monotonic()
+    assert llamacpp.llama_devices(program, 60, cancelled=lambda: True) is None
+    assert time.monotonic() - began < 10
 
 
 def test_placement_prefers_the_cpu_build_on_the_cpu_and_needs_one(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _builds(tmp_path, monkeypatch, cpu=True, vulkan=True)
-    monkeypatch.setattr(llamacpp, "voice_card", lambda root, use_gpu: None)
     assert llamacpp.placement(tmp_path, False) == Placement(tmp_path / "cpu" / "llama-server")
     _builds(tmp_path, monkeypatch, cpu=False, vulkan=False)
     assert llamacpp.placement(tmp_path, True) is None

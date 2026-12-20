@@ -11,7 +11,8 @@ set through the environment (``ServerConfig.extra_env``):
 * ``FAKE_DELAY``: seconds between pieces (to stop a reply part way).
 * ``FAKE_RECORD``: a file to write the command line, the API key it was given and each
   request's body to, as JSON lines.
-* ``FAKE_DEVICES``: what ``--list-devices`` prints.
+* ``FAKE_DEVICES``: what ``--list-devices`` prints. ``FAKE_LIST_DELAY``: seconds to wait
+  first (a busy machine).
 * ``FAKE_FAIL_START``: exit at once, as if the model didn't load (``card``: only when it's
   given a graphics device, as when the card runs out of memory).
 
@@ -38,6 +39,7 @@ def note(entry):
 
 
 if "--list-devices" in sys.argv:
+    time.sleep(float(os.environ.get("FAKE_LIST_DELAY", "0")))
     print("Available devices:")
     print(os.environ.get("FAKE_DEVICES", ""))
     sys.exit(0)

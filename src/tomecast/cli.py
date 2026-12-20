@@ -1584,9 +1584,23 @@ def _read_scan(
     downloads.end_line()
     printer = _OcrPagePrinter(sys.stderr)
 
-    def reading(card: str) -> None:
-        where = f"the graphics card: {card}" if card else f"the CPU ({_plural(threads, 'thread')})"
-        print(f"Reading the pages on {where}.", flush=True)
+    said: list[str] = []
+
+    def reading(where: ocr.Reading) -> None:
+        if where.card:
+            print(f"Reading the pages on the graphics card: {where.card}.", flush=True)
+            return
+        cpu = f"the CPU ({_plural(threads, 'thread')})"
+        if where.warning is None:
+            print(f"Reading the pages on {cpu}.", flush=True)
+            return
+        # The card was wanted, and the time said above was the card's: say why, and the CPU's.
+        said.append(where.warning)
+        print(where.warning)
+        print(
+            f"Reading the pages on {cpu}: {_rough_minutes(where.seconds / 60)} here.",
+            flush=True,
+        )
 
     try:
         result = ocr.read_scan(
@@ -1609,7 +1623,7 @@ def _read_scan(
             message = f"OCR failed: {message}\nThe pages read so far are saved."
         raise _OcrFailed(message) from error
     printer.finish()
-    if result.warning:
+    if result.warning and result.warning not in said:
         print(f"Note: {result.warning}")
     if result.book is None or result.scanned is None:  # not stopped from here, but to be safe
         raise _OcrFailed("reading the scanned pages stopped before the end")
