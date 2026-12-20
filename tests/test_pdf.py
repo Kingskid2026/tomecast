@@ -4169,24 +4169,40 @@ CAPTION = (
 )  # after O. Henry, "The Gift of the Magi"
 
 
-def test_a_caption_across_the_columns_stays_whole(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "caption",
+    [CAPTION, (CAPTION[0], "The flat at $8 per week, with a button no mortal fin-",
+               "ger could coax a ring.")],
+    ids=["wraps", "breaks-a-word"],
+)  # fmt: skip
+def test_a_caption_across_the_columns_stays_whole_as_far_as_its_words_go(
+    tmp_path: Path, caption: tuple[str, ...]
+) -> None:
     """A caption set across two columns, its label ("Figure 1.") a little apart from the
-    text and its short last line under the label, is one paragraph, so cleanup's captions
-    rule leaves out all of it, not only the label."""
+    text, is one line, so cleanup's captions rule leaves out its text, not only the label.
+    Its short last line under the label is left out with it where the caption's words go
+    on (a word broken over the line). Where the caption wraps at a word that may end it
+    ("…no mortal finger could"), nothing tells that line from text set under a finished
+    caption in its type, so it's read, out of place, and no word is lost."""
     page = PageBuilder()
     bottom = _columns(page, STORY[0], 2, page.y)
     y = bottom - LEADING
-    label_width = typeset_width(CAPTION[0], 9)
-    page.page.lines.append(Line(MARGIN, y, (Span(CAPTION[0], 9, "typeset"),)))
-    page.page.lines.append(Line(MARGIN + label_width + 10, y, (Span(CAPTION[1], 9, "typeset"),)))
-    page.page.lines.append(Line(MARGIN, y - 11, (Span(CAPTION[2], 9, "typeset"),)))
-    assert typeset_width(CAPTION[1], 9) > PAGE_WIDTH / 2  # it crosses the gutter
+    label_width = typeset_width(caption[0], 9)
+    page.page.lines.append(Line(MARGIN, y, (Span(caption[0], 9, "typeset"),)))
+    page.page.lines.append(Line(MARGIN + label_width + 10, y, (Span(caption[1], 9, "typeset"),)))
+    page.page.lines.append(Line(MARGIN, y - 11, (Span(caption[2], 9, "typeset"),)))
+    assert typeset_width(caption[1], 9) > PAGE_WIDTH / 2  # it crosses the gutter
     path = build_pdf(tmp_path / "caption.pdf", [page.page])
 
     result = clean(read_pdf(path))
 
-    assert result.book.chapters[0].paragraphs == (STORY[0],)
-    assert [(r.rule, r.text) for r in result.removed] == [("captions", " ".join(CAPTION))]
+    if caption == CAPTION:
+        assert [(r.rule, r.text) for r in result.removed] == [("captions", " ".join(caption[:2]))]
+        _assert_every_sentence(_spoken_text(result), [STORY[0], caption[2]])
+    else:
+        assert result.book.chapters[0].paragraphs == (STORY[0],)
+        assert [(r.rule, r.text) for r in result.removed] == [("captions", join_lines(caption))]
+    _assert_nothing_lost(path, STORY[0], join_lines(caption))
 
 
 TYGER_STANZAS = (
@@ -4261,9 +4277,10 @@ RUN_IN_NOTE = (
 @pytest.mark.parametrize("evidence", ["marker", "rule", "none"])
 def test_a_note_label_run_into_its_first_word_is_a_note(tmp_path: Path, evidence: str) -> None:
     """LibreOffice sets a footnote's own number on the baseline with no space after it
-    ("1The White Rabbit…"). With a raised "1" in the text or a rule over it, it's a note,
-    so it doesn't swallow the next page's words ("noticed that…"), which carry on the
-    paragraph the page break cut. With neither, it might be body text, and it's read."""
+    ("1The White Rabbit…"), and a raised "1" in the text points at it. With that marker,
+    it's a note, so it doesn't swallow the next page's words ("noticed that…"), which carry
+    on the paragraph the page break cut. A rule over it isn't enough ("3Com…" under a rule
+    may be the text's own), and with neither it might be body text: it's read whole."""
     story = RABBIT if evidence == "marker" else tuple(map(plain, RABBIT))
     first = PageBuilder()
     first.paragraph(story).paragraph(WELL)
@@ -4280,9 +4297,11 @@ def test_a_note_label_run_into_its_first_word_is_a_note(tmp_path: Path, evidence
 
     note = [b for c in book.raw for b in c.blocks if b.lines == RUN_IN_NOTE]
     rabbit, well = " ".join(map(plain, RABBIT)), " ".join(WELL)
-    if evidence == "none":
+    if evidence != "marker":
         assert [b.role for b in note] == [Role.BODY]
-        _assert_every_sentence(_spoken_text(result), [rabbit, well, *RUN_IN_NOTE, SHELVES])
+        for cleaned in (result, at_end):
+            _assert_every_sentence(_spoken_text(cleaned), [rabbit, well, *RUN_IN_NOTE, SHELVES])
+        assert [r.rule for r in result.removed] == ["page-numbers", "page-numbers"]
         return
     assert [b.role for b in note] == [Role.FOOTNOTE]
     paragraphs = (rabbit, f"{well} {SHELVES}", " ".join(MARGIN_PROSE))
@@ -4341,36 +4360,87 @@ AREA = (
 @pytest.mark.parametrize(
     ("note", "evidence"),
     [
-        ("2D figures in this chapter are drawn to scale.", "exponent"),
-        ("2The figures in this chapter are drawn to scale.", "exponent"),
-        ("3D models of the rabbit-hole were made for the 1951 film.", "rule"),
-        ("1A Baker Street is not where the Hatter lived.", "rule"),
-        ("2I and 2J are the rooms in the second chapter.", "rule"),
+        (("2D figures in this chapter are drawn to scale.",), "exponent"),
+        (("2The figures in this chapter are drawn to scale.",), "exponent"),
+        (("3D models of the rabbit-hole were made for the 1951 film.",), "rule"),
+        (("1A Baker Street is not where the Hatter lived.",), "rule"),
+        (("2I and 2J are the rooms in the second chapter.",), "rule"),
+        (("3Com sold the first Ethernet cards for the PC in the",
+          "early years of the decade, at a high price."), "rule"),
+        (("100Mbit links joined the two halves of the campus.",), "rule"),
+        (("1The White Rabbit is thought to be modelled on Henry Liddell.",), "rule"),
     ],
-    ids=["2D-exponent", "run-in-exponent", "3D-rule", "1A-rule", "2I-rule"],
-)
+    ids=["2D-exponent", "run-in-exponent", "3D-rule", "1A-rule", "2I-rule", "3Com-rule",
+         "100Mbit-rule", "run-in-rule"],
+)  # fmt: skip
 def test_a_number_run_into_a_word_is_read_without_a_marker(
-    tmp_path: Path, note: str, evidence: str
+    tmp_path: Path, note: tuple[str, ...], evidence: str
 ) -> None:
     """A number run into a word in small type at the foot of a page may be the text's own
-    ("2D figures", "3D models", "1A Baker Street", "2I and 2J"), not a note's label run in.
-    Only "A" and "I" can follow a run-in label as words of one letter. A raised number that
-    may be an exponent ("a²") never confirms a run-in label, so the exponent stays one, and
-    a rule doesn't confirm a label run into "A" or "I". The line is read."""
+    ("2D figures", "3D models", "1A Baker Street", "2I and 2J", "3Com", "100Mbit"), not a
+    note's label run in. Only "A" and "I" can follow a run-in label as words of one letter,
+    and only a raised marker with its number in the text confirms one: a rule over the line
+    doesn't, and a raised number that may be an exponent ("a²") doesn't either, so the
+    exponent stays one. The line is read whole, its number too, wherever notes go."""
     page = PageBuilder()
     body = AREA if evidence == "exponent" else MARGIN_PROSE
     page.paragraph(body)
     if evidence == "rule":
-        page.rule(MARGIN + 6 + 2 * 8.5 * 1.25)
-    page.footnotes((note,)).footer("4")
+        page.rule(MARGIN + 6 + (len(note) + 1) * 8.5 * 1.25)
+    page.footnotes(note).footer("4")
     path = build_pdf(tmp_path / "run-in.pdf", [page.page])
 
-    result = clean(read_pdf(path))
-
+    book = read_pdf(path)
     text = " ".join(line.replace("^2^", "^2") for line in body)
-    assert result.book.chapters[0].paragraphs == (text, note)
-    assert [(r.rule, r.text) for r in result.removed] == [("page-numbers", "4")]
-    _assert_nothing_lost(path, text, note)
+    for options in (CleanupOptions(), CleanupOptions(footnotes="end")):
+        result = clean(book, options)
+
+        assert result.book.chapters[0].paragraphs == (text, " ".join(note))
+        assert [(r.rule, r.text) for r in result.removed] == [("page-numbers", "4")]
+    _assert_nothing_lost(path, text, *note)
+
+
+@pytest.mark.parametrize(
+    ("note", "after"),
+    [
+        ("The White Rabbit is thought to be modelled on Henry Liddell.",
+         "2The figures in this chapter are drawn to scale."),
+        ("The first network cards for the PC came from",
+         "3Com, which sold them at a high price."),
+    ],
+    ids=["exponent", "carries-on"],
+)  # fmt: skip
+def test_a_number_run_into_a_word_under_a_note_is_not_its_label(
+    tmp_path: Path, note: str, after: str
+) -> None:
+    """Small type under a real note that opens with a number run into a word ("2The…",
+    "3Com…") is a note too, as all that follows the first note is, but nothing confirms the
+    number as its label: no raised marker in the text has it. So it isn't one. It doesn't
+    make the text's "a²" a marker (the exponent stays), and it carries on the note above
+    when that one doesn't end a sentence, so "3Com" keeps its number."""
+    body = AREA if after.startswith("2") else tuple(line.replace("^2^", "^3^") for line in AREA)
+    page = PageBuilder()
+    page.paragraph(RABBIT).paragraph(body)
+    y = MARGIN + 6 + 2 * 8.5 * 1.25
+    page.page.lines.append(Line(MARGIN, y, spans(f"^1^ {note}", 8.5)))
+    page.page.lines.append(Line(MARGIN + 10, y - 8.5 * 1.25, spans(after, 8.5)))  # indented
+    page.footer("4")
+    path = build_pdf(tmp_path / "notes.pdf", [page.page])
+
+    book = read_pdf(path)
+    result = clean(book)
+    at_end = clean(book, CleanupOptions(footnotes="end"))
+
+    text = " ".join(line.replace("^2^", "^2").replace("^3^", "^3") for line in body)
+    rabbit = " ".join(map(plain, RABBIT))
+    assert result.book.chapters[0].paragraphs == (rabbit, text)
+    assert at_end.book.chapters[0].paragraphs[:2] == (rabbit, text)
+    end_notes = " ".join(at_end.book.chapters[0].paragraphs[2:])
+    if after.startswith("3"):
+        assert end_notes == f"{note} {after}"
+    _assert_every_sentence(end_notes, [note, after.removeprefix("2")])
+    as_printed = " ".join(line.replace("^", "") for line in RABBIT)  # the marker kept
+    _assert_nothing_lost(path, as_printed, text, note, after)
 
 
 def _centred(page: PageBuilder, text: str, *, size: float) -> None:
@@ -4525,28 +4595,38 @@ def test_centred_lines_under_a_wrapped_caption_that_ends_short_are_read(
     _assert_nothing_lost(path, " ".join(WELL[:4]), *caption, *CROCODILE, *MARGIN_PROSE)
 
 
-def test_the_rest_of_a_caption_that_wraps_at_a_finished_phrase_is_read(tmp_path: Path) -> None:
-    """A caption that wraps after a word that may end it ("…the Hatter and the Knave") gives
-    no sign that the line under it is its own: verse set there would look the same. So
-    that line is read, out of place, even when it starts in lowercase; only the caption's
-    first line is left out."""
-    caption = (
-        "Figure 4: The Queen of Hearts, in a fury, orders the Hatter and the Knave",
-        "beheaded at once, while the King looks on.",
-    )
+@pytest.mark.parametrize(
+    ("caption", "size"),
+    [
+        (("Figure 4: The Queen of Hearts, in a fury, orders the Hatter and the Knave",
+          "beheaded at once, while the King looks on."), 9.0),
+        (("Figure 5: Alice opens the little door and looks into the garden",
+          "beyond it, the loveliest garden you ever saw, with fountains."), 9.0),
+        (("Figure 5: Alice opens the little door and looks into the garden",
+          "beyond it, the loveliest garden you ever saw, with fountains."), BODY_SIZE),
+    ],
+    ids=["shorter-line", "as-wide", "as-wide-body-type"],
+)  # fmt: skip
+def test_the_rest_of_a_caption_that_wraps_at_a_finished_phrase_is_read(
+    tmp_path: Path, caption: tuple[str, ...], size: float
+) -> None:
+    """A caption that wraps after a word that may end it ("…the Hatter and the Knave",
+    "…into the garden") gives no sign that the line under it is its own: verse set there
+    would look the same. So that line is read, out of place, even when it starts in
+    lowercase, and even when it's about as wide as the caption's first line (so the two
+    are grouped in one block) or the caption is in the text's type and reaches across the
+    column: only the caption's first line is left out."""
     page = PageBuilder()
     page.paragraph(WELL[:4]).gap(LEADING)
     for text in caption:
-        _centred(page, text, size=9)
+        _centred(page, text, size=size)
     page.gap(LEADING).paragraph(MARGIN_PROSE)
     path = build_pdf(tmp_path / "caption.pdf", [page.page])
 
     result = clean(read_pdf(path))
 
-    assert result.book.chapters[0].paragraphs == (
-        " ".join(WELL[:4]), caption[1], " ".join(MARGIN_PROSE),
-    )  # fmt: skip
     assert [(r.rule, r.text) for r in result.removed] == [("captions", caption[0])]
+    _assert_every_sentence(_spoken_text(result), [*WELL[:4], caption[1], *MARGIN_PROSE])
     _assert_nothing_lost(path, " ".join(WELL[:4]), *caption, *MARGIN_PROSE)
 
 
@@ -4595,9 +4675,11 @@ SONNET = (
          ("under the darling buds of May", "and the eye of heaven shining,", *SONNET[2:]), 9),
         ("Figure 7: William Shakespeare, from the Droeshout engraving in the Folio",
          ("and summer's lease hath all too short a date;", *SONNET[4:]), 9),
+        ("Figure 1: The crocodile, from a drawing by John Tenniel -", CROCODILE, 9),
+        ("Figure 1: The crocodile, from a drawing by John Tenniel--", CROCODILE, 9),
     ],
     ids=["one-line", "label", "plate", "tenniel", "full-line", "full-lowercase",
-         "full-lowercase-clause"],
+         "full-lowercase-clause", "dash", "two-hyphens"],
 )  # fmt: skip
 def test_centred_verse_under_a_caption_is_read_whole(
     tmp_path: Path, caption: str, verse: tuple[str, ...], size: float
@@ -4605,9 +4687,9 @@ def test_centred_verse_under_a_caption_is_read_whole(
     """Centred verse set right under a caption, in its type, looks like the caption's next
     lines, wherever the caption ends: a one-line caption reaching across half the column or
     all of it, a bare label ("Fig. 7.", "Plate IV."). Nothing in its words carries the
-    caption on (a broken word, a last "the", or a lowercase line that ends the caption), so
-    only the caption is left out and every line of the verse is read, the lines after the
-    first too."""
+    caption on (a broken word, a last "the", or a lowercase line that ends the caption; a
+    dash set apart, " -", or typed as two hyphens isn't a broken word), so only the caption
+    is left out and every line of the verse is read, the lines after the first too."""
     page = PageBuilder()
     page.paragraph(WELL[:4])
     for text in (caption, *verse):
@@ -4679,31 +4761,42 @@ NARROW_CAPTION = (
 )
 
 
-@pytest.mark.parametrize("layout", ["short", "wrapped", "narrow"])
-def test_a_flush_caption_keeps_its_own_lines_and_no_more(tmp_path: Path, layout: str) -> None:
-    """A caption set flush, like a paragraph, keeps the lines it wraps onto in its block:
-    each line ends where the next line's first word wouldn't have fitted, across the column
-    or in a narrow box beside a figure. A short one ("Plate IV.") that ends where the next
-    word would have fitted is finished, so verse set flush directly under it, in its type, is
-    read. Cleanup leaves out the caption's lines and no more."""
+@pytest.mark.parametrize("layout", ["hyphen", "the", "short", "wrapped", "narrow"])
+def test_a_flush_caption_keeps_only_the_lines_its_words_carry_it_onto(
+    tmp_path: Path, layout: str
+) -> None:
+    """A caption set flush, like a paragraph, keeps the line under it in its block where its
+    words go on: a word broken over the line ("book-" / "shelves."), or a last word that
+    never ends a caption ("…and the" / "Cheshire Cat…"). Where it wraps anywhere else,
+    across the column or in a narrow box beside a figure, the rest is read, out of place:
+    nothing in where its lines end tells it from verse or text set flush under a finished
+    caption, in its type (see test_verse_set_flush_under_a_flush_caption_is_read_whole).
+    A short one ("Plate IV.") is finished, so the verse under it is read. Cleanup leaves out
+    the caption's lines and no more, and no word of the page is lost."""
     page = PageBuilder()
     page.paragraph(WELL[:4]).gap(LEADING)
-    caption: tuple[str, ...] = NARROW_CAPTION
-    after: tuple[str, ...] = ()
+    caption: tuple[str, ...] = NARROW_CAPTION[:1]
+    after: tuple[str, ...] = NARROW_CAPTION[1:]
+    if layout == "hyphen":
+        caption = ("Figure 1: Alice falls down the rabbit-hole, past the cupboards and book-",
+                   "shelves.")  # fmt: skip
+        after = ()
+    elif layout == "the":
+        caption = ("Figure 2: The Duchess, the baby, the cook and the",
+                   "Cheshire Cat in the kitchen.")  # fmt: skip
+        after = ()
     if layout == "short":
         caption, after = ("Plate IV.",), SONNET[:4]
         for text in (*caption, *after):
             page.line(text)
     elif layout == "wrapped":
-        caption = (
-            "Figure 2: The Duchess, the baby, the cook and the Cheshire Cat, in",
-            "the kitchen, from a drawing by John Tenniel.",
-        )
+        caption = ("Figure 2: The Duchess, the baby, the cook and the Cheshire Cat, in",)
+        after = ("the kitchen, from a drawing by John Tenniel.",)
         page.page.lines.append(justified_line(MARGIN, page.y, caption[0], page.width, size=9))
         page.y -= LEADING
-        page.line(caption[1], size=9, font="typeset")
+        page.line(after[0], size=9, font="typeset")
     else:
-        for text in caption:
+        for text in (*caption, *after):
             page.line(text, size=9, font="typeset")
     page.gap(LEADING).paragraph(MARGIN_PROSE)
     path = build_pdf(tmp_path / "caption.pdf", [page.page])
@@ -4715,39 +4808,51 @@ def test_a_flush_caption_keeps_its_own_lines_and_no_more(tmp_path: Path, layout:
     _assert_nothing_lost(path, " ".join(WELL[:4]), join_lines(caption), *after, *MARGIN_PROSE)
 
 
-@pytest.mark.parametrize(
-    ("caption", "size"),
-    [
-        (("Figure 3: The Mad Tea-Party.",), 11.0),
-        (("Figure 3: The Mad Tea-Party.",), 9.0),
-        (("Figure 6: The White Rabbit, late as ever",), 11.0),
-        (("Table 1: Measures of the", "rabbit-hole, in feet and inches."), 9.0),
-    ],
-    ids=["finished", "finished-small", "no-stop", "wraps-after-the"],
+# John Milton, "Paradise Lost" (1667), Book I: pentameter, its lines about as long as each
+# other, as Shakespeare's sonnets' are.
+PARADISE_LOST = (
+    "Of Man's first disobedience, and the fruit",
+    "Of that forbidden tree whose mortal taste",
+    "Brought death into the World, and all our woe,",
+    "With loss of Eden, till one greater Man",
 )
-def test_verse_set_flush_under_a_flush_caption_as_long_as_its_lines_is_read(
-    tmp_path: Path, caption: tuple[str, ...], size: float
+FLUSH_CAPTIONS = {
+    "finished": ("Figure 3: The Mad Tea-Party.",),
+    "no-stop": ("Figure 6: The White Rabbit, late as ever",),
+    "as-long": ("Figure 6: Shakespeare's Sonnet the Eighteenth",),
+    "ends-at": ("Figure 2: The garden of the Queen of Hearts at",),
+    "dash": ("Figure 6: The White Rabbit, late as ever--",),
+    "wraps-after-the": ("Table 1: Measures of the", "rabbit-hole, in feet and inches."),
+}
+
+
+@pytest.mark.parametrize("size", [BODY_SIZE, 9.0], ids=["body-type", "small"])
+@pytest.mark.parametrize(
+    "verse", [TYGER_LINES[:4], SONNET[:4], PARADISE_LOST], ids=["tyger", "sonnet", "milton"]
+)
+@pytest.mark.parametrize("caption", list(FLUSH_CAPTIONS))
+def test_verse_set_flush_under_a_flush_caption_is_read_whole(
+    tmp_path: Path, caption: str, verse: tuple[str, ...], size: float
 ) -> None:
     """Verse set flush directly under a caption set flush, in its type and with no space
-    between, is grouped with the caption. Its lines are broken on purpose, so the block
-    isn't one paragraph, and the verse's longest line says nothing about where the caption
-    would have wrapped: measured against it, a caption about as long seemed to wrap into
-    the verse, and the verse's first line was left out with it. There only the caption's
-    words carry it on (a line that ends in "the"), so every line of the verse is read."""
+    between, is grouped with the caption. Where the caption's line ends can't tell whether
+    the verse is the rest of it: pentameter's lines are about as long as each other, so
+    each seems to wrap into the next as a paragraph's lines do, and a caption as long as
+    them seems to wrap into the verse. So only the caption's words carry it on (a line that
+    ends in "the", not in a dash set apart), and every line of the verse is read."""
+    lines = FLUSH_CAPTIONS[caption]
     page = PageBuilder()
     page.paragraph(WELL[:4]).gap(LEADING)
-    for text in (*caption, *TYGER_LINES[:4]):
+    for text in (*lines, *verse):
         page.line(text, size=size, font="typeset")
     page.gap(LEADING).paragraph(MARGIN_PROSE)
     path = build_pdf(tmp_path / "caption.pdf", [page.page])
 
     result = clean(read_pdf(path))
 
-    assert [(r.rule, r.text) for r in result.removed] == [("captions", join_lines(caption))]
-    _assert_every_sentence(_spoken_text(result), [*WELL[:4], *TYGER_LINES[:4], *MARGIN_PROSE])
-    _assert_nothing_lost(
-        path, " ".join(WELL[:4]), join_lines(caption), *TYGER_LINES[:4], *MARGIN_PROSE
-    )
+    assert [(r.rule, r.text) for r in result.removed] == [("captions", join_lines(lines))]
+    _assert_every_sentence(_spoken_text(result), [*WELL[:4], *verse, *MARGIN_PROSE])
+    _assert_nothing_lost(path, " ".join(WELL[:4]), join_lines(lines), *verse, *MARGIN_PROSE)
 
 
 # Notes in small type in the left margin beside prose that's indented further than verse
