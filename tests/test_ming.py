@@ -304,6 +304,33 @@ def test_with_if_card_fails_cpu_auto_ming_falls_back_to_the_cpu_like_kokoro(
     assert [start["config"]["models"][0]["id"] for start in starts] == ["ming", "ming"]  # type: ignore[index]
 
 
+def test_ming_on_the_cpu_restarts_after_a_request_that_runs_out_of_time(
+    tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # No card, and --if-card-fails cpu: Ming on the CPU, where one piece can take minutes. The
+    # first engine's first request runs past the time limit (seen on the 3090 desktop at a
+    # load average of 99 to 121), so Ming is started again on the CPU and voices it there.
+    monkeypatch.setenv("FAKE_SLOW_FIRST", "30")
+    monkeypatch.setenv("FAKE_SLOW_STARTS", "1")
+    with AutoMing(
+        tmp_path / "data",
+        executable=fake_server,
+        startup_timeout=20,
+        request_timeout=1,
+        if_card_fails="cpu",
+    ) as engine:
+        assert engine.backend == "cpu"
+        engine.synthesize("Part One", tmp_path / "part-one.wav")
+        assert engine.switched_to is None  # still the premium voice
+
+    assert wav_info(tmp_path / "part-one.wav").frames > 0
+    starts = _events(tmp_path, "start")
+    assert [start["config"]["models"][0]["id"] for start in starts] == ["ming", "ming"]  # type: ignore[index]
+    assert all(start["config"]["backend"] == "cpu" for start in starts)  # type: ignore[index]
+    voiced = [event["body"]["input"] for event in _events(tmp_path, "voiced")]  # type: ignore[index]
+    assert voiced == ["Part One"]
+
+
 def test_ming_checks_a_new_engine_build_with_its_own_voice(tmp_path: Path) -> None:
     check = ming.ming_check(tmp_path / "data", use_gpu=False)
     assert check.name == "Ming"

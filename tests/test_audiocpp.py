@@ -369,6 +369,66 @@ def test_an_engine_that_keeps_crashing_gives_a_clear_error(
         engine.synthesize("Hello.", tmp_path / "out.wav")
 
 
+def _voiced_texts(tmp_path: Path) -> list[str]:
+    return [e["body"]["input"] for e in _events(tmp_path) if e["event"] == "voiced"]  # type: ignore[index]
+
+
+def test_a_request_that_runs_out_of_time_restarts_the_engine_and_voices_the_text(
+    tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The first engine's first request takes 30 s (a busy computer), and audio.cpp can't
+    # cancel it: it would answer every later request "busy". So the engine is started again,
+    # and the same text is voiced there: nothing is skipped (seen on the 3090 desktop).
+    monkeypatch.setenv("FAKE_SLOW_FIRST", "30")
+    monkeypatch.setenv("FAKE_SLOW_STARTS", "1")
+    with _server(tmp_path, fake_server, request_timeout=1) as engine:
+        engine.synthesize("A slow first piece.", tmp_path / "1.wav")
+        engine.synthesize("And the next one.", tmp_path / "2.wav")
+        assert engine._consecutive_restarts == 0  # it answered, so the count starts again
+
+    assert wav_info(tmp_path / "1.wav").frames > 0
+    assert wav_info(tmp_path / "2.wav").frames > 0
+    assert len(_starts(tmp_path)) == 2  # restarted once, on the same backend
+    assert _voiced_texts(tmp_path) == ["A slow first piece.", "And the next one."]
+
+
+def test_an_engine_that_is_always_too_slow_says_so_plainly_and_stops_restarting(
+    tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tomecast.chunking import Boundary, Chunk
+    from tomecast.convert import MissingAudioError, _voice_chunk
+
+    monkeypatch.setenv("FAKE_SLOW_FIRST", "30")  # every start's first request takes 30 s
+    chunk = Chunk(0, 0, 0, 0, "PG Boilerplate.", Boundary.SENTENCE)
+    wav = tmp_path / "piece.wav"
+    with _server(tmp_path, fake_server, request_timeout=0.5) as engine:
+        with pytest.raises(MissingAudioError) as raised:
+            _voice_chunk(engine, chunk, wav, retries=1)
+        assert engine._consecutive_restarts == audiocpp._MAX_RESTARTS
+
+    message = str(raised.value)
+    assert "took more than 1 second over one piece of text" in message
+    assert "too busy or too slow" in message and "Nothing was skipped" in message
+    assert "wedged" not in message and "HTTP 503" not in message
+    assert isinstance(raised.value.__cause__, audiocpp.EngineTooSlow)
+    assert not wav.exists() and not wav.with_name(wav.name + ".partial").exists()
+    # Each of the two tries: a fresh engine for the text, then one left idle. No more.
+    assert len(_starts(tmp_path)) == 1 + 2 + 2
+    assert all(s["config"]["backend"] == "cpu" for s in _starts(tmp_path))  # type: ignore[index]
+
+
+def test_the_time_limit_allows_for_a_slow_cpu_and_the_premium_voice(tmp_path: Path) -> None:
+    from tomecast.engines.ming import MingServer
+
+    piece = "x" * audiocpp.MAX_CHARS
+    assert KokoroServer(tmp_path, backend="vulkan")._time_limit(piece) == 300
+    assert KokoroServer(tmp_path)._time_limit(piece) == 300 + 6 * 200  # 25 minutes
+    assert KokoroServer(tmp_path)._time_limit("Short.") == 300 + 6 * 6
+    assert MingServer(tmp_path)._time_limit(piece) == 300 + 15 * 200  # 55 minutes
+    assert MingServer(tmp_path, backend="vulkan")._time_limit(piece) == 300
+    assert KokoroServer(tmp_path, request_timeout=30)._time_limit(piece) == 30  # as given
+
+
 def test_a_long_install_path_gets_a_short_private_espeak_link(
     tmp_path: Path, fake_server: Path
 ) -> None:
@@ -926,7 +986,8 @@ def test_the_self_check_gives_a_new_build_a_real_runs_time(
 
     assert "startup_timeout" not in made[0] and "request_timeout" not in made[0]
     defaults = KokoroServer(tmp_path)
-    assert (defaults._startup_timeout, defaults._request_timeout) == (120.0, 300.0)
+    assert (defaults._startup_timeout, defaults._request_timeout) == (120.0, None)
+    assert defaults._time_limit("Hello.") >= 300.0  # the backend's own time limit
 
 
 def test_a_start_up_can_be_cancelled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
