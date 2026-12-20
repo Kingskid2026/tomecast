@@ -4513,6 +4513,88 @@ def test_an_initial_that_is_a_word_of_its_own_keeps_its_space(
     assert read_pdf(path).chapters[0].paragraphs == (expected,)
 
 
+CRUSOE_SHORT = (
+    "WAS born in the year 1632, in the city of York, of a good",
+    "family, though not of that country.",
+)
+NEXT_PARAGRAPH = (
+    "My father was a foreigner of Bremen, who settled first at Hull.",
+    "He got a good estate by merchandise.",
+)  # Daniel Defoe, "Robinson Crusoe" (1719)
+
+
+@pytest.mark.parametrize(
+    ("lines", "lines_beside", "size", "space", "after", "expected"),
+    [
+        (CRUSOE_SHORT, 2, 30.0, 0.0, NEXT_PARAGRAPH, "I " + " ".join(CRUSOE_SHORT)),
+        (CRUSOE_SHORT, 2, 30.0, 0.0, (), "I " + " ".join(CRUSOE_SHORT)),
+        (CRUSOE, 2, 30.0, 0.0, (), "I " + " ".join(CRUSOE)),
+        (CRUSOE, 2, 30.0, 2.75, (), "I " + " ".join(CRUSOE)),
+        (CRUSOE, 2, 26.0, 0.0, (), "I " + " ".join(CRUSOE)),
+        (CRUSOE, 3, 44.0, 0.0, (), "I " + " ".join(CRUSOE)),
+        (TWO_CITIES, 2, 30.0, 0.0, (), "I" + " ".join(TWO_CITIES)),
+    ],
+    ids=[
+        "two-lines-then-a-paragraph",
+        "two-lines",
+        "four-lines",
+        "four-lines-a-space-on",
+        "four-lines-smaller-cap",
+        "three-lines-beside",
+        "it-was",
+    ],
+)
+def test_a_narrow_drop_cap_in_a_wide_box_joins_its_paragraph(
+    tmp_path: Path,
+    lines: tuple[str, ...],
+    lines_beside: int,
+    size: float,
+    space: float,
+    after: tuple[str, ...],
+    expected: str,
+) -> None:
+    """A narrow initial ("I") set in a box made for a wide one ("O") leaves the lines beside
+    it starting more than 1 em from it. It's still joined to the first line, not read in the
+    middle of the second ("…of a good I family") with the first word losing its initial."""
+    page = PageBuilder()
+    top = page.y
+    page.line("I", size=size, y=top - (lines_beside - 1) * LEADING, x=MARGIN)
+    for number, text in enumerate(lines):
+        indent = INITIAL_WIDTHS["O"] * size + 2.0 if number < lines_beside else 0.0
+        page.line(text, y=top - number * LEADING, x=MARGIN + indent + (space if number == 0 else 0))
+    page.y = top - len(lines) * LEADING
+    for number, text in enumerate(after):
+        page.line(text, x=MARGIN + (12.0 if number == 0 else 0.0))
+    path = build_pdf(tmp_path / "narrow-cap.pdf", [page.page])
+
+    paragraphs = read_pdf(path).chapters[0].paragraphs
+
+    assert paragraphs == ((expected, " ".join(after)) if after else (expected,))
+    # No text lost: every letter on the page is read once, in order.
+    assert "".join("".join(paragraphs).split()) == "".join("".join(("I", *lines, *after)).split())
+
+
+@pytest.mark.parametrize(("label", "gap"), [("A", 35.0), ("I", 23.6), ("A", 60.0), ("IV", 50.0)])
+def test_a_big_label_in_the_margin_beside_a_paragraph_is_not_a_drop_cap(
+    tmp_path: Path, label: str, gap: float
+) -> None:
+    """A big letter in the margin, its top level with a paragraph's first line and more than
+    1 em from it, isn't joined to the paragraph when the paragraph's lines carry on below it
+    at the same indent: that's a label, not a drop cap. It's read where it stands, and no
+    word is lost."""
+    page = PageBuilder()
+    top = page.y
+    page.line(label, size=30.0, y=top - LEADING, x=MARGIN)
+    for number, text in enumerate(CRUSOE):
+        page.line(text, y=top - number * LEADING, x=MARGIN + gap)
+    path = build_pdf(tmp_path / "margin-label.pdf", [page.page])
+
+    paragraphs = read_pdf(path).chapters[0].paragraphs
+
+    assert paragraphs[0].startswith(CRUSOE[0])
+    assert sorted(" ".join(paragraphs).split()) == sorted((label, *" ".join(CRUSOE).split()))
+
+
 def _set(text: str, x: float, size: float) -> list[_Char]:
     """``text`` as characters half an em wide, from ``x``, a space before each word."""
     width = 0.5 * size

@@ -93,7 +93,7 @@ import struct
 import unicodedata
 import zlib
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Sequence, Set
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol
@@ -1182,7 +1182,9 @@ def _join_drop_caps(segments: Sequence[_Segment]) -> list[_Segment]:
     and "sixty cents". Grouped by baseline it would start the wrong line ("O sixty cents"),
     so it becomes the first character of the first line. The lines beside a drop cap are
     indented to make room for it, so they're moved to start where it does: they aren't new
-    paragraphs.
+    paragraphs. They usually start within 1 em of it; a narrow cap in a box made for a wide
+    one leaves them further on, and they're taken only as a block of their own (see
+    :func:`_set_beside`).
 
     A space comes after a drop cap if the PDF has one there, or if the first line starts a
     space further from it than the lines below it do: the cap is a word of its own ("I" +
@@ -1232,15 +1234,25 @@ def _join_drop_caps(segments: Sequence[_Segment]) -> list[_Segment]:
         if looks < 0:
             break
         beside: list[tuple[_Segment, _Segment]] = []  # (as it came, as it is now)
+        clear: list[tuple[_Segment, _Segment]] = []  # the same, starting more than 1 em on
+        box = max(cap.x1, cap.x0 + cap.size)  # the room a cap's box takes, at most
         for original in pool[low:high]:
             segment = now.get(id(original), original)
             if (
                 segment is not None and segment is not cap
                 and DROP_CAP_RATIO * segment.size <= cap.size
-                and cap.x1 - 0.5 * segment.size <= segment.x0 <= cap.x1 + segment.size
+                and cap.x1 - 0.5 * segment.size <= segment.x0 <= box + segment.size
                 and cap.baseline - 0.5 * segment.size <= segment.baseline < cap.baseline + cap.size
             ):  # fmt: skip
-                beside.append((original, segment))
+                near = segment.x0 <= cap.x1 + segment.size
+                (beside if near else clear).append((original, segment))
+        if clear:
+            # A narrow cap in a box sized for a wide one ("I" where "O" would fit) leaves its
+            # lines starting more than 1 em on. They're taken only as a block of their own.
+            lines = [*beside, *clear]
+            looks -= high - low  # the lines just below are looked at too, no more of them
+            if _set_beside(cap, [segment for _, segment in lines], box, pool, baselines, now):
+                beside = lines
         if not beside:
             continue
         first_original, first = max(beside, key=lambda pair: pair[1].baseline)
@@ -1273,6 +1285,47 @@ def _join_drop_caps(segments: Sequence[_Segment]) -> list[_Segment]:
             now[id(original)] = dataclasses.replace(segment, x0=min(segment.x0, cap.x0))
     result = [now.get(id(segment), segment) for segment in segments]
     return [segment for segment in result if segment is not None]
+
+
+def _set_beside(
+    cap: _Segment,
+    lines: Sequence[_Segment],
+    box: float,
+    pool: Sequence[_Segment],
+    baselines: Sequence[float],
+    now: Mapping[int, _Segment | None],
+) -> bool:
+    """Whether lines that start more than 1 em right of a big initial are set beside it.
+
+    A narrow drop cap ("I") in a box made for a wide one leaves the lines beside it starting
+    up to a cap's em from its left edge. They're taken for its paragraph only as a block of
+    their own: two lines or more within its height (so not a raised initial), lined up (the
+    first may start a space further on), and not carrying on below it at the same indent.
+    A big letter in the margin beside a paragraph has the paragraph's lines carry on
+    under it, so it's read where it is, as before.
+    """
+    ordered = sorted(lines, key=lambda segment: -segment.baseline)
+    size = max(segment.size for segment in ordered)
+    steps = [a.baseline - b.baseline for a, b in itertools.pairwise(ordered)]
+    if len(ordered) < 2 or min(steps) < 0.5 * size:
+        return False  # one line (a raised initial), or two segments on one line
+    edge = min(segment.x0 for segment in ordered[1:])
+    if max(segment.x0 for segment in ordered[1:]) - edge > 0.2 * size or not (
+        -0.2 * size <= ordered[0].x0 - edge <= 0.75 * size
+    ):
+        return False
+    step, last = max(steps), ordered[-1].baseline
+    low = bisect.bisect_left(baselines, last - 1.5 * step)
+    high = bisect.bisect_right(baselines, last - 0.5 * step)
+    for original in pool[low:high][:DROP_CAP_LOOKS]:
+        segment = now.get(id(original), original)
+        if (
+            segment is not None
+            and cap.x0 - segment.size <= segment.x0 <= box + segment.size
+            and segment.x0 >= edge - 0.5 * segment.size
+        ):
+            return False  # the block carries on below the cap: a label in the margin
+    return True
 
 
 @functools.cache
