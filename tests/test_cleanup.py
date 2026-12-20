@@ -272,6 +272,60 @@ def test_numbered_running_headers_are_furniture() -> None:
     assert result.book.chapters[0].paragraphs == tuple(f"Text {n}." for n in range(5))
 
 
+@pytest.mark.parametrize("band", [Band.TOP, Band.BOTTOM])
+def test_numbered_headings_in_a_band_are_not_one_running_head(band: Band) -> None:
+    """Headings numbered in roman numerals, each alone at the top (or foot) of its page,
+    aren't one running head: the numeral is part of what repeats. (Cleanup used to leave
+    out every one of "PROPOSITION I." to "V." as a page number; a scanned Euclid lost 2 of
+    its 154 headings that way.)"""
+    headings = [f"PROPOSITION {numeral}." for numeral in ("I", "II", "III", "IV", "V")]
+    texts = [f"To describe a triangle on the line, number {n}." for n in range(5)]
+    blocks = [
+        block
+        for n, (heading, text) in enumerate(zip(headings, texts, strict=True))
+        for block in (Block((heading,), page=n, band=band), Block((text,), page=n))
+    ]
+
+    result = clean(_paged(blocks))
+
+    spoken = result.book.chapters[0].paragraphs
+    assert spoken == tuple(line for pair in zip(headings, texts, strict=True) for line in pair)
+    assert result.removed == ()
+
+
+def test_a_running_head_with_roman_page_numbers_or_its_chapters_numeral_is_furniture() -> None:
+    """What the numerals in a running head may be ignored for: a front matter's page number
+    in lowercase roman numerals at either end ("xiv PREFACE", "PREFACE xv"), and a page
+    number alone. A chapter's numeral in capitals counts, but it repeats on the chapter's
+    pages, so "CHAP. IV" over three of them is still a running head, and so is a head that
+    repeats on five pages."""
+    heads = (
+        ["xiv PREFACE", "PREFACE xv", "xvi PREFACE"]
+        + ["CHAP. IV.", "CHAP. IV.", "CHAP. IV."]
+        + ["THE HISTORY OF ENGLAND"] * 5
+    )
+    pages = [_page(n, head, f"Text {n}.") for n, head in enumerate(heads)]
+    pages[0].append(Block(("xvii",), page=0, band=Band.BOTTOM))
+
+    result = clean(_paged(*pages))
+
+    assert result.book.chapters[0].paragraphs == tuple(f"Text {n}." for n in range(len(heads)))
+    removed = [r.text for r in result.removed if r.rule == "page-numbers"]
+    assert sorted(removed) == sorted([*heads, "xvii"])
+
+
+def test_a_lowercase_word_like_a_numeral_inside_a_head_counts() -> None:
+    """Only a well-formed lowercase numeral at either end of a line is ignored, so "civil",
+    "civic" or "vivid" is a word, and heads that differ by it aren't one running head.
+    (Cleanup used to read all three as "The war" and leave them out.)"""
+    heads = ["The civil war", "The civic war", "The vivid war"]
+    pages = [_page(n, head, f"Text {n}.") for n, head in enumerate(heads)]
+
+    result = clean(_paged(*pages))
+
+    assert result.removed == ()
+
+
 def test_paragraphs_join_across_page_breaks_only_when_they_carry_on() -> None:
     blocks = (
         Block(("She had been saving every",), page=0),
@@ -615,8 +669,9 @@ def test_a_note_that_opens_with_a_number_keeps_all_its_digits(note: str) -> None
         ("12\u202f", "See Smith."),
         (_marked("^5^ "), "Ibid., p. 9."),
         (_marked("^12^ "), "1865 was the year the war ended."),
-        ("1", "The White Rabbit is thought to be modelled on Henry Liddell."),
-        ("1", "\u201cThe White Rabbit\u201d is thought to be modelled on Henry Liddell."),
+        (_marked("^1^"), "The White Rabbit is thought to be modelled on Henry Liddell."),
+        (_marked("^1^"), "\u201cThe White Rabbit\u201d is thought to be modelled on Liddell."),
+        (_marked("^3^"), "Com made the first network card."),  # marked: the reader is sure
         ("* ", "December the twenty-fifth."),
         ("\u2020 ", "December the twenty-fifth."),
         ("12 ", "1865 was the year the war ended."),
@@ -626,12 +681,42 @@ def test_a_note_that_opens_with_a_number_keeps_all_its_digits(note: str) -> None
 )
 def test_a_notes_own_label_is_all_of_it_that_goes(label: str, text: str) -> None:
     """A note's own label goes ("12 See…" reads "See…", and "1The…", as LibreOffice runs a
-    label into the first word, reads "The…"), and every word after it is read, a number
-    that opens the note's text included ("12 1865 was…" reads "1865 was…")."""
+    label into the first word, reads "The…" where the reader marked the label), and every
+    word after it is read, a number that opens the note's text included ("12 1865 was…"
+    reads "1865 was…")."""
     spoken, logged = _note_as_read(label + text)
 
     assert spoken == (text,)
     assert logged == [text]
+
+
+@pytest.mark.parametrize(
+    "note",
+    [
+        "3Com made the first network card.",
+        "3Com. Network firm.",
+        "3M sold the tape.",
+        "100Mbit links joined the two buildings.",
+        "1The White Rabbit is thought to be modelled on Henry Liddell.",
+        "1\u201cThe White Rabbit\u201d is thought to be modelled on Henry Liddell.",
+        "1A recent edition gives the White Rabbit a pair of white kid gloves.",
+    ],
+)
+def test_a_number_run_into_a_word_is_read_unless_marked_as_a_label(note: str) -> None:
+    """A number run straight into a capital may be the note's own word ("3Com", "3M"), so
+    cleanup cuts it as a label only where the reader put it in marker brackets (the PDF
+    reader does, where a raised marker in the text points at the note). Unmarked, every
+    digit and word of the note is read: at the chapter's end, in place, and in the log of
+    what was left out. (Cleanup used to read "3Com made…" as "Com made…".)"""
+    spoken, logged = _note_as_read(note)
+    in_place = clean(_book_with_note(note), CleanupOptions(footnotes="keep"))
+
+    assert spoken == (note,)
+    assert logged == [note]
+    assert in_place.book.chapters[0].paragraphs[1:] == (note,)
+    words = note.split()
+    for read in (" ".join(spoken), " ".join(in_place.book.chapters[0].paragraphs)):
+        assert all(word in read.split() for word in words)  # no word or digit lost
 
 
 @pytest.mark.parametrize(

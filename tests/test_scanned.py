@@ -2344,6 +2344,34 @@ def test_a_footnote_with_a_label_and_its_marker_is_still_a_footnote(
 
 
 @pytest.mark.parametrize(
+    ("note", "marker", "read"),
+    [
+        # Its marker is in the text: the label is put in marker brackets, and cleanup cuts it.
+        ("1A note on the palmist.", "\u00b9", "A note on the palmist."),
+        ("3Com made the palmist's sign.", "\u00b3", "Com made the palmist's sign."),
+        # A run-in number with no marker for it stays the text's, every digit read.
+        ("3Com made the palmist's sign.", "", "3Com made the palmist's sign."),
+    ],
+)
+def test_a_note_label_run_into_its_word_is_cut_only_with_its_marker(
+    tmp_path: Path, note: str, marker: str, read: str
+) -> None:
+    """A note's label run into its first word ("1A note…", as a text layer writes a raised
+    one) is the note's label only where its marker is in the page's text. The scanned reader
+    puts it in marker brackets there, so cleanup cuts it and reads the rest at the chapter's
+    end. Cleanup never cuts an unmarked number run into a word: "3Com" may be the text's."""
+    page = _foot_page(0, _TOBIN.replace("Zozo,", f"Zozo,{marker}"), note)
+    blocks = page_blocks(page, PAGE_HEIGHT)
+    if marker:
+        assert blocks[-1].role is Role.FOOTNOTE
+        assert blocks[-1].lines[0].text == f"{MARKER_START}{note[0]}{MARKER_END}{note[1:]}"
+    path = build_pdf(tmp_path / "noted.pdf", [_scan()])
+    spoken = _spoken(path, ScannedText({0: page}), CleanupOptions(footnotes="end"))
+    assert spoken.split("\n")[-1] == read
+    assert set(_words(read)) <= set(_words(spoken))  # every word of the note is read
+
+
+@pytest.mark.parametrize(
     "line",
     [
         "12 o'clock struck as he came in, and the lamps were lit.",  # a number, no marker

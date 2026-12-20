@@ -331,7 +331,10 @@ _PAGE_NUMBER = re.compile(
     r"[\s\-\u2013\u2014)\]|]*$",
     re.IGNORECASE,
 )
-_ROMAN_WORD = re.compile(r"\b[ivxlcdm]+\b")
+# A page number in lowercase roman numerals at either end of a line ("xiv PREFACE",
+# "PREFACE xv"), as front matter numbers its pages. Only a well-formed numeral counts, so
+# "did" or "civil" there is a word.
+_LOWER_ROMAN = re.compile(r"m{0,3}(?:cm|cd|d?c{0,3})(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})")
 _NON_WORD = re.compile(r"[\W_]+")
 
 
@@ -341,21 +344,29 @@ def is_page_number(text: str) -> bool:
 
 
 def _furniture_key(text: str) -> str:
-    """The text with numbers (digits or roman), case and punctuation ignored, so "12 THE
-    GIFT" on a left-hand page and "THE GIFT 13" on a right-hand one are the same header."""
-    folded = re.sub(r"\d+", " ", _plain(text).casefold())
-    folded = _ROMAN_WORD.sub(" ", folded)
-    return " ".join(_NON_WORD.sub(" ", folded).split())
+    """The text with numbers in digits, case and punctuation ignored, so "12 THE GIFT" on a
+    left-hand page and "THE GIFT 13" on a right-hand one are the same header. A lowercase
+    roman numeral at either end is ignored too, as a front matter's page number ("xiv
+    PREFACE", "PREFACE xv"). Any other roman numeral counts: capitals number headings, so
+    "PROPOSITION I." and "PROPOSITION II." at the tops of pages aren't one running head. A
+    running head that carries its chapter's numeral ("CHAP. IV") still repeats on that
+    chapter's pages; where it changes too often to repeat, it's spoken, a line too many
+    rather than a heading lost."""
+    words = _NON_WORD.sub(" ", re.sub(r"\d+", " ", _plain(text))).split()
+    for end in (-1, 0):  # the last word, then the first
+        if words and _LOWER_ROMAN.fullmatch(words[end]):
+            del words[end]
+    return " ".join(words).casefold()
 
 
 def _find_furniture(raw: Sequence[RawChapter]) -> set[tuple[int, int]]:
     """Find page numbers and running headers and footers, as (chapter, block) indices.
 
     Only blocks the reader found on their own at the top, bottom or side of a page count
-    (a line number in the margin is on its own at the side). A block
-    is furniture if it's a page number, or if its text (digits ignored) is in the same band
-    on at least three pages (two, in a book of four pages or fewer), or if a layout model
-    marked it as a page header or footer (:attr:`Block.furniture`).
+    (a line number in the margin is on its own at the side). A block is furniture if it's a
+    page number, or if its text (page numbers ignored, see :func:`_furniture_key`) is in the
+    same band on at least three pages (two, in a book of four pages or fewer), or if a
+    layout model marked it as a page header or footer (:attr:`Block.furniture`).
     """
     pages_by_key: dict[tuple[Band, str], set[int]] = {}
     candidates: list[tuple[int, int, Band, str, str]] = []
@@ -636,8 +647,12 @@ def carries_on(before: Sequence[str], after: Sequence[str]) -> bool:
 _MARKER = re.compile(f"{MARKER_START}([^{MARKER_END}]*){MARKER_END}")
 _STRAY_MARKS = re.compile(f"[{MARKER_START}{MARKER_END}]")
 # A footnote's own label at its start: a marker, "*", "†", or a number of up to three digits
-# with a space, the end, or "." or ")" after it ("12 See", "3. Ibid.", "4) Cf."), or run
-# straight into a capital ("1The…", "1“The…", as LibreOffice sets it). A number that goes on
+# with a space, the end, or "." or ")" after it ("12 See", "3. Ibid.", "4) Cf."). A number
+# run straight into a capital is a label only in marker brackets: "1The…", as LibreOffice
+# sets a note's own label, is marked by the reader that confirmed it (the PDF reader, where a
+# raised marker in the page's text points at it, and the scanned one). Unmarked, it may be
+# the note's own word ("3Com made…", "3M sold…", "100Mbit links…"), so its digits are read:
+# a doubtful label spoken rather than real text lost. A number that goes on
 # ("1865 was", "1,000 men", "3.5 metres", "19th", "3:16", "3%") or starts a formula ("1 + x")
 # isn't a label, so none of its digits are cut. Nor is a number whose thousands go on after
 # a space ("1 000 men", "10 000"), as French and SI books set them. Any space, and any
@@ -655,8 +670,7 @@ _NOTE_LABEL = re.compile(
     r"|\d{1,3}(?:[.)](?!\d)(?![\u2007\u2009\u202f]\d)"
     r"|(?=\s|$)(?!\s+\d{3}(?!\d))(?![\u2007\u2009\u202f]\d)(?!\s+\d{1,3}[/\u2044]\d)"
     r"(?!\s+[-+=<>/%\u2030\u2031\u00b0\u00b1\u00d7\u00f7\u2212\u2260\u2264\u2265\u2248"
-    r"\u00bc-\u00be\u2150-\u215e])"
-    r"|(?=[\"'\u2018\u201c]?[A-Z\u00c0-\u00d6\u00d8-\u00de]))"
+    r"\u00bc-\u00be\u2150-\u215e]))"
     r"|[*\u2020\u2021\u00a7\u00b6#]+)\s*"
 )
 _TLD = r"(?:com|org|net|edu|gov|int|mil|info|biz|io|co|uk|us|ca|au|de|fr|eu)"

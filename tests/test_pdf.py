@@ -4770,6 +4770,12 @@ RUN_IN_NOTE = (
 )
 
 
+def _label_marked(note: tuple[str, ...]) -> tuple[str, ...]:
+    """A note's lines with its run-in label "1" in marker brackets, as the PDF reader puts a
+    label a raised marker in the text confirms, so cleanup knows it for a label."""
+    return (f"{MARKER_START}1{MARKER_END}{note[0].removeprefix('1')}", *note[1:])
+
+
 @pytest.mark.parametrize("evidence", ["marker", "rule", "none"])
 def test_a_note_label_run_into_its_first_word_is_a_note(tmp_path: Path, evidence: str) -> None:
     """LibreOffice sets a footnote's own number on the baseline with no space after it
@@ -4791,7 +4797,8 @@ def test_a_note_label_run_into_its_first_word_is_a_note(tmp_path: Path, evidence
     result = clean(book)
     at_end = clean(book, CleanupOptions(footnotes="end"))
 
-    note = [b for c in book.raw for b in c.blocks if b.lines == RUN_IN_NOTE]
+    marked = _label_marked(RUN_IN_NOTE) if evidence == "marker" else RUN_IN_NOTE
+    note = [b for c in book.raw for b in c.blocks if b.lines == marked]
     rabbit, well = " ".join(map(plain, RABBIT)), " ".join(WELL)
     if evidence != "marker":
         assert [b.role for b in note] == [Role.BODY]
@@ -4834,7 +4841,8 @@ def test_a_run_in_label_before_a_one_letter_word_or_a_quote_is_a_note(
     book = read_pdf(path)
     result = clean(book)
 
-    assert [b.role for c in book.raw for b in c.blocks if b.lines == note] == [Role.FOOTNOTE]
+    marked = _label_marked(note)
+    assert [b.role for c in book.raw for b in c.blocks if b.lines == marked] == [Role.FOOTNOTE]
     rabbit, well = " ".join(map(plain, RABBIT)), " ".join(WELL)
     assert result.book.chapters[0].paragraphs == (
         rabbit, f"{well} {SHELVES}", " ".join(MARGIN_PROSE),
