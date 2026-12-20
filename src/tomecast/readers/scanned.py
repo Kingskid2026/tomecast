@@ -134,19 +134,21 @@ SPARSE_SHARE = 0.1
 SHORT_MIN = 12.0
 SHORT_LINE = 4.0
 MAX_TOKENS = 4096
-# Text the layout model put in no box isn't read, so a page with printed lines outside every
-# box (read, picture or furniture) is named as read only in part (:func:`unboxed_text`): at
-# least UNBOXED_MARKS marks in them, so an ornament, a row of stars or most page numbers ("16",
-# "- 16 -") aren't enough, but a heading ("CHAPTER IV") or a line of text is. Ink within
-# UNBOXED_EDGE of the page's edge (a share of its size) is the scan's border; runs of ink
-# taller than UNBOXED_TALLEST points are pictures or shadows, and runs more than
-# UNBOXED_SOLID ink are bars and blots, not type. A page whose ink threshold is under
-# UNBOXED_INK has dark paper (a cloth cover, a photograph), where ink can't be told from the
-# paper's grain, so it isn't checked. On a 284-page Internet Archive scan (1906), Heron left
-# no printed line out: the most found on a page was one mark, and both covers are dark. With
-# each of Heron's boxes on 10 of its pages left out in turn, every paragraph, heading and
-# running head was found, and one page number of the ten: "[16]", its brackets printed in
-# pieces, is 7 marks.
+# Printed lines outside every box (read, picture or furniture) are read as boxes of their own
+# (:func:`unboxed_text`, :func:`_left_out_lines`) when they have at least UNBOXED_MARKS marks
+# between them, so an ornament, a row of stars or most page numbers ("16", "- 16 -") alone
+# aren't read, but a heading ("CHAPTER IV") or a line of text is. Lines up to UNBOXED_GROUP
+# line heights apart are read as one box. Ink within UNBOXED_EDGE of the page's edge (a share
+# of its size) is the scan's border; runs of ink taller than UNBOXED_TALLEST points are
+# pictures or shadows, and runs more than UNBOXED_SOLID ink are bars and blots, not type. A
+# page whose ink threshold is under UNBOXED_INK has dark paper (a cloth cover, a photograph),
+# where ink can't be told from the paper's grain, so it isn't checked. Type is drawn in
+# strokes: UNBOXED_STROKES of a line's ink or more lies in pieces of rows no longer than
+# STROKE_SHARE of its height (0.94 in the middle over 9,056 lines on 9 test scans; a mottled
+# background 0.15 to 0.57). On a 284-page Internet Archive scan (1906), Heron left no printed
+# line out but on the back endpaper's library label. With each of Heron's boxes on 10 of its
+# pages left out in turn, every paragraph, heading and running head was found, and one page
+# number of the ten: "[16]", its brackets printed in pieces, is 7 marks.
 UNBOXED_MARKS = 6
 UNBOXED_EDGE = 0.02
 UNBOXED_TALLEST = 72.0
