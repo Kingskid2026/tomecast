@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 from epub_factory import NavPoint, Page, build_epub
-from fake_ocr import LOOP, FakeReader, no_real_ocr
+from fake_ocr import LOOP, FakeReader, PageReader, no_real_ocr
 from pdf_factory import PAGE_HEIGHT, PAGE_WIDTH, PageBuilder, build_pdf, build_sample_book
 from test_cli import FakeKokoro, no_real_engine  # noqa: F401  (the fixture makes the engine fake)
 
@@ -509,7 +509,7 @@ def test_a_page_ocr_read_only_in_part_is_still_named_after_the_pass(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     path, _ = _plate_pdf(tmp_path)
-    no_real_ocr(monkeypatch, FakeReader([*[LOOP] * 4]))
+    no_real_ocr(monkeypatch, PageReader(["", "", LOOP]))
 
     assert cli.main(["convert", str(path), "--ocr", "--ai-layout", "--yes"]) == 0
 

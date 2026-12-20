@@ -148,9 +148,20 @@ UNBOXED_EDGE = 0.02
 UNBOXED_TALLEST = 72.0
 UNBOXED_SOLID = 0.6
 UNBOXED_INK = 64
+# A box the line finder sees as one "line" taller than this (points) holds several lines it
+# can't tell apart: a skewed, mottled or faint scan, where every row has ink above the floor,
+# or none has. On the 3090s' real reads of 12 test scans, 45 boxes of 17 to 360 words
+# measured one line or none, up to 726 rows (363 points) tall; the tallest that may really be
+# one line measured 79 rows (40 points: a wide line skewed 3 degrees). Such a box is still
+# split, through the ink, and its page named.
+TALLEST_LINE = UNBOXED_TALLEST
+CUT_THROUGH_LINES = (
+    "it was read in parts, cut through printed lines that couldn't be told apart "
+    "(a skewed or noisy scan), so a line may be garbled"
+)
 INK_SHARE = 0.6  # a pixel is ink if it's darker than this share of the paper's brightness
 LIVE_AFTER = 2  # pages read before the time left comes from this machine's own timing
-PIPELINE_VERSION = "5"  # part of the cache key: bump it when reading changes
+PIPELINE_VERSION = "8"  # part of the cache key: bump it when reading changes
 # Paragraphs in a column are read as one box up to this many square points: about a million
 # pixels at 144 dpi, within the nine tiles of about 448 x 448 MiniCPM-OCR cuts a picture
 # into, so the text isn't shrunk. Measured on a 1906 book: the same accuracy as box by box,
@@ -686,9 +697,17 @@ def read_block(
     A read fails if the loop guard stopped it, or if it has fewer than ``least`` characters
     (:func:`fewest_chars`): the model stopped before the end of the box. 1. Greedy
     (temperature 0). 2. Again at :data:`RETRY_TEMPERATURE`. 3. The box split in two at its
-    emptiest row, each half greedy; each half must hold its share of ``least`` (by its printed
-    lines), and the two together all of it. If all three fail, the most text read is kept (a
-    loop cut back to one copy) and ``problem`` says why.
+    emptiest row between two printed lines (:func:`split_box`), each half greedy
+    (:func:`_read_halves`): both halves are always read, so a half that loops (a refrain the
+    book really repeats) can't lose the other half's text. A half that loops is split once
+    more if it holds two lines or more, and each quarter read greedy; a quarter that still
+    loops, or a half of one line, is cut back to one copy of what it repeats. Each half must
+    hold its share of ``least`` (by its printed lines), and the two together all of it. That's
+    at most :data:`MOST_READS` reads (2 whole, 2 halves, 4 quarters). A box of one line isn't
+    split. Where :func:`_split` has to cut through the ink (a skewed, noisy or faint
+    paragraph, or a few lines with no gap near the middle), ``problem`` names it even if the
+    halves read cleanly. If every stage fails, the most text read (a loop cut back to one
+    copy, the halves joined in reading order) is kept and ``problem`` says why.
     """
     seconds = 0.0
     attempts = 0
@@ -720,26 +739,80 @@ def read_block(
         result = attempt(pixels, temperature, limit)
         if accept(result.text, result.stopped):
             return result.text.strip(), seconds, attempts, None
-    halves = split_box(image, pixels)
-    if halves is not None:
-        texts = []
-        short_half: str | None = None
-        for half, share in zip(halves, _shares(image, halves), strict=True):
-            result = attempt(half, 0.0, limit)
-            if result.stopped is not None:
-                break
-            texts.append(result.text.strip())
-            # Each half on its own too: a half read whole mustn't carry one that stopped early
-            # past the whole box's floor. (The other half is still read, for the text kept.)
-            short_half = short_half or short_reason(result.text, math.ceil(least * share))
-        else:
-            joined = "\n".join(text for text in texts if text)
-            if short_half is not None:
-                failed.append((joined, short_reason(joined, least) or short_half))
-            elif accept(joined, None):
-                return joined, seconds, attempts, None
+    split = _split(image, pixels)
+    if split is not None:
+        parts = _read_halves(lambda box: attempt(box, 0.0, limit), image, split, least, splits=1)
+        if parts.loop is None and parts.short is None:
+            return parts.text, seconds, attempts, parts.cut  # read in full, unless cut
+        failed.append((parts.text, parts.loop or parts.short or ""))
     text, problem = max(failed, key=lambda item: len(item[0]))
     return text, seconds, attempts, problem
+
+
+MOST_READS = 8  # the most reads :func:`read_block` makes: 2 whole, 2 halves, 4 quarters
+
+Box = tuple[int, int, int, int]
+
+
+class Split(NamedTuple):
+    """A box split in two (:func:`_split`)."""
+
+    halves: tuple[Box, Box]
+    through: bool  # the cut goes through ink the line finder couldn't part into lines
+
+
+class _Parts(NamedTuple):
+    """What :func:`_read_halves` read: the text, and why it may be incomplete or garbled."""
+
+    text: str
+    loop: str | None  # the first loop, in reading order
+    short: str | None  # a part (or the whole) has fewer characters than its share
+    cut: str | None  # a part was cut through printed lines (:data:`CUT_THROUGH_LINES`)
+
+
+def _read_halves(
+    read: Callable[[Box], ReadResult],
+    image: PageImage,
+    split: Split,
+    least: int,
+    splits: int,
+) -> _Parts:
+    """Read both halves of a split box, and join their text in reading order. Both halves are
+    always read, whatever the first one does.
+
+    A half the model loops on is split again (up to ``splits`` more times) and its parts read
+    the same way; if it can't be split, or its parts got less text, it keeps its own text cut
+    back to one copy of the loop. A half that looped stays a loop even if its parts read
+    cleanly: parts joined top to bottom aren't always the text in order (a line turned on its
+    side reads backwards), so the page is still named. Each half must hold its share of
+    ``least`` (by its printed lines), and the two together all of it.
+    """
+    texts: list[str] = []
+    loops: list[str] = []
+    shorts: list[str] = []
+    cut = CUT_THROUGH_LINES if split.through else None
+    for half, share in zip(split.halves, _shares(image, split.halves), strict=True):
+        part_least = math.ceil(least * share)
+        result = read(half)
+        if result.stopped is None:
+            text = result.text.strip()
+            shorts += [reason] if (reason := short_reason(text, part_least)) else []
+        else:
+            text = trim_loop(result.text)
+            loops.append(result.stopped)
+            again = _split(image, half) if splits > 0 else None
+            if again is not None:
+                parts = _read_halves(read, image, again, part_least, splits - 1)
+                clean = parts.loop is None and parts.short is None
+                if clean or len(parts.text) >= len(text):
+                    text = parts.text
+                    loops += [parts.loop] if parts.loop is not None else []
+                    shorts += [parts.short] if parts.short is not None else []
+                    cut = cut or parts.cut
+        texts.append(text)
+    joined = "\n".join(text for text in texts if text)
+    short = short_reason(joined, least) or (shorts[0] if shorts else None)
+    return _Parts(joined, loops[0] if loops else None, short, cut)
 
 
 def _shares(image: PageImage, boxes: Sequence[tuple[int, int, int, int]]) -> list[float]:
@@ -795,19 +868,74 @@ def stack(image: PageImage, boxes: Sequence[tuple[int, int, int, int]]) -> Crop:
     return Crop(image.page, width, len(rows), _png(width, len(rows), iter(rows)))
 
 
-def split_box(
-    image: PageImage, box: tuple[int, int, int, int]
-) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int]] | None:
-    """Split a box in two at its emptiest row between a third and two thirds of the way down,
-    so no printed line is cut. ``None`` if it's too small to split."""
+def split_box(image: PageImage, box: Box) -> tuple[Box, Box] | None:
+    """The halves :func:`_split` cuts ``box`` into, or ``None``."""
+    split = _split(image, box)
+    return None if split is None else split.halves
+
+
+def _split(image: PageImage, box: Box) -> Split | None:
+    """Split a box in two, between two printed lines near the middle if it can.
+
+    The cut lies between two printed lines, as :func:`printed_lines` finds them, so no line is
+    cut through its letters: a box of one line (the descenders or the dot of an i under a
+    nearly empty row are part of it) isn't split, since strips of its letters could be read as
+    other words. In order:
+
+    1. The emptiest row between two lines, a third to two thirds of the way down.
+    2. Rows the line finder can't vouch for, in that third: a "line" taller than
+       :data:`TALLEST_LINE` is several lines it can't tell apart (a skewed or mottled scan),
+       and white taller than that, around or between the lines it found, may hold text too
+       faint to count as ink (a faded scan, where a speck of dust is the only "line"; a box
+       with no ink found at all is all such white). The cut is at the emptiest such row, and
+       ``through`` says so, so the page is named even if both halves read cleanly.
+    3. The gap between two lines nearest the middle, a sixth to five sixths of the way down:
+       a box of two or three lines whose gaps miss the middle third (a skewed line merged
+       with the next).
+    4. A box of two lines or more that has none of these is cut at its emptiest row in the
+       middle third, and ``through`` says so: the finder sees more than one line, so the box
+       isn't one line whose strips could pass for other words, and keeping only a whole read
+       cut back at its loop would drop the rest.
+
+    ``None`` if the box is too small to split, or is one line no taller than
+    :data:`TALLEST_LINE` with no tall white around it."""
     x0, y0, x1, y1 = image.clamp(box)
     rows = image.ink_rows((x0, y0, x1, y1))
     if len(rows) < 24:
         return None
+    lines, _ = _line_spans(rows)
+    tallest = TALLEST_LINE * image.scale
+    # The white around and between the lines: (first cut row, last cut row), inner or not.
+    edges = [0, *(row for begin, end, _ in lines for row in (begin, end)), len(rows)]
+    gaps = [
+        (edges[index], edges[index + 1], 0 < index < len(edges) - 2)
+        for index in range(0, len(edges), 2)
+    ]
+    between = [(begin, end) for begin, end, inner in gaps if inner and end - begin <= tallest]
+    unsure = {
+        row for begin, end, _ in gaps if end - begin > tallest for row in range(begin, end + 1)
+    } | {row for begin, end, _ in lines if end - begin > tallest for row in range(begin, end)}
     low, high = len(rows) // 3, 2 * len(rows) // 3
     middle = len(rows) // 2
-    cut = min(range(low, high), key=lambda row: (rows[row], abs(row - middle)))
-    return (x0, y0, x1, y0 + cut), (x0, y0 + cut, x1, y1)
+
+    def cut_at(candidates: Iterable[int], through: bool) -> Split:
+        cut = min(candidates, key=lambda row: (rows[row], abs(row - middle)))
+        return Split(((x0, y0, x1, y0 + cut), (x0, y0 + cut, x1, y1)), through)
+
+    clean = [row for begin, end in between for row in range(begin, end + 1) if low <= row < high]
+    if clean:
+        return cut_at(clean, through=False)
+    if doubtful := [row for row in range(low, high) if row in unsure]:
+        return cut_at(doubtful, through=True)
+    wide_low, wide_high = len(rows) // 6, 5 * len(rows) // 6
+    near = [(begin, end) for begin, end in between if wide_low <= end and begin < wide_high]
+    if near:
+        begin, end = min(near, key=lambda gap: abs((gap[0] + gap[1]) / 2 - middle))
+        inside = [row for row in range(begin, end + 1) if wide_low <= row < wide_high]
+        return cut_at(inside, through=False)
+    if len(lines) >= 2:
+        return cut_at(range(low, high), through=True)
+    return None
 
 
 class Printed(NamedTuple):
@@ -830,9 +958,23 @@ def printed_lines(image: PageImage, box: tuple[int, int, int, int]) -> Printed:
     lines with at least half the most ink), and at most one line.
     """
     rows = image.ink_rows(box)
+    lines, usual = _line_spans(rows)
+    if not lines:
+        return Printed(0, 0.0, 0.0)
+    line_ink = [sum(rows[begin:end]) for begin, end, _ in lines]
+    most = max(line_ink)
+    full_line = statistics.median(value for value in line_ink if 2 * value >= most)
+    full = sum(min(1.0, value / full_line) for value in line_ink)
+    return Printed(len(lines), float(usual), full)
+
+
+def _line_spans(rows: Sequence[int]) -> tuple[list[tuple[int, int, bool]], int]:
+    """The printed lines in ``rows`` (each row's ink), as :func:`printed_lines` finds them:
+    returns each line's (first row, row after the last, full height), and their usual height
+    in rows. No lines if there's no ink."""
     busiest = max(rows, default=0)
     if busiest == 0:
-        return Printed(0, 0.0, 0.0)
+        return [], 0
     floor = max(1, busiest // 20)
     runs: list[tuple[int, int, int]] = []  # (first row, row after the last, ink)
     start: int | None = None
@@ -857,11 +999,7 @@ def printed_lines(image: PageImage, box: tuple[int, int, int, int]) -> Printed:
             lines[-1] = (lines[-1][0], end, tall or lines[-1][2])
         else:
             lines.append((begin, end, tall))
-    line_ink = [sum(rows[begin:end]) for begin, end, _ in lines]
-    most = max(line_ink)
-    full_line = statistics.median(value for value in line_ink if 2 * value >= most)
-    full = sum(min(1.0, value / full_line) for value in line_ink)
-    return Printed(len(lines), float(usual), full)
+    return lines, usual
 
 
 # --- Text the layout model left out ----------------------------------------------------------

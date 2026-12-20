@@ -40,8 +40,10 @@ from tomecast.readers.scanned import (
     BODY_SHARE,
     CHAR_SLACK,
     CROP_MARGIN,
+    CUT_THROUGH_LINES,
     LIVE_AFTER,
     MAX_PAGE_PIXELS,
+    MOST_READS,
     PIPELINE_VERSION,
     RENDER_SCALE,
     RETRY_TEMPERATURE,
@@ -50,6 +52,7 @@ from tomecast.readers.scanned import (
     SHORT_SHARE,
     SPARSE_SHARE,
     STITCH_GAP,
+    TALLEST_LINE,
     UNBOXED_MARKS,
     BlockText,
     Crop,
@@ -64,6 +67,7 @@ from tomecast.readers.scanned import (
     Survey,
     TimeLeft,
     _page_to_pixel,
+    _split,
     cache_folder,
     cache_key,
     estimate_seconds,
@@ -118,6 +122,23 @@ def _lines_image(lines: int, *, height: int = 5, gap: int = 4, width: int = 30) 
     rows = ["." * width] * gap
     for _ in range(lines):
         rows += ["#" * (width - 4) + "...."] * height + ["." * width] * gap
+    return _image(rows)
+
+
+def _skewed_lines(lines: int, degrees: float = 2.0, *, width: int = 600) -> PageImage:
+    """``lines`` printed lines (14 rows tall, 24 apart, words 7 pixels wide) scanned askew: each
+    slopes down ``degrees``. From about 2 degrees every row has ink from one line or the next,
+    so the line finder sees a paragraph as one tall "line", as on a skewed real scan."""
+    slope = math.tan(math.radians(degrees))
+    rows = []
+    for y in range(lines * 24 + int(width * slope) + 8):
+        offsets = [y - 4 - x * slope for x in range(width)]
+        rows.append(
+            "".join(
+                "#" if off >= 0 and off % 24 < 14 and off // 24 < lines and x % 8 != 7 else "."
+                for x, off in enumerate(offsets)
+            )
+        )
     return _image(rows)
 
 
@@ -329,6 +350,26 @@ def test_a_box_is_split_on_an_empty_row_near_the_middle() -> None:
     assert image.height // 3 <= cut < 2 * image.height // 3
     assert image.ink_rows((0, cut, image.width, cut + 1)) == [0]
     assert split_box(_lines_image(1), (0, 0, 30, 13)) is None  # too small to split
+
+
+def test_a_box_is_never_split_through_a_printed_line() -> None:
+    # One tall line: tall enough to split, but every row near the middle is in the line, so a
+    # cut would go through its letters and the model could read the strips as other words.
+    one = _lines_image(1, height=30, gap=4)
+    assert one.height >= 24 and split_box(one, (0, 0, one.width, one.height)) is None
+    # A line with the dot of an i over a nearly empty row near the middle is still one line.
+    dotted = _image(
+        ["." * 30] * 4 + ["##" + "." * 28] * 4 + ["." * 30] * 3 + ["#" * 26 + "...."] * 20
+    )
+    assert split_box(dotted, (0, 0, dotted.width, dotted.height)) is None
+    # Two lines: cut in the white between them.
+    two = _lines_image(2, height=26, gap=4)
+    halves = split_box(two, (0, 0, two.width, two.height))
+    assert halves is not None
+    cut = halves[0][3]
+    assert 30 <= cut <= 34 and two.ink_rows((0, cut, two.width, cut + 1)) == [0]
+    # Each half is one line, so neither is split again.
+    assert [split_box(two, half) for half in halves] == [None, None]
 
 
 def test_header_and_footer_lines_are_stacked_into_one_picture() -> None:
@@ -601,16 +642,294 @@ def test_a_block_that_loops_twice_is_read_in_two_halves() -> None:
 
 
 def test_a_block_that_keeps_looping_keeps_its_text_and_flags_a_problem() -> None:
-    reader = FakeReader(["So Della did it. " + LOOP, LOOP, LOOP])
+    # The most text read is kept: here the first read's, the halves' loops cut back.
+    reader = FakeReader(
+        ["So Della did it. Which instigates the moral reflection " + LOOP] + [LOOP] * 3
+    )
     image = _lines_image(4, height=6, gap=4)
     text, _, attempts, problem = read_block(reader, image, (0, 0, image.width, image.height), 500)
     assert text.startswith("So Della did it.") and loop_reason(text, 500) is None
-    assert attempts == 3 and problem == "it kept repeating 'and the'"
+    assert attempts == 4 and problem == "it kept repeating 'and the'"
     small = FakeReader([LOOP, LOOP])
     assert read_block(small, _lines_image(1), (0, 0, 30, 13), 500)[2:] == (
         2,
         "it kept repeating 'and the'",
     )
+
+
+TWINKLE = "Twinkle, twinkle, " * 30  # a refrain the book really repeats: the model loops on it
+HATTER = (
+    "The Hatter was the first to break the silence. \u201cWhat day of the month is it?\u201d "
+    "he said, turning to Alice: he had taken his watch out of his pocket."
+)
+
+
+def test_the_second_half_is_read_when_the_first_half_loops() -> None:
+    # Alice, chapter VII: the Dormouse sings "Twinkle, twinkle" over and over, and a normal
+    # paragraph follows in the same box. The model loops on the refrain however the box is
+    # read whole; the half after it must still be read, not dropped.
+    image = _lines_image(4, height=6, gap=4)  # halves too small to split again
+    box = (0, 0, image.width, image.height)
+    sang = "Here the Dormouse began singing in its sleep " + TWINKLE
+    reader = FakeReader([sang, sang, sang, HATTER])
+    text, seconds, attempts, problem = read_block(reader, image, box, 2000)
+    assert (attempts, seconds) == (4, 8.0)
+    assert [call[2] for call in reader.calls] == [0.0, RETRY_TEMPERATURE, 0.0, 0.0]
+    assert sum(call[0].height for call in reader.calls[2:]) == image.height
+    # The refrain cut back to one copy, then every word of the second half, in order.
+    assert text == f"{trim_loop(sang)}\n{HATTER}"
+    assert loop_reason(text, 2000) is None
+    assert set(_words(HATTER)) <= set(_words(text))
+    # Still a page not read in full: the refrain was cut short.
+    assert problem is not None and problem == loop_reason(sang, 2000)
+
+
+def test_both_halves_that_loop_keep_their_text_in_reading_order() -> None:
+    image = _lines_image(4, height=6, gap=4)
+    box = (0, 0, image.width, image.height)
+    first = "Here the Dormouse began singing " + TWINKLE
+    second = "and the Hatter laughed: " + "ha, ha, " * 30
+    reader = FakeReader([LOOP, LOOP, first, second])
+    text, _, attempts, problem = read_block(reader, image, box, 2000)
+    assert attempts == 4
+    assert text == f"{trim_loop(first)}\n{trim_loop(second)}"
+    assert text.index("Dormouse") < text.index("Hatter laughed")
+    assert problem is not None and problem == loop_reason(first, 2000)  # the first, in order
+
+
+def test_a_half_that_loops_is_split_once_more() -> None:
+    # A tall box: its halves can be split again. The first half loops, so it's read in
+    # quarters: the refrain's quarter still loops, the quarter after it reads cleanly.
+    image = _lines_image(12, height=6, gap=4)
+    box = (0, 0, image.width, image.height)
+    after = "Hush! said the Hatter."
+    reader = FakeReader([LOOP, LOOP, TWINKLE, TWINKLE, after, HATTER])
+    text, _, attempts, problem = read_block(reader, image, box, 2000)
+    assert attempts == 6
+    assert text == f"{trim_loop(TWINKLE)}\n{after}\n{HATTER}"
+    assert set(_words(after + " " + HATTER)) <= set(_words(text))
+    assert problem is not None and problem == loop_reason(TWINKLE, 2000)
+    # The first half, then its two quarters, then the second half: the quarters and the
+    # second half cover the box, top to bottom, with no row read twice.
+    heights = [call[0].height for call in reader.calls[2:]]
+    assert heights[1] + heights[2] == heights[0]
+    assert heights[0] + heights[3] == image.height
+
+
+def test_a_one_line_half_that_loops_is_not_cut_through_its_letters() -> None:
+    # Two lines: the first (a refrain) loops however it's read. Its half is one line, so it
+    # isn't split again: strips cut through its letters could read as other words ("[Non-Text]"
+    # for the tops of the tall letters) and hide the loop. It keeps its loop cut back to one
+    # copy, the second line is read, and the box is flagged.
+    image = _lines_image(2, height=26, gap=4)
+    box = (0, 0, image.width, image.height)
+    sang = "Twinkle, twinkle, little bat! " + "ha, " * 40
+    line = "The Hatter was the first to break the silence that day."
+    reader = FakeReader([sang, sang, sang, line, "[Non-Text]", "Twinkle, twinkle"])
+    text, _, attempts, problem = read_block(reader, image, box, 2000)
+    assert attempts == 4 and len(reader.replies) == 2
+    assert text == f"{trim_loop(sang)}\n{line}" and "[Non-Text]" not in text
+    assert problem is not None and problem == loop_reason(sang, 2000)
+
+
+def test_a_one_line_box_that_loops_is_flagged_not_cut() -> None:
+    image = _lines_image(1, height=30, gap=4)
+    reader = FakeReader([LOOP, LOOP, "[Non-Text]", "and the"])
+    text, _, attempts, problem = read_block(reader, image, (0, 0, image.width, image.height), 500)
+    assert attempts == 2 and text == trim_loop(LOOP)
+    assert problem == "it kept repeating 'and the'"
+
+
+SKEWED = [f"Line {number} of the paragraph, read in full." for number in range(1, 21)]
+
+
+def test_a_skewed_paragraph_that_loops_is_still_split_and_named() -> None:
+    # torture-scan.pdf page 1, skew3.pdf page 2: on a scan skewed 2 degrees or more, every row
+    # has ink above the floor, so the line finder sees a 274 or 360-word paragraph as one
+    # "line". Refusing to split it kept only the whole read cut back at its loop: two thirds
+    # of the paragraph lost. It's split through the ink, every word is kept, and the page is
+    # named, as the cut may garble a line.
+    image = _skewed_lines(20)
+    box = (0, 0, image.width, image.height)
+    printed = printed_lines(image, box)
+    assert printed.lines == 1 and printed.height > TALLEST_LINE * image.scale
+    looped = "\n".join(SKEWED[:7]) + " " + LOOP
+    top, bottom = "\n".join(SKEWED[:10]), "\n".join(SKEWED[10:])
+    reader = FakeReader([looped, looped, top, bottom])
+    text, _, attempts, problem = read_block(reader, image, box, 4000)
+    assert attempts == 4 and text == f"{top}\n{bottom}"
+    assert _words(text) == _words("\n".join(SKEWED))
+    assert problem == CUT_THROUGH_LINES
+    # The halves cover the box, top to bottom, cut near the middle.
+    heights = [call[0].height for call in reader.calls[2:]]
+    assert sum(heights) == image.height
+    assert image.height // 3 <= heights[0] < 2 * image.height // 3
+    # At 1 degree the lines are told apart, and the cut goes between two of them: not named.
+    straight = _skewed_lines(20, 1.0)
+    assert printed_lines(straight, (0, 0, straight.width, straight.height)).lines == 20
+    reader = FakeReader([looped, looped, top, bottom])
+    whole = (0, 0, straight.width, straight.height)
+    assert read_block(reader, straight, whole, 4000)[3] is None
+
+
+def test_a_skewed_half_that_loops_is_split_again() -> None:
+    image = _skewed_lines(20)
+    box = (0, 0, image.width, image.height)
+    first, second = "\n".join(SKEWED[:5]), "\n".join(SKEWED[5:10])
+    rest = "\n".join(SKEWED[10:])
+    reader = FakeReader([LOOP, LOOP, SKEWED[0] + " " + LOOP, first, second, rest])
+    text, _, attempts, problem = read_block(reader, image, box, 4000)
+    assert attempts == 6 and _words(text) == _words("\n".join(SKEWED))
+    assert problem is not None and problem.startswith("it kept repeating")
+
+
+def test_a_skewed_line_or_a_few_lines_are_not_cut() -> None:
+    # A real line skewed 3 degrees measured up to 79 rows; three lines at 2 degrees here are
+    # 82. Neither is cut: the strips of its letters could read as other words.
+    one = _skewed_lines(1, 3.0, width=1000)
+    three = _skewed_lines(3)
+    for image in (one, three):
+        box = (0, 0, image.width, image.height)
+        assert printed_lines(image, box).lines == 1 and image.height >= 24
+        assert split_box(image, box) is None
+    reader = FakeReader([LOOP, LOOP])
+    text, _, attempts, problem = read_block(reader, three, (0, 0, three.width, three.height), 500)
+    assert attempts == 2 and text == trim_loop(LOOP) and problem is not None
+
+
+def test_a_faint_paragraph_with_no_ink_found_is_split_and_named() -> None:
+    # torture-scan.pdf page 7: faint gray text, lighter than the ink threshold, so no row has
+    # ink and no line is found. A box that tall is still split, at the middle, and named.
+    image = PageImage(0, 300, 400, 900, b"\xc8" * (300 * 400 * 3), ink=128)
+    assert printed_lines(image, (0, 0, 300, 400)).lines == 0
+    halves = split_box(image, (0, 0, 300, 400))
+    assert halves is not None and halves[0][3] == 200
+    reader = FakeReader([LOOP, LOOP, "The first half.", "The second half."])
+    text, _, attempts, problem = read_block(reader, image, (0, 0, 300, 400), 4000)
+    assert (text, attempts, problem) == ("The first half.\nThe second half.", 4, CUT_THROUGH_LINES)
+    # A faint box no taller than a line isn't split.
+    small = PageImage(0, 300, 60, 900, b"\xc8" * (300 * 60 * 3), ink=128)
+    assert split_box(small, (0, 0, 300, 60)) is None
+
+
+def _faint_box(*specks: int) -> PageImage:
+    """A 300 x 400 box of faint gray text, lighter than the ink threshold, with a 2 x 2 speck
+    of dust at each of the rows ``specks``."""
+    pixels = bytearray(b"\xc8" * (300 * 400 * 3))
+    for row in specks:
+        for y in (row, row + 1):
+            pixels[(y * 300 + 150) * 3 : (y * 300 + 152) * 3] = b"\x00" * 6
+    return PageImage(0, 300, 400, 900, bytes(pixels), ink=128)
+
+
+def test_a_faint_paragraph_with_a_speck_of_dust_is_still_split_and_named() -> None:
+    # torture-scan.pdf page 7 with one speck of dust: the speck is the only "line" the finder
+    # sees, so the box wasn't split at all, and a loop dropped the rest of the paragraph. The
+    # white under it is taller than a line, so it may hold faint text: cut there, and named.
+    # With a speck near the top and one near the bottom, the white between them was taken for
+    # the gap between two lines, and a cut through the faint text went unnamed.
+    for specks in ((10,), (10, 388)):
+        image = _faint_box(*specks)
+        box = (0, 0, 300, 400)
+        assert printed_lines(image, box).lines == len(specks)
+        split = _split(image, box)
+        assert split is not None and split.through
+        assert 400 // 3 <= split.halves[0][3] < 2 * 400 // 3
+        reader = FakeReader([LOOP, LOOP, "The first half.", "The second half."])
+        text, _, attempts, problem = read_block(reader, image, box, 4000)
+        assert (text, attempts) == ("The first half.\nThe second half.", 4)
+        assert problem == CUT_THROUGH_LINES
+
+
+def _spans_image(spans: Sequence[tuple[int, int, int]], height: int) -> PageImage:
+    """A box ``height`` rows tall, with ink from row ``begin`` to ``end`` ``width`` pixels wide
+    (of 30) for each (begin, end, width) in ``spans``."""
+    rows = ["." * 30] * height
+    for begin, end, width in spans:
+        rows[begin:end] = ["#" * width + "." * (30 - width)] * (end - begin)
+    return _image(rows)
+
+
+def test_a_box_of_three_lines_with_no_gap_in_the_middle_third_is_split_between_them() -> None:
+    # skew-sweep.pdf page 18: a 78-point box of 3 found lines (two printed lines merged into
+    # the middle one, 33 points tall), its gaps at 27% and 72% of its height. No gap lay in the
+    # middle third and no line was taller than TALLEST_LINE, so it wasn't split, and a whole
+    # read that looped a third of the way in lost the other two thirds. It's cut at the gap
+    # nearer the middle, between two lines, so the page isn't named.
+    image = _spans_image([(10, 50, 26), (56, 140, 26), (146, 190, 26)], 200)
+    box = (0, 0, image.width, image.height)
+    assert printed_lines(image, box).lines == 3
+    split = _split(image, box)
+    assert split is not None and not split.through
+    cut = split.halves[0][3]
+    assert 140 <= cut <= 146 and image.ink_rows((0, cut, image.width, cut + 1)) == [0]
+    words = [f"word{number}" for number in range(48)]
+    looped = " ".join(words[:16]) + " " + LOOP
+    top, bottom = " ".join(words[:32]), " ".join(words[32:])
+    reader = FakeReader([looped, looped, top, bottom])
+    text, _, attempts, problem = read_block(reader, image, box, 4000)
+    assert attempts == 4 and _words(text) == words and problem is None
+
+
+def test_a_box_of_lines_with_gaps_only_near_its_ends_is_cut_through_and_named() -> None:
+    # Three found lines, the middle one sparse and 144 rows tall (no taller than a line can
+    # be), with its gaps in the top and bottom sixths. A box the finder sees as more than one
+    # line is cut through its middle rather than keep only a whole read cut back at its loop,
+    # and the page is named.
+    image = _spans_image([(4, 28, 26), (32, 176, 4), (180, 196, 26)], 200)
+    box = (0, 0, image.width, image.height)
+    assert printed_lines(image, box).lines == 3
+    split = _split(image, box)
+    assert split is not None and split.through
+    assert 200 // 3 <= split.halves[0][3] < 2 * 200 // 3
+    reader = FakeReader([LOOP, LOOP, "The first half.", "The second half."])
+    text, _, attempts, problem = read_block(reader, image, box, 4000)
+    assert (text, attempts) == ("The first half.\nThe second half.", 4)
+    assert problem == CUT_THROUGH_LINES
+
+
+def test_a_half_that_loops_stays_named_when_its_quarters_read_cleanly() -> None:
+    # Quarters joined top to bottom aren't always the text in order (a line turned on its side
+    # reads backwards, "DERLAND / ES IN WON / ALICE'S ADVENTUR"), so a half that looped keeps
+    # its page named, whatever its quarters read.
+    image = _lines_image(12, height=6, gap=4)
+    box = (0, 0, image.width, image.height)
+    reader = FakeReader([LOOP, LOOP, LOOP, "DERLAND", "ES IN WON", "ALICE'S ADVENTUR"])
+    text, _, attempts, problem = read_block(reader, image, box, 2000)
+    assert attempts == 6 and text == "DERLAND\nES IN WON\nALICE'S ADVENTUR"
+    assert problem == loop_reason(LOOP, 2000)
+
+
+def test_a_box_that_loops_however_it_is_read_takes_at_most_eight_reads() -> None:
+    image = _lines_image(24, height=6, gap=4)
+    box = (0, 0, image.width, image.height)
+    first = "So Della did it. Which instigates the moral reflection that life is made up of sobs "
+    reader = FakeReader([first + LOOP] + [LOOP] * 20)
+    text, _, attempts, problem = read_block(reader, image, box, 4000)
+    assert attempts == len(reader.calls) == MOST_READS == 8
+    assert text.startswith("So Della did it.") and loop_reason(text, 4000) is None
+    assert problem == "it kept repeating 'and the'"
+
+
+def test_a_half_that_loops_keeps_its_own_text_if_its_quarters_read_less() -> None:
+    image = _lines_image(12, height=6, gap=4)
+    box = (0, 0, image.width, image.height)
+    sang = "Here the Dormouse began singing in its sleep " + TWINKLE
+    reader = FakeReader([LOOP, LOOP, sang, LOOP, LOOP, HATTER])
+    text, _, attempts, problem = read_block(reader, image, box, 2000)
+    assert attempts == 6
+    assert text == f"{trim_loop(sang)}\n{HATTER}"
+    assert problem is not None and problem == loop_reason(sang, 2000)
+
+
+def test_a_short_half_with_no_loop_is_flagged_as_before() -> None:
+    # Neither half loops but the first stops early: both are read, the box is flagged short.
+    image = _lines_image(10, height=6, gap=4)
+    box = (0, 0, image.width, image.height)
+    reader = FakeReader(["", "", "And the", _PARAGRAPH[110:210]])
+    text, _, attempts, problem = read_block(reader, image, box, 2000, 110)
+    assert attempts == 4 and text == f"And the\n{_PARAGRAPH[110:210]}"
+    assert problem is not None and problem.startswith("it stopped early")
 
 
 def test_a_block_whose_reply_stops_early_is_read_again() -> None:
@@ -977,6 +1296,59 @@ def test_a_box_of_many_lines_read_only_a_quarter_of_the_way_flags_its_page(
     assert page.blocks[0].lines == len(lines)
     assert page.blocks[0].attempts == 4
     assert page.problem is not None and page.problem.startswith("it stopped early")
+
+
+def test_a_paragraph_after_a_refrain_the_model_loops_on_is_spoken(tmp_path: Path) -> None:
+    """torture2-scan.pdf, page 2: the model loops on the Dormouse's "Twinkle, twinkle" however
+    the box is read, and the paragraph after it, in the same box, was never read. Now each
+    part of the box is read: the page is still named, and every word after the refrain is
+    spoken."""
+    lines = wrap(_PARAGRAPH)  # 11 printed lines: halves tall enough to split again
+    path = build_pdf(tmp_path / "printed.pdf", [PageBuilder().paragraph(lines, indent=0).page])
+    box = Region(Label.TEXT, 0.9, 54, 594 - 14 * len(lines) - 4, 378, 594)
+    sang = "Here the Dormouse began singing in its sleep " + TWINKLE
+    after = "Hush! said the Hatter."
+    # Whole, warmer, the first half, its quarters, then the second half.
+    reader = FakeReader([sang, sang, sang, sang, after, HATTER])
+    document = pdfium.PdfDocument(path)
+    try:
+        page = read_page(document, 0, FakeDetector([[box]]), reader)
+    finally:
+        document.close()
+    assert page.blocks[0].attempts == len(reader.calls) == 6
+    assert page.problem is not None and page.problem.startswith("it kept repeating")
+    with pytest.raises(OcrProblem, match=r"\(page 1\)"):
+        ScannedText({0: page})
+    spoken = _spoken(path, ScannedText({0: page}, accept_problems=True))
+    assert _words(after + " " + HATTER) == _words(spoken)[-len(_words(after + " " + HATTER)) :]
+    assert "Dormouse" in spoken
+
+
+def test_a_two_line_box_whose_refrain_loops_flags_its_page(tmp_path: Path) -> None:
+    """The model loops on the first of two printed lines however it's read. Its half is one
+    line, so it isn't cut through its letters into strips that read clean ("[Non-Text]" and
+    the line): the page is named, nothing made up is spoken, and the second line is."""
+    lines = [
+        "Twinkle, twinkle, little bat! How I wonder what you're at!",
+        "The Hatter was the first to break the silence that day.",
+    ]
+    path = build_pdf(tmp_path / "printed.pdf", [PageBuilder().paragraph(lines, indent=0).page])
+    box = Region(Label.TEXT, 0.9, 54, 594 - 14 * len(lines) - 4, 378, 594)
+    looped = lines[0] + " ha, ha," * 12
+    reader = FakeReader([looped, looped, looped, lines[1], "[Non-Text]", lines[0]])
+    document = pdfium.PdfDocument(path)
+    try:
+        page = read_page(document, 0, FakeDetector([[box]]), reader)
+    finally:
+        document.close()
+    assert page.blocks[0].lines == 2
+    assert page.blocks[0].attempts == len(reader.calls) == 4
+    assert page.problem is not None and page.problem.startswith("it kept repeating")
+    with pytest.raises(OcrProblem, match=r"\(page 1\)"):
+        ScannedText({0: page})
+    spoken = _spoken(path, ScannedText({0: page}, accept_problems=True))
+    assert "Non-Text" not in spoken
+    assert _words(lines[1]) == _words(spoken)[-len(_words(lines[1])) :]
 
 
 def test_a_stopped_job_resumes_from_the_cache(tmp_path: Path) -> None:
