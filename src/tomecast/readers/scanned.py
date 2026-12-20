@@ -110,6 +110,9 @@ MAX_PAGE_PIXELS = 16_000_000
 CROP_MARGIN = 3.0  # points of page kept around each box: layout boxes are often drawn tight
 PICTURE_SHARE = 0.5  # a page is a picture if pictures cover this much of it
 NESTED_SHARE = 0.7  # a box this much inside a bigger box to read is read with that one
+# Two boxes that each cover this much of the other are twins: one thing the layout model gave
+# two labels (a table and a section header drawn over the same rows). They're read once.
+TWIN_SHARE = 0.95
 STITCH_GAP = 24  # pixels of white between header and footer lines read as one picture
 RETRY_TEMPERATURE = 0.4  # a block that looped is read again at this temperature
 # The loop guard: the text ends in the same piece repeated at least LOOP_REPEATS times, over
@@ -189,7 +192,9 @@ CUT_THROUGH_LINES = (
 )
 INK_SHARE = 0.6  # a pixel is ink if it's darker than this share of the paper's brightness
 LIVE_AFTER = 2  # pages read before the time left comes from this machine's own timing
-PIPELINE_VERSION = "9"  # cache key: bump it when reading changes (9: left-out lines, repeats)
+# Cache key: bump it when reading changes (9: left-out lines, repeats; 10: twin boxes read
+# once, MiniCPM-OCR's no-text mark never kept as text).
+PIPELINE_VERSION = "10"
 # Paragraphs in a column are read as one box up to this many square points: about a million
 # pixels at 144 dpi, within the nine tiles of about 448 x 448 MiniCPM-OCR cuts a picture
 # into, so the text isn't shrunk. Measured on a 1906 book: the same accuracy as box by box,
@@ -520,17 +525,21 @@ def _without_nested(regions: Sequence[Region], left: Sequence[Region] = ()) -> l
     """Read a box that lies mostly inside a bigger one with that one, so its lines aren't
     read twice. The bigger box grows to take in the part that stuck out (:func:`_grown`), so
     it's still read. Repeated until no box lies mostly inside another. ``left`` are the boxes
-    not read (furniture and pictures): the growth stops at them as at any other box."""
+    not read (furniture and pictures): the growth stops at them as at any other box.
+
+    Twins (:data:`TWIN_SHARE`: each covers nearly all of the other, the same box or nearly)
+    are read once too, whichever is bigger: the layout model gave one thing two labels, such
+    as a table and a section header over the same rows of a table of logarithms, and both
+    were read and spoken. The twin kept is the one with the more text-like label
+    (:func:`_twin_rank`), grown to take in the other, so it's spoken where it stands."""
     kept = list(regions)
     while True:
         pair = next(
             (
                 (inner, outer)
-                for inner in kept
-                for outer in kept
-                if outer is not inner
-                and outer.area > inner.area
-                and _overlap(inner, outer) >= NESTED_SHARE * inner.area
+                for inner_number, inner in enumerate(kept)
+                for outer_number, outer in enumerate(kept)
+                if outer is not inner and _takes_in(outer, inner, outer_number < inner_number)
             ),
             None,
         )
@@ -540,6 +549,41 @@ def _without_nested(regions: Sequence[Region], left: Sequence[Region] = ()) -> l
         others = [r for r in kept if r is not inner and r is not outer] + list(left)
         grown = _grown(outer, inner, others)
         kept = [grown if region is outer else region for region in kept if region is not inner]
+
+
+def _takes_in(outer: Region, inner: Region, outer_first: bool) -> bool:
+    """Whether ``inner`` is read with ``outer`` (:func:`_without_nested`). ``outer_first``:
+    ``outer`` comes first on the page's list of boxes, which settles twins of one rank."""
+    shared = _overlap(inner, outer)
+    if shared > 0 and shared >= TWIN_SHARE * max(inner.area, outer.area):
+        mine, theirs = _twin_rank(outer.label), _twin_rank(inner.label)
+        return mine < theirs or (mine == theirs and outer_first)
+    return outer.area > inner.area and shared >= NESTED_SHARE * inner.area
+
+
+# Of two twin boxes, the one whose label comes first here is kept: running text before
+# headings, headings before header and footer lines (read as lines of the band) and those
+# before the labels a scanned page reads as text anyway (captions, tables). Labels not
+# listed come last.
+_TWIN_ORDER = (
+    Label.TEXT,
+    Label.LIST_ITEM,
+    Label.ORPHAN,
+    Label.SECTION_HEADER,
+    Label.TITLE,
+    Label.FOOTNOTE,
+    Label.PAGE_HEADER,
+    Label.PAGE_FOOTER,
+    Label.CAPTION,
+    Label.TABLE,
+    Label.DOCUMENT_INDEX,
+    Label.FORMULA,
+    Label.CODE,
+)
+
+
+def _twin_rank(label: Label) -> int:
+    return _TWIN_ORDER.index(label) if label in _TWIN_ORDER else len(_TWIN_ORDER)
 
 
 def _grown(outer: Region, inner: Region, others: Sequence[Region]) -> Region:
@@ -725,7 +769,9 @@ def read_block(
     attempts, problem).
 
     A read fails if the loop guard stopped it, or if it has fewer than ``least`` characters
-    (:func:`fewest_chars`): the model stopped before the end of the box. 1. Greedy
+    (:func:`fewest_chars`): the model stopped before the end of the box. MiniCPM-OCR's mark
+    for no text is taken out of every reply first (:func:`without_no_text_mark`), so a reply
+    that is only the mark is an empty one, and fails as one does. 1. Greedy
     (temperature 0). 2. Again at :data:`RETRY_TEMPERATURE`. 3. The box split in two at its
     emptiest row between two printed lines (:func:`split_box`), each half greedy
     (:func:`_read_halves`): both halves are always read, so a half that loops (a refrain the
@@ -752,7 +798,7 @@ def read_block(
         )
         seconds += result.seconds
         attempts += 1
-        return result
+        return replace(result, text=without_no_text_mark(result.text))
 
     failed: list[tuple[str, str]] = []  # (text, problem) of each failed read
 
@@ -874,7 +920,8 @@ def read_together(
         temperature=0.0,
         guard=lambda text: loop_reason(text, limit),
     )
-    lines = [line.strip() for line in result.text.splitlines() if line.strip()]
+    text = without_no_text_mark(result.text)
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
     if result.stopped is not None or len(lines) != len(boxes):
         return None
     if any(len(line) < fewest for line, fewest in zip(lines, least, strict=False)):
@@ -1345,6 +1392,22 @@ class LeftOut(NamedTuple):
 
 # What MiniCPM-OCR writes for a picture with no text in it.
 _NO_TEXT = re.compile(r"\s*\[non-text\]\s*", re.IGNORECASE)
+# The same mark where it comes with text: on a line of its own, or opening or closing the
+# reply ("[Non-Text]\nCHAPTER I. Down the Rabbit-Hole", where the box also holds a rule or an
+# ornament).
+_NO_TEXT_LINE = re.compile(r"^[ \t]*\[non-text\][ \t]*(?:\n|\Z)", re.IGNORECASE | re.MULTILINE)
+_NO_TEXT_START = re.compile(r"\A\s*\[non-text\]\s*", re.IGNORECASE)
+_NO_TEXT_END = re.compile(r"\s*\[non-text\]\s*\Z", re.IGNORECASE)
+
+
+def without_no_text_mark(text: str) -> str:
+    """``text`` without MiniCPM-OCR's mark for no text ("[Non-Text]") where the model writes
+    it: on a line of its own, or at the start or end of a reply. It's the model's answer,
+    not the book's text, so taking it out loses nothing; spoken, it's two words too many.
+    The words inside a line of text ("as the label [non-text] says") are kept."""
+    text = _NO_TEXT_LINE.sub("", text)
+    text = _NO_TEXT_START.sub("", text)
+    return _NO_TEXT_END.sub("", text)
 
 
 def _left_out_least(group: LeftOut, floor: int) -> int:
@@ -1879,7 +1942,7 @@ class Furniture:
         seen: dict[str, set[int]] = {}
         for page in pages:
             for block in page.blocks:
-                text = block.text.strip()
+                text = without_no_text_mark(block.text).strip()
                 if not text or "\n" in text:
                     continue
                 key, number = head_key(text)
@@ -2064,7 +2127,7 @@ def page_blocks(
     column_starts: set[int] = set()  # id() of the first block of each column
     columns_seen: set[int] = set()
     for place, block in enumerate(page.blocks):
-        paragraphs = _paragraphs(block.text)
+        paragraphs = _paragraphs(without_no_text_mark(block.text))
         if not paragraphs:
             continue
         role, band, size = block.role, block.band, 1.0
