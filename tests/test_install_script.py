@@ -55,6 +55,12 @@ case "$*" in
                 ;;
         esac
         if [ -n "${FAKE_NO_SOLUTION:-}" ]; then echo "error: no solution" >&2; exit 1; fi
+        # A download or build that fails after uv resolved: --force has taken the old tool away.
+        if [ -n "${FAKE_BUILD_FAILS:-}" ]; then
+            rm -rf "$FAKE_TOOL_DIR/tomecast" "$command"
+            echo "error: Failed to build" >&2
+            exit 1
+        fi
         case " $* " in
             *" --force "*) ;;
             *)
@@ -441,8 +447,35 @@ def test_when_the_extras_cant_be_installed_and_nothing_runs_it_doesnt_say_it_wor
     assert run.returncode == 1
     assert "optional extras it had (layout)" in run.stdout
     assert "still installed" not in run.stdout
-    assert "to update without the extras, run:" in run.stdout
-    assert "error: Tomecast wasn't updated." in run.stderr
+    uv = tmp_path / "home/.local/bin/uv"
+    assert (
+        f"Tomecast doesn't start now. To install it without the extras, run: {uv} tool install "
+        "--force --managed-python --python 3.14 'tomecast>=0.2'"
+    ) in run.stdout
+    assert "to update without the extras" not in run.stdout
+    assert "error: Tomecast wasn't installed. See https://" in run.stderr
+    assert "wasn't updated" not in run.stderr
+
+
+def test_when_a_failed_build_took_the_old_tomecast_away_it_doesnt_say_it_wasnt_updated(
+    tmp_path: Path,
+) -> None:
+    """uv resolved, then a download or build failed: --force had already removed the old tool,
+    so the installer mustn't read as if the old Tomecast were still there."""
+    first = _run_installer(tmp_path, {"FAKE_TOMECAST_VERSION": "0.3.1"})
+    assert first.returncode == 0, first.stdout + first.stderr
+    _receipt(tmp_path, LAYOUT)
+
+    run = _run_installer(tmp_path, {"FAKE_BUILD_FAILS": "1", "FAKE_TOMECAST_VERSION": "0.3.1"})
+
+    assert run.returncode == 1
+    assert not (tmp_path / "tool-bin/tomecast").exists()
+    assert "error: Failed to build" in run.stderr  # uv's own message
+    assert "optional extras it had (layout)" in run.stdout
+    assert "still installed" not in run.stdout
+    assert "Tomecast doesn't start now. To install it without the extras, run:" in run.stdout
+    assert "error: Tomecast wasn't installed. See https://" in run.stderr
+    assert "wasn't updated" not in run.stderr
 
 
 def _wheel(

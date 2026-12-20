@@ -228,12 +228,16 @@ if ! { install_tomecast --refresh-package tomecast 2>/dev/null || install_tomeca
     if [ -n "$extras" ]; then
         # uv stops before it changes anything when it can't find versions that fit, so the
         # Tomecast that was there usually still runs. Say so, and how to update without them.
+        # A download or build that fails later leaves none (--force took the old one away).
         say "uv couldn't install Tomecast with the optional extras it had ($extras). Its message is above."
+        without="$UV tool install --force --managed-python --python $PYTHON_VERSION 'tomecast>=$MIN_VERSION'"
         if old="$("$BIN_DIR/tomecast" --version 2>/dev/null)"; then
             say "the Tomecast you had${old:+ ($old)} is still installed and works."
+            say "to update without the extras, run: $without"
+            fail "Tomecast wasn't updated. See $HELP"
         fi
-        say "to update without the extras, run: $UV tool install --force --managed-python --python $PYTHON_VERSION 'tomecast>=$MIN_VERSION'"
-        fail "Tomecast wasn't updated. See $HELP"
+        say "Tomecast doesn't start now. To install it without the extras, run: $without"
+        fail "Tomecast wasn't installed. See $HELP"
     fi
     fail "uv couldn't install Tomecast (its message is above). See $HELP"
 fi
