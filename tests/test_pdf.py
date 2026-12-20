@@ -3354,16 +3354,13 @@ def test_a_note_too_wide_to_be_a_sidenote_is_read_after_its_paragraph(tmp_path: 
     _assert_nothing_lost(path, STORY[0], " ".join(note), STORY[1])
 
 
-def test_a_wide_note_on_the_lines_of_the_text_is_read_whole_or_with_its_line(
-    tmp_path: Path,
-) -> None:
-    """A note too wide to be a sidenote, set on the baselines of the text's lines: two lines
-    of it are still read whole, after the paragraph, not a line at a time in among the
-    text's lines. One line of it is read with the line it's on, as a label is (a long stage
-    direction set flush right beside a short line of verse)."""
+def test_a_wide_note_on_the_lines_of_the_text_is_read_with_its_lines(tmp_path: Path) -> None:
+    """A note too wide to be a sidenote, every line of it set on the baseline of a line of
+    the text, can't be told from labels (a long stage direction set flush right beside a
+    short line of verse, and another under it): it's read with the lines it's on, as
+    labels are, every word of both."""
     body = wrap(" ".join(STORY[:2]), 50)
     note = ("Pennies were worth more than now; one’s", "cheeks burned at the grocer’s.")
-    paths = []
     for count in (2, 1):
         page = PageBuilder(width=260)
         for number, line in enumerate(body):
@@ -3371,15 +3368,195 @@ def test_a_wide_note_on_the_lines_of_the_text_is_read_whole_or_with_its_line(
             page.line(line)
             if 2 <= number < 2 + count:
                 page.line(note[number - 2], size=8, x=MARGIN + 280, y=y)
-        paths.append(build_pdf(tmp_path / f"on-lines-{count}.pdf", [page.page]))
+        path = build_pdf(tmp_path / f"on-lines-{count}.pdf", [page.page])
 
-    two, one = (clean(read_pdf(path)) for path in paths)
+        result = clean(read_pdf(path))
 
-    assert two.removed == () and one.removed == ()
-    assert two.book.chapters[0].paragraphs == (" ".join(STORY[:2]), " ".join(note))
-    assert " ".join(one.book.chapters[0].paragraphs) == " ".join(
-        f"{line} {note[0]}" if number == 2 else line for number, line in enumerate(body)
+        assert result.removed == ()
+        assert " ".join(result.book.chapters[0].paragraphs) == " ".join(
+            f"{line} {note[number - 2]}" if 2 <= number < 2 + count else line
+            for number, line in enumerate(body)
+        )
+
+
+SCENE = (
+    ("HAMLET", ("To be, or not to be, that is", "the question: whether ’tis nobler",
+                "in the mind to suffer the slings", "and arrows of outrageous fortune,",
+                "or to take arms against a sea", "of troubles, and by opposing",
+                "end them. To die, to sleep,", "no more; and by a sleep to say")),
+    ("HAMLET", ("Whose grave’s this, sirrah?",)),
+    ("FIRST GRAVEDIGGER", ("Mine, sir.",)),
+    ("HAMLET", ("I think it be thine, indeed,", "for thou liest in’t.")),
+    ("FIRST GRAVEDIGGER", ("You lie out on’t, sir,", "and therefore it is not yours.")),
+    ("HAMLET", ("What man dost thou dig it for?",)),
+    ("FIRST GRAVEDIGGER", ("For no man, sir.",)),
+    ("HAMLET", ("What woman, then?",)),
+)  # fmt: skip
+
+
+def test_speakers_names_too_wide_for_sidenotes_are_read_with_their_speeches(
+    tmp_path: Path,
+) -> None:
+    """Speakers' names in small type hanging left of the verse, on the baselines of the
+    speeches' first lines, one of them wider than three tenths of the verse ("FIRST
+    GRAVEDIGGER"): names a line or two apart are near each other, so they're taken as one
+    note too wide for a sidenote, but every line of it is on a line of the text, so it's
+    labels: each name is read before its speech, as it was. Kept whole, the names were read
+    together after the speeches ("HAMLET FIRST GRAVEDIGGER HAMLET")."""
+    page = PageBuilder()
+    for name, lines in SCENE:
+        page.line(name, size=8, x=MARGIN, y=page.y)
+        for line in lines:
+            page.line(line, x=MARGIN + 95)
+    path = build_pdf(tmp_path / "scene.pdf", [page.page])
+
+    result = clean(read_pdf(path))
+
+    spoken = " ".join(result.book.chapters[0].paragraphs)
+    assert result.removed == ()
+    assert spoken == " ".join(f"{name} {' '.join(lines)}" for name, lines in SCENE)
+
+
+def test_stage_directions_on_the_lines_of_verse_are_read_with_their_lines(
+    tmp_path: Path,
+) -> None:
+    """Stage directions in small type set flush right on the baselines of two lines of
+    verse next to each other, one of them wider than three tenths of the verse: they're
+    labels, each read with its line, not together after the speech."""
+    verse = (
+        "Words, words, words.", "What is the matter, my lord?", "Between who?",
+        "I mean, the matter that you read.", "Slanders, sir: for the satirical rogue",
+        "says here that old men have grey beards,", "that their faces are wrinkled,",
+        "their eyes purging thick amber", "and plum-tree gum, and that they have",
+        "a plentiful lack of wit,", "together with most weak hams.",
+    )  # fmt: skip
+    directions = {2: "[Aside to Horatio, laughing.", 3: "[Turning a leaf."}
+    page = PageBuilder()
+    for number, line in enumerate(verse):
+        y = page.y
+        page.line(line)
+        if number in directions:
+            page.line(directions[number], size=8, x=MARGIN + 240, y=y)
+    path = build_pdf(tmp_path / "directions.pdf", [page.page])
+
+    result = clean(read_pdf(path))
+
+    assert result.removed == ()
+    assert " ".join(result.book.chapters[0].paragraphs) == " ".join(
+        f"{line} {directions[number]}" if number in directions else line
+        for number, line in enumerate(verse)
     )
+
+
+@pytest.mark.parametrize(
+    ("caption", "note"),
+    [
+        (
+            ("Figure 2: Della at her mirror.",),
+            ("Pennies were worth more than now; one’s", "cheeks burned at the grocer’s."),
+        ),
+        (
+            ("Figure 2: Della at the", "mirror."),
+            ("Pennies were worth", "more then; one’s", "cheeks burned."),
+        ),
+        (
+            ("Figure 2: Della at her mirror",),
+            ("Pennies were worth more than now; one’s", "cheeks burned at the grocer’s."),
+        ),
+    ],
+    ids=["wide", "narrow", "no-full-stop"],
+)
+def test_a_caption_in_the_margin_over_a_note_leaves_the_note_read(
+    tmp_path: Path, caption: tuple[str, ...], note: tuple[str, ...]
+) -> None:
+    """A figure's caption in the margin right over a note, in the same type and spacing
+    (a Tufte-style book's margin holds both), is taken with the note as one: cleanup's
+    captions rule then left out the whole note with the caption. Now only the caption's
+    own lines are left out, as few as a caption in the text takes: its first line, and
+    the next only while its last word can't end it ("the"). The note is read after its
+    paragraph, whatever the caption ends in."""
+    body = wrap(" ".join(STORY[:2]), 50)
+    page = PageBuilder(width=260)
+    for line in body:
+        page.line(line)
+    y = PAGE_HEIGHT - MARGIN - BODY_SIZE - LEADING * 2 - 3
+    for line in (*caption, *note):
+        page.line(line, size=8, x=MARGIN + 280, y=y)
+        y -= 10
+    path = build_pdf(tmp_path / "caption.pdf", [page.page])
+
+    result = clean(read_pdf(path))
+    kept = clean(read_pdf(path), CleanupOptions(captions=False))
+
+    assert [(r.rule, r.text) for r in result.removed] == [("captions", " ".join(caption))]
+    assert result.book.chapters[0].paragraphs == (" ".join(STORY[:2]), " ".join(note))
+    assert kept.removed == ()
+    assert kept.book.chapters[0].paragraphs == (
+        " ".join(STORY[:2]),
+        " ".join(caption),
+        " ".join(note),
+    )
+    _assert_nothing_lost(path, " ".join(STORY[:2]), " ".join((*caption, *note)))
+
+
+def test_a_wide_note_doesnt_undo_the_line_numbers_and_sidenotes_beside_the_text(
+    tmp_path: Path,
+) -> None:
+    """A note too wide for a sidenote that would take the margin past a fifth of the page's
+    text is a column of small type, read with the text; but the line numbers beside the
+    verse are still left out, as they were before such notes counted toward the fifth."""
+    gloss = (
+        "Blake engraved the poem in 1794, and", "printed it himself with his wife",
+        "Catherine, colouring each copy by", "hand, so that no two copies are",
+        "quite alike, and none of them is", "the same as any of the others.",
+    )  # fmt: skip
+    verse = TYGER_LINES[:12]
+    page = PageBuilder()
+    baselines = []
+    for number, line in enumerate(verse, start=1):
+        baselines.append(page.y)
+        page.line(line, x=MARGIN + 150)
+        if number % 5 == 0:
+            page.line(str(number), size=8, x=PAGE_WIDTH - MARGIN, y=baselines[-1])
+    y = baselines[2] - 3
+    for line in gloss:
+        page.line(line, size=8, x=MARGIN - 40, y=y)
+        y -= 10
+    path = build_pdf(tmp_path / "numbered.pdf", [page.page])
+
+    result = clean(read_pdf(path))
+
+    assert [(r.rule, r.text) for r in result.removed] == [
+        ("page-numbers", "5"),
+        ("page-numbers", "10"),
+    ]
+    spoken = " ".join(result.book.chapters[0].paragraphs)
+    assert " ".join(verse) in spoken
+    assert len(spoken) == len(" ".join((*gloss, *verse)))
+    _assert_nothing_lost(path, " ".join(gloss), " ".join(verse))
+
+
+def test_a_wide_note_that_starts_above_the_text_is_read_before_it(tmp_path: Path) -> None:
+    """A note too wide for a sidenote whose first line is above the text's first line is
+    read where it falls, before the text, as it was: not moved after the first paragraph."""
+    body = wrap(" ".join(STORY[:2]), 50)
+    note = (
+        "Pennies were worth more than now; one’s", "cheeks burned at the grocer’s, and the",
+        "butcher’s too.",
+    )  # fmt: skip
+    page = PageBuilder(width=260)
+    y = page.y + 2 * LEADING
+    for line in body:
+        page.line(line)
+    for line in note:
+        page.line(line, size=8, x=MARGIN + 280, y=y)
+        y -= 10
+    path = build_pdf(tmp_path / "above.pdf", [page.page])
+
+    result = clean(read_pdf(path))
+
+    assert result.removed == ()
+    assert result.book.chapters[0].paragraphs == (" ".join(note), " ".join(STORY[:2]))
 
 
 def test_years_every_fifth_line_beside_running_prose_are_read(tmp_path: Path) -> None:

@@ -1626,9 +1626,13 @@ def _margin(segments: list[_Segment]) -> tuple[list[list[_Segment]], list[_Segme
     near a note that isn't a sidenote goes with it (see :func:`_near_in_margin`), so no
     note is split. A note that isn't a sidenote (a line too wide, or it runs on below the
     text) is still read whole after the paragraph it's beside, as a sidenote is, not line
-    by line in among the lines beside it, unless it's one line on a line of the text, or
-    it's wholly above or below the text: then it's read with the text, where it falls (see
-    :func:`_kept_whole`). A number on a line of its own over a note (a year) that isn't a
+    by line in among the lines beside it, unless every line of it is on a line of the text
+    (labels: a speaker's name or a stage direction too wide for a sidenote, and the labels
+    near it), or it starts above the text or is wholly below it: then it's read with the
+    text, where it falls (see :func:`_kept_whole`). Such notes count toward the fifth of
+    the page below only on their own: if they'd take the margin past it, they're a column
+    of small type, read with the text, and the line numbers and sidenotes beside the text
+    are still kept apart. A number on a line of its own over a note (a year) that isn't a
     line number is the note's first line.
 
     Words in the margin set on the baselines of the text's lines are labels, not sidenotes:
@@ -1694,10 +1698,11 @@ def _margin(segments: list[_Segment]) -> tuple[list[list[_Segment]], list[_Segme
 
     def read_in_place(note: Sequence[_Segment]) -> bool:
         """Whether a note that isn't a sidenote is read with the text, where it is: one
-        line on a line of the text, read with it as a label is, or a note that may go on in
-        small type inside the text's own space (a line of it that reaches into the text),
-        so it isn't read in two pieces."""
-        if len(_group_lines(note)) == 1 and all(on_a_line(segment) for segment in note):
+        whose every line is on a line of the text, read with it as labels are (a speaker's
+        name too wide to be a sidenote, a long stage direction, and the labels near them),
+        or a note that may go on in small type inside the text's own space (a line of it
+        that reaches into the text), so it isn't read in two pieces."""
+        if all(on_a_line(segment) for segment in note):
             return True
         for segment in note:
             reach = 1.8 * size  # small type is smaller than the body's
@@ -1756,12 +1761,20 @@ def _margin(segments: list[_Segment]) -> tuple[list[list[_Segment]], list[_Segme
     kept = {id(segment) for segment in line_numbers}
     _number_notes([n.segment for n in numbers if id(n.segment) not in kept], [*notes, *wide])
     found = [[segment] for segment in line_numbers]
-    margin_runs = [*notes, *wide, *found]
+    margin_runs = [*notes, *found]
+    page_chars = sum(len(segment.chars) for segment in segments)
+
+    def chars(runs: Sequence[Sequence[_Segment]]) -> int:
+        return sum(len(segment.chars) for run in runs for segment in run)
+
+    if chars(margin_runs) > 0.2 * page_chars:
+        margin_runs, beside = [], []
+    elif chars([*margin_runs, *wide]) <= 0.2 * page_chars:
+        margin_runs.extend(wide)
+    # else the notes that aren't sidenotes are a column of small type of their own: they're
+    # read where they are, as the text is, and the line numbers and sidenotes beside the
+    # text are still kept apart from it.
     margin = {id(segment) for run in margin_runs for segment in run}
-    if sum(len(s.chars) for s in segments if id(s) in margin) > 0.2 * sum(
-        len(s.chars) for s in segments
-    ):
-        margin, beside, margin_runs = set(), [], []
     # What's left beside the text is read with the line it's on: labels.
     labels = {id(segment) for segment in beside if id(segment) not in margin}
     rows = [line.segments for line in _group_lines([s for s in segments if id(s) not in margin])]
@@ -1788,8 +1801,9 @@ def _kept_whole(
     notes' runs. Numbers alone are left as they are (line numbers, dates). The others on
     the same side of the text (``left`` is where it starts) a line or less apart, one above
     the other, are one note, as :func:`_near_in_margin` takes them; each note's lines go
-    top to bottom. Only notes with a line beside the text (between ``bottom`` and ``top``)
-    are given: one wholly above or below the text is read where it falls, as before.
+    top to bottom. Only notes that start beside the text (between ``bottom`` and ``top``)
+    are given: one that starts above the text, or is wholly below it, is read where it
+    falls, as before (one that starts above it is read before the text's first lines).
 
     Kept apart, a note is read as a paragraph of its own after the paragraph it's beside,
     like a sidenote (see :func:`_place_sidenotes`), so it and the text aren't read a line
@@ -1814,7 +1828,7 @@ def _kept_whole(
                 notes.append(sorted(note, key=lambda s: (-s.baseline, s.x0)))
             if run is not None:
                 note, lowest = list(run), min(segment.baseline for segment in run)
-    return [note for note in notes if any(bottom <= s.baseline <= top for s in note)]
+    return [note for note in notes if bottom <= note[0].baseline <= top]
 
 
 def _number_notes(numbers: Sequence[_Segment], notes: list[list[_Segment]]) -> None:
@@ -1967,8 +1981,11 @@ def _counting_up(candidates: Sequence[_Number], left: float, right: float) -> li
     lines beside them carry on a sentence, in lowercase, as running prose does, they're
     years (1800, 1805 and 1810 every fifth line beside a history's text), not line
     numbers. Beside verse, whose lines start with capitals, or with numbers under 1000 in
-    the run (995, 1000, 1005), they're line numbers. Numbers that are line numbers but miss
-    these tests are read with their lines, as they would be with no margins step at all.
+    the run (995, 1000, 1005), they're line numbers. So real line numbers past 1000 beside
+    lines that mostly start in lowercase (a prose edition's, or a verse translation that
+    doesn't capitalise its lines) are read: spoken furniture rather than a history's years
+    lost. Numbers that are line numbers but miss these tests are read with their lines, as
+    they would be with no margins step at all.
     """
     found: list[_Segment] = []
 
@@ -2159,7 +2176,8 @@ def _margin_blocks(
 ) -> tuple[list[_PageBlock], list[_PageBlock]]:
     """The margin's blocks, ``(line numbers, sidenotes)``: each line number on its own, as
     page furniture (cleanup's page numbers rule), and a paragraph of text for each sidenote,
-    top to bottom (see :func:`_margin`)."""
+    top to bottom (see :func:`_margin`). A sidenote that starts with a caption is two
+    blocks, the caption and the rest (see :func:`_caption_apart`)."""
     numbers: list[_PageBlock] = []
     notes: list[_PageBlock] = []
     for run in runs:
@@ -2167,8 +2185,42 @@ def _margin_blocks(
         if len(lines) == 1 and lines[0].text.isdigit():
             numbers.append(_PageBlock(lines, page, unit, Band.MARGIN))
         else:
-            notes.append(_PageBlock(lines, page, unit, sidenote=True))
+            notes.extend(
+                _PageBlock(part, page, unit, sidenote=True) for part in _caption_apart(lines)
+            )
     return numbers, notes
+
+
+def _caption_apart(lines: list[_Line]) -> list[list[_Line]]:
+    """A margin note's ``lines``, with a caption it starts with ("Figure 2: Della at her
+    mirror.") apart from the rest, so cleanup's captions rule, which leaves out the whole
+    block a caption starts, leaves out only the caption: a figure's caption set in the
+    margin right over a note (the margin of a Tufte-style book holds both) took the note
+    with it.
+
+    The caption takes as few lines as :func:`_join_captions` gives a caption in the text:
+    as few as cleanup takes for a caption, then the next one at a time only while its own
+    words show it isn't finished (see :func:`_goes_on`), and never a line that starts a
+    caption of its own. Doubtful lines are read rather than a note lost. A note that
+    doesn't start with a caption is one block, as it was, and read whole, even if a line
+    inside it looks like one ("Table 2. The prices rose."), and so is one that isn't a
+    caption to cleanup as a whole (it's too long), which reads it whole."""
+    if not is_caption(join_lines(line.text for line in lines)):
+        return [lines]
+    start = next(
+        size
+        for size in range(1, len(lines) + 1)
+        if is_caption(join_lines(line.text for line in lines[:size]))
+    )
+    caption, rest = lines[:start], lines[start:]
+    while (
+        rest
+        and not is_caption(rest[0].text)
+        and _goes_on(caption[-1].text)
+        and is_caption(join_lines(line.text for line in (*caption, rest[0])))
+    ):
+        caption.append(rest.pop(0))
+    return [caption, rest] if rest else [lines]
 
 
 def _place_sidenotes(blocks: Sequence[_PageBlock], notes: Sequence[_PageBlock]) -> list[_PageBlock]:
