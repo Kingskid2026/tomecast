@@ -150,7 +150,7 @@ UNBOXED_SOLID = 0.6
 UNBOXED_INK = 64
 INK_SHARE = 0.6  # a pixel is ink if it's darker than this share of the paper's brightness
 LIVE_AFTER = 2  # pages read before the time left comes from this machine's own timing
-PIPELINE_VERSION = "5"  # part of the cache key: bump it when reading changes
+PIPELINE_VERSION = "6"  # part of the cache key: bump it when reading changes
 # Paragraphs in a column are read as one box up to this many square points: about a million
 # pixels at 144 dpi, within the nine tiles of about 448 x 448 MiniCPM-OCR cuts a picture
 # into, so the text isn't shrunk. Measured on a 1906 book: the same accuracy as box by box,
@@ -686,9 +686,14 @@ def read_block(
     A read fails if the loop guard stopped it, or if it has fewer than ``least`` characters
     (:func:`fewest_chars`): the model stopped before the end of the box. 1. Greedy
     (temperature 0). 2. Again at :data:`RETRY_TEMPERATURE`. 3. The box split in two at its
-    emptiest row, each half greedy; each half must hold its share of ``least`` (by its printed
-    lines), and the two together all of it. If all three fail, the most text read is kept (a
-    loop cut back to one copy) and ``problem`` says why.
+    emptiest row, each half greedy (:func:`_read_halves`): both halves are always read, so a
+    half that loops (a refrain the book really repeats) can't lose the other half's text. A
+    half that loops is split once more, and each quarter read greedy; a quarter that still
+    loops is cut back to one copy of what it repeats. Each half must hold its share of
+    ``least`` (by its printed lines), and the two together all of it. That's at most
+    :data:`MOST_READS` reads (2 whole, 2 halves, 4 quarters). If all three fail, the most text
+    read (a loop cut back to one copy, the halves joined in reading order) is kept and
+    ``problem`` says why.
     """
     seconds = 0.0
     attempts = 0
@@ -722,24 +727,58 @@ def read_block(
             return result.text.strip(), seconds, attempts, None
     halves = split_box(image, pixels)
     if halves is not None:
-        texts = []
-        short_half: str | None = None
-        for half, share in zip(halves, _shares(image, halves), strict=True):
-            result = attempt(half, 0.0, limit)
-            if result.stopped is not None:
-                break
-            texts.append(result.text.strip())
-            # Each half on its own too: a half read whole mustn't carry one that stopped early
-            # past the whole box's floor. (The other half is still read, for the text kept.)
-            short_half = short_half or short_reason(result.text, math.ceil(least * share))
-        else:
-            joined = "\n".join(text for text in texts if text)
-            if short_half is not None:
-                failed.append((joined, short_reason(joined, least) or short_half))
-            elif accept(joined, None):
-                return joined, seconds, attempts, None
+        joined, looped, short = _read_halves(
+            lambda box: attempt(box, 0.0, limit), image, halves, least, splits=1
+        )
+        if (problem := looped or short) is None:
+            return joined, seconds, attempts, None
+        failed.append((joined, problem))
     text, problem = max(failed, key=lambda item: len(item[0]))
     return text, seconds, attempts, problem
+
+
+MOST_READS = 8  # the most reads :func:`read_block` makes: 2 whole, 2 halves, 4 quarters
+
+
+def _read_halves(
+    read: Callable[[tuple[int, int, int, int]], ReadResult],
+    image: PageImage,
+    halves: tuple[tuple[int, int, int, int], tuple[int, int, int, int]],
+    least: int,
+    splits: int,
+) -> tuple[str, str | None, str | None]:
+    """Read both halves of a split box, and join their text in reading order: returns (text,
+    loop, short). Both halves are always read, whatever the first one does.
+
+    A half the model loops on is split again (up to ``splits`` more times) and its parts read
+    the same way; if it can't be split, or its parts got less text, it keeps its own text cut
+    back to one copy of the loop. ``loop`` is the first loop's reason, in reading order.
+    ``short`` says why the text is too short: each half must hold its share of ``least`` (by
+    its printed lines), and the two together all of it.
+    """
+    texts: list[str] = []
+    loops: list[str] = []
+    shorts: list[str] = []
+    for half, share in zip(halves, _shares(image, halves), strict=True):
+        part_least = math.ceil(least * share)
+        result = read(half)
+        loop: str | None = None
+        if result.stopped is None:
+            text = result.text.strip()
+            short = short_reason(text, part_least)
+        else:
+            text, loop, short = trim_loop(result.text), result.stopped, None
+            parts = split_box(image, half) if splits > 0 else None
+            if parts is not None:
+                split = _read_halves(read, image, parts, part_least, splits - 1)
+                if (split[1] is None and split[2] is None) or len(split[0]) >= len(text):
+                    text, loop, short = split
+        texts.append(text)
+        loops += [loop] if loop is not None else []
+        shorts += [short] if short is not None else []
+    joined = "\n".join(text for text in texts if text)
+    short = short_reason(joined, least) or (shorts[0] if shorts else None)
+    return joined, (loops[0] if loops else None), short
 
 
 def _shares(image: PageImage, boxes: Sequence[tuple[int, int, int, int]]) -> list[float]:

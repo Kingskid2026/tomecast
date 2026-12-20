@@ -45,6 +45,7 @@ from tomecast.engines import audiocpp, llamacpp
 from tomecast.engines.audiocpp import EngineError
 from tomecast.engines.llamacpp import LlamaServerError
 from tomecast.hardware import GpuDevice
+from tomecast.readers.scanned import MOST_READS
 from tomecast.speed import Speeds
 from tomecast.spoken_check import WordsSkippedError
 from tomecast.workdirs import work_folder
@@ -3587,7 +3588,7 @@ def test_ctrl_c_while_reading_pages_keeps_them_and_the_next_run_carries_on(
 def test_a_page_read_only_in_part_is_named_and_its_text_kept(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    no_real_ocr(monkeypatch, FakeReader([SCANNED[0], *[LOOP] * 4, SCANNED[2]]))
+    no_real_ocr(monkeypatch, FakeReader([SCANNED[0], *[LOOP] * MOST_READS, SCANNED[2]]))
 
     assert cli.main(["convert", str(_scan_pdf(tmp_path)), "--ocr"]) == 0
 

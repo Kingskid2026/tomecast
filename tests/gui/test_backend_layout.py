@@ -45,6 +45,7 @@ from tomecast.gui.backend import (
 from tomecast.gui.worker import LayoutUpdate
 from tomecast.readers.heron import LayoutUnavailable
 from tomecast.readers.pdf_layout import HeronLayout, Label, Region
+from tomecast.readers.scanned import MOST_READS
 from tomecast.speed import Speeds
 
 PASS_TIMEOUT = 10_000  # ms
@@ -530,7 +531,7 @@ def test_a_scan_read_with_ocr_is_read_again_with_the_pages_ocr_read(
     read: the pass reads the page with text, the scanned pages stay as OCR read them (the
     switch never turns the scan back into an error), and a page read only in part is still
     named."""
-    no_real_ocr(monkeypatch, FakeReader([SCANNED[0], *[LOOP] * 4, SCANNED[2]]))
+    no_real_ocr(monkeypatch, FakeReader([SCANNED[0], *[LOOP] * MOST_READS, SCANNED[2]]))
     title = "The magi, as you know, were wise men."
     text = PageBuilder().paragraph([title]).page
     picture = PageBuilder().picture(0, 0, PAGE_WIDTH, PAGE_HEIGHT).page

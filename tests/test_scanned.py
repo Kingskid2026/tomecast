@@ -42,6 +42,7 @@ from tomecast.readers.scanned import (
     CROP_MARGIN,
     LIVE_AFTER,
     MAX_PAGE_PIXELS,
+    MOST_READS,
     PIPELINE_VERSION,
     RENDER_SCALE,
     RETRY_TEMPERATURE,
@@ -601,16 +602,110 @@ def test_a_block_that_loops_twice_is_read_in_two_halves() -> None:
 
 
 def test_a_block_that_keeps_looping_keeps_its_text_and_flags_a_problem() -> None:
-    reader = FakeReader(["So Della did it. " + LOOP, LOOP, LOOP])
+    # The most text read is kept: here the first read's, the halves' loops cut back.
+    reader = FakeReader(
+        ["So Della did it. Which instigates the moral reflection " + LOOP] + [LOOP] * 3
+    )
     image = _lines_image(4, height=6, gap=4)
     text, _, attempts, problem = read_block(reader, image, (0, 0, image.width, image.height), 500)
     assert text.startswith("So Della did it.") and loop_reason(text, 500) is None
-    assert attempts == 3 and problem == "it kept repeating 'and the'"
+    assert attempts == 4 and problem == "it kept repeating 'and the'"
     small = FakeReader([LOOP, LOOP])
     assert read_block(small, _lines_image(1), (0, 0, 30, 13), 500)[2:] == (
         2,
         "it kept repeating 'and the'",
     )
+
+
+TWINKLE = "Twinkle, twinkle, " * 30  # a refrain the book really repeats: the model loops on it
+HATTER = (
+    "The Hatter was the first to break the silence. \u201cWhat day of the month is it?\u201d "
+    "he said, turning to Alice: he had taken his watch out of his pocket."
+)
+
+
+def test_the_second_half_is_read_when_the_first_half_loops() -> None:
+    # Alice, chapter VII: the Dormouse sings "Twinkle, twinkle" over and over, and a normal
+    # paragraph follows in the same box. The model loops on the refrain however the box is
+    # read whole; the half after it must still be read, not dropped.
+    image = _lines_image(4, height=6, gap=4)  # halves too small to split again
+    box = (0, 0, image.width, image.height)
+    sang = "Here the Dormouse began singing in its sleep " + TWINKLE
+    reader = FakeReader([sang, sang, sang, HATTER])
+    text, seconds, attempts, problem = read_block(reader, image, box, 2000)
+    assert (attempts, seconds) == (4, 8.0)
+    assert [call[2] for call in reader.calls] == [0.0, RETRY_TEMPERATURE, 0.0, 0.0]
+    assert sum(call[0].height for call in reader.calls[2:]) == image.height
+    # The refrain cut back to one copy, then every word of the second half, in order.
+    assert text == f"{trim_loop(sang)}\n{HATTER}"
+    assert loop_reason(text, 2000) is None
+    assert set(_words(HATTER)) <= set(_words(text))
+    # Still a page not read in full: the refrain was cut short.
+    assert problem is not None and problem == loop_reason(sang, 2000)
+
+
+def test_both_halves_that_loop_keep_their_text_in_reading_order() -> None:
+    image = _lines_image(4, height=6, gap=4)
+    box = (0, 0, image.width, image.height)
+    first = "Here the Dormouse began singing " + TWINKLE
+    second = "and the Hatter laughed: " + "ha, ha, " * 30
+    reader = FakeReader([LOOP, LOOP, first, second])
+    text, _, attempts, problem = read_block(reader, image, box, 2000)
+    assert attempts == 4
+    assert text == f"{trim_loop(first)}\n{trim_loop(second)}"
+    assert text.index("Dormouse") < text.index("Hatter laughed")
+    assert problem is not None and problem == loop_reason(first, 2000)  # the first, in order
+
+
+def test_a_half_that_loops_is_split_once_more() -> None:
+    # A tall box: its halves can be split again. The first half loops, so it's read in
+    # quarters: the refrain's quarter still loops, the quarter after it reads cleanly.
+    image = _lines_image(12, height=6, gap=4)
+    box = (0, 0, image.width, image.height)
+    after = "Hush! said the Hatter."
+    reader = FakeReader([LOOP, LOOP, TWINKLE, TWINKLE, after, HATTER])
+    text, _, attempts, problem = read_block(reader, image, box, 2000)
+    assert attempts == 6
+    assert text == f"{trim_loop(TWINKLE)}\n{after}\n{HATTER}"
+    assert set(_words(after + " " + HATTER)) <= set(_words(text))
+    assert problem is not None and problem == loop_reason(TWINKLE, 2000)
+    # The first half, then its two quarters, then the second half: the quarters and the
+    # second half cover the box, top to bottom, with no row read twice.
+    heights = [call[0].height for call in reader.calls[2:]]
+    assert heights[1] + heights[2] == heights[0]
+    assert heights[0] + heights[3] == image.height
+
+
+def test_a_box_that_loops_however_it_is_read_takes_at_most_eight_reads() -> None:
+    image = _lines_image(24, height=6, gap=4)
+    box = (0, 0, image.width, image.height)
+    first = "So Della did it. Which instigates the moral reflection that life is made up of sobs "
+    reader = FakeReader([first + LOOP] + [LOOP] * 20)
+    text, _, attempts, problem = read_block(reader, image, box, 4000)
+    assert attempts == len(reader.calls) == MOST_READS == 8
+    assert text.startswith("So Della did it.") and loop_reason(text, 4000) is None
+    assert problem == "it kept repeating 'and the'"
+
+
+def test_a_half_that_loops_keeps_its_own_text_if_its_quarters_read_less() -> None:
+    image = _lines_image(12, height=6, gap=4)
+    box = (0, 0, image.width, image.height)
+    sang = "Here the Dormouse began singing in its sleep " + TWINKLE
+    reader = FakeReader([LOOP, LOOP, sang, LOOP, LOOP, HATTER])
+    text, _, attempts, problem = read_block(reader, image, box, 2000)
+    assert attempts == 6
+    assert text == f"{trim_loop(sang)}\n{HATTER}"
+    assert problem is not None and problem == loop_reason(sang, 2000)
+
+
+def test_a_short_half_with_no_loop_is_flagged_as_before() -> None:
+    # Neither half loops but the first stops early: both are read, the box is flagged short.
+    image = _lines_image(10, height=6, gap=4)
+    box = (0, 0, image.width, image.height)
+    reader = FakeReader(["", "", "And the", _PARAGRAPH[110:210]])
+    text, _, attempts, problem = read_block(reader, image, box, 2000, 110)
+    assert attempts == 4 and text == f"And the\n{_PARAGRAPH[110:210]}"
+    assert problem is not None and problem.startswith("it stopped early")
 
 
 def test_a_block_whose_reply_stops_early_is_read_again() -> None:
@@ -977,6 +1072,32 @@ def test_a_box_of_many_lines_read_only_a_quarter_of_the_way_flags_its_page(
     assert page.blocks[0].lines == len(lines)
     assert page.blocks[0].attempts == 4
     assert page.problem is not None and page.problem.startswith("it stopped early")
+
+
+def test_a_paragraph_after_a_refrain_the_model_loops_on_is_spoken(tmp_path: Path) -> None:
+    """torture2-scan.pdf, page 2: the model loops on the Dormouse's "Twinkle, twinkle" however
+    the box is read, and the paragraph after it, in the same box, was never read. Now each
+    part of the box is read: the page is still named, and every word after the refrain is
+    spoken."""
+    lines = wrap(_PARAGRAPH)  # 11 printed lines: halves tall enough to split again
+    path = build_pdf(tmp_path / "printed.pdf", [PageBuilder().paragraph(lines, indent=0).page])
+    box = Region(Label.TEXT, 0.9, 54, 594 - 14 * len(lines) - 4, 378, 594)
+    sang = "Here the Dormouse began singing in its sleep " + TWINKLE
+    after = "Hush! said the Hatter."
+    # Whole, warmer, the first half, its quarters, then the second half.
+    reader = FakeReader([sang, sang, sang, sang, after, HATTER])
+    document = pdfium.PdfDocument(path)
+    try:
+        page = read_page(document, 0, FakeDetector([[box]]), reader)
+    finally:
+        document.close()
+    assert page.blocks[0].attempts == len(reader.calls) == 6
+    assert page.problem is not None and page.problem.startswith("it kept repeating")
+    with pytest.raises(OcrProblem, match=r"\(page 1\)"):
+        ScannedText({0: page})
+    spoken = _spoken(path, ScannedText({0: page}, accept_problems=True))
+    assert _words(after + " " + HATTER) == _words(spoken)[-len(_words(after + " " + HATTER)) :]
+    assert "Dormouse" in spoken
 
 
 def test_a_stopped_job_resumes_from_the_cache(tmp_path: Path) -> None:

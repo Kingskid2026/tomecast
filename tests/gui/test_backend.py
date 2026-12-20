@@ -105,6 +105,8 @@ from pdf_factory import (
     plain,
 )
 
+from tomecast.readers.scanned import MOST_READS
+
 SAMPLE_RATE = 24000
 CHARS_PER_SECOND = 15.0
 CONVERSION_TIMEOUT = 30_000  # ms; a real (tiny) M4B is packaged with ffmpeg
@@ -5235,7 +5237,7 @@ def test_cancel_keeps_the_pages_read_and_reading_again_carries_on(
 def test_pages_read_only_in_part_are_named_on_chapters_and_on_done(
     qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    no_real_ocr(monkeypatch, FakeReader([SCANNED[0], *[LOOP] * 4, SCANNED[2]]))
+    no_real_ocr(monkeypatch, FakeReader([SCANNED[0], *[LOOP] * MOST_READS, SCANNED[2]]))
     backend = make_backend(Engines())
     _asked(qtbot, backend, _scan_pdf(tmp_path))
     statuses: list[str] = []

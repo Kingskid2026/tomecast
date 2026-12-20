@@ -26,6 +26,7 @@ from tomecast.engines.audiocpp import EngineError
 from tomecast.readers.heron import LayoutUnavailable
 from tomecast.readers.pdf import read_pdf
 from tomecast.readers.pdf_layout import HeronLayout, Label, Region
+from tomecast.readers.scanned import MOST_READS
 
 
 class WholePage:
@@ -509,7 +510,7 @@ def test_a_page_ocr_read_only_in_part_is_still_named_after_the_pass(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     path, _ = _plate_pdf(tmp_path)
-    no_real_ocr(monkeypatch, FakeReader([*[LOOP] * 4]))
+    no_real_ocr(monkeypatch, FakeReader([*[LOOP] * MOST_READS]))
 
     assert cli.main(["convert", str(path), "--ocr", "--ai-layout", "--yes"]) == 0
 
