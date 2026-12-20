@@ -19,7 +19,10 @@ A scanned PDF's pages are pictures. Tomecast reads them like this:
    (``merge_area``): fewer, bigger reads. The less sure header and footer lines of a page are
    stacked into one picture and read in one go (:func:`read_together`). Printed lines that lie
    outside every box (:func:`unboxed_text`: a paragraph or heading the layout model missed,
-   or text it took for a picture it isn't sure of) aren't read, so their page is flagged.
+   or text it took for a picture it isn't sure of) are read too, as boxes of their own in
+   their place on the page (:func:`_left_out_lines`); a page is flagged only if such a read
+   fails. When boxes overlap, as they can on a skewed scan, a line on the boundary that both
+   read is kept once (:func:`_without_repeats`).
 4. **One block at a time.** Each box is cut from the page drawn at 144 dpi (as MiniCPM-OCR's
    own tools draw PDF pages; a huge page is drawn smaller, :data:`MAX_PAGE_PIXELS`), with a
    little margin, and read by the OCR model (MiniCPM-OCR 1.0 on llama.cpp:
@@ -1118,7 +1121,9 @@ class ScannedPage:
     left: tuple[tuple[str, float], ...] = ()  # (label, score) of boxes not read
     seconds: float = 0.0
     layout_failed: str | None = None  # the layout model failed: the whole page was one block
-    missed: str | None = None  # printed lines outside every box, so not read (_left_out_lines)
+    # Printed lines outside every box, not read: pipelines 4 and 5 only. Since 6 they're read
+    # (_left_out_lines), and a read that fails is its block's problem.
+    missed: str | None = None
 
     @property
     def problem(self) -> str | None:
@@ -1270,8 +1275,8 @@ def read_page(
             text, seconds, attempts, problem = read_block(
                 reader, image, pixels, max_chars(region), least[number]
             )
-        if problem is not None and region.label is Label.ORPHAN:
-            problem = f"printed lines the layout model left out of its boxes: {problem}"
+        if region.label is Label.ORPHAN:
+            text, problem = _left_out_text(text, problem, least[number], id(region) in doubtful)
         blocks.append(
             BlockText(
                 label=region.label,
@@ -1295,6 +1300,26 @@ def read_page(
         time.monotonic() - started,
         layout_failed,
     )
+
+
+# What MiniCPM-OCR writes for a picture with no text in it.
+_NO_TEXT = re.compile(r"\s*\[non-text\]\s*", re.IGNORECASE)
+
+
+def _left_out_text(
+    text: str, problem: str | None, least: int, doubtful: bool
+) -> tuple[str, str | None]:
+    """The text read in a box of printed lines the layout model left out, and why it may be
+    incomplete. The model's answer for no text ("[Non-Text]") is no text: for lines drawn in
+    strokes, as type is, that's a failed read. In ink that isn't (a mottled background, a
+    smudge), a reply with fewer than two letters or digits ("i", "-") is the model guessing
+    at the ink, and is left out too."""
+    if _NO_TEXT.fullmatch(text) or (doubtful and sum(char.isalnum() for char in text) < 2):
+        text = ""
+        problem = problem or short_reason(text, least)
+    if problem is not None:
+        problem = f"printed lines the layout model left out of its boxes: {problem}"
+    return text, problem
 
 
 def _drawn_text(page: Any) -> list[Region]:

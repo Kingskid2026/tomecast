@@ -1214,12 +1214,24 @@ def _mottled_page() -> PdfPage:
     return builder.page
 
 
-@pytest.mark.parametrize("reply", ["", "THE END"], ids=["no-text", "bold-type"])
-def test_a_mottled_background_outside_the_boxes_is_not_named(tmp_path: Path, reply: str) -> None:
+@pytest.mark.parametrize(
+    ("reply", "kept"),
+    [
+        ("", ""),
+        ("[Non-Text]", ""),  # MiniCPM-OCR's answer for a picture with no text
+        ("-", ""),  # guesses at the ink, as on the mottled test page: "-", "i"
+        ("i", ""),
+        ("THE END", "THE END"),  # bold type: kept
+    ],
+    ids=["empty", "non-text", "dash", "one-letter", "bold-type"],
+)
+def test_a_mottled_background_outside_the_boxes_is_not_named(
+    tmp_path: Path, reply: str, kept: str
+) -> None:
     """Ink outside the boxes that isn't drawn in strokes, as type is (a stained or mottled
     page: ocr-unboxed-lines-named-not-read's false alarm), is still read, in case it's bold
     type, but the model finding no text in it is no failure: the page isn't named. What the
-    model reads there is kept."""
+    model reads there is kept, unless it's no text or a guess at the ink."""
     path = build_pdf(tmp_path / "mottled.pdf", [_mottled_page()])
     document = pdfium.PdfDocument(path)
     reader = FakeReader([_TEN, reply])
@@ -1228,9 +1240,24 @@ def test_a_mottled_background_outside_the_boxes_is_not_named(tmp_path: Path, rep
     finally:
         document.close()
     assert page.problem is None and page.missed is None
-    assert [block.text for block in page.blocks] == [_TEN, reply]
+    assert [block.text for block in page.blocks] == [_TEN, kept]
     assert len(reader.calls) == 2  # an empty reply there isn't read again
     ScannedText({0: page})  # not refused
+
+
+def test_a_left_out_heading_the_model_says_has_no_text_flags_its_page(tmp_path: Path) -> None:
+    """Lines drawn in strokes, as type is, that the model says hold no text ("[Non-Text]"):
+    nothing is spoken for them, and the page is named."""
+    document = pdfium.PdfDocument(_ink_page(tmp_path))
+    try:
+        page = read_page(document, 0, FakeDetector([[PARAGRAPH]]), FakeReader(["[Non-Text]", _TEN]))
+    finally:
+        document.close()
+    assert [block.text for block in page.blocks] == ["", _TEN]
+    assert page.problem == (
+        "printed lines the layout model left out of its boxes: "
+        "it read nothing in a box with printed lines"
+    )
 
 
 def _ink_page_only() -> PdfPage:
