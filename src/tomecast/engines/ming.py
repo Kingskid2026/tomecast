@@ -471,6 +471,14 @@ class AutoMing(MingServer, AutoKokoro):
         self._become_kokoro()
         self.warning = resumed_note(self.premium_voice)
 
+    def _idle_after_giving_up(self) -> bool:
+        # Ming on the card that ran out of time is the card failing: synthesize() hands it to
+        # _card_failed, which replaces this server whatever if_card_fails says (Kokoro, Ming on
+        # the CPU, or a stop), so starting Ming on that card again would be thrown away.
+        if self.switched_to is None and self.backend == "vulkan":
+            return False
+        return super()._idle_after_giving_up()
+
     def synthesize(self, text: str, output: Path) -> None:
         if self.switched_to is not None or self.backend != "vulkan":
             if self._takeover_failed is not None:

@@ -446,6 +446,60 @@ def test_a_restart_too_slow_to_start_after_a_slow_request_says_so_plainly_and_re
     assert _voiced_texts(tmp_path) == ["A slow first piece."]
 
 
+def test_a_book_on_a_computer_too_busy_to_restart_never_ends_with_a_start_up_error(
+    tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A book retries each piece once. When the restart after a slow request didn't start in
+    # time, the retry started the engine again with nothing around it, and a second start
+    # that ran out of time ended the book with "didn't start within 120s" and the engine log.
+    # That isn't too_slow_on_the_cpu(), so a just-switched build was rolled back for it and
+    # the book started over. Now each try says the computer is too busy.
+    from tomecast.chunking import Boundary, Chunk
+    from tomecast.convert import MissingAudioError, _voice_chunk
+
+    monkeypatch.setenv("FAKE_SLOW_FIRST", "30")
+    monkeypatch.setenv("FAKE_SLOW_STARTS", "1")
+    chunk = Chunk(0, 0, 0, 0, "PG Boilerplate.", Boundary.SENTENCE)
+    wav = tmp_path / "piece.wav"
+    with _server(tmp_path, fake_server, request_timeout=2) as engine:
+        monkeypatch.setenv("FAKE_START_DELAY", "30")  # every later start is too slow
+        engine._startup_timeout = 1
+        with pytest.raises(MissingAudioError) as raised:
+            _voice_chunk(engine, chunk, wav, retries=1)
+
+        message = str(raised.value)
+        assert "too busy or too slow" in message and "Nothing was skipped" in message
+        assert "didn't start" not in message
+        assert isinstance(raised.value.__cause__, audiocpp.EngineTooSlow)
+        assert isinstance(raised.value.__cause__.__cause__, audiocpp._StartTimedOut)
+        assert audiocpp.too_slow_on_the_cpu(raised.value)  # never the build's fault
+        assert engine._process is None and engine._start_again  # started before the next
+        assert not wav.exists()
+
+        monkeypatch.delenv("FAKE_START_DELAY")  # the computer is less busy
+        engine._startup_timeout = 20
+        _voice_chunk(engine, chunk, wav, retries=1)  # the same piece: nothing skipped
+        assert engine._unanswered is None
+
+    assert wav_info(wav).frames > 0
+    assert _voiced_texts(tmp_path) == ["PG Boilerplate."]
+
+
+def test_a_start_too_slow_after_a_crash_still_says_so(
+    tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Only a start after a request that went unanswered is put down to a busy computer: one
+    # that is started again for another reason and runs out of time says what happened.
+    with _server(tmp_path, fake_server) as engine:
+        engine._stop_process()
+        engine._start_again = True
+        monkeypatch.setenv("FAKE_START_DELAY", "30")
+        engine._startup_timeout = 1
+        with pytest.raises(audiocpp._StartTimedOut):
+            engine.synthesize("Hello.", tmp_path / "out.wav")
+        assert engine._start_again
+
+
 def test_a_request_too_slow_on_the_card_blames_the_card_not_the_computer(
     tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -486,8 +540,27 @@ def test_a_self_check_that_runs_out_of_time_fails_once_without_a_wasted_restart(
 
     result = audiocpp.check_build(tmp_path, tmp_path, None, backend="cpu")
 
-    assert result == "the voice engine took more than 1 second to voice the check's sentence"
+    # On the CPU that's a busy computer, not the build: no verdict, so nothing is recorded
+    # against the build (it isn't blocked for 3 days), and the next run checks again.
+    assert result == downloads.Inconclusive(
+        "the voice engine took more than 1 second to voice the check's sentence, so the "
+        "computer was too busy to tell"
+    )
     assert len(_starts(tmp_path)) == 1
+
+
+def test_a_self_check_that_runs_out_of_time_on_the_card_fails_the_build(
+    tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_SLOW_FIRST", "30")
+    monkeypatch.setattr(audiocpp, "CARD_REQUEST_TIMEOUT", 0.5)
+
+    result = audiocpp.check_build(tmp_path, tmp_path, None, backend="vulkan", device=0)
+
+    assert result == (
+        "the voice engine took more than 1 second to voice the check's sentence on the "
+        "graphics card"
+    )
 
 
 def test_the_time_limit_allows_for_a_slow_cpu_and_the_premium_voice(tmp_path: Path) -> None:

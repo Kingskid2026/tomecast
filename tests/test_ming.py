@@ -331,6 +331,27 @@ def test_ming_on_the_cpu_restarts_after_a_request_that_runs_out_of_time(
     assert voiced == ["Part One"]
 
 
+def test_ming_too_slow_on_the_card_isnt_started_there_again_before_kokoro_takes_over(
+    tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Ming ran out of time on the card, and again on a fresh Ming there: the card failing.
+    # Kokoro takes over and replaces it, so Ming isn't loaded onto that card a third time.
+    monkeypatch.setenv("FAKE_DEVICES", _DEVICES)
+    monkeypatch.setenv("FAKE_SLOW_FIRST", "30")
+    monkeypatch.setenv("FAKE_SLOW_STARTS", "2")  # both Ming starts; Kokoro's is fine
+    with AutoMing(
+        tmp_path / "data", executable=fake_server, startup_timeout=20, request_timeout=2
+    ) as engine:
+        assert engine.backend == "vulkan"
+        engine.synthesize("Part One", tmp_path / "part-one.wav")
+        assert engine.switched_to is not None and engine.warning
+
+    assert wav_info(tmp_path / "part-one.wav").frames > 0
+    starts = _events(tmp_path, "start")
+    models = [start["config"]["models"][0]["id"] for start in starts]  # type: ignore[index]
+    assert models == ["ming", "ming", "kokoro"]
+
+
 def test_ming_checks_a_new_engine_build_with_its_own_voice(tmp_path: Path) -> None:
     check = ming.ming_check(tmp_path / "data", use_gpu=False)
     assert check.name == "Ming"

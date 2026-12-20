@@ -489,6 +489,9 @@ class KokoroServer:
         self.when_slow: WhenSlow = "again"
         # A restart on the CPU didn't come up (see _restart): start it before the next text.
         self._start_again = False
+        # The text and error a restart that didn't come up was after, when a request went
+        # unanswered (see _restart_after): a start that runs out of time again says the same.
+        self._unanswered: tuple[str, _ConnectionLost] | None = None
         self.backend = backend
         self.device = device
         # Which builds to run: given here (a self-check runs a new one), or pinned by
@@ -626,6 +629,7 @@ class KokoroServer:
     def close(self) -> None:
         """Stop the server and clean up its temporary files."""
         self._start_again = False
+        self._unanswered = None
         self._stop_process()
         if self._tempdir is not None:
             self._tempdir.cleanup()
@@ -637,7 +641,7 @@ class KokoroServer:
             if not self._start_again:
                 raise EngineError("the voice engine isn't running")
             self._start_again = False
-            self._restart("didn't start")  # it gave up on a piece, then didn't start again
+            self._start_once_more()  # it gave up on a piece, then didn't start again
         if self.voice.startswith("z"):
             text = digit_by_digit(text)  # or a Chinese voice refuses the whole piece
         try:
@@ -738,24 +742,44 @@ class KokoroServer:
 
     def _give_up(self, text: str, error: _ConnectionLost) -> NoReturn:
         """A running engine didn't answer ``text`` (``error``), and it isn't sent again: never
-        leave it busy with it. Stop it, and (unless :attr:`when_slow` is "stop") start it again
+        leave it busy with it. Stop it, and (if :meth:`_idle_after_giving_up`) start it again
         so it's idle for what comes next, then raise :meth:`_gave_up`'s error."""
         failure = self._gave_up(text, error)
-        if self.when_slow == "stop":
-            self._stop_process()  # its owner closes it straight after: no restart wasted
+        if not self._idle_after_giving_up():
+            self._stop_process()  # its owner closes or replaces it straight after
             raise failure from error
         self._restart_after(text, error)
         raise failure from error
+
+    def _idle_after_giving_up(self) -> bool:
+        """Whether :meth:`_give_up` starts the engine again: not when :attr:`when_slow` is
+        "stop", for an engine that is closed straight after, so no start is wasted on it."""
+        return self.when_slow != "stop"
 
     def _restart_after(self, text: str, error: _ConnectionLost) -> None:
         """:meth:`_restart` after a request that went unanswered (``error``). On the CPU, a
         computer busy enough for a request to run out of time can be too busy for the engine to
         start within its start-up time, too: that raises :meth:`_gave_up`'s plain error, not
-        the start-up's, and the engine is started again before the next text."""
+        the start-up's, and the engine is started again before the next text
+        (:meth:`_start_once_more`, which says the same if that start runs out of time too)."""
         try:
             self._restart("stopped answering")
         except _StartTimedOut as start_error:
+            self._unanswered = (text, error)
             raise self._gave_up(text, error) from start_error
+
+    def _start_once_more(self) -> None:
+        """Start the engine that a restart left stopped (:attr:`_start_again`), before the
+        next text. If that restart was after a request that went unanswered and this start runs
+        out of time as well, the computer is still too busy: raise :meth:`_gave_up`'s plain
+        error again (:class:`EngineTooSlow` on the CPU, never blamed on the build), not the
+        start-up's, and leave it to be started before the next text once more."""
+        try:
+            self._restart("didn't start")
+        except _StartTimedOut as start_error:
+            if self._unanswered is None:
+                raise
+            raise self._gave_up(*self._unanswered) from start_error
 
     def _gave_up(self, text: str, error: _ConnectionLost) -> EngineCrashed:
         """What to raise when a running engine didn't answer ``text`` (``error``), and it
@@ -808,6 +832,7 @@ class KokoroServer:
                 f"the voice engine {what} and didn't start on the graphics card again: "
                 f"{restart_error}"
             ) from restart_error
+        self._unanswered = None  # it's up: a later start that runs out of time is its own
 
     def _time_limit(self, text: str) -> float:
         """How long, in seconds, a request to voice ``text`` may take: the ``request_timeout``
@@ -1437,7 +1462,9 @@ def check_build(
     If ``cancelled`` says the user stopped, this raises :class:`~tomecast.downloads.Cancelled`
     rather than report a failure. If the graphics card runs out of memory (other programs
     are using it), that says nothing about the build: the result is
-    :class:`~tomecast.downloads.Inconclusive`, so nothing is switched or recorded.
+    :class:`~tomecast.downloads.Inconclusive`, so nothing is switched or recorded. Nor does
+    a check sentence that runs out of time on the CPU (:class:`EngineTooSlow`): a busy
+    computer did that, not the build.
     ``server`` is the voice to check with (``None``: Kokoro; Ming's check passes its own).
     ``listen(engine, wav)``, if given, runs once the voice has stopped and its audio passed:
     the premium voice's check has the build's speech recogniser hear the WAV
@@ -1471,11 +1498,13 @@ def check_build(
             if isinstance(error, GpuOutOfMemory):
                 return Inconclusive(f"the graphics card ran out of memory: {error}")
             if isinstance(error, EngineTooSlow):  # its own words are for a book's run
-                where = " on the graphics card" if error.on_card else ""
-                return (
-                    f"the voice engine took more than {_duration(error.limit)} to voice the "
-                    f"check's sentence{where}"
-                )
+                took = f"the voice engine took more than {_duration(error.limit)} to voice the"
+                if not error.on_card:
+                    # A busy computer, not the build (too_slow_on_the_cpu): no verdict.
+                    return Inconclusive(
+                        f"{took} check's sentence, so the computer was too busy to tell"
+                    )
+                return f"{took} check's sentence on the graphics card"
             return str(error) or type(error).__name__
         if problem := audio_problem(wav, SELF_CHECK_TEXT):
             return problem
