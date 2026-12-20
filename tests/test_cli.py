@@ -2287,7 +2287,7 @@ def test_an_update_that_loses_the_card_on_three_books_is_rolled_back(
     out = capsys.readouterr().out
     assert FakeKokoro.texts == every_piece  # the book is made all the same: nothing lost
     assert f"Note: {UPDATE_FAILED_NOTE}\n" in out
-    assert out.index(UPDATE_FAILED_NOTE) < out.index("Done:")
+    assert out.index("Done:") < out.index(UPDATE_FAILED_NOTE)  # the book is reported first
     assert build_in_use(asset, root) == legacy  # the build that worked on the card
     assert failure(asset, root) == LOST_CARD_REASON  # not picked again for 3 days
 
@@ -2295,6 +2295,27 @@ def test_an_update_that_loses_the_card_on_three_books_is_rolled_back(
     assert cli.main(["convert", str(book), "--yes", "--force"]) == 0  # the next book
     assert FakeKokoro.made[-1].kwargs["builds"] == {"audiocpp-vulkan": legacy}
     assert "Checking the new voice engine" not in capsys.readouterr().out
+
+
+def test_a_finished_book_is_reported_done_before_a_lost_card_is_counted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The count can wait up to 2 s for another Tomecast's install lock: Ctrl-C then must not
+    # hide that the audiobook was made.
+    _lost_card_update(tmp_path, monkeypatch)
+    counted: list[dict[str, Path]] = []
+
+    def ctrl_c_while_waiting(root: Path, used: dict[str, Path], **kwargs: object) -> bool:
+        counted.append(dict(used))
+        assert "Done:" in capsys.readouterr().out  # already said
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "lost_card", ctrl_c_while_waiting)
+
+    assert cli.main(["convert", str(_epub(tmp_path)), "--yes"]) == 130
+
+    assert len(counted) == 1 and list(counted[0]) == ["audiocpp-vulkan"]
+    assert next(tmp_path.glob("*.m4b")).exists()  # the book is there
 
 
 def test_books_that_fail_after_losing_the_card_count_too(

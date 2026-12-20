@@ -740,14 +740,11 @@ def _convert(args: argparse.Namespace) -> int:
             raise CliError(_stopped(error, workdir, root, output)) from error
         progress.finish()
     shutil.rmtree(workdir, ignore_errors=True)
-    rolled = _lost_card(root, engine, builds, wait=PROVE_WAIT)  # a finished book counts too
 
     for warning in result.warnings:
         print(f"Note: {warning}")
     if check is not None and check.note:  # Kokoro read pieces the voice kept skipping words in
         print(f"Note: {check.note}")
-    if rolled:
-        print(f"Note: {UPDATE_FAILED_NOTE}")
     if result.reused_chunks:
         print(f"Picked up where the last run stopped ({_plural(result.reused_chunks, 'piece')}).")
     length = result.chapters[-1].end_seconds if result.chapters else 0.0
@@ -757,10 +754,15 @@ def _convert(args: argparse.Namespace) -> int:
         f"made in {_duration(time.monotonic() - started)})."
     )
     sys.stdout.flush()
-    # After "Done", and never waiting long on another Tomecast's install. A run that fell back
-    # to the CPU (as it started, or partway) says nothing about how the engine build does on
-    # the card, so it proves only the others (eSpeak NG). The book is made either way, so a
-    # disk that won't take installed.json isn't an error.
+    # After "Done", and never waiting long on another Tomecast's install. A finished book that
+    # lost the card on a just-switched build counts too (#86); if that rolls it back, it's
+    # said just after "Done". A run that fell back to the CPU (as it started, or partway) says
+    # nothing about how the engine build does on the card, so it proves only the others
+    # (eSpeak NG). The book is made either way, so a disk that won't take installed.json
+    # isn't an error.
+    if _lost_card(root, engine, builds, wait=PROVE_WAIT):
+        print(f"Note: {UPDATE_FAILED_NOTE}")
+        sys.stdout.flush()
     if engine is not None:
         with contextlib.suppress(OSError):
             mark_proven(root, engine.proves(builds))

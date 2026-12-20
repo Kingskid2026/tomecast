@@ -1149,16 +1149,23 @@ class AutoKokoro(KokoroServer):
         return devices
 
     def _use_cpu(self, note: str, *, fell_back: bool = True) -> None:
-        """Run on the CPU backend of the same build, and say why."""
+        """Run on the CPU backend of the same build, and say why.
+
+        :attr:`fell_back` is set before the CPU start, which could fail for its own reasons:
+        the card was given up on either way, so a run that then fails on the CPU still says
+        the card wasn't proven, and one that lost the card still counts against the build
+        (:func:`tomecast.voices.lost_card_on`, #86)."""
         self.backend, self.device = "cpu", None
+        self.fell_back = fell_back
         super().start()
-        self.warning, self.fell_back = note, fell_back
+        self.warning = note
 
     def proves(self, builds: Mapping[str, Path]) -> dict[str, Path]:
         """Which of ``builds`` (``Prepared.builds``) a book this engine finished proves: all of
-        them, or after falling back from the card to the CPU, all but the engine build, which
-        the card was never tried with (eSpeak NG and the rest worked as in any run)."""
-        if not self.fell_back:
+        them, or after falling back from the card to the CPU (or once the card was lost or ran
+        out of memory, even if the CPU start then failed), all but the engine build, which the
+        card was never tried with (eSpeak NG and the rest worked as in any run)."""
+        if not (self.fell_back or self.device_lost or self.out_of_memory):
             return dict(builds)
         return {slot: folder for slot, folder in builds.items() if slot != self._build.slot}
 
