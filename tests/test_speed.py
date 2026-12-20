@@ -548,6 +548,22 @@ def test_the_probe_gives_a_hung_engine_short_time_limits(
     assert speed_module.PROBE_STARTUP_TIMEOUT <= 30 and speed_module.PROBE_REQUEST_TIMEOUT <= 30
 
 
+def test_the_probe_never_restarts_an_engine_it_closes_straight_after(
+    tmp_path: Path, installed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The window's speed test runs its own engine and closes it at once. A request that runs
+    # out of time used to restart it first (a wasted start, up to 30 s, and on the card the
+    # model loaded again), and that start's own failure could become the reason remembered.
+    monkeypatch.setenv("FAKE_SLOW_FIRST", "30")
+    monkeypatch.setattr(speed_module, "PROBE_REQUEST_TIMEOUT", 0.5)
+
+    assert probe(installed, gpu=False).cpu is None
+
+    assert len(_starts(tmp_path)) == 1
+    reason = json.dumps(json.loads((installed / "speeds.json").read_text())["speeds"])
+    assert "took more than 1 second" in reason
+
+
 def test_a_probe_stopped_by_the_user_records_nothing(
     tmp_path: Path, installed: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -584,6 +600,39 @@ def test_engine_speed_remembers_a_failure_too(tmp_path: Path, installed: Path) -
         told: list[str] = []
         assert engine_speed(installed, engine, measuring=lambda: told.append("x")) is None
         assert told == []  # not measured again
+
+
+def test_a_speed_test_that_runs_out_of_time_leaves_a_fresh_engine_for_the_book(
+    tmp_path: Path, installed: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tomecast.book import Book, Chapter
+    from tomecast.convert import convert_book
+
+    # The speed test's first sentence takes 30 s on the first engine (a busy computer), which
+    # can't cancel it and would answer the book "busy" (seen on the 3090 desktop).
+    monkeypatch.setenv("FAKE_SLOW_FIRST", "30")
+    monkeypatch.setenv("FAKE_SLOW_STARTS", "1")
+    paragraphs = ("The Gift of the Magi", "One dollar and eighty-seven cents.")
+    book = Book("Magi", ("O. Henry",), "en", (Chapter("One", paragraphs),))
+    with KokoroServer(installed, startup_timeout=20, request_timeout=5) as engine:
+        assert engine_speed(installed, engine) is None
+        convert_book(book, engine, tmp_path / "book.m4b", workdir=tmp_path / "work")
+
+    assert (tmp_path / "book.m4b").stat().st_size > 0
+    voiced = [
+        json.loads(line)["body"]["input"]
+        for line in (tmp_path / "fake.log").read_text().splitlines()
+        if '"event": "voiced"' in line
+    ]
+    assert WARM_UP not in voiced  # tried once only: the test is optional
+    assert all(paragraph in voiced for paragraph in paragraphs)  # every sentence spoken
+    assert len(_starts(tmp_path)) == 2  # one fresh engine, for the book
+    reason = json.loads((installed / "speeds.json").read_text())["speeds"]
+    assert "took more than 5 seconds" in json.dumps(reason)  # and the failure is remembered
+    told: list[str] = []
+    with KokoroServer(installed, startup_timeout=20) as engine:
+        assert engine_speed(installed, engine, measuring=lambda: told.append("x")) is None
+    assert told == []  # not tried again at once
 
 
 def test_a_failed_measurement_dated_in_the_future_has_expired(

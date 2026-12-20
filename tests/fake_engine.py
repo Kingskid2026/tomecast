@@ -21,6 +21,10 @@ with it) change how it behaves:
                           logging this instead after a restart; ``FAKE_DIE_STARTS``: only in
                           the first this many starts)
 ``FAKE_DELAY``            seconds each request takes
+``FAKE_SLOW_FIRST``       seconds the first request to each of the first ``FAKE_SLOW_STARTS``
+                          starts (every start, by default) takes; while it runs, every other
+                          request gets HTTP 503 "model ... is busy", as audio.cpp's busy guard
+                          answers once the request it is running has overrun
 ``FAKE_FIRST_DELAY``      on the Vulkan backend, seconds a text takes the first time this server
                           voices it: a graphics card whose driver hasn't compiled the engine's
                           shaders yet (an empty shader cache, #110)
@@ -218,6 +222,8 @@ FAKE_SERVER = textwrap.dedent(
         return buf.getvalue()
 
     REQUESTS = [0]
+    SLOW_FIRST = float(os.environ.get("FAKE_SLOW_FIRST", "0")) if START <= int(
+        os.environ.get("FAKE_SLOW_STARTS", "1000")) else 0
     SEEN = set()  # the texts this server has voiced (FAKE_FIRST_DELAY)
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -253,6 +259,14 @@ FAKE_SERVER = textwrap.dedent(
 
         def speak(self):
             REQUESTS[0] += 1
+            if SLOW_FIRST and STATE["busy"] > 1:  # the slow first request is still running
+                self.rfile.read(int(self.headers["Content-Length"]))
+                return self.fail(
+                    "model '" + MODEL + "' is busy: current inference has run 302114 ms "
+                    "(busy_timeout_ms=300000); the previous request has likely wedged and "
+                    "cannot be cancelled", status=503)
+            if SLOW_FIRST and REQUESTS[0] == 1:
+                time.sleep(SLOW_FIRST)
             if os.environ.get("FAKE_BUSY"):
                 open(os.environ["FAKE_BUSY"], "a").close()
             time.sleep(float(os.environ.get("FAKE_DELAY", "0")))
@@ -368,14 +382,15 @@ FAKE_SERVER = textwrap.dedent(
                     text = text.replace(words, "")
             return text
 
-        def fail(self, message):
+        def fail(self, message, status=500):
             data = json.dumps({"error": {"message": message, "type": "server_error"}}).encode()
-            self.send_response(500)
+            self.send_response(status)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
 
-    listener = http.server.HTTPServer((config["host"], config["port"]), Handler)
+    serving = http.server.ThreadingHTTPServer if SLOW_FIRST else http.server.HTTPServer
+    listener = serving((config["host"], config["port"]), Handler)
     STATE["serving"] = True
     listener.serve_forever()
     """

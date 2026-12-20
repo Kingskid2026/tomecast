@@ -65,6 +65,7 @@ from tomecast.engines.audiocpp import (
     RAN_OUT_OF_MEMORY_NOTE,
     EngineCrashed,
     EngineError,
+    EngineTooSlow,
     GpuDeviceLost,
     GpuOutOfMemory,
     GpuUnavailable,
@@ -4382,6 +4383,40 @@ def test_a_failure_after_running_out_of_graphics_memory_doesnt_roll_back(
     _convert(qtbot, backend)
 
     assert backend.screen == "voice"
+    assert UPDATE_FAILED_NOTE not in backend.errorMessage
+    assert backend.errorMessage.endswith(
+        "The audio made so far is kept, so starting again continues from there."
+    )
+    new_build = tmp_path / "data" / asset.path / asset.sha256[:12]
+    assert build_in_use(asset, tmp_path / "data") == new_build  # not rolled back...
+    assert failure(asset, tmp_path / "data") is None  # ...and not blamed
+
+
+def test_a_piece_too_slow_on_a_busy_cpu_doesnt_roll_back_an_update(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
+) -> None:
+    # A busy computer made a piece run out of time on the CPU: not the build's fault, and a
+    # rollback would start the book over in a new work folder.
+    asset, _ = _engine_update(tmp_path)
+    engines = Engines()
+
+    def too_slow(count: int, output: Path) -> None:
+        if count >= 3:
+            raise EngineTooSlow(
+                "the voice engine took more than 25 minutes over one piece of text, so this "
+                "computer is too busy or too slow for it just now.",
+                limit=1500,
+                on_card=False,
+            )
+
+    engines.before_piece = too_slow
+    backend = make_backend(engines, assets=(asset,), engine_check=lambda r, g, c: lambda n, o: None)
+    _open(qtbot, backend, _short_book(tmp_path))
+
+    _convert(qtbot, backend)
+
+    assert backend.screen == "voice"
+    assert "too busy or too slow" in backend.errorMessage
     assert UPDATE_FAILED_NOTE not in backend.errorMessage
     assert backend.errorMessage.endswith(
         "The audio made so far is kept, so starting again continues from there."

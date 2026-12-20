@@ -49,6 +49,7 @@ from tomecast.engines.audiocpp import (
     EngineError,
     GpuOutOfMemory,
     KokoroServer,
+    WhenSlow,
     default_threads,
     split_speed,
 )
@@ -427,7 +428,12 @@ def engine_speed(
     happens when the graphics card runs out of memory and the engine carries on on the CPU
     (:class:`~tomecast.engines.audiocpp.AutoKokoro`; another program was using the card's
     memory, and the card isn't broken), and when the card fails under the premium voice and
-    Kokoro takes over (:class:`~tomecast.engines.ming.AutoMing`), on the card or the CPU."""
+    Kokoro takes over (:class:`~tomecast.engines.ming.AutoMing`), on the card or the CPU.
+
+    A request that runs out of time (a busy or slow computer) ends the test at once, and the
+    failure is remembered. The engine is left fresh and idle, so the book starts on it as if
+    there had been no test (:meth:`~tomecast.engines.audiocpp.KokoroServer._request_with_recovery`);
+    it's never left busy with the speed test's sentence."""
     announced = False
     for _attempt in range(2):  # a second time only after the engine has moved
         key = _key_of(engine)
@@ -439,7 +445,8 @@ def engine_speed(
             measuring()
             announced = True
         try:
-            value = round(measure(engine), 2)  # as it's remembered, so every run shows the same
+            # As remembered, so every run shows the same. The book goes on with this engine.
+            value = round(_measure_once(engine, "restart"), 2)
         except EngineError as error:
             if _key_of(engine) == key and not isinstance(error, GpuOutOfMemory):
                 remember_failure(root, key, str(error))
@@ -448,6 +455,18 @@ def engine_speed(
             remember_speed(root, key, value)
             return value
     return None
+
+
+def _measure_once(engine: KokoroServer, when_slow: WhenSlow) -> float:
+    """:func:`measure`, but a request that runs out of time isn't sent again on a fresh
+    engine: the test is optional, and the book shouldn't wait for it twice. ``when_slow`` is
+    "restart" for an engine a book goes on with (it's left fresh and idle), and "stop" for
+    one that is closed straight after (no start is wasted on it)."""
+    engine.when_slow = when_slow
+    try:
+        return measure(engine)
+    finally:
+        engine.when_slow = "again"
 
 
 def known_card_speed(root: Path, engine: KokoroServer) -> float | None:
@@ -565,7 +584,7 @@ def _speed_on(
             request_timeout=PROBE_REQUEST_TIMEOUT,
             cancelled=cancelled,
         ) as engine:
-            value = round(measure(engine), 2)
+            value = round(_measure_once(engine, "stop"), 2)  # closed straight after
     except (EngineError, OSError) as error:
         if cancelled is not None and cancelled():
             raise Cancelled from error  # stopped, not failed: nothing to remember

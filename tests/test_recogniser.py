@@ -10,9 +10,9 @@ from pathlib import Path
 import pytest
 from fake_engine import write_fake_server
 
-from tomecast.downloads import local_path
+from tomecast.downloads import Inconclusive, local_path
 from tomecast.engines import recogniser
-from tomecast.engines.audiocpp import EngineError
+from tomecast.engines.audiocpp import EngineError, EngineTooSlow, too_slow_on_the_cpu
 from tomecast.engines.recogniser import RecogniserServer, hears, language_supported
 from tomecast.manifest import RECOGNISER
 
@@ -98,6 +98,89 @@ def test_a_recogniser_that_keeps_crashing_is_an_engine_error(
         pytest.raises(EngineError, match="crashed and didn't recover"),
     ):
         server.transcribe(_wav(tmp_path))
+
+
+def test_a_transcript_that_runs_out_of_time_restarts_the_recogniser(
+    tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # audio.cpp can't cancel a request: a recogniser left busy with one answers every later
+    # piece "busy". So it's started again, and asked again.
+    monkeypatch.setenv("FAKE_HEARD", "hello there")
+    monkeypatch.setenv("FAKE_SLOW_FIRST", "30")
+    monkeypatch.setenv("FAKE_SLOW_STARTS", "1")
+    with RecogniserServer(
+        tmp_path / "data", executable=fake_server, startup_timeout=20, request_timeout=5
+    ) as server:
+        assert server.transcribe(_wav(tmp_path)) == "hello there"
+        assert server.transcribe(_wav(tmp_path)) == "hello there"
+    assert len(_events(tmp_path, "start")) == 2
+
+
+def test_a_recogniser_too_slow_twice_says_so_plainly_and_starts_afresh(
+    tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_HEARD", "hello there")
+    monkeypatch.setenv("FAKE_SLOW_FIRST", "30")
+    monkeypatch.setenv("FAKE_SLOW_STARTS", "2")  # the first two servers are too slow
+    with RecogniserServer(
+        tmp_path / "data", executable=fake_server, startup_timeout=20, request_timeout=5
+    ) as server:
+        with pytest.raises(EngineError) as raised:
+            server.transcribe(_wav(tmp_path))
+        message = str(raised.value)
+        assert "took more than 5 seconds over one piece of audio" in message
+        assert "too busy or too slow" in message and "stopped answering" not in message
+        assert server.transcribe(_wav(tmp_path)) == "hello there"  # a fresh one, not left busy
+    assert len(_events(tmp_path, "start")) == 3
+
+
+def test_a_recogniser_too_busy_to_start_again_says_so_plainly_each_time(
+    tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # After a piece of audio ran out of time, the restart couldn't start in time either, and
+    # nor could the start before the next piece: both said "didn't start" and the log. Now
+    # both say the computer is too busy, and the recogniser still starts for the next piece.
+    monkeypatch.setenv("FAKE_HEARD", "hello there")
+    monkeypatch.setenv("FAKE_SLOW_FIRST", "30")
+    monkeypatch.setenv("FAKE_SLOW_STARTS", "1")
+    with RecogniserServer(
+        tmp_path / "data", executable=fake_server, startup_timeout=20, request_timeout=2
+    ) as server:
+        monkeypatch.setenv("FAKE_START_DELAY", "30")  # every later start is too slow
+        server._startup_timeout = 1
+        for _try in range(2):  # the restart, then the start before the next piece
+            with pytest.raises(EngineTooSlow) as raised:
+                server.transcribe(_wav(tmp_path))
+            message = str(raised.value)
+            assert "too busy or too slow" in message and "didn't start" not in message
+            assert too_slow_on_the_cpu(raised.value)
+            assert server._process is None and server._start_again
+
+        monkeypatch.delenv("FAKE_START_DELAY")
+        server._startup_timeout = 20
+        assert server.transcribe(_wav(tmp_path)) == "hello there"
+
+
+def test_a_recogniser_too_slow_for_a_new_builds_check_is_no_verdict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A busy computer says nothing about the build: it isn't recorded as failed for 3 days.
+    class TooSlow:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def __enter__(self) -> TooSlow:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            pass
+
+        def transcribe(self, wav: Path) -> str:
+            raise EngineTooSlow("too busy", limit=120, on_card=False)
+
+    monkeypatch.setattr(recogniser, "RecogniserServer", TooSlow)
+    result = hears(tmp_path, tmp_path, _wav(tmp_path), "Tomecast is checking.")
+    assert isinstance(result, Inconclusive)
 
 
 def test_an_error_reply_is_an_engine_error(

@@ -24,17 +24,22 @@ import urllib.request
 from pathlib import Path
 
 from tomecast import spoken_check
-from tomecast.downloads import Asset, CheckResult, IsCancelled, local_path
+from tomecast.downloads import Asset, CheckResult, Inconclusive, IsCancelled, local_path
 from tomecast.engines.audiocpp import (
     _LOCAL,
     _NO_GRAPHICS_CARD,
     EXECUTABLE,
     EngineError,
+    EngineTooSlow,
     KokoroServer,
     _ConnectionLost,
+    _duration,
     _error_message,
     _has_exited,
+    _StartTimedOut,
     _tail,
+    _TimedOut,
+    too_slow_on_the_cpu,
 )
 from tomecast.language import normalize_language
 from tomecast.manifest import RECOGNISER
@@ -71,7 +76,10 @@ class RecogniserServer(KokoroServer):
 
     ``executable`` and ``builds`` are the voice's own engine build (``engine.executable``,
     ``engine.builds``), so a book never runs two builds; the recogniser uses only its CPU
-    side, with every graphics device hidden. A crash is restarted once per transcript.
+    side, with every graphics device hidden. A crash is restarted once per transcript, and
+    so is a request that runs out of time while the server is still running: audio.cpp can't
+    cancel it, and would answer every later request "busy" (as the voice does,
+    :meth:`~tomecast.engines.audiocpp.KokoroServer._request_with_recovery`).
     """
 
     def __init__(
@@ -112,22 +120,66 @@ class RecogniserServer(KokoroServer):
     def transcribe(self, wav: Path) -> str:
         """What ``wav`` says, as plain text ("" if nothing was heard)."""
         if self._process is None:
-            raise EngineError("the speech recogniser isn't running")
+            if not self._start_again:
+                raise EngineError("the speech recogniser isn't running")
+            self._start_again = False
+            try:
+                self._restart("didn't start")  # it gave up on a piece of audio, and was stopped
+            except _StartTimedOut as start_error:
+                if self._unanswered is None:
+                    raise
+                # It gave up because the computer was too busy, and still is: say that.
+                raise self._too_slow() from start_error
         try:
             return self._transcribe_once(wav)
         except _ConnectionLost as error:
-            if self._process is None or not _has_exited(self._process):
+            if self._process is None:
                 raise EngineError(f"the speech recogniser stopped answering: {error}") from error
             self._stop_if_asked()  # stopped on purpose (Cancel): not a crash
+            crashed = _has_exited(self._process)
             log = _tail(self._log_path)
-            self._stop_process()
-            self._launch()
+            # Crashed, or still busy with a request that ran out of time: start afresh.
+            try:
+                self._restart("crashed" if crashed else "stopped answering")
+            except _StartTimedOut as start_error:
+                if crashed or not isinstance(error, _TimedOut):
+                    raise
+                # Too busy to answer in time, and to start again in time: say that, not the
+                # start-up's error. It's started before the next piece (as above).
+                self._unanswered = ("", error)
+                raise self._too_slow() from start_error
             try:
                 return self._transcribe_once(wav)
             except _ConnectionLost as again:
+                self._stop_if_asked()
+                running = self._process is not None and not _has_exited(self._process)
+                if running:  # never left busy with it: started afresh for the next piece
+                    self._stop_process()
+                    self._start_again = True
+                if running and isinstance(again, _TimedOut):
+                    self._unanswered = ("", again)
+                    raise self._too_slow() from again
+                if running:
+                    raise EngineError(
+                        f"the speech recogniser stopped answering: {again}"
+                    ) from again
                 raise EngineError(
-                    f"the speech recogniser crashed and didn't recover. Its log:\n{log}"
+                    "the speech recogniser crashed and didn't recover. Its log:\n"
+                    f"{log if crashed else _tail(self._log_path)}"
                 ) from again
+
+    def _too_slow(self) -> EngineTooSlow:
+        """A piece of audio ran out of time on a fresh recogniser too, or it couldn't start
+        again in time after one did: the computer is too busy, which says nothing about the
+        build (:func:`~tomecast.engines.audiocpp.too_slow_on_the_cpu`)."""
+        limit = self._time_limit("")
+        return EngineTooSlow(
+            f"the speech recogniser took more than {_duration(limit)} over one piece of audio, "
+            "so this computer is too busy or too slow for it just now. Nothing was skipped: try "
+            "again when the computer is less busy.",
+            limit=limit,
+            on_card=False,
+        )
 
     def _transcribe_once(self, wav: Path) -> str:
         body = json.dumps(
@@ -140,7 +192,7 @@ class RecogniserServer(KokoroServer):
             method="POST",
         )
         try:
-            with _LOCAL.open(request, timeout=self._request_timeout) as response:
+            with _LOCAL.open(request, timeout=self._time_limit("")) as response:
                 payload = json.loads(response.read())
         except urllib.error.HTTPError as error:
             message = _error_message(error).replace("the voice engine", "the speech recogniser")
@@ -148,6 +200,10 @@ class RecogniserServer(KokoroServer):
         except ValueError as error:
             raise EngineError(f"the speech recogniser's answer wasn't JSON: {error}") from error
         except (OSError, http.client.HTTPException) as error:
+            if isinstance(error, TimeoutError) or isinstance(
+                getattr(error, "reason", None), TimeoutError
+            ):  # while waiting for the reply, or (wrapped by urllib) for the connection
+                raise _TimedOut(f"the speech recogniser didn't answer in time: {error}") from error
             raise _ConnectionLost(f"couldn't reach the speech recogniser: {error}") from error
         text = payload.get("text") if isinstance(payload, dict) else None
         if not isinstance(text, str):
@@ -204,6 +260,8 @@ def hears(
         with RecogniserServer(root, executable=engine / EXECUTABLE, cancelled=cancelled) as server:
             heard = server.transcribe(wav)
     except (EngineError, OSError) as error:
+        if too_slow_on_the_cpu(error):  # a busy computer, not the build
+            return Inconclusive(f"the computer was too busy for the speech recogniser: {error}")
         return f"the speech recogniser didn't work: {error}"
     comparison = spoken_check.compare(text, heard)
     unheard = sum(len(gap.expected) for gap in comparison.gaps)

@@ -118,6 +118,10 @@ FAMILY = "ming3_tts"
 SAMPLE_RATE = 44_100
 MAX_CHARS = 200  # the same cap as Kokoro's: complete up to 350, so well clear of the limit
 MAX_SPEED = 2.0  # all of it is the packager's atempo, which goes up to 2.0
+# On the CPU, Ming voices at 0.06 to 0.08 times real time even on an idle computer (about 1 s a
+# character), so a request gets this long a character, on top of audiocpp.CPU_REQUEST_TIMEOUT,
+# before Tomecast stops waiting: 55 minutes for a 200-character piece.
+CPU_SECONDS_PER_CHARACTER = 15.0
 # Fewer flow steps: our own patch, in Tomecast's engine builds from audiocpp-v0.9.8-tc1 (not
 # upstream). 5 uniform Euler steps measured 6.5x real time against 4.2x for upstream's 10 on
 # CUDA, with the closest spectrum of every reduced setting. On Vulkan with the 0.9.8-tc1 build
@@ -376,6 +380,11 @@ class MingServer(KokoroServer):
             return super().builds
         return {self._build.slot: self.executable.parent}
 
+    def _cpu_seconds_per_character(self) -> float:
+        if self.switched_to is not None:
+            return super()._cpu_seconds_per_character()
+        return CPU_SECONDS_PER_CHARACTER
+
     def _request_body(self, text: str) -> dict[str, object]:
         if self.switched_to is not None:
             return super()._request_body(text)
@@ -461,6 +470,14 @@ class AutoMing(MingServer, AutoKokoro):
             return
         self._become_kokoro()
         self.warning = resumed_note(self.premium_voice)
+
+    def _idle_after_giving_up(self) -> bool:
+        # Ming on the card that ran out of time is the card failing: synthesize() hands it to
+        # _card_failed, which replaces this server whatever if_card_fails says (Kokoro, Ming on
+        # the CPU, or a stop), so starting Ming on that card again would be thrown away.
+        if self.switched_to is None and self.backend == "vulkan":
+            return False
+        return super()._idle_after_giving_up()
 
     def synthesize(self, text: str, output: Path) -> None:
         if self.switched_to is not None or self.backend != "vulkan":

@@ -369,6 +369,212 @@ def test_an_engine_that_keeps_crashing_gives_a_clear_error(
         engine.synthesize("Hello.", tmp_path / "out.wav")
 
 
+def _voiced_texts(tmp_path: Path) -> list[str]:
+    return [e["body"]["input"] for e in _events(tmp_path) if e["event"] == "voiced"]  # type: ignore[index]
+
+
+def test_a_request_that_runs_out_of_time_restarts_the_engine_and_voices_the_text(
+    tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The first engine's first request takes 30 s (a busy computer), and audio.cpp can't
+    # cancel it: it would answer every later request "busy". So the engine is started again,
+    # and the same text is voiced there: nothing is skipped (seen on the 3090 desktop).
+    monkeypatch.setenv("FAKE_SLOW_FIRST", "30")
+    monkeypatch.setenv("FAKE_SLOW_STARTS", "1")
+    with _server(tmp_path, fake_server, request_timeout=5) as engine:
+        engine.synthesize("A slow first piece.", tmp_path / "1.wav")
+        engine.synthesize("And the next one.", tmp_path / "2.wav")
+        assert engine._consecutive_restarts == 0  # it answered, so the count starts again
+
+    assert wav_info(tmp_path / "1.wav").frames > 0
+    assert wav_info(tmp_path / "2.wav").frames > 0
+    assert len(_starts(tmp_path)) == 2  # restarted once, on the same backend
+    assert _voiced_texts(tmp_path) == ["A slow first piece.", "And the next one."]
+
+
+def test_an_engine_that_is_always_too_slow_says_so_plainly_and_stops_restarting(
+    tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tomecast.chunking import Boundary, Chunk
+    from tomecast.convert import MissingAudioError, _voice_chunk
+
+    monkeypatch.setenv("FAKE_SLOW_FIRST", "30")  # every start's first request takes 30 s
+    chunk = Chunk(0, 0, 0, 0, "PG Boilerplate.", Boundary.SENTENCE)
+    wav = tmp_path / "piece.wav"
+    with _server(tmp_path, fake_server, request_timeout=0.5) as engine:
+        with pytest.raises(MissingAudioError) as raised:
+            _voice_chunk(engine, chunk, wav, retries=1)
+        assert engine._consecutive_restarts == audiocpp._MAX_RESTARTS
+
+    message = str(raised.value)
+    assert "took more than 1 second over one piece of text" in message
+    assert "too busy or too slow" in message and "Nothing was skipped" in message
+    assert "wedged" not in message and "HTTP 503" not in message
+    assert isinstance(raised.value.__cause__, audiocpp.EngineTooSlow)
+    assert not wav.exists() and not wav.with_name(wav.name + ".partial").exists()
+    # Each of the two tries: a fresh engine for the text, then one left idle. No more.
+    assert len(_starts(tmp_path)) == 1 + 2 + 2
+    assert all(s["config"]["backend"] == "cpu" for s in _starts(tmp_path))  # type: ignore[index]
+
+
+def test_a_restart_too_slow_to_start_after_a_slow_request_says_so_plainly_and_recovers(
+    tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A computer busy enough for a request to run out of time can be too busy for the engine
+    # to start again in time, too. That said "didn't start within 120s" and the engine log,
+    # and left the half-started engine running. Now it's the plain message, the engine is
+    # stopped, and it's started again for the next try, which voices the text.
+    monkeypatch.setenv("FAKE_SLOW_FIRST", "30")
+    monkeypatch.setenv("FAKE_SLOW_STARTS", "1")
+    with _server(tmp_path, fake_server, request_timeout=5) as engine:
+        monkeypatch.setenv("FAKE_START_DELAY", "30")  # every later start is slow
+        engine._startup_timeout = 1
+        with pytest.raises(audiocpp.EngineTooSlow) as raised:
+            engine.synthesize("A slow first piece.", tmp_path / "1.wav")
+        assert "too busy or too slow" in str(raised.value)
+        assert "didn't start" not in str(raised.value)
+        assert engine._process is None  # never left half-started...
+        assert engine._start_again  # ...and started again before the next text
+
+        monkeypatch.delenv("FAKE_START_DELAY")  # the computer is less busy
+        engine._startup_timeout = 20
+        engine.synthesize("A slow first piece.", tmp_path / "1.wav")  # the same text again
+
+    assert wav_info(tmp_path / "1.wav").frames > 0
+    # The first, the one too slow to start (logged if it got that far), and a fresh one.
+    assert len(_starts(tmp_path)) in (2, 3)
+    assert _voiced_texts(tmp_path) == ["A slow first piece."]
+
+
+def test_a_book_on_a_computer_too_busy_to_restart_never_ends_with_a_start_up_error(
+    tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A book retries each piece once. When the restart after a slow request didn't start in
+    # time, the retry started the engine again with nothing around it, and a second start
+    # that ran out of time ended the book with "didn't start within 120s" and the engine log.
+    # That isn't too_slow_on_the_cpu(), so a just-switched build was rolled back for it and
+    # the book started over. Now each try says the computer is too busy.
+    from tomecast.chunking import Boundary, Chunk
+    from tomecast.convert import MissingAudioError, _voice_chunk
+
+    monkeypatch.setenv("FAKE_SLOW_FIRST", "30")
+    monkeypatch.setenv("FAKE_SLOW_STARTS", "1")
+    chunk = Chunk(0, 0, 0, 0, "PG Boilerplate.", Boundary.SENTENCE)
+    wav = tmp_path / "piece.wav"
+    with _server(tmp_path, fake_server, request_timeout=2) as engine:
+        monkeypatch.setenv("FAKE_START_DELAY", "30")  # every later start is too slow
+        engine._startup_timeout = 1
+        with pytest.raises(MissingAudioError) as raised:
+            _voice_chunk(engine, chunk, wav, retries=1)
+
+        message = str(raised.value)
+        assert "too busy or too slow" in message and "Nothing was skipped" in message
+        assert "didn't start" not in message
+        assert isinstance(raised.value.__cause__, audiocpp.EngineTooSlow)
+        assert isinstance(raised.value.__cause__.__cause__, audiocpp._StartTimedOut)
+        assert audiocpp.too_slow_on_the_cpu(raised.value)  # never the build's fault
+        assert engine._process is None and engine._start_again  # started before the next
+        assert not wav.exists()
+
+        monkeypatch.delenv("FAKE_START_DELAY")  # the computer is less busy
+        engine._startup_timeout = 20
+        _voice_chunk(engine, chunk, wav, retries=1)  # the same piece: nothing skipped
+        assert engine._unanswered is None
+
+    assert wav_info(wav).frames > 0
+    assert _voiced_texts(tmp_path) == ["PG Boilerplate."]
+
+
+def test_a_start_too_slow_after_a_crash_still_says_so(
+    tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Only a start after a request that went unanswered is put down to a busy computer: one
+    # that is started again for another reason and runs out of time says what happened.
+    with _server(tmp_path, fake_server) as engine:
+        engine._stop_process()
+        engine._start_again = True
+        monkeypatch.setenv("FAKE_START_DELAY", "30")
+        engine._startup_timeout = 1
+        with pytest.raises(audiocpp._StartTimedOut):
+            engine.synthesize("Hello.", tmp_path / "out.wav")
+        assert engine._start_again
+
+
+def test_a_request_too_slow_on_the_card_blames_the_card_not_the_computer(
+    tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_SLOW_FIRST", "30")  # every start's first request takes 30 s
+    with _server(tmp_path, fake_server, backend="vulkan", device=0, request_timeout=0.5) as engine:
+        with pytest.raises(audiocpp.EngineTooSlow) as raised:
+            engine.synthesize("Hello.", tmp_path / "out.wav")
+        assert engine.backend == "vulkan"
+
+    message = str(raised.value)
+    assert "on the graphics card" in message and "may have stopped responding" in message
+    assert "too busy" not in message
+    assert raised.value.on_card
+    assert not audiocpp.too_slow_on_the_cpu(raised.value)  # a hung card is still a crash
+    assert all(s["config"]["backend"] == "vulkan" for s in _starts(tmp_path))  # type: ignore[index]
+
+
+def test_a_too_slow_piece_on_the_cpu_is_never_the_builds_fault() -> None:
+    from tomecast.convert import MissingAudioError
+
+    slow = audiocpp.EngineTooSlow("too slow", limit=1500, on_card=False)
+    wrapped = MissingAudioError("no usable audio for c000 ('One'): too slow")
+    wrapped.__cause__ = slow
+    assert audiocpp.too_slow_on_the_cpu(slow) and audiocpp.too_slow_on_the_cpu(wrapped)
+    assert not audiocpp.too_slow_on_the_cpu(
+        audiocpp.EngineCrashed("the voice engine keeps crashing")
+    )
+
+
+def test_a_self_check_that_runs_out_of_time_fails_once_without_a_wasted_restart(
+    tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The check's engine is closed straight after, so a sentence that runs out of time fails
+    # it at once: no second wait on a fresh engine, and no engine started only to be closed.
+    monkeypatch.setenv("FAKE_SLOW_FIRST", "30")
+    monkeypatch.setattr(audiocpp, "CPU_REQUEST_TIMEOUT", 0.5)
+    monkeypatch.setattr(audiocpp, "CPU_SECONDS_PER_CHARACTER", 0.0)
+
+    result = audiocpp.check_build(tmp_path, tmp_path, None, backend="cpu")
+
+    # On the CPU that's a busy computer, not the build: no verdict, so nothing is recorded
+    # against the build (it isn't blocked for 3 days), and the next run checks again.
+    assert result == downloads.Inconclusive(
+        "the voice engine took more than 1 second to voice the check's sentence, so the "
+        "computer was too busy to tell"
+    )
+    assert len(_starts(tmp_path)) == 1
+
+
+def test_a_self_check_that_runs_out_of_time_on_the_card_fails_the_build(
+    tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_SLOW_FIRST", "30")
+    monkeypatch.setattr(audiocpp, "CARD_REQUEST_TIMEOUT", 0.5)
+
+    result = audiocpp.check_build(tmp_path, tmp_path, None, backend="vulkan", device=0)
+
+    assert result == (
+        "the voice engine took more than 1 second to voice the check's sentence on the "
+        "graphics card"
+    )
+
+
+def test_the_time_limit_allows_for_a_slow_cpu_and_the_premium_voice(tmp_path: Path) -> None:
+    from tomecast.engines.ming import MingServer
+
+    piece = "x" * audiocpp.MAX_CHARS
+    assert KokoroServer(tmp_path, backend="vulkan")._time_limit(piece) == 300
+    assert KokoroServer(tmp_path)._time_limit(piece) == 300 + 6 * 200  # 25 minutes
+    assert KokoroServer(tmp_path)._time_limit("Short.") == 300 + 6 * 6
+    assert MingServer(tmp_path)._time_limit(piece) == 300 + 15 * 200  # 55 minutes
+    assert MingServer(tmp_path, backend="vulkan")._time_limit(piece) == 300
+    assert KokoroServer(tmp_path, request_timeout=30)._time_limit(piece) == 30  # as given
+
+
 def test_a_long_install_path_gets_a_short_private_espeak_link(
     tmp_path: Path, fake_server: Path
 ) -> None:
@@ -926,7 +1132,8 @@ def test_the_self_check_gives_a_new_build_a_real_runs_time(
 
     assert "startup_timeout" not in made[0] and "request_timeout" not in made[0]
     defaults = KokoroServer(tmp_path)
-    assert (defaults._startup_timeout, defaults._request_timeout) == (120.0, 300.0)
+    assert (defaults._startup_timeout, defaults._request_timeout) == (120.0, None)
+    assert defaults._time_limit("Hello.") >= 300.0  # the backend's own time limit
 
 
 def test_a_start_up_can_be_cancelled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

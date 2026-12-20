@@ -73,6 +73,7 @@ from tomecast.engines.audiocpp import (
     DEFAULT_VOICE,
     EXECUTABLE,
     EngineError,
+    too_slow_on_the_cpu,
 )
 from tomecast.gui.fixes import FixLists, ListFile
 from tomecast.hardware import GpuDevice, list_devices, pick_device
@@ -992,10 +993,12 @@ class ConversionWorker(QObject):
             # those are the voice's, not the build's. Nor after a premium-voice run: what fails
             # under the premium voice (an error its model answers with) is that voice's, not
             # the shared build's, which Kokoro's own check judges; and when the card failed it
-            # fell back anyway.
+            # fell back anyway. Nor when a piece took too long on the CPU: a busy computer did
+            # that, and rolling back would start the book over in a new work folder.
             blameless = (
                 stopped
                 or not_the_builds_fault(error)
+                or too_slow_on_the_cpu(error)
                 or (
                     engine is not None
                     and (
