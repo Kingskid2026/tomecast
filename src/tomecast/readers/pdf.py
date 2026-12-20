@@ -267,6 +267,12 @@ _FUNCTIONS = frozenset(
      "arcsin", "arccos", "arctan", "log", "ln", "exp")
 )  # fmt: skip
 _TRAILING_LETTERS = re.compile(r"[^\W\d_]+$")
+# Units of length that a raised 2 or 3 squares or cubes after a number ("12 cm²", "40 in²",
+# "3 mi²", "5 m³", "12cm²"): there the 2 or 3 is a power, not a footnote marker, even before
+# a word ("12 cm² in all"). Kept here, apart from text prep's own list of units.
+_LENGTH_UNITS = frozenset(("mm", "cm", "dm", "m", "km", "in", "ft", "yd", "mi"))
+_NUMBER = re.compile(r"\d(?:[\d.,\u2044]*\d)?")
+_NUMBER_AND_UNIT = re.compile(r"(\d(?:[\d.,\u2044]*\d)?)([^\W\d_]+)")
 # A footnote's label: a raised marker, or a plain number or symbol ("1.", "12)", "*"). A
 # number may also run straight into the note's first word, as LibreOffice sets a note's own
 # label on the baseline with no space after it: a capitalised word ("1The White Rabbit…",
@@ -1409,9 +1415,11 @@ def _raised(run: str, before: str, after: str, after_spaced: bool) -> str:
     comes first. A number raised right after a number, a closing bracket or a letter is an
     exponent when a sign follows ("x² + 1", "10⁶ = 1,000,000"), when it is stuck to what
     follows ("d²y", "πr²h", "f²(x)", a number), or when no note could have its number (0,
-    "02", four digits or more). After a formula ("10", "x", "2x", "AB", "πr", "cos", "(a +
-    b)") with words, punctuation or a spaced number next ("10⁶ square inches", "x² then",
-    "1885¹ 30 years"), only the page can tell: the run is left for :func:`_settle_raised`.
+    "02", four digits or more). A raised 2 or 3 after a number and a unit of length is a
+    power too, whatever follows ("12 cm² in all", see :func:`_is_unit_power`). After a
+    formula ("10", "x", "2x", "AB", "πr", "cos", "(a + b)") with words, punctuation or a
+    spaced number next ("10⁶ square inches", "x² then", "1885¹ 30 years"), only the page can
+    tell: the run is left for :func:`_settle_raised`.
     Anywhere else, it's a footnote marker ("Paris¹ 30 years").
     """
     if not _MARKER_TEXT.match(run):
@@ -1428,11 +1436,27 @@ def _raised(run: str, before: str, after: str, after_spaced: bool) -> str:
     sign = after in _OPERATORS
     # A number after it counts only with no space between: "Paris¹ 30 years" is a marker.
     stuck = not after_spaced and (after.isalnum() or after in ("(", "[", "-"))
-    if implausible or sign or stuck:
+    if implausible or sign or stuck or (run in ("2", "3") and _is_unit_power(before)):
         return f"^{run}"
     if formula:
         return f"{_MAYBE_START}{run}{_MAYBE_END}"
     return f"{MARKER_START}{run}{MARKER_END}"
+
+
+def _is_unit_power(before: str) -> bool:
+    """Whether ``before`` (a line's text up to a raised 2 or 3) ends in a number and a unit of
+    length, so the 2 or 3 squares or cubes it: "12 cm", "3.5 m", "12cm" (see
+    :data:`_LENGTH_UNITS`). A unit-like word after anything else ("believed in¹ the") isn't
+    one, so a number raised after it stays a marker."""
+    words = before.split()
+    if not words:
+        return False
+    glued = _NUMBER_AND_UNIT.fullmatch(words[-1])
+    if glued is not None:
+        return glued.group(2) in _LENGTH_UNITS
+    return (
+        words[-1] in _LENGTH_UNITS and len(words) > 1 and _NUMBER.fullmatch(words[-2]) is not None
+    )
 
 
 def _is_formula(token: str) -> bool:

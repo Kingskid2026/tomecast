@@ -2574,6 +2574,65 @@ def test_a_raised_number_after_the_word_i_is_a_marker(tmp_path: Path) -> None:
     ]
 
 
+UNIT_POWERS = [
+    "The room measured 12 cm^2^ in all, and the hall was 40 in^2^ or so,",
+    "and the field was 3 mi^2^ across, the tank held 5 m^3^ of water,",
+    "and a sheet of 12cm^2^ of tin and 2.5 km^2^, which Della thought a great deal.",
+]
+
+
+def test_a_raised_number_after_a_unit_is_its_power(tmp_path: Path) -> None:
+    """A raised 2 or 3 after a number and a unit of length ("12 cm² in all", "40 in²",
+    "3 mi²", "5 m³", "12cm²") is a power, not a footnote marker, even with a word after it
+    and a note numbered 2 on the page. Default cleanup keeps it, and text prep says
+    "squared" and "cubed": every word and every power is spoken."""
+    page = PageBuilder()
+    page.paragraph(UNIT_POWERS)
+    page.footnotes(["^2^ Or 13."]).footer("3")
+    result = clean(read_pdf(build_pdf(tmp_path / "units.pdf", [page.page])))
+
+    assert spoken(result) == [
+        ("", (
+            "The room measured 12 cm^2 in all, and the hall was 40 in^2 or so, and the field "
+            "was 3 mi^2 across, the tank held 5 m^3 of water, and a sheet of 12cm^2 of tin and "
+            "2.5 km^2, which Della thought a great deal.",
+        )),
+    ]  # fmt: skip
+    assert not any(r.rule == "footnote-markers" for r in result.removed)
+    text = _spoken_text(result)
+    written = " ".join(UNIT_POWERS).replace("^2^", " 2").replace("^3^", " 3").split()
+    assert text.replace("^", " ").split() == written  # every word and power, in order
+    said = rules_for("en").body(text)
+    assert said.count("squared") == 5
+    assert said.count("cubed") == 1
+
+
+def test_a_raised_number_after_a_word_like_a_unit_is_still_a_marker(tmp_path: Path) -> None:
+    """Only a unit after a number takes a power: "believed in¹ the" is a word with a marker,
+    and so are "Paris¹ 30 years" and "Christmas.¹". The markers go, and every word stays."""
+    page = PageBuilder()
+    page.paragraph(
+        [
+            "Della believed in^2^ the Magi, who died in Paris^1^ 30 years later,",
+            "and she saved it all for Christmas.^3^ Then she counted it again.",
+        ]
+    )
+    page.footer("3")
+    result = clean(read_pdf(build_pdf(tmp_path / "words.pdf", [page.page])))
+
+    assert spoken(result) == [
+        ("", (
+            "Della believed in the Magi, who died in Paris 30 years later, and she saved it all "
+            "for Christmas. Then she counted it again.",
+        )),
+    ]  # fmt: skip
+    assert [(r.rule, r.text) for r in result.removed if r.rule != "page-numbers"] == [
+        ("footnote-markers", "2"),
+        ("footnote-markers", "1"),
+        ("footnote-markers", "3"),
+    ]
+
+
 def test_raised_markers_in_brackets_are_markers(tmp_path: Path) -> None:
     """Browsers print Wikisource and Wikipedia's footnote references as raised "[1]"."""
     page = PageBuilder()
