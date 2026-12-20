@@ -314,6 +314,34 @@ def test_cancel_while_a_page_is_being_read_stops_without_an_error(tmp_path: Path
     assert ocr.cached_pages(tmp_path / "data", path, [0, 1, 2]) == 1
 
 
+def test_cancel_while_the_book_is_read_after_its_pages_stops_without_an_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancel after the last page, while the whole book is read with them: the read stops
+    before its next page, as the window's other reads do, and the pages stay cached."""
+    path = _all_scans(tmp_path)
+    control = ocr.ScanControl()
+    asked: list[bool] = []
+
+    def read_and_cancel(book: Path, **kwargs: Any) -> Any:
+        control.cancel()
+        cancelled = kwargs["cancelled"]
+        asked.append(cancelled())
+        return read_book(book, **kwargs)
+
+    monkeypatch.setattr(ocr, "read_book", read_and_cancel)
+    result = ocr.read_scan(
+        path,
+        [0, 1, 2],
+        root=tmp_path / "data",
+        control=control,
+        detector=FakeDetector(),
+        reader=opens(FakeReader(PAGES)),
+    )
+    assert result.book is None and asked == [True]
+    assert ocr.cached_pages(tmp_path / "data", path, [0, 1, 2]) == 3
+
+
 def test_a_server_failure_without_cancel_is_an_error(tmp_path: Path) -> None:
     def fail(call: int) -> None:
         raise LlamaServerError("page 1: llama-server failed part way through a reply")
