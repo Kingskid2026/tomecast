@@ -1,7 +1,9 @@
 """Tests for the FB2 reader. Every book is built on the fly by ``format_factory``."""
 
 import time
+import tracemalloc
 from pathlib import Path
+from typing import NoReturn
 
 import pytest
 from format_factory import (
@@ -9,6 +11,7 @@ from format_factory import (
     ALICE_2,
     ALICE_3,
     CHAPTERS,
+    FB2_NAMESPACES,
     ISHMAEL,
     expected_source_text,
     fb2_document,
@@ -22,8 +25,9 @@ from format_factory import (
 
 from tomecast.book import MARKER_END, MARKER_START, Block, Role
 from tomecast.cleanup import CleanupOptions, clean
-from tomecast.readers import InvalidEbookError, read_fb2
-from tomecast.readers.fb2 import MAX_DEPTH
+from tomecast.readers import InvalidEbookError, _markup, fb2, read_fb2
+from tomecast.readers._markup import MAX_TAGS
+from tomecast.readers.fb2 import MAX_DEPTH, parse_fb2
 
 
 def _write(tmp_path: Path, data: bytes, name: str = "book.fb2") -> Path:
@@ -730,6 +734,174 @@ def test_text_outside_a_known_element_is_not_lost(tmp_path: Path) -> None:
     assert paragraphs_of(book) == [["Stray words.", "Inside unknown."]]
 
 
+# --- HTML entities -------------------------------------------------------------------------
+
+
+def _fb2_with(body: str, *, doctype: str = "") -> bytes:
+    """An FB2 file around ``body``, written as is (entities and all), after ``doctype``."""
+    return (
+        f'<?xml version="1.0" encoding="utf-8"?>{doctype}<FictionBook {FB2_NAMESPACES}>'
+        "<description><title-info><book-title>Alice</book-title><lang>en</lang></title-info>"
+        f"</description><body>{body}</body></FictionBook>"
+    ).encode()
+
+
+def test_html_entities_are_read_as_their_characters(tmp_path: Path) -> None:
+    # Converters write HTML's entities into FB2 files, though XML doesn't define them, and the
+    # whole book was refused ("Entity 'nbsp' not defined").
+    body = (
+        "<section><title><p>Chapter{nbsp}I</p></title>"
+        "<p>“Curiouser and curiouser!” cried{nbsp}Alice. It’s caf{eacute} time{hellip}</p>"
+        "<p>Down{mdash}down{mdash}down. {frac12} a mile{rsquo}s fall.</p></section>"
+    )
+    entities = {name: f"&{name};" for name in ("nbsp", "eacute", "hellip", "mdash", "frac12")}
+    characters = {"nbsp": "\u00a0", "eacute": "é", "hellip": "…", "mdash": "—", "frac12": "½"}
+    with_entities = _fb2_with(body.format(**entities, rsquo="&rsquo;"))
+    with_characters = _fb2_with(body.format(**characters, rsquo="’"))
+
+    tree = parse_fb2(with_entities, "book.fb2")
+    book = read_fb2(_write(tmp_path, with_entities))
+
+    # A no-break space where &nbsp; was, read as the reader reads one written out.
+    assert "cried\u00a0Alice. It’s café time…" in "".join(tree.itertext())
+    assert paragraphs_of(book) == paragraphs_of(
+        read_fb2(_write(tmp_path, with_characters, "written-out.fb2"))
+    )
+    assert paragraphs_of(book) == [
+        [
+            "“Curiouser and curiouser!” cried Alice. It’s café time…",
+            "Down—down—down. ½ a mile’s fall.",
+        ]
+    ]
+    assert titles_of(book) == ["Chapter I"]
+
+
+def test_an_html_entity_for_a_character_xml_reserves_is_read_as_text(tmp_path: Path) -> None:
+    # HTML's &LT;, &AMP;, &GT; and &QUOT; aren't XML's (which are lowercase). Their characters
+    # are markup in XML, so they're put in as XML's own entities: text, never tags.
+    body = (
+        "<section><title><p>T</p></title><p>If a &LT; b &AMP;&AMP; b &GT; c, say &QUOT;yes&QUOT;."
+        '</p><p>See <a l:href="#&QUOT;n&QUOT;">the note</a> below.</p>'
+        "<p>Links look like &lsqb;&lsqb;this&rsqb;&rsqb;> here.</p></section>"
+    )
+
+    book = read_fb2(_write(tmp_path, _fb2_with(body)))
+
+    assert paragraphs_of(book) == [
+        ['If a < b && b > c, say "yes".', "See the note below.", "Links look like [[this]]> here."]
+    ]
+
+
+def test_entities_where_xml_never_expands_them_are_left_alone(tmp_path: Path) -> None:
+    body = (
+        "<section><title><p>T</p></title><!-- a&nbsp;comment --><?note &nbsp;?>"
+        "<p><![CDATA[Fish &amp; chips&nbsp;]]> and&nbsp;peas.</p></section>"
+    )
+
+    book = read_fb2(_write(tmp_path, _fb2_with(body)))
+
+    assert paragraphs_of(book) == [["Fish &amp; chips&nbsp; and peas."]]
+
+
+def test_an_entity_html_doesnt_know_still_refuses_the_book(tmp_path: Path) -> None:
+    body = "<section><title><p>T</p></title><p>A&nbsp;&madeup; word.</p></section>"
+
+    with pytest.raises(InvalidEbookError, match="isn't a well-formed FB2 file"):
+        read_fb2(_write(tmp_path, _fb2_with(body)))
+
+
+def test_html_entities_are_read_in_a_file_that_names_an_outside_dtd(tmp_path: Path) -> None:
+    # The DTD is never loaded. HTML's entities are read as their characters, and any other
+    # entity is still refused, so its text is never silently lost.
+    doctype = '<!DOCTYPE FictionBook SYSTEM "http://example.com/fictionbook.dtd">'
+    body = "<section><title><p>T</p></title><p>Down&mdash;down&nbsp;{last}.</p></section>"
+
+    book = read_fb2(_write(tmp_path, _fb2_with(body.format(last="down"), doctype=doctype)))
+
+    assert paragraphs_of(book) == [["Down—down down."]]
+    with pytest.raises(InvalidEbookError, match="entit"):
+        read_fb2(_write(tmp_path, _fb2_with(body.format(last="&madeup;"), doctype=doctype)))
+
+
+def test_a_file_that_defines_entities_is_refused_even_with_html_names(tmp_path: Path) -> None:
+    # Its own definition of &nbsp; would win in XML, so HTML's isn't put in its place.
+    doctype = '<!DOCTYPE FictionBook [<!ENTITY nbsp "hidden words">]>'
+    body = "<section><title><p>T</p></title><p>Alice&nbsp;ran.</p></section>"
+
+    with pytest.raises(InvalidEbookError, match="entit"):
+        read_fb2(_write(tmp_path, _fb2_with(body, doctype=doctype)))
+
+
+@pytest.mark.parametrize(
+    "subset",
+    [
+        '<!ENTITY other "hidden words">',  # its own definitions, even of other names
+        '<!ENTITY % outside SYSTEM "file:///etc/passwd"> %outside;',  # an outside file's
+    ],
+)
+def test_html_entities_are_left_alone_where_the_doctype_defines_entities(
+    tmp_path: Path, subset: str
+) -> None:
+    doctype = f"<!DOCTYPE FictionBook [{subset}]>"
+    body = "<section><title><p>T</p></title><p>Alice&nbsp;ran.</p></section>"
+
+    with pytest.raises(InvalidEbookError, match=r"(?i)entit"):
+        read_fb2(_write(tmp_path, _fb2_with(body, doctype=doctype)))
+
+
+def test_html_entities_are_read_where_the_doctype_only_declares_elements(
+    tmp_path: Path,
+) -> None:
+    # Declarations of elements and attributes define no entities, so HTML's are read as their
+    # characters, as they are without a DOCTYPE.
+    doctype = (
+        "<!DOCTYPE FictionBook [<!-- &nbsp; --><!ELEMENT p ANY>"
+        "<!ATTLIST p id CDATA #IMPLIED><?note &nbsp;?>]>"
+    )
+    body = "<section><title><p>T</p></title><p>Down&mdash;down&nbsp;down.</p></section>"
+
+    book = read_fb2(_write(tmp_path, _fb2_with(body, doctype=doctype)))
+
+    assert paragraphs_of(book) == [["Down—down down."]]
+
+
+def test_a_doubled_byte_order_mark_doesnt_hide_the_doctype(tmp_path: Path) -> None:
+    # Decoding takes off one byte-order mark and the parser skips another. The DOCTYPE after
+    # them still defines &nbsp; as "hidden words", which a no-break space would silently lose.
+    doctype = '<!DOCTYPE FictionBook [<!ENTITY nbsp "hidden words">]>'
+    body = "<section><title><p>T</p></title><p>Alice&nbsp;ran.</p></section>"
+    data = b"\xef\xbb\xbf" * 2 + _fb2_with(body, doctype=doctype)
+
+    with pytest.raises(InvalidEbookError, match="entit"):
+        read_fb2(_write(tmp_path, data))
+
+
+def test_a_doctype_of_unclosed_comments_is_refused_quickly(tmp_path: Path) -> None:
+    # The DOCTYPE is read as XML reads it, where "<!--" always starts a comment. Read as a
+    # declaration up to its ">", each one looked for "-->" to the end of the file again: 50,000
+    # of them took a minute.
+    doctype = "<!DOCTYPE FictionBook [" + "<!--a>" * 50_000 + "]>"
+    body = "<section><title><p>T</p></title><p>A&nbsp;B</p></section>"
+
+    started = time.monotonic()
+    with pytest.raises(InvalidEbookError):
+        read_fb2(_write(tmp_path, _fb2_with(body, doctype=doctype)))
+
+    assert time.monotonic() - started < 5
+
+
+def test_a_file_of_unclosed_comments_is_refused_quickly(tmp_path: Path) -> None:
+    # Entities aren't expanded in comments, so each one's end is looked for once, not again
+    # from every "<!--" after it.
+    body = "<section><p>A&nbsp;B</p>" + "<!--" * 1_000_000
+
+    started = time.monotonic()
+    with pytest.raises(InvalidEbookError, match="well-formed"):
+        read_fb2(_write(tmp_path, _fb2_with(body)))
+
+    assert time.monotonic() - started < 5
+
+
 # --- Safety --------------------------------------------------------------------------------
 
 
@@ -793,6 +965,84 @@ def test_a_file_too_large_to_read_safely_is_refused(
 
     with pytest.raises(InvalidEbookError, match="too large"):
         read_fb2(path)
+
+
+def test_a_book_with_more_tags_than_is_safe_is_refused_before_it_is_parsed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A 60 MB FB2 of "<p>a<emphasis>b</emphasis></p>" took 20 s and 1.7 GB to read, as two
+    # million paragraphs. Its tags are now counted first, and such a book is refused quickly.
+    data = fb2_document("<section>" + "<p>a<emphasis>b</emphasis></p>" * 500_001 + "</section>")
+    assert data.count(b"<") > MAX_TAGS
+    path = _write(tmp_path, data)
+
+    def not_parsed(**_: object) -> NoReturn:
+        raise AssertionError("the book was parsed")
+
+    monkeypatch.setattr(fb2, "xml_parser", not_parsed)
+    started = time.monotonic()
+    tracemalloc.start()
+    try:
+        with pytest.raises(
+            InvalidEbookError, match=r"^book\.fb2 has more text than Tomecast can read safely$"
+        ):
+            read_fb2(path)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert time.monotonic() - started < 5
+    assert peak < 6 * len(data)  # a few copies of the file; its paragraphs took 10 times
+
+
+def test_a_book_within_the_tag_limit_is_read_whole(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = fb2_document(fb2_sections(CHAPTERS))
+    monkeypatch.setattr(_markup, "MAX_TAGS", data.count(b"<"))
+
+    book = read_fb2(_write(tmp_path, data))
+
+    assert not set(sentences_of(expected_source_text())) - spoken_sentences(book)
+    monkeypatch.setattr(_markup, "MAX_TAGS", data.count(b"<") - 1)
+    with pytest.raises(InvalidEbookError, match="more text than Tomecast can read safely"):
+        read_fb2(_write(tmp_path, data))
+
+
+def test_a_book_with_more_attributes_than_is_safe_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Each attribute takes about 240 bytes once parsed, many times its own size, so a file
+    # with millions of them in a few tags is refused too.
+    body = fb2_sections(CHAPTERS).replace("<p>", '<p id="p" style="s">')
+    data = fb2_document(body)
+    monkeypatch.setattr(fb2, "MAX_ATTRIBUTES", data.count(b"="))
+
+    book = read_fb2(_write(tmp_path, data))
+
+    assert not set(sentences_of(expected_source_text())) - spoken_sentences(book)
+    monkeypatch.setattr(fb2, "MAX_ATTRIBUTES", data.count(b"=") - 1)
+    with pytest.raises(InvalidEbookError, match="more text than Tomecast can read safely"):
+        read_fb2(_write(tmp_path, data))
+
+
+def test_a_book_no_larger_than_the_file_limit_is_never_too_much_markup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An FB2 is one file, its pictures in it, so an EPUB's limits on the bytes of one markup
+    # file and of a book's markup don't apply: the limit on the file's size does, whatever its
+    # encoding. Its text is counted as it's parsed, in UTF-8, where a Windows-1252 curly quote
+    # or ellipsis (one byte in the file) takes three.
+    monkeypatch.setattr(_markup, "MAX_DOCUMENT_BYTES", 1_000)
+    monkeypatch.setattr(_markup, "MAX_BOOK_MARKUP_BYTES", 1_000)
+    monkeypatch.setattr(_markup, "MAX_FILE_BYTES", 20_000)
+    paragraph = "“…”" * 300
+    data = fb2_document(fb2_sections([("Quotes", [paragraph] * 20)]), encoding="cp1252")
+    assert len(data) <= 20_000 < len(data.decode("cp1252").encode()) / 2.5
+
+    book = read_fb2(_write(tmp_path, data))
+
+    assert paragraphs_of(book) == [[paragraph] * 20]
 
 
 def test_a_picture_larger_than_a_parser_text_limit_does_not_stop_the_book(

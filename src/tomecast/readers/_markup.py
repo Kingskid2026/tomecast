@@ -2,8 +2,9 @@
 
 The EPUB reader and the HTML reader both walk markup the same way, so the walking, the
 forgiving parsing and the chapter assembly live here. Everything is untrusted input: XML is
-parsed without loading DTDs or touching the network, and only simple text entities a document
-defines itself are expanded (see :func:`_expand_internal_subset`).
+parsed without loading DTDs or touching the network, and the only entities expanded are simple
+text entities a document defines itself (see :func:`_expand_internal_subset`) and, in a format
+that's only XML (FB2), HTML's named entities (see :func:`expand_html_entities`).
 
 Books tag their own parts, and the walker uses the tags instead of guessing:
 
@@ -34,10 +35,12 @@ Books tag their own parts, and the walker uses the tags instead of guessing:
 
 from __future__ import annotations
 
+import io
 import re
 import unicodedata
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from html import escape
 from html.entities import html5
 from itertools import takewhile
 from pathlib import Path
@@ -1645,6 +1648,88 @@ def doctype_subset(text: str) -> list[str] | None:
             items.append(item.group())
         position = item.end()
     return items if _SUBSET_END.match(text, position) else None
+
+
+# What XML never expands an entity reference in, by how it starts and how it ends: a comment, a
+# processing instruction or a CDATA section.
+_UNEXPANDED_START = re.compile(r"<!--|<\?|<!\[CDATA\[")
+_UNEXPANDED_ENDS = {"<!--": "-->", "<?": "?>", "<![CDATA[": "]]>"}
+# A reference to an entity by a name, other than XML's own five.
+_NAMED_REFERENCE = re.compile(r"&(?!(?:amp|lt|gt|quot|apos);)([A-Za-z][A-Za-z0-9]*);")
+# HTML's named entities, by name, as text that XML reads as their characters: the characters,
+# with those that are markup in XML ("<", ">", "&" and quotes) as references XML knows, and "]"
+# as a character reference, so "&rsqb;&rsqb;>" can't become the "]]>" XML refuses in text.
+_HTML_ENTITY_TEXT = {
+    name.removesuffix(";"): escape(value).replace("]", "&#93;")
+    for name, value in html5.items()
+    if name.endswith(";")
+}
+
+
+def expand_html_entities(text: str) -> str:
+    """Put the characters of HTML's named entities (``&nbsp;``, ``&mdash;``) in place of the
+    references to them, in an XML document that doesn't define entities itself.
+
+    XML knows five entities of its own (``&amp;``, ``&lt;``, ``&gt;``, ``&quot;`` and
+    ``&apos;``), but files made from HTML often use HTML's too, and with DTDs never loaded the
+    XML parser refuses them ("Entity 'nbsp' not defined"). The XHTML readers read such a file
+    with the HTML parser, which knows them (see :func:`parse_document`). A format that's only
+    XML (FB2) has them expanded here instead, before it's parsed, from the same list (HTML's
+    own, as ``_HTML_ENTITIES``). A reference to any other entity is left to the parser, which
+    refuses it, so no text is ever silently lost.
+
+    A document whose DOCTYPE defines entities of its own (or names a parameter entity) is left
+    as it is, since it may define these names itself, and so is one whose DOCTYPE can't be read
+    to its end (see :func:`_may_define_entities`). Other declarations in a DOCTYPE (of
+    elements or attributes) don't stop it. References in comments, processing
+    instructions and CDATA sections are left alone too, because XML never expands them there.
+    A character that would be markup (``&LT;`` is "<") is put in as a reference XML knows.
+    The text is looked through once, so a file can't make this slow.
+    """
+    if "&" not in text or _may_define_entities(text):
+        return text
+    if _NAMED_REFERENCE.search(text) is None:
+        return text
+    expanded = io.StringIO()  # written as it goes, so a file of many small parts can't swell
+    position = 0
+    while (unexpanded := _UNEXPANDED_START.search(text, position)) is not None:
+        end_mark = _UNEXPANDED_ENDS[unexpanded.group()]
+        end = text.find(end_mark, unexpanded.end())
+        if end < 0:
+            break  # it never ends, so the parser refuses the file, whatever is in it
+        end += len(end_mark)
+        expanded.write(_with_html_entities(text[position : unexpanded.start()]))
+        expanded.write(text[unexpanded.start() : end])
+        position = end
+    expanded.write(_with_html_entities(text[position:]))
+    return expanded.getvalue()
+
+
+def _may_define_entities(text: str) -> bool:
+    """Whether an XML document's DOCTYPE may define entities: it has definitions of its own
+    or names a parameter entity (which pulls in an outside file's), or it can't be read to its
+    end, so what it holds isn't known.
+
+    It's read as XML reads it (see :func:`doctype_subset`), in one pass, so a DOCTYPE of many
+    comments that never end can't make this slow. A byte-order mark before it doesn't hide it.
+    """
+    text = text.lstrip("\ufeff")
+    position = 0
+    while (prolog := _PROLOG_ITEM.match(text, position)) is not None:
+        position = prolog.end()
+    if _DOCTYPE.match(text, position) is None:
+        return False
+    items = doctype_subset(text)
+    return items is None or any(item.startswith(("<!ENTITY", "%")) for item in items)
+
+
+def _with_html_entities(text: str) -> str:
+    """Text with HTML's named entities expanded (see :func:`expand_html_entities`)."""
+    if "&" not in text:
+        return text
+    return _NAMED_REFERENCE.sub(
+        lambda reference: _HTML_ENTITY_TEXT.get(reference.group(1), reference.group()), text
+    )
 
 
 def looks_like_markup(data: bytes) -> bool:
