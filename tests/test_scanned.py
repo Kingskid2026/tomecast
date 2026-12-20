@@ -31,7 +31,7 @@ from pdf_factory import (
     wrap,
 )
 
-from tomecast.book import Band, Role
+from tomecast.book import MARKER_END, MARKER_START, Band, Role
 from tomecast.cleanup import CleanupOptions, clean
 from tomecast.readers.errors import InvalidEbookError, ScannedPdfError
 from tomecast.readers.pdf import read_pdf
@@ -2055,7 +2055,7 @@ def test_lines_become_paragraphs_that_cleanup_can_join() -> None:
         (
             _block(
                 "One dollar and eighty-seven cents. And sixty cents of it was in pen-\nnies.\n"
-                "Three times Della counted it."
+                "Three times Della counted it.\u00b9"
             ),
             _block(
                 "1 A note on pennies.\nand more of the note.",
@@ -2069,15 +2069,581 @@ def test_lines_become_paragraphs_that_cleanup_can_join() -> None:
     blocks = page_blocks(page, PAGE_HEIGHT)
     assert [[line.text for line in block.lines] for block in blocks] == [
         ["One dollar and eighty-seven cents. And sixty cents of it was in pen-", "nies."],
-        ["Three times Della counted it."],
+        ["Three times Della counted it.\u00b9"],
         ["1 A note on pennies."],
         ["and more of the note."],
     ]
     assert [block.continues for block in blocks] == [True, True, False, True]
+    assert [block.role for block in blocks[2:]] == [Role.FOOTNOTE, Role.FOOTNOTE]
     assert {block.page for block in blocks} == {3}
     baselines = [line.baseline for block in blocks[:2] for line in block.lines]
     assert baselines == sorted(baselines, reverse=True)
     assert min(baselines) >= 80 and max(baselines) <= 594
+
+
+# --- Boxes the layout model called footnotes -------------------------------------------------
+
+_TOBIN = (
+    "We went into the enchanted chicken coop, which was fixed mysterious with red cloth.\n"
+    '"Man," says this Madame Zozo, "the line of your fate shows--"'
+)
+_TOBIN_FOOT = '"\'Tis not me foot at all," says Tobin, interrupt-'
+_TOBIN_NEXT = 'ing. "Sure, \'tis no beauty, but ye hold the palm of me hand."'
+
+
+def _foot_page(index: int, text: str, foot: str) -> ScannedPage:
+    """A scanned page of text whose last line the layout model boxed as a footnote."""
+    return ScannedPage(index, (
+        _block(text, (54, 100, 378, 594), lines=24, line_height=8.0),
+        _block(foot, (54, 70, 378, 84), label=Label.FOOTNOTE, role=Role.FOOTNOTE, column=2,
+               lines=1, line_height=8.0),
+    ))  # fmt: skip
+
+
+def test_a_footnote_without_a_label_is_a_paragraph_s_opening_line(tmp_path: Path) -> None:
+    """On a scan the layout model calls the first line of a new paragraph at the foot of a page
+    a footnote. Without a note's label it's the text's: read as body text, so the word
+    hyphenated over the page is joined again and nothing is left out. (Found on a 1906 scan of
+    The Four Million: 6 lines, 49 words, were dropped, and "ing." was spoken on its own.)"""
+    pages = {
+        0: _foot_page(0, _TOBIN, _TOBIN_FOOT),
+        1: ScannedPage(1, (_block(_TOBIN_NEXT, (54, 300, 378, 594), line_height=8.0),)),
+    }
+    foot = page_blocks(pages[0], PAGE_HEIGHT, Furniture.of(pages.values()))[-1]
+    # A paragraph of its own: it starts with a capital (a quotation mark here), so it doesn't
+    # run on to the text over it, but the next page's "ing." runs on to it.
+    assert (foot.role, foot.band, foot.continues) == (Role.BODY, None, False)
+    assert [line.text for line in foot.lines] == [_TOBIN_FOOT]
+    path = build_pdf(tmp_path / "tobin.pdf", [_scan(), _scan()])
+    for options in (None, CleanupOptions(footnotes="end"), CleanupOptions.keep_everything()):
+        spoken = _spoken(path, ScannedText(pages), options)
+        assert "says Tobin, interrupting. \"Sure, 'tis no beauty" in spoken
+        assert _words(spoken) == _words(f"{_TOBIN}\n{_TOBIN_FOOT}\n{_TOBIN_NEXT}")
+        assert "\ning." not in spoken and not spoken.startswith("ing.")
+
+
+@pytest.mark.parametrize(
+    ("note", "marker"),
+    [
+        ("1 A note on the palmist.", "\u00b9"),
+        ("12. A note on the palmist.", "\\(^{12}\\)"),  # raised in LaTeX, as MiniCPM writes it
+        ("* A note on the palmist.", "*"),
+        ("\u2020 A note on the palmist.", "\u2020"),
+        ("\u00b9 A note on the palmist.", "\u00b9"),
+        ("[2] A note on the palmist.", "\u00b2"),
+        ("(3) A note on the palmist.", "\\( ^{3} \\)"),
+        ("\\(^{1}\\) A note on the palmist.", "\\(^{1}\\)"),
+        ("^{a} A note on the palmist.", "\\(^{a}\\)"),
+        ("\\( ^{\\dagger} \\) A note on the palmist.", "\\(^{\\dagger}\\)"),
+        ("\u2217 A note on the palmist.", "\u2217"),  # a text layer's star
+        # In marker brackets, as the OCR LaTeX reader (#160) writes MiniCPM's "\(^{1}\)"
+        # after a word, with the note's own "\(^{1}\)" made "1", run into its first word.
+        ("1A note on the palmist.", f"{MARKER_START}1{MARKER_END}"),
+        ("1 A note on the palmist.", f"{MARKER_START}1{MARKER_END}"),
+        ("12 A note on the palmist.", f" {MARKER_START} 12 {MARKER_END}"),
+        ("* A note on the palmist.", f"{MARKER_START}*{MARKER_END}"),
+        ("\u2020 A note on the palmist.", f"{MARKER_START}\u2020{MARKER_END}"),
+    ],
+)
+def test_a_footnote_with_a_label_and_its_marker_is_still_a_footnote(
+    tmp_path: Path, note: str, marker: str
+) -> None:
+    """A box the layout model called a footnote that starts with a note's label, with a
+    marker for that label in the page's text, is a note: left out by default, kept on
+    request. Its next paragraph, without a label, carries it on."""
+    page = _foot_page(
+        0, _TOBIN.replace("Zozo,", f"Zozo,{marker}"), f"{note}\n\nAnd the rest of the note."
+    )
+    blocks = page_blocks(page, PAGE_HEIGHT)
+    assert [block.role for block in blocks[-2:]] == [Role.FOOTNOTE, Role.FOOTNOTE]
+    assert [block.continues for block in blocks[-2:]] == [False, True]
+    path = build_pdf(tmp_path / "noted.pdf", [_scan()])
+    scanned = ScannedText({0: page})
+    assert "palmist" not in _spoken(path, scanned)  # cleanup leaves notes out by default
+    assert "palmist" in _spoken(path, scanned, CleanupOptions(footnotes="keep"))
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "12 o'clock struck as he came in, and the lamps were lit.",  # a number, no marker
+        "3 men came to the door and knocked, and nobody answered.",
+        "3Men came to the door and knocked, and nobody answered.",  # run in, no marker
+        "3. The third rule is that nobody may cross the river at night.",  # a numbered paragraph
+        "(2) Each of them must carry a lamp, and a stick.",
+        "\u00a7 72.214 is amended to add the new cask, as set out below.",  # a section's sign
+        "* The term used in this rule is defined below.",  # a star, no marker
+        "**'Tis not me foot at all,\" says Tobin.",  # an opening quote read as "**"
+        "*\u201cMan,\u201d says this Madame Zozo.",
+        "\\(^{1}\\) The army was raised in the spring.",  # raised, its marker missed
+    ],
+)
+def test_a_line_that_only_looks_labelled_is_the_text_s(tmp_path: Path, line: str) -> None:
+    """A foot line that starts with what looks like a note's label, with no marker for it in
+    the page's text, isn't left out as a note: a paragraph may start with a number or a
+    section's sign, and OCR may read an opening quote as stars. A note whose marker OCR
+    missed is spoken, a doubtful line read rather than a line of the text lost."""
+    page = _foot_page(0, _TOBIN, line)
+    assert page_blocks(page, PAGE_HEIGHT)[-1].role is Role.BODY
+    path = build_pdf(tmp_path / "looks.pdf", [_scan()])
+    assert _words(_spoken(path, ScannedText({0: page}))) == _words(f"{_TOBIN}\n{line}")
+
+
+def _noted_page(
+    index: int, *boxes: tuple[str, Role, Label], note_height: float = 8.0
+) -> ScannedPage:
+    """A scanned page of boxes from top to bottom: the first is the text, the rest notes (their
+    lines ``note_height`` tall, the text's 8.5)."""
+    top, built = 594.0, []
+    for text, role, label in boxes:
+        height = 200.0 if role is Role.BODY else 14.0
+        lines = 8.5 if role is Role.BODY else note_height
+        built.append(_block(text, (54, top - height, 378, top), label=label, role=role,
+                            column=1 if role is Role.BODY else 2, line_height=lines))  # fmt: skip
+        top -= height + 6
+    return ScannedPage(index, tuple(built))
+
+
+_NOTE = (Role.FOOTNOTE, Label.FOOTNOTE)
+_TEXT = (Role.BODY, Label.TEXT)
+
+
+def test_a_box_under_a_note_is_its_next_paragraph(tmp_path: Path) -> None:
+    """Without a label, a box set right under a note and read after it is that note's next
+    paragraph: left out with it by default, read with it at the chapter's end."""
+    page = _noted_page(0, ("The method was known to the Arabs.* It spread west.", *_TEXT),
+                       ("*These simple formulae are due to Euler.", *_NOTE),
+                       ("It is well to note that neither is periodic.", *_NOTE),
+                       note_height=7.0)  # fmt: skip
+    built = page_blocks(page, PAGE_HEIGHT)
+    assert [(block.role, block.continues) for block in built[1:]] == [
+        (Role.FOOTNOTE, False), (Role.FOOTNOTE, True)
+    ]  # fmt: skip
+    path = build_pdf(tmp_path / "under.pdf", [_scan()])
+    spoken = _spoken(path, ScannedText({0: page}))
+    assert "Euler" not in spoken and "periodic" not in spoken and "spread west" in spoken
+    at_end = _spoken(path, ScannedText({0: page}), CleanupOptions(footnotes="end"))
+    assert at_end.index("spread west") < at_end.index("Euler") < at_end.index("periodic")
+
+
+def test_a_box_beside_a_note_or_far_under_it_is_the_text_s(tmp_path: Path) -> None:
+    """A box without a label read after a note but set beside it (the next column of a page
+    of two columns), or more than a line under it, isn't that note's: it's read. (The
+    Federal Register stand-in has a section's heading in the next column after a note.)"""
+    text = "The rule covers the casks.\u00b9 It takes effect in June."
+    note = _block("\u00b9 The term is defined below.", (54, 120, 210, 134), label=Label.FOOTNOTE,
+                  role=Role.FOOTNOTE, column=2, line_height=6.0)  # fmt: skip
+    for box in [(229, 105, 378, 134), (54, 60, 210, 90)]:  # beside it; 30 points under it
+        heading = _block("D. Review Under the Paperwork Reduction Act of 1995", box,
+                         label=Label.FOOTNOTE, role=Role.FOOTNOTE, column=3,
+                         line_height=6.0)  # fmt: skip
+        page = ScannedPage(0, (_block(text, (54, 200, 378, 594)), note, heading))
+        assert [block.role for block in page_blocks(page, PAGE_HEIGHT)] == [
+            Role.BODY, Role.FOOTNOTE, Role.BODY
+        ], box  # fmt: skip
+        path = build_pdf(tmp_path / "beside.pdf", [_scan()])
+        spoken = _spoken(path, ScannedText({0: page}))
+        assert "Paperwork Reduction Act of 1995" in spoken and "defined" not in spoken
+
+
+def test_the_rest_of_a_note_from_the_page_before_is_read_where_it_was_printed(
+    tmp_path: Path,
+) -> None:
+    """A note that runs on to the next page has no label there, and nothing on the page tells
+    it from a line of the text, so it's read as text where it was printed: inside the
+    sentence that runs over the page, out of place, with every word spoken. The note's
+    first part, with its label, is left out by default."""
+    rest = "the historians of the time as forty thousand men, though some say fewer."
+    pages = {
+        0: _noted_page(0, ("The emperor rode out at dawn.\nHis army\u00b9 followed him to the "
+                           "river and waited there for the", *_TEXT),
+                       ("1 The army was raised in the spring of that year, and its numbers "
+                        "are given by", *_NOTE)),
+        1: _noted_page(1, ("boats, which never came. The general was a careful man, and he "
+                           "would not cross the", *_TEXT), (rest, *_NOTE)),
+        2: _noted_page(2, ("river. So the army stood on the bank all day.", *_TEXT)),
+    }  # fmt: skip
+    path = build_pdf(tmp_path / "noted.pdf", [_scan() for _ in range(3)])
+    text = (
+        "The emperor rode out at dawn. His army\u00b9 followed him to the river and waited there "
+        "for the boats, which never came. The general was a careful man, and he would not cross "
+        f"the {rest} river. So the army stood on the bank all day."
+    )
+    note = "1 The army was raised in the spring of that year, and its numbers are given by"
+    assert _words(_spoken(path, ScannedText(pages))) == _words(text)
+    kept = _spoken(path, ScannedText(pages), CleanupOptions.keep_everything())
+    first, last = text.split(" boats, ")
+    assert _words(kept) == _words(f"{first} {note} boats, {last}")  # as printed
+
+
+def test_the_rest_of_a_note_that_starts_with_a_capital_is_spoken(tmp_path: Path) -> None:
+    """A foot box without a label at the top of a page's notes is read, however small it
+    measures: one line's ink measures under 0.9 of the text for a paragraph's opening ("Then
+    the general turned back…") as for a note's rest ("Fermat's works (Paris, 1891).—Trans."
+    on a scan of Lagrange's lectures). A note's rest is read out of place; a paragraph's
+    opening is never lost."""
+    for foot in [
+        "Then the general turned back to the town and slept.",
+        "Fermat's works (Paris, Gauthier-Villars et Fils, 1891).\u2014Trans.",
+    ]:
+        for height in (8.0, 7.4, 7.0, 6.0):
+            pages = {
+                0: _noted_page(0, ("The emperor rode out at dawn.\nHis army\u00b9 followed him "
+                                   "to the river.", *_TEXT),
+                               ("1 Gibbon, vol. ii, p. 34", *_NOTE)),
+                1: _noted_page(1, ("He waited there all day for the boats, and none came.",
+                                   *_TEXT), (foot, *_NOTE), note_height=height),
+                2: _noted_page(2, ("In the morning the boats were there.", *_TEXT)),
+            }  # fmt: skip
+            built = page_blocks(pages[1], PAGE_HEIGHT, Furniture.of(pages.values()))
+            assert [block.role for block in built] == [Role.BODY, Role.BODY], (foot, height)
+            path = build_pdf(tmp_path / "rest.pdf", [_scan() for _ in range(3)])
+            spoken = _spoken(path, ScannedText(pages))
+            assert _words(spoken) == _words(
+                "The emperor rode out at dawn. His army\u00b9 followed him to the river. He waited "
+                f"there all day for the boats, and none came. {foot} In the morning the boats "
+                "were there."
+            )
+
+
+# Lines at a page's foot that the layout model called footnotes, with no note's marker in the
+# page's text, between the text above and the next page (review of the fifth and sixth fixes,
+# where a line like these was moved past the next page's first sentence, giving a speech's
+# tag to the wrong speaker): (the text above, the foot line, the next page, what's read).
+_FOOT_LINES = {
+    "a speech after one broken off": (
+        "Tobin looked at the palm. \u201cMan,\u201d says this Madame Zozo, \u201cthe line of your "
+        "fate shows\u2014\u2014\u201d",
+        "\u201cHold your tongue, woman!\u201d",
+        "roared Tobin, and he took his hand away. Then we went out to the street.",
+        ["Tobin looked at the palm. \u201cMan,\u201d says this Madame Zozo, \u201cthe line of "
+         "your fate shows\u2014\u2014\u201d",
+         "\u201cHold your tongue, woman!\u201d roared Tobin, and he took his hand away. Then we "
+         "went out to the street."],
+    ),
+    "an exclamation": (
+        "It was late. \u201cMan,\u201d says this Madame Zozo, \u201cthe line of your fate "
+        "shows\u2014\u2014\u201d",
+        "\u201c\u2019Tis not me foot at all!\u201d",
+        "says Tobin, angry. \u201cSure, \u2019tis no beauty.\u201d Then he left.",
+        ["It was late. \u201cMan,\u201d says this Madame Zozo, \u201cthe line of your fate "
+         "shows\u2014\u2014\u201d",
+         "\u201c\u2019Tis not me foot at all!\u201d says Tobin, angry. \u201cSure, \u2019tis no "
+         "beauty.\u201d Then he left."],
+    ),
+    "a question": (
+        "She looked up at him and began, \u201cI only wanted to say\u2014\u201d",
+        "\u201cWho asked you?\u201d",
+        "he said, and turned away. Nobody spoke after that.",
+        ["She looked up at him and began, \u201cI only wanted to say\u2014\u201d",
+         "\u201cWho asked you?\u201d he said, and turned away. Nobody spoke after that."],
+    ),
+    "a question in a sentence": (
+        "And so the matter rested, and nobody spoke of it again; but then",
+        "\u201cWhere is the money?\u201d",
+        "asked Delia, looking at Jim. He did not answer her.",
+        ["And so the matter rested, and nobody spoke of it again; but then",
+         "\u201cWhere is the money?\u201d asked Delia, looking at Jim. He did not answer her."],
+    ),
+    "a speech that runs on": (
+        "The old man stood at the door and called out, \u201cIs it you, my",
+        "boy? Come in!\u201d",
+        "cried he, and opened the door wide. The boy came in.",
+        ["The old man stood at the door and called out, \u201cIs it you, my boy? Come "
+         "in!\u201d cried he, and opened the door wide. The boy came in."],
+    ),
+    "verse": (
+        "He sang the old song as he went down the hill,\nAnd the wind took the words of it",
+        "Over the fields and away to the sea.",
+        "and nobody heard him but the boy by the gate. He was always alone.",
+        ["He sang the old song as he went down the hill, And the wind took the words of it",
+         "Over the fields and away to the sea. and nobody heard him but the boy by the gate. "
+         "He was always alone."],
+    ),
+    "an ellipsis": (
+        "She looked at the comb for a long time, and then she said that she would",
+        "wait a little longer\u2026",
+        "and so she waited by the window until he came home. Jim was never late.",
+        ["She looked at the comb for a long time, and then she said that she would wait a "
+         "little longer\u2026 and so she waited by the window until he came home. Jim was "
+         "never late."],
+    ),
+    "a word hyphenated over the line": (
+        "It was a wild night, and the old keeper climbed slowly up the light-",
+        "house stair. \u201cWho is there?\u201d",
+        "he called into the dark. Nobody answered him, and he went on up.",
+        ["It was a wild night, and the old keeper climbed slowly up the lighthouse stair. "
+         "\u201cWho is there?\u201d he called into the dark. Nobody answered him, and he went "
+         "on up."],
+    ),
+    # A real note with no label, the rest of one (on a scan of Lagrange's lectures), and a
+    # note whose marker OCR missed: read where they were printed, inside the sentence.
+    "a note's rest": (
+        "He would not cross the",
+        "Fermat's works (Paris, Gauthier-Villars et Fils, 1891).\u2014Trans.",
+        "river. So the army stood on the bank all day.",
+        ["He would not cross the",
+         "Fermat's works (Paris, Gauthier-Villars et Fils, 1891).\u2014Trans. river. So the "
+         "army stood on the bank all day."],
+    ),
+    "a note whose marker was missed": (
+        "He would not cross the",
+        "1 The army was raised in the spring of that year.",
+        "river. So the army stood on the bank all day.",
+        ["He would not cross the",
+         "1 The army was raised in the spring of that year. river. So the army stood on the "
+         "bank all day."],
+    ),
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("case", list(_FOOT_LINES))
+def test_a_foot_line_that_isn_t_a_note_is_read_where_it_was_printed(
+    tmp_path: Path, case: str
+) -> None:
+    """A foot box that isn't a note is never moved: it's read where it was printed, as a line
+    of the text, in every footnote mode. Text-only tests can't tell a paragraph's opening
+    line from a note whose marker OCR missed: a speech can end in "!" or "?" with its tag in
+    lowercase on the next page. Moved, a line of the text was spoken in the wrong place;
+    read in place, a note is at worst out of place. Every word is spoken, in order."""
+    above, foot, below, read = _FOOT_LINES[case]
+    pages = {0: _noted_page(0, (above, *_TEXT), (foot, *_NOTE)), 1: _noted_page(1, (below, *_TEXT))}
+    assert page_blocks(pages[0], PAGE_HEIGHT)[-1].role is Role.BODY
+    path = build_pdf(tmp_path / "foot.pdf", [_scan(), _scan()])
+    for options in (None, CleanupOptions(footnotes="end"), CleanupOptions.keep_everything()):
+        book = clean(read_pdf(path, scanned=ScannedText(pages)), options).book
+        assert [p for c in book.chapters for p in c.paragraphs] == read, options
+
+
+def _letters(text: str) -> str:
+    """The letters and digits of ``text``, in order: what's spoken, whatever joins a word."""
+    return "".join(character for character in text if character.isalnum())
+
+
+@pytest.mark.parametrize(
+    ("above", "foot", "below"),
+    [
+        ("He would not cross with-", "1 See Gibbon, Decline and Fall, vol. ii, p. 45",
+         "out them. So the army stood on the bank all day."),
+        ("He would not cross with-", "The army was raised in the spring of that year.",
+         "out them, and the army stood on the bank all day."),
+        ("He was a man of extraordi-", "see Gibbon, vol. ii, p. 45.", "nary courage. He won."),
+    ],
+)  # fmt: skip
+def test_a_note_the_page_doesn_t_mark_is_read_where_it_was_printed_even_in_a_word(
+    tmp_path: Path, above: str, foot: str, below: str
+) -> None:
+    """A note OCR couldn't prove (its marker missed, or no label) under a word hyphenated over
+    the page is read where it was printed, inside that word ("with- / 1 See Gibbon… / out
+    them"), so the word is spoken in two parts around it. Nothing is lost or moved: every
+    letter is spoken, in the printed order. Moving the box would take a guess that can move a
+    line of the text instead (the earlier fixes did, on a speech's tag), and in 76 real OCR
+    runs no box that isn't a note sat under such a word."""
+    pages = {0: _noted_page(0, (above, *_TEXT), (foot, *_NOTE)), 1: _noted_page(1, (below, *_TEXT))}
+    path = build_pdf(tmp_path / "word.pdf", [_scan(), _scan()])
+    for options in (None, CleanupOptions(footnotes="end"), CleanupOptions.keep_everything()):
+        spoken = _spoken(path, ScannedText(pages), options)
+        assert _letters(spoken) == _letters(f"{above}{foot}{below}"), options
+
+
+@pytest.mark.parametrize(
+    ("above", "foot", "below", "read"),
+    [
+        # A capital after a hyphen: a compound's second part (review of the fourth fix:
+        # "Angloruled England… Saxon kings", "Mrs. Smithhaste.").
+        ("In those days the Anglo-", "Saxon kings ruled the land, and their",
+         "laws were written in English. Nobody came.",
+         "In those days the Anglo-Saxon kings ruled the land, and their laws were written in "
+         "English. Nobody came."),
+        ("The letter was from Mrs. Smith-", "Jones, who had written it in",
+         "haste. She was gone by morning.",
+         "The letter was from Mrs. Smith-Jones, who had written it in haste. She was gone by "
+         "morning."),
+        # Even if it ends a sentence and the next page starts in lowercase (review of the
+        # fifth fix: "Angloruled England from the south. Saxon kings and their thanes long.").
+        ("In those days the Anglo-", "Saxon kings and their thanes long.",
+         "ruled England from the south. So the army stood on the bank.",
+         "In those days the Anglo-Saxon kings and their thanes long. ruled England from the "
+         "south. So the army stood on the bank."),
+        # In lowercase, ending the word.
+        ("Nothing is done without care. He would not cross with-", "out the boats, and he",
+         "waited for them all day. So the army stood on the bank.",
+         "Nothing is done without care. He would not cross without the boats, and he waited "
+         "for them all day. So the army stood on the bank."),
+    ],
+)  # fmt: skip
+def test_a_foot_box_carries_on_a_word_hyphenated_over_the_line_above_it(
+    tmp_path: Path, above: str, foot: str, below: str, read: str
+) -> None:
+    """A foot box read as text carries on the word hyphenated over the line above it, with a
+    capital too ("Anglo-" / "Saxon kings"), and the word is joined again."""
+    pages = {
+        0: _noted_page(0, (above, *_TEXT), (foot, *_NOTE)),
+        1: _noted_page(1, (below, *_TEXT)),
+    }
+    path = build_pdf(tmp_path / "stays.pdf", [_scan(), _scan()])
+    for options in (None, CleanupOptions(footnotes="end"), CleanupOptions.keep_everything()):
+        book = clean(read_pdf(path, scanned=ScannedText(pages)), options).book
+        assert [p for c in book.chapters for p in c.paragraphs] == [read]
+
+
+@pytest.mark.parametrize(
+    ("text", "note"),
+    [
+        ("the Act (\u2018\u2018EPCA\u2019\u2019),\u00b9 as amended.", "1 Public Law 94\u2013163."),
+        ("the Act\u2217 as amended.", "\u2217 Public Law 94\u2013163."),  # a text layer's star
+        ("the Act (1515).* as amended.", "*Public Law 94\u2013163."),
+        ("the Act (1515).\u00b9 as amended.", "1 Public Law 94\u2013163."),
+        ("the Act as it was.\u00b9 It was amended.", "1 Public Law 94\u2013163."),
+        ("the Act \\(st^{\\ddagger}\\) as amended.", "\u2021 Public Law 94\u2013163."),
+        ("the Act, as Mill asserted^1 that it was.", "1 Public Law 94\u2013163."),
+        (
+            f"the Act (\u2018\u2018EPCA\u2019\u2019),{MARKER_START}1{MARKER_END} as amended.",
+            "1Public Law 94\u2013163.",
+        ),
+    ],
+)
+def test_a_marker_after_quotes_and_a_text_layer_s_star_make_a_note(text: str, note: str) -> None:
+    """A note's marker after a closing quote and a bracket ("EPCA''),¹"), a stop after a
+    number or a short word ("(1515).*", "(1515).¹", "was.¹"), the star a text layer writes as
+    U+2217, a symbol MiniCPM names in LaTeX ("\\ddagger"), one raised after a word without a
+    LaTeX group ("asserted^1", as MiniCPM wrote it on Science and Hypothesis), and one in
+    marker brackets are found: the box stays a note."""
+    page = _noted_page(0, (f"It was done under {text}", *_TEXT), (note, *_NOTE))
+    assert page_blocks(page, PAGE_HEIGHT)[-1].role is Role.FOOTNOTE
+
+
+# A line of the text at a page's foot that the layout model called a footnote, starting with
+# what looks like a note's label, on a page whose text has something only like its marker
+# (review of the sixth fix): (the page's text, the foot line).
+_NOT_MARKERS = {
+    "a misread letter": ("It was late and the wi1l of the house was read aloud to them.",
+                         "1 was not there,\u201d says Tobin, \u201cand I never will be."),
+    "a chemical's number": ("He mixed the water, H2O, with the salt and stirred it.",
+                            "2 men came to the door and knocked, and nobody answered."),
+    "a unit's power": ("The room was 12 m\u00b2 and very cold.",
+                       "2 men came to the door and knocked, and nobody answered."),
+    "a formula's number": ("Then x2 + c1x = 4, and so x is two.",
+                           "2. Prove that the root is two, and then that it is one."),
+    "a bracket's power": ("Then (a + b)\u00b2 is four, and so a is two.",
+                          "2. Prove that the root is two, and then that it is one."),
+    "a number run on to a word": ("It was done under the Act as amended.1It was done.",
+                                  "1 man came to the door and knocked, and nobody answered."),
+    "a name left out": ("The letter was signed by Lady *** of the old house.",
+                        "* * * The next morning broke grey and cold over the town."),
+    "a break of three stars": ("The letter was signed by Lady Jane, the third* of them.",
+                               "*** The next morning broke grey and cold over the town."),
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("case", list(_NOT_MARKERS))
+def test_a_number_or_a_star_that_isn_t_written_as_a_marker_proves_no_note(
+    tmp_path: Path, case: str
+) -> None:
+    """A box proved a note is left out by default, so only a marker written as one proves
+    it: a number raised after a word or a stop, or in marker brackets, or a note's symbol
+    right after a word. A number on the line ("wi1l", "H2O", "x2", "amended.1It"), one
+    raised after a letter or a bracket ("m²", "(a + b)²") or a star after a space ("Lady
+    ***") may be anything, and a break of stars ("* * *", "***") is no label: the line is
+    read, in every footnote mode."""
+    text, foot = _NOT_MARKERS[case]
+    pages = {0: _noted_page(0, (text, *_TEXT), (foot, *_NOTE))}
+    assert page_blocks(pages[0], PAGE_HEIGHT)[-1].role is Role.BODY
+    path = build_pdf(tmp_path / "not-marker.pdf", [_scan()])
+    for options in (None, CleanupOptions(footnotes="end"), CleanupOptions.keep_everything()):
+        spoken = _spoken(path, ScannedText(pages), options)
+        assert _words(foot) == _words(spoken)[-len(_words(foot)) :], options
+
+
+def test_a_marker_in_marker_brackets_keeps_a_note_out_of_a_word_split_over_the_page(
+    tmp_path: Path,
+) -> None:
+    """The OCR LaTeX reader (#160) writes MiniCPM's "asserted\\(^{1}\\)" in marker brackets,
+    as Tomecast's readers mark a note's marker. That proves the note under the page's last
+    word, hyphenated over the page: it's left out by default and read at the chapter's end
+    on request, and the word is joined whole. (On Science and Hypothesis, page 16, with the
+    marker missed, "re-" / "1 Logic, c. viii.…" / "flections" was spoken "re-one Logic…
+    flections".)"""
+    above = (
+        f"John Stuart Mill asserted{MARKER_START}1{MARKER_END} that every definition "
+        "contains an axiom. Other definitions may give rise to no less important re-"
+    )
+    note = "1 Logic, c. viii., cf. Definitions, \u00a75\u20136.\u2014[TR.]"
+    below = "flections, such as, for example, that of the equality of two figures."
+    pages = {0: _noted_page(0, (above, *_TEXT), (note, *_NOTE)),
+             1: _noted_page(1, (below, *_TEXT))}  # fmt: skip
+    assert page_blocks(pages[0], PAGE_HEIGHT)[-1].role is Role.FOOTNOTE
+    path = build_pdf(tmp_path / "bracketed.pdf", [_scan(), _scan()])
+    text = (
+        "John Stuart Mill asserted that every definition contains an axiom. Other definitions "
+        "may give rise to no less important reflections, such as, for example, that of the "
+        "equality of two figures."
+    )
+    book = clean(read_pdf(path, scanned=ScannedText(pages))).book
+    assert [p for c in book.chapters for p in c.paragraphs] == [text]
+    book = clean(read_pdf(path, scanned=ScannedText(pages)), CleanupOptions(footnotes="end")).book
+    paragraphs = [p for c in book.chapters for p in c.paragraphs]
+    assert paragraphs[0] == text  # the note read after it, without its label
+    assert _words(paragraphs[1]) == _words(note.removeprefix("1 "))
+
+
+@pytest.mark.parametrize(
+    "formula",
+    [
+        "\\(x^{2} = 4\\)",
+        "\\(ax^2 + 2bx + c\\)",
+        "\\(\\omega^{2} = 4\\)",
+        "x^2 = 4",
+        "\\(p^{k}-kqp^{2-k} = 4\\)",  # as MiniCPM-OCR read Dickson's "kqp^{k-2}"
+    ],
+)
+def test_a_power_in_a_formula_is_no_note_s_marker(formula: str) -> None:
+    """A raised number in a formula ("\\(x^{2}\\)", "ax^2") is a power, not a note's marker,
+    and so is an exponent that only starts with the label ("kqp^{2-k}"): a numbered line at
+    the foot of the page is read."""
+    page = _noted_page(0, (f"Then {formula}, and so x is two.", *_TEXT),
+                       ("2. Prove that the root is two.", *_NOTE))  # fmt: skip
+    assert page_blocks(page, PAGE_HEIGHT)[-1].role is Role.BODY
+
+
+def test_a_foot_line_over_notes_after_a_finished_paragraph_is_the_text_s() -> None:
+    """Over a page's notes, a box without a label after text that ended a sentence (or one
+    that starts in lowercase, carrying the text's sentence on) may be a paragraph's opening
+    line: it's read. When in doubt, the text is spoken."""
+    for text, foot in [
+        ("He sat down.* It was over.", '"Dell," said he, "let\'s put our Christmas pres-'),
+        ("He sat down,* and then he", "smiled at all of them."),
+    ]:
+        page = _noted_page(0, (text, *_TEXT), (foot, *_NOTE), ("* A note.", *_NOTE))
+        assert [block.role for block in page_blocks(page, PAGE_HEIGHT)] == [
+            Role.BODY, Role.BODY, Role.FOOTNOTE
+        ]  # fmt: skip
+
+
+@pytest.mark.parametrize("before", ["a citation", "a dash over a labelled note"])
+def test_a_paragraph_s_opening_after_a_note_is_still_the_text_s(
+    tmp_path: Path, before: str
+) -> None:
+    """A paragraph's opening line the layout model called a footnote is read, even after a
+    note that doesn't end a sentence ("vol. ii, p. 45") or under a paragraph that ends in a
+    dash."""
+    opening = "\u201cDell,\u201d said he, \u201clet's put our Christmas pres-"
+    if before == "a citation":
+        first = _noted_page(0, ("The emperor rode out at dawn, and his army\u00b9 followed.",
+                                *_TEXT), ("\u00b9 See Gibbon, Decline and Fall, vol. ii, p. 45",
+                                          *_NOTE))  # fmt: skip
+        second = _noted_page(1, ("They waited for the boats all day, and none came.", *_TEXT),
+                             (opening, *_NOTE))  # fmt: skip
+    else:
+        first = _noted_page(0, ("The emperor rode out at dawn.", *_TEXT))
+        second = _noted_page(1, ("His army\u00b9 waited for the boats, and the general cried "
+                                 "out\u2014", *_TEXT), (opening, *_NOTE),
+                             ("\u00b9 It was raised in the spring.", *_NOTE))  # fmt: skip
+    pages = {0: first, 1: second, 2: _noted_page(2, ("ents away and keep \u2019em a while.",
+                                                     *_TEXT))}  # fmt: skip
+    path = build_pdf(tmp_path / "opening.pdf", [_scan() for _ in range(3)])
+    spoken = _spoken(path, ScannedText(pages))
+    assert "\u201cDell,\u201d said he, \u201clet's put our Christmas presents away" in spoken
 
 
 def _running_heads(*pages: int, text: str = "THE FOUR MILLION") -> dict[int, ScannedPage]:
@@ -2885,7 +3451,7 @@ def _story_pdf(tmp_path: Path) -> tuple[Path, ScannedText]:
         )),
         2: ScannedPage(2, (
             _block("THE GIFT OF THE MAGI", header, label=Label.PAGE_HEADER, band=Band.TOP),
-            _block("Fifteen", (54, 100, 378, 594)),
+            _block("Fifteen\u00b9", (54, 100, 378, 594)),  # a note's marker
             _block("1 A note: a footnote read by the model.", (54, 60, 378, 80),
                    label=Label.FOOTNOTE, role=Role.FOOTNOTE, column=2),
             _block("[17]", footer, label=Label.PAGE_FOOTER, band=Band.BOTTOM),
@@ -2914,7 +3480,7 @@ def test_every_word_the_model_read_is_spoken_in_order(tmp_path: Path) -> None:
             "The magi, as you know, were wise men who brought gifts.",
             _STORY[0],
             _STORY[1],
-            "Fifteen",
+            "Fifteen\u00b9",
             _STORY[2].removesuffix("\n[18]"),
             _STORY[3],
         ]

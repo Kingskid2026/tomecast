@@ -53,7 +53,12 @@ A scanned PDF's pages are pictures. Tomecast reads them like this:
    as text, where it stands: the model calls whole paragraphs captions and a play's dialogue
    or a list of equations a table, cleanup leaves captions and tables out, and the words the
    OCR model read can't tell a real one from text. Nor does cleanup leave out a line read by
-   OCR for its words alone. Every word the model returns ends up in the book (tested).
+   OCR for its words alone. A box the layout model called a footnote is a note only if it
+   starts with a note's label whose marker is in the page's text, written as only a note's
+   marker is (raised, or in marker brackets), or is set right under such a note
+   (:func:`_page_notes`); the layout model calls the opening line of a paragraph at a page's
+   foot a footnote now and then. Any other is the text's, read where it was printed: no box
+   is ever moved. Every word the model returns ends up in the book (tested).
 """
 
 from __future__ import annotations
@@ -75,11 +80,10 @@ from typing import Any, NamedTuple, Protocol
 import pypdfium2 as pdfium
 import pypdfium2.raw as pdfium_c
 
-from tomecast.book import Band, Role
+from tomecast.book import MARKER_END, MARKER_START, Band, Role
 from tomecast.cleanup import carries_on
 from tomecast.readers.errors import InvalidEbookError
 from tomecast.readers.pdf import (
-    _NOTE_START,
     _SECTION_NUMBER,
     BAND_SHARE,
     _first_letter_is_lowercase,
@@ -2038,6 +2042,12 @@ def page_blocks(
     end, and is read in a sentence that goes on across it ("The framework into / XX / which
     we wish"), so a page number there doesn't split the sentence (see
     :func:`_numerals_apart`).
+
+    A box the layout model called a footnote is a note only if the page shows it is one
+    (:func:`_page_notes`). Any other is a block of the text, read where it was printed, and
+    never moved: it carries on the line before it if it starts in lowercase, or if that line
+    ends in a word hyphenated over it ("Anglo-" / "Saxon kings"), and starts a paragraph
+    otherwise.
     """
     furniture = furniture or Furniture.of((page,))
     body = statistics.median(
@@ -2048,17 +2058,22 @@ def page_blocks(
         ]
         or [0.0]
     )
+    labelled, rests = _page_notes(page)
     blocks: list[_PageBlock] = []
     numerals: list[_PageBlock] = []  # lone capital numerals in header and footer boxes
     column_starts: set[int] = set()  # id() of the first block of each column
     columns_seen: set[int] = set()
-    for block in page.blocks:
+    for place, block in enumerate(page.blocks):
         paragraphs = _paragraphs(block.text)
         if not paragraphs:
             continue
         role, band, size = block.role, block.band, 1.0
         if role in _READ_AS_TEXT:
             role = Role.BODY  # read as text, as if it were a paragraph's box
+        # A box the layout model called a footnote that isn't a note is the text's.
+        from_foot = role is Role.FOOTNOTE and place not in labelled | rests
+        if from_foot:
+            role = Role.BODY
         if role is Role.HEADING:
             ratio = block.line_height / body if body > 0 and block.line_height > 0 else 1.0
             band = _heading_band(block, ratio, height, page.page, furniture)
@@ -2088,18 +2103,163 @@ def page_blocks(
                 and _SECTION_NUMBER.fullmatch(first) is not None
             ):
                 numerals.append(built)  # read as text, after the page numbers are split off
-            elif role is Role.FOOTNOTE:
-                built.continues = paragraph_index > 0 or not _NOTE_START.match(first)
+            elif role is Role.FOOTNOTE:  # a note: its rest carries on the note before it
+                built.continues = paragraph_index > 0 or place in rests
             elif role is Role.BODY and band is None:
-                built.continues = (
-                    paragraph_index > 0 or top_of_column or _first_letter_is_lowercase(first)
-                )
+                if from_foot:  # it carries on a word hyphenated over the line above it
+                    starts = bool(blocks) and _ends_in_split_word(blocks[-1])
+                else:
+                    starts = top_of_column
+                built.continues = paragraph_index > 0 or starts or _first_letter_is_lowercase(first)
             blocks.append(built)
     _split_page_numbers(blocks, height, page.page, furniture)
     for numeral in numerals:  # a line of the text, as if it were in the text's box
         numeral.band, numeral.continues = None, True
     _numerals_apart(blocks, column_starts)
     return blocks
+
+
+# --- Footnotes: which of the layout model's footnote boxes are notes ------------------------
+
+_SUPERSCRIPTS = "\u2070\u00b9\u00b2\u00b3\u2074\u2075\u2076\u2077\u2078\u2079"
+_FROM_SUPERSCRIPT = str.maketrans(_SUPERSCRIPTS, "0123456789")
+_TO_SUPERSCRIPT = str.maketrans("0123456789", _SUPERSCRIPTS)
+# The note symbols, by their forms: as printed (U+2217 is a text layer's star) or in LaTeX.
+_SYMBOLS = {"*": ("*", "\u2217", "\\ast"), "\u2020": ("\u2020", "\\dagger"),
+            "\u2021": ("\u2021", "\\ddagger")}  # fmt: skip
+_SYMBOL_OF = {form: symbol for symbol, forms in _SYMBOLS.items() for form in forms}
+_ANY_SYMBOL = "|".join(re.escape(form) for form in sorted(_SYMBOL_OF, key=len, reverse=True))
+# A raised label in LaTeX, as MiniCPM-OCR writes one: "^{1}", "^{a}", "^{\dagger}".
+_RAISED = rf"\^\s*\{{?\s*(\d{{1,3}}|[a-z]|{_ANY_SYMBOL})\s*\}}?"
+# A note's label at the start of a box's text, before the note's words: raised in LaTeX
+# ("\(^{1}\) See", "$^{a}$ See", "^{2} See"), a raised number ("¹ See"), a number ("1 See",
+# "12. See", "3) See", "[2] See", "(2) See", or run into a capital, "1See", as a text layer
+# writes a raised one and the OCR LaTeX reader a raised one that starts a line), or one or
+# two symbols ("* See", "†See", "[*] See", "** See"). The group is the label. Symbols
+# spaced out or three in a row ("* * *", "***") are a break between sections, not a label.
+_LABELS = (
+    re.compile(rf"^\s*(?:\\\(|\$)\s*(?:\{{\s*\}})?\s*{_RAISED}\s*(?:\\\)|\$)\s*(?=\S)"),
+    re.compile(rf"^\s*{_RAISED}\s*(?=\S)"),
+    re.compile(rf"^\s*([{_SUPERSCRIPTS}]+)\s*(?=\S)"),
+    re.compile(r"^\s*(\d{1,3})[.)]?\s+(?=\S)"),
+    re.compile(r"^\s*[\[(]\s*(\d{1,3})\s*[\])]\s*(?=\S)"),
+    re.compile(r"^\s*(\d{1,3})(?=[\"'\u2018\u201c]?[A-Z\u00c0-\u00d6\u00d8-\u00de])"),
+    re.compile(
+        rf"^\s*[\[(]?\s*({_ANY_SYMBOL})(?:{_ANY_SYMBOL})?\s*[\])]?\s*(?=\S)(?!{_ANY_SYMBOL})"
+    ),
+)
+# Stars before a quotation mark are an opening quote OCR misread: "**'Tis not me foot".
+_QUOTED = re.compile(rf"^\s*(?:{_ANY_SYMBOL})+\s*['\"\u2018\u2019\u201c\u201d]")
+_AFTER_TEXT = "[.,;:!?'\"\u2018\u2019\u201c\u201d)\\]]"  # what may come between a word and a marker
+# What a raised marker comes after: a word of three letters or more, with any stops, quotes or
+# brackets after it ("asserted^1", "EPCA''),¹"), or a stop that ends any word or number, after
+# any brackets or quotes ("it.¹", "(1515).¹"). A number raised right after a letter or two, a
+# number or a bracket is a power ("x²", "12 m²", "(a + b)²").
+_BEFORE_RAISED = (
+    rf"(?<![\\\w])[^\W\d_]{{3,}}{_AFTER_TEXT}{{0,4}}"
+    rf"|[^\W_][)\]'\"\u2019\u201d]{{0,2}}[.,;:!?]{_AFTER_TEXT}{{0,3}}"
+)
+
+
+def _label(text: str) -> str | None:
+    """The note's label a box's text starts with, if it has one (:data:`_LABELS`), on its
+    first line or alone on it: a number ("1"), a letter ("a") or a symbol ("*", "†", "‡")."""
+    if _QUOTED.match(text):
+        return None
+    for pattern in _LABELS:
+        match = pattern.match(text)
+        if match is not None:
+            label = match.group(1).translate(_FROM_SUPERSCRIPT)
+            return _SYMBOL_OF.get(label, label)
+    return None
+
+
+def _marked(label: str, text: str) -> bool:
+    """Whether ``text``, the rest of a page's text, has a marker for a note labelled
+    ``label`` (:func:`_label`), written as only a note's marker is written:
+
+    - in marker brackets (:data:`~tomecast.book.MARKER_START`, the label,
+      :data:`~tomecast.book.MARKER_END`), as Tomecast's readers mark a note's marker, and as
+      the OCR LaTeX reader writes MiniCPM-OCR's "asserted\\(^{1}\\)";
+    - raised in a LaTeX group of its own ("\\(^{1}\\)", "$^{1}$"), with nothing to raise;
+    - raised ("^1", "^{1}", "¹") after a word of three letters or more, with any stops,
+      quotes or brackets after it ("asserted^1", "army¹", "EPCA''),¹"), or after a stop
+      that ends any word or number ("it.¹", "(1515).¹");
+    - for a symbol, right after a word, a number, a stop, a quote or a bracket ("third*",
+      "(1515).*", "algebra.†"), or named in LaTeX ("\\(st^{\\ddagger}\\)").
+
+    Nothing else is proof, because a box proved a note is left out by default. A number on
+    the line, not raised ("army1", "said.1"), may be a formula's ("x2", "c1x"), a
+    chemical's ("H2O") or a misread letter ("wi1l"). A number raised right after a letter
+    or two, a number or a bracket is a power (:data:`_BEFORE_RAISED`; "\\(x^{2}\\)", "ax^2"
+    and "\\omega^{2}" too). A star after a space is a name left out ("Lady ***")."""
+    forms = _SYMBOLS.get(label, (label,))
+    either = "|".join(re.escape(form) for form in forms)
+    raised = rf"\^\s*(?:\{{\s*(?:{either})\s*\}}|(?:{either})(?!\w))"  # ^{1}, ^1, not ^{1-k}
+    if label.isdigit():  # "¹", but not the start of "¹²"
+        raised = rf"(?:{raised}|{label.translate(_TO_SUPERSCRIPT)}(?![{_SUPERSCRIPTS}]))"
+    patterns = [
+        rf"{MARKER_START}\s*(?:{either})\s*{MARKER_END}",
+        rf"(?:\\\(|\$)\s*{raised}\s*(?:\\\)|\$)",  # \(^{1}\)
+        rf"(?:{_BEFORE_RAISED})\s*{raised}",  # asserted^1, army¹, it.¹
+    ]
+    if label in _SYMBOLS:
+        printed = "|".join(re.escape(form) for form in forms if not form.startswith("\\"))
+        patterns.append(rf"(?:[^\W_]|{_AFTER_TEXT})(?:{printed})")  # third*, (1515).*
+        patterns.extend(  # named in LaTeX anywhere: "\\(st^{\\ddagger}\\)"
+            rf"{re.escape(form)}(?![A-Za-z])" for form in forms if form.startswith("\\")
+        )
+    return re.search("|".join(patterns), text) is not None
+
+
+def _page_notes(page: ScannedPage) -> tuple[frozenset[int], frozenset[int]]:
+    """Which of the boxes the layout model called footnotes on ``page`` are notes, as their
+    places in the page's boxes: those that start with a note's label (:func:`_label`) whose
+    marker is in the page's other text (:func:`_marked`), and the rest of a note: a box set
+    right under a note (:func:`_below`) and read after it, the note's next paragraph or a
+    note whose marker OCR missed.
+
+    Any other is the text's. The layout model calls the opening line of a paragraph at the
+    foot of a page a footnote now and then, and cleanup leaves notes out, so a box is left
+    out as a note only on that evidence. A label alone isn't enough: a paragraph may start
+    with a number ("3. The third rule", "12 o'clock struck") and OCR may read an opening
+    quote as a star. A note whose marker OCR missed is read as text, a doubtful line spoken
+    rather than a line of the text lost. Size is no guide either: one line's ink measures
+    under 0.9 of the text for a paragraph's opening as often as for a note."""
+    text = "\n".join(block.text for block in page.blocks if block.role is not Role.FOOTNOTE)
+    labelled: set[int] = set()
+    rests: set[int] = set()
+    last: int | None = None  # the place of the box before, page furniture aside
+    for place, block in enumerate(page.blocks):
+        paragraphs = _paragraphs(block.text)
+        if block.band is not None or not paragraphs:
+            continue
+        if block.role is Role.FOOTNOTE:
+            label = _label(block.text)
+            if label is not None and _marked(label, text):
+                labelled.add(place)
+            elif last in labelled | rests and _below(block, page.blocks[last]):
+                rests.add(place)
+        last = place
+    return frozenset(labelled), frozenset(rests)
+
+
+def _below(block: BlockText, note: BlockText) -> bool:
+    """Whether ``block`` is set right under ``note``: its top within a line of the note's
+    foot, and the two share some of their width."""
+    x0, y0, x1, top = block.box
+    left, foot, right, note_top = note.box
+    line = max(block.line_height, note.line_height) or min(top - y0, note_top - foot)
+    return abs(foot - top) <= line and min(x1, right) > max(x0, left)
+
+
+def _ends_in_split_word(block: _PageBlock) -> bool:
+    """Whether a block of the text ends in a word hyphenated over its last line ("Anglo-"):
+    a letter and a hyphen."""
+    if block.role is not Role.BODY or block.band is not None or not block.lines:
+        return False
+    line = block.lines[-1].text.rstrip()
+    return len(line) > 1 and line[-2].isalpha() and _HYPHEN_END.search(line) is not None
 
 
 def _numerals_apart(blocks: list[_PageBlock], column_starts: Set[int]) -> None:
