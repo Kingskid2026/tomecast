@@ -91,6 +91,8 @@ allowed-confusables = ["⁄"]
 "src/tomecast/marks.py" = ["RUF001", "RUF002", "RUF003"]
 # Long word lists read better as one string than as a list of strings.
 "src/tomecast/textprep_en.py" = ["SIM905"]
+# The language module names the apostrophes eSpeak keeps inside a word, and lists words.
+"src/tomecast/language.py" = ["RUF002", "RUF003", "SIM905"]
 
 [tool.mypy]
 strict = true

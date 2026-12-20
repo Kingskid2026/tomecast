@@ -1315,6 +1315,70 @@ def test_a_book_of_accented_vedic_verse_is_still_refused(voice: str) -> None:
     plan_chunks(_one_chapter("sa", plain), 200, voice=voice)
 
 
+@pytest.mark.parametrize(
+    ("code", "voice", "paragraph", "quoted"),
+    [
+        ("fr", "ff_siwis", "La non-violence, la notion d’अहिंसा, est au cœur du jaïnisme.",
+         "अहिंसा"),
+        ("it", "if_sara", "Il concetto dell’अहिंसा è centrale.", "अहिंसा"),
+        ("en", "af_heart", "He loved the word नमस्ते's sound.", "नमस्ते"),
+        ("en", "af_heart", "Copied from a PDF: theनमस्ते greeting.", "नमस्ते"),
+    ],
+)  # fmt: skip
+def test_a_word_that_joins_two_scripts_still_gets_a_warning(
+    code: str, voice: str, paragraph: str, quoted: str
+) -> None:
+    """eSpeak spells out "d'अहिंसा" or "theनमस्ते" letter by letter ("D, apostrophe, Hindi a,
+    Hindi ha..."), though it reads "अहिंसा" alone as Hindi: the chapter is named, every word
+    kept."""
+    warnings: list[str] = []
+
+    (chunks,) = plan_chunks(_one_chapter(code, paragraph), 200, voice=voice, warn=warnings.append)
+
+    verify_coverage(["Chapter One", paragraph], chunks)
+    assert len(warnings) == 1
+    assert f"has Devanagari text that the voice {voice} can't read" in warnings[0]
+    assert f": “{quoted}”." in warnings[0]
+
+
+def test_a_book_mostly_in_words_that_join_two_scripts_is_still_refused() -> None:
+    book = _one_chapter("fr", " ".join(["d’अहिंसा l’अहिंसा d’सत्य."] * 20))
+
+    with pytest.raises(UnreadableTextError, match="mostly Devanagari text"):
+        plan_chunks(book, 200, voice="ff_siwis")
+
+
+def test_english_words_the_hindi_voices_spell_out_in_capitals_get_a_warning() -> None:
+    """Their eSpeak reads "THE" as "T, H, E", so a chapter that opens "NOT all that..." or
+    ends "THE END" is named, every word kept. "BBC" is meant as letters: no warning."""
+    paragraphs = ("मैंने कहा कि THE END लिखा था।", "BBC और NASA की खबर।")
+    warnings: list[str] = []
+
+    (chunks,) = plan_chunks(
+        _one_chapter("hi", *paragraphs), 200, voice="hf_alpha", warn=warnings.append
+    )
+
+    verify_coverage(["Chapter One", *paragraphs], chunks)
+    assert warnings == [
+        "“Chapter One” has Latin letters that the voice hf_alpha can't read, so it will come "
+        "out as letter names or noise: “THE”."
+    ]
+
+
+def test_accented_vedic_verse_gets_a_warning_with_a_hindi_voice_but_isnt_refused() -> None:
+    """The Hindi voices read Devanagari themselves, but their eSpeak spells out a word with a
+    Vedic accent all the same ("a, anudatta, ga, halant..."). Every word is kept."""
+    warnings: list[str] = []
+
+    (chunks,) = plan_chunks(
+        _one_chapter("sa", _RIGVEDA), 200, voice="hf_alpha", warn=warnings.append
+    )
+
+    verify_coverage(["Chapter One", _RIGVEDA], chunks)
+    assert len(warnings) == 1
+    assert "has Devanagari text that the voice hf_alpha can't read" in warnings[0]
+
+
 def test_without_the_engine_builds_tag_fix_the_old_warnings_come_back(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

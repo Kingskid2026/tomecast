@@ -24,7 +24,10 @@ omicron gamma", "Chinese letter"). For Hangul and most Indic scripts, and for La
 letters in a Hindi voice, it reads each word in its own language instead (Korean, Hindi,
 English...), so the voice says it with its own accent (:func:`garbles`). A few of those
 scripts' letters and combining marks it still spells out or drops, and the word with them
-(:func:`spelled_out`, and the Vedic accents of "अ॒ग्निमी॑ळे").
+(:func:`spelled_out`, and the Vedic accents of "अ॒ग्निमी॑ळे"), and so it does with a word that
+joins one of those scripts to another ("d’अहिंसा", "BTS의"). The Hindi voices' eSpeak does the
+same in Devanagari, which they read themselves, and spells out the English words "THE",
+"NOT" and the like when they're written in capitals.
 The Chinese voices pass Latin letters to the model as raw sounds ("iPhone" becomes "ihone"),
 and skip the rare Chinese characters outside Unicode's main CJK block (U+4E00 to U+9FFF).
 :func:`unreadable_counts` and :func:`unreadable_runs` find what a voice can't read.
@@ -212,6 +215,10 @@ _SAID_AS_WORDS = frozenset({
     "Sinhala", "Tamil", "Georgian",
 })  # fmt: skip
 _ALSO_SAID_AS_WORDS = {"hi": frozenset({LATIN})}
+# The scripts a voice reads itself through eSpeak whose words it still spells out with a letter
+# or mark off the tables below: the Hindi voices' Devanagari ("अ॒ग्निमी॑ळे" is "a, anudatta, ga,
+# halant..." in Hindi too). Measured the same way: they read the same letters and marks.
+_OWN_CHECKED = {"hi": frozenset({"Devanagari"})}
 
 
 def _ranges(table: str) -> list[tuple[int, int]]:
@@ -225,6 +232,11 @@ def _ranges(table: str) -> list[tuple[int, int]]:
 def _within(ranges: list[tuple[int, int]], code: int) -> bool:
     index = bisect.bisect_right(ranges, code, key=lambda r: r[0]) - 1
     return index >= 0 and code <= ranges[index][1]
+
+
+# In their own Devanagari (_OWN_CHECKED), the Hindi voices also read the avagraha, as a long
+# vowel ("सोऽहम्"), which the other voices spell out.
+_OWN_SAID_ALSO = {"hi": _ranges("093D")}
 
 
 # Not every letter of those scripts, though: these are the ones eSpeak reads that way, as code
@@ -315,6 +327,43 @@ _SAID_MARKS = {
 # mark between: "क़ ख़ ग़ ज़ ड़ ढ़ फ़" (but not "य़", spelled out) and Kannada's "ಜ಼ ಫ಼". (After "न",
 # "र" and "ळ", NFC makes it a letter of its own.)
 _SAID_AFTER = {"\u093c": _ranges("0915-0917 091C 0921-0922 092B"), "\u0cbc": _ranges("0C9C 0CAB")}
+
+# A word that joins a letter of those scripts to a letter of any other script, with no space or
+# hyphen between, is spelled out too, and sometimes part of it dropped: "theनमस्ते" is "Hindi
+# na, Hindi ma...", "BTS의" is "B T" and nothing more. Its other letters can be the voice's own
+# Latin ones, Greek, or another Indic script. Only the Hindi voices read Devanagari and Latin
+# letters in one word, each part in its own language ("Facebookपर", "WhatsAppको").
+_MIXED_OK = {"hi": frozenset({"Devanagari", LATIN})}
+# What else eSpeak NG keeps in one word, though it isn't a letter, mark or digit: the
+# apostrophes (' ’ ‘ ´ ′), so "d’अहिंसा" and "नमस्ते's" join two scripts; "?", the soft hyphen,
+# the zero-width non-joiner and some punctuation of other scripts; and symbols it reads as
+# letters, which count as another script (circled and parenthesised letters, Braille, the
+# enclosed CJK). Measured with eSpeak NG 1.52 in each Kokoro language's eSpeak voice, for each
+# character up to U+2FFFF that isn't a letter, mark or digit, between "d" and a Devanagari or
+# Hangul word, before and after: with these the word was spelled out (code point ranges, hex).
+# tests/test_language.py measures it again (-m integration).
+_INSIDE_WORD = _ranges("""
+    0027 003F 0092 00AD 00B4 055B-055C 055E 05BE 05C0 0605 0C84 0D4F 0F85 200C 2018-2019 2032
+    24B6-24E9 2800-28FF 309B-309C 30A0 30FB 3190-3191 3196-319F 31C0-31E3 31EF 3200-321E
+    322A-3247 3250 3260-327F 328A-32B0 32C0-33FF 4DC0-4DFF A490-A4C6 A4FE-A4FF A60D-A60F A673
+    A67E A6F2-A6F7 A700 1F130-1F149 1F150-1F169 1F170-1F189
+""")
+# The Hangul syllables of a vowel alone, which eSpeak reads in a word but names on its own:
+# "의" is "Hangul ui" (or "Korean ui"), in every voice. Measured for every syllable, alone, in
+# each voice.
+_SPELLED_ALONE = "아애야얘어에여예오와왜외요우워웨위유으의이"
+# The Hindi voices' eSpeak spells out every Latin word of two or three capitals: rightly for
+# "BBC", but not for these common English words, which the English voices read as words ("THE"
+# is "T H E", not "the"). Not "UP" or "AM", which a Hindi book more often means as letters
+# (Uttar Pradesh, a.m.). (eSpeak's English voices spell out other words in capitals too, "END"
+# and "GOD" among them.) tests/test_language.py checks each word (-m integration).
+_SPELLED_CAPITALS = {
+    "hi": frozenset("""
+    THE AND NOT OF TO IN FOR ON IS BE BY ALL HOW ARE HE MY HIS SIR ME AT WE YOU SHE HER HIM WAS
+    HAS HAD BUT CAN MAY WHO WHY OUR NOW SO NO OR AS AN DO GO ONE TWO ITS SAY GET GOT DID ANY NOR
+    PUT TEN SON USE ROW WAY DAY MAN THY YE MRS MR LTD ETC VIA PER
+    """.split()),
+}  # fmt: skip
 
 # Scripts in which one character is a word (or a syllable), so one on its own counts.
 _WORD_SCRIPTS = frozenset({HAN, RARE_HAN, "Hiragana", "Katakana", "Hangul"})
@@ -412,18 +461,26 @@ def garbles(language: str | None, script: str, *, espeak: bool) -> bool:
 def spelled_out(language: str | None, character: str) -> bool:
     """Whether an eSpeak NG voice for ``language`` spells out or drops ``character``, though
     it reads the words of its script in their own language (:func:`garbles`): Assamese's "ৰ"
-    with an English voice, "ṛ" with a Hindi one. eSpeak then spells out the whole word it's
-    in (:func:`unreadable_runs`). ``False`` for anything else: a letter the voice reads, one
+    with an English voice, "ṛ" with a Hindi one. Or in the voice's own language, for the
+    Hindi voices' Devanagari: Marathi's "ॲ". eSpeak then spells out the whole word it's in
+    (:func:`unreadable_runs`). ``False`` for anything else: a letter the voice reads, one
     whose whole script it garbles, or something that isn't a letter."""
     script = script_of(character)
-    if (
-        script is None
-        or language not in _SAID
-        or reads(language, script)
-        or garbles(language, script, espeak=True)
-    ):
+    if script is None or language not in _SAID or not _checked(language, script):
+        return False
+    if _own_checked(language, script) and _within(_OWN_SAID_ALSO[language], ord(character)):
         return False
     return not _within(_SAID[language], ord(character))
+
+
+def _checked(language: str, script: str) -> bool:
+    """Whether an eSpeak voice for ``language`` reads the words of ``script`` only if their
+    letters and marks are on the tables (:data:`_SAID_LETTERS`, :data:`_SAID_MARKS`): a script
+    it reads as words of their own language (:func:`garbles`), or the voice's own Devanagari
+    for the Hindi voices (:data:`_OWN_CHECKED`)."""
+    if script in _OWN_CHECKED.get(language, ()):
+        return True
+    return not reads(language, script) and not garbles(language, script, espeak=True)
 
 
 def written_in(language: str) -> frozenset[str]:
@@ -487,10 +544,12 @@ def unreadable_runs(text: str, language: str, *, espeak: bool = False) -> list[S
     character that is a word on its own (Chinese, Japanese kana, Korean).
 
     A word eSpeak would read in its own language, but with a letter it spells out or drops
-    (:func:`spelled_out`), or a combining mark it doesn't read there (the Vedic accents of
-    "अ॒ग्निमी॑ळे", a mark before the word's first letter), is spelled out as a whole: every
-    letter of it the voice doesn't read is garbled ("Kṛṣṇa" or "Ṛgveda" with a Hindi voice),
-    and it counts even alone."""
+    (:func:`spelled_out`), a combining mark it doesn't read there (the Vedic accents of
+    "अ॒ग्निमी॑ळे", a mark before the word's first letter), or a letter of another script joined
+    to it ("d’अहिंसा", "BTS의"), is spelled out as a whole: every letter of it the voice
+    doesn't read is garbled ("Kṛṣṇa" or "Ṛgveda" with a Hindi voice), and it counts even
+    alone. So is a Devanagari word with such a letter or mark for the Hindi voices, though
+    they read Devanagari, and one of the English words they spell out in capitals ("THE")."""
     runs: list[ScriptRun] = []
     start = end = -1
     scripts: Counter[str] = Counter()
@@ -512,7 +571,8 @@ def unreadable_runs(text: str, language: str, *, espeak: bool = False) -> list[S
             continue
         in_spelled = bool(spelled_words) and _covers(spelled_words, index)
         if not (
-            garbles(language, script, espeak=espeak) or (in_spelled and not reads(language, script))
+            garbles(language, script, espeak=espeak)
+            or (in_spelled and (not reads(language, script) or _own_checked(language, script)))
         ):
             if start >= 0:
                 close()
@@ -521,6 +581,8 @@ def unreadable_runs(text: str, language: str, *, espeak: bool = False) -> list[S
             continue
         if start < 0:
             start = index
+            while _stray_mark(text, start - 1):  # "ाकर", as a broken PDF leaves it
+                start -= 1
         end = index + 1
         scripts[script] += 1
         word += 1
@@ -532,7 +594,9 @@ def unreadable_runs(text: str, language: str, *, espeak: bool = False) -> list[S
 
 def unreadable_counts(text: str, language: str, *, espeak: bool = False) -> Counter[str]:
     """How many letters of each script in ``text`` a voice for ``language`` garbles: those of
-    :func:`unreadable_runs`, a lone letter too (for whether a book is mostly unreadable)."""
+    :func:`unreadable_runs`, a lone letter too (for whether a book is mostly unreadable). Not
+    the letters of a script the voice reads: a Hindi book's Devanagari words with Vedic accents
+    get a warning with a Hindi voice, but the book isn't refused for them."""
     counts: Counter[str] = Counter()
     spelled_words = _spelled_words(text, language, espeak)
     for index, character in enumerate(text):
@@ -552,7 +616,9 @@ _JOINERS = frozenset("\u200c\u200d")
 def _spelled_words(text: str, language: str, espeak: bool) -> list[tuple[int, int]]:
     """The words of ``text`` (as ``(start, end)``, in order) that eSpeak spells out although it
     reads their script as words: those with a letter it spells out or drops
-    (:func:`spelled_out`), or with a combining mark it doesn't read there (:func:`_mark_said`)."""
+    (:func:`spelled_out`), with a combining mark it doesn't read there (:func:`_mark_said`), or
+    with letters of two scripts (:func:`_mixed_words`); and for the Hindi voices, the English
+    words they spell out in capitals (:data:`_SPELLED_CAPITALS`)."""
     if not (espeak and language in _ESPEAK_LANGUAGES):
         return []
     present = set(text)
@@ -563,32 +629,138 @@ def _spelled_words(text: str, language: str, espeak: bool) -> list[tuple[int, in
         else []
     )
     places += _spelled_marks(text, language, present)
-    if not places:  # the usual case, found without going through the text letter by letter
+    found = _mixed_words(text, language, present) + _capital_words(text, language, present)
+    found += _alone(text, _SPELLED_ALONE, present)
+    if not (places or found):  # the usual case, found without going through every letter
         return []
     named = _NAMED_ALSO.get(language, [])
-    found: list[tuple[int, int]] = []
+    last = -1
     for place in sorted(places):
-        if found and place < found[-1][1]:
-            continue  # in the word just found
+        if place < last:
+            continue  # in the word just looked at
         start, end = place, place + 1
         while start > 0 and _in_word(text[start - 1]):
             start -= 1
         while end < len(text) and _in_word(text[end]):
             end += 1
+        last = end
         alone = sum(c.isalpha() for c in text[start:end]) == 1
         if alone and text[place].isalpha() and _within(named, ord(text[place])):
             continue  # a letter on its own, said by its name
         found.append((start, end))
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(found):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _mixed_words(text: str, language: str, present: set[str]) -> list[tuple[int, int]]:
+    """The words of ``text`` (as eSpeak NG sees a word, :func:`_in_espeak_word`) that join a
+    letter of a script an eSpeak voice for ``language`` reads only off its tables
+    (:func:`_checked`) to a letter of another script, or to a symbol eSpeak reads as a letter.
+    eSpeak spells those out: "theनमस्ते", "d’अहिंसा", "नमस्ते's", "नमस्तेಕನ್ನಡ". Not Devanagari
+    right next to Latin letters for the Hindi voices, which read each part (:data:`_MIXED_OK`),
+    though not across an apostrophe ("d’अहिंसा" is spelled out with them too)."""
+    by_kind: dict[str, set[str]] = {}  # each kind of letter in the text, and its letters
+    for character in present:
+        if (kind := _kind(character)) is not None:
+            by_kind.setdefault(kind, set()).add(character)
+    allowed = _MIXED_OK.get(language, frozenset())
+    if any(_joins(c) for c in present):
+        allowed = frozenset()  # a word may join them across an apostrophe
+    mixing = [
+        kind
+        for kind in by_kind
+        if _checked(language, kind)
+        and any(not {kind, other} <= allowed for other in by_kind if other != kind)
+    ]
+    if not mixing:  # no word can join two scripts that way, so none is looked at
+        return []
+    letters = {c for kind in mixing for c in by_kind[kind]}
+    kinds = {c: _kind(c) for c in present}
+    joins = {c for c in present if _joins(c)}
+    inside = re.escape("".join(sorted(c for c in present if _in_espeak_word(c))))
+    found: list[tuple[int, int]] = []
+    for word in re.finditer(f"[{inside}]+", text):
+        characters = set(word.group())
+        if characters.isdisjoint(letters):
+            continue
+        its = {kinds[c] for c in characters} - {None}
+        if len(its) > 1 and (
+            not characters.isdisjoint(joins) or not its <= _MIXED_OK.get(language, frozenset())
+        ):
+            found.append(word.span())
     return found
 
 
-def _said_as_words(language: str, character: str) -> str | None:
-    """The script of ``character`` if it's a letter that an eSpeak voice for ``language``
-    reads in a word of its own language (not one the voice reads itself), else ``None``."""
-    script = script_of(character)
-    if script is None or reads(language, script) or garbles(language, script, espeak=True):
-        return None
-    return script
+def _joins(character: str) -> bool:
+    """Whether ``character`` is one of the apostrophes and other characters of
+    :data:`_INSIDE_WORD` that eSpeak keeps in a word, but not a letter."""
+    return not character.isalpha() and _within(_INSIDE_WORD, ord(character))
+
+
+# What a letter is, for a word that may join two scripts: any letter of no script (the modifier
+# letter apostrophe "ʼ"), or a symbol eSpeak reads as a letter, counts as one more script.
+_OTHER_LETTER = "a letter of no script"
+
+
+def _kind(character: str) -> str | None:
+    """The script of ``character`` if it's a letter, :data:`_OTHER_LETTER` for another letter
+    or a symbol eSpeak reads as one, else ``None``."""
+    if character.isalpha():
+        return script_of(character) or _OTHER_LETTER
+    if unicodedata.category(character) == "So" and _within(_INSIDE_WORD, ord(character)):
+        return _OTHER_LETTER
+    return None
+
+
+def _in_espeak_word(character: str) -> bool:
+    """Whether ``character`` is part of a word for eSpeak NG: a letter, a combining mark, a
+    joiner, or one of the apostrophes and symbols of :data:`_INSIDE_WORD`."""
+    return _in_word(character) or _within(_INSIDE_WORD, ord(character))
+
+
+def _capital_words(text: str, language: str, present: set[str]) -> list[tuple[int, int]]:
+    """Where ``text`` has a word of :data:`_SPELLED_CAPITALS` (for the Hindi voices), on its
+    own: not in a longer word ("THEM", "CAN'T", "THEनमस्ते"), which they read whole."""
+    words = _SPELLED_CAPITALS.get(language)
+    if not words or present.isdisjoint("ABCDEFGHIJKLMNOPQRSTUVWXYZ"):
+        return []
+    return [
+        capitals.span()
+        for capitals in re.finditer(r"[A-Z]{2,3}", text)
+        if capitals.group() in words
+        and not (capitals.start() > 0 and _in_espeak_word(text[capitals.start() - 1]))
+        and not (capitals.end() < len(text) and _in_espeak_word(text[capitals.end()]))
+    ]
+
+
+def _alone(text: str, letters: str, present: set[str]) -> list[tuple[int, int]]:
+    """Where ``text`` has one of ``letters`` as a word on its own (for eSpeak NG)."""
+    if present.isdisjoint(letters):
+        return []
+    return [
+        (letter.start(), letter.end())
+        for letter in re.finditer(f"[{re.escape(letters)}]", text)
+        if not (letter.start() > 0 and _in_espeak_word(text[letter.start() - 1]))
+        and not (letter.end() < len(text) and _in_espeak_word(text[letter.end()]))
+    ]
+
+
+def _own_checked(language: str, script: str) -> bool:
+    return script in _OWN_CHECKED.get(language, ())
+
+
+def _stray_mark(text: str, index: int) -> bool:
+    """Whether ``text[index]`` is a combining mark with no letter before it in its word."""
+    if index < 0 or not unicodedata.category(text[index]).startswith("M"):
+        return False
+    while index >= 0 and unicodedata.category(text[index]).startswith("M"):
+        index -= 1
+    return index < 0 or not text[index].isalpha()
 
 
 def _mark_said(script: str, letter: str, mark: str, *, right_after: bool) -> bool:
@@ -602,23 +774,25 @@ def _mark_said(script: str, letter: str, mark: str, *, right_after: bool) -> boo
 
 def _spelled_marks(text: str, language: str, present: set[str]) -> list[int]:
     """Where ``text`` has a combining mark that makes eSpeak spell its word out: one after a
-    letter of a script the voice reads as words that it isn't measured to read there
-    (:data:`_SAID_MARKS`), or one with no letter before it in a word with such a letter."""
+    letter of a script the voice reads only off its tables (:func:`_checked`) that it isn't
+    measured to read there (:data:`_SAID_MARKS`), or one with no letter before it in a word with
+    a letter of a script it reads as words."""
     marks = "".join(sorted(c for c in present if unicodedata.category(c).startswith("M")))
     if not marks:
         return []
-    letters = {c for c in present if _said_as_words(language, c) is not None}
-    if not letters:
+    checked: dict[str, list[str]] = {}  # the letters whose marks are checked, by script
+    for letter in sorted(present):
+        script = script_of(letter)
+        if script is not None and _checked(language, script):
+            checked.setdefault(script, []).append(letter)
+    if not checked:
         return []
     joiners = "".join(sorted(_JOINERS))
     in_cluster = re.escape(marks + joiners)
     found: list[int] = []
     # The marks after a letter of those scripts: each must be read after it. Only the clusters
     # with a mark that isn't always read after the script's letters are looked at one by one.
-    by_script: dict[str, list[str]] = {}
-    for letter in sorted(letters):
-        by_script.setdefault(_said_as_words(language, letter) or "", []).append(letter)
-    for script, its_letters in by_script.items():
+    for script, its_letters in checked.items():
         doubtful = [m for m in marks if not _within(_SAID_MARKS.get(script, []), ord(m))]
         if not doubtful:
             continue
@@ -638,7 +812,13 @@ def _spelled_marks(text: str, language: str, present: set[str]) -> list[int]:
                 right_after = False
     # A mark with no letter before it (a vowel sign at the start of a word, as a broken PDF
     # leaves it): eSpeak reads most of them, but not all, so it counts as spelled out in a word
-    # with a letter of those scripts.
+    # with a letter of those scripts. (Not in Devanagari for the Hindi voices, which read the
+    # word in Hindi: "ाकर" is one word.)
+    letters = {
+        c for script, its in checked.items() if not _own_checked(language, script) for c in its
+    }
+    if not letters:
+        return found
     alone = re.compile(f"(?<![^\\W\\d_])(?<![{in_cluster}])[{re.escape(marks)}]")
     for first in alone.finditer(text):
         end = first.end()
