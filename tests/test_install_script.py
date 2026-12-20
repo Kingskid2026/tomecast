@@ -241,7 +241,7 @@ def _receipt(tmp_path: Path, requirements: str) -> Path:
     [
         (
             'requirements = [{ name = "tomecast", extras = ["layout"], specifier = ">=0.3" }]',
-            "tomecast[layout]>=0.2",
+            "tomecast[layout]>=0.3",
         ),
         # With `--with`, uv writes each requirement on a line of its own.
         (
@@ -249,12 +249,12 @@ def _receipt(tmp_path: Path, requirements: str) -> Path:
             '    { name = "tomecast", extras = ["layout", "ocr"], specifier = ">=0.2" },\n'
             '    { name = "rich" },\n'
             "]",
-            "tomecast[layout,ocr]>=0.2",
+            "tomecast[layout,ocr]>=0.3",
         ),
         # Installed from a checkout, then updated from PyPI.
         (
             'requirements = [{ name = "tomecast", extras = ["layout"], directory = "/src/t" }]',
-            "tomecast[layout]>=0.2",
+            "tomecast[layout]>=0.3",
         ),
         # No extras: what the installer itself asks for.
         ('requirements = [{ name = "tomecast", specifier = ">=0.2" }]', PACKAGE),
@@ -285,7 +285,7 @@ def test_an_older_uv_gets_the_extras_too(tmp_path: Path) -> None:
     run = _run_installer(tmp_path, {"FAKE_OLD_UV": "1"})
 
     assert run.returncode == 0, run.stdout + run.stderr
-    assert _install_calls(tmp_path)[-1].endswith(f" {INSTALL_FLAGS} tomecast[layout]>=0.2")
+    assert _install_calls(tmp_path)[-1].endswith(f" {INSTALL_FLAGS} tomecast[layout]>=0.3")
 
 
 @pytest.mark.parametrize(
@@ -361,26 +361,123 @@ def test_ci_s_checkout_is_installed_as_given_whatever_the_record_says(tmp_path: 
     assert _install_calls(tmp_path)[0].endswith(" --refresh-package tomecast /src/tomecast")
 
 
-def _wheel(folder: Path, version: str) -> None:
-    """A made-up ``tomecast`` wheel with a ``layout`` extra and a command, for real uv."""
+# #139 review: with extras kept, the installer asked for `tomecast[layout]>=0.2`. Where the
+# extra's packages couldn't be installed (an index without ONNX Runtime, or a Python it has no
+# build for), uv picked 0.2.0, which has no extras and so only got a warning, and the installer
+# said "done! tomecast 0.2.0 is installed.": an update downgraded the app. With extras, the
+# floor is now 0.3, the first release with them, and the check after the install uses it too.
+
+LAYOUT = 'requirements = [{ name = "tomecast", extras = ["layout"], specifier = ">=0.3" }]'
+
+
+@pytest.mark.parametrize("version", ["0.2.0", "0.2.9"])
+def test_with_extras_an_older_release_than_has_them_is_refused(
+    tmp_path: Path, version: str
+) -> None:
+    _receipt(tmp_path, LAYOUT)
+
+    run = _run_installer(tmp_path, {"FAKE_TOMECAST_VERSION": version})
+
+    assert run.returncode == 1
+    assert _install_calls(tmp_path)[0].endswith(" tomecast[layout]>=0.3")
+    assert "done!" not in run.stdout
+    assert f"uv installed tomecast {version}, but Tomecast 0.3 or newer is needed" in run.stderr
+
+
+def test_without_extras_0_2_is_still_enough(tmp_path: Path) -> None:
+    _receipt(tmp_path, 'requirements = [{ name = "tomecast", specifier = ">=0.2" }]')
+
+    run = _run_installer(tmp_path, {"FAKE_TOMECAST_VERSION": "0.2.0"})
+
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "done! tomecast 0.2.0 is installed." in run.stdout
+
+
+def test_when_the_extras_cant_be_installed_it_says_so_and_how_to_update_without(
+    tmp_path: Path,
+) -> None:
+    first = _run_installer(tmp_path, {"FAKE_TOMECAST_VERSION": "0.3.1"})
+    assert first.returncode == 0, first.stdout + first.stderr
+    _receipt(tmp_path, LAYOUT)
+
+    run = _run_installer(tmp_path, {"FAKE_NO_SOLUTION": "1", "FAKE_TOMECAST_VERSION": "0.3.1"})
+
+    assert run.returncode == 1
+    assert "done!" not in run.stdout
+    assert "error: no solution" in run.stderr  # uv's own message
+    assert (
+        "uv couldn't install Tomecast with the optional extras it had (layout). "
+        "Its message is above."
+    ) in run.stdout
+    assert "the Tomecast you had (tomecast 0.3.1) is still installed and works." in run.stdout
+    uv = tmp_path / "home/.local/bin/uv"
+    assert (
+        f"to update without the extras, run: {uv} tool install --force --managed-python "
+        "--python 3.14 'tomecast>=0.2'"
+    ) in run.stdout
+    assert "error: Tomecast wasn't updated. See https://" in run.stderr
+    assert "its message is above)" not in run.stderr
+
+
+def test_when_the_old_tomecast_prints_no_version_it_still_says_it_works(tmp_path: Path) -> None:
+    first = _run_installer(tmp_path, {"FAKE_TOMECAST_VERSION": "0.3.1"})
+    assert first.returncode == 0, first.stdout + first.stderr
+    _script(tmp_path / "tools-uv/tomecast/bin/tomecast", "#!/bin/sh\n")
+    _receipt(tmp_path, LAYOUT)
+
+    run = _run_installer(tmp_path, {"FAKE_NO_SOLUTION": "1"})
+
+    assert run.returncode == 1
+    assert "the Tomecast you had is still installed and works." in run.stdout
+
+
+def test_when_the_extras_cant_be_installed_and_nothing_runs_it_doesnt_say_it_works(
+    tmp_path: Path,
+) -> None:
+    _receipt(tmp_path, LAYOUT)
+
+    run = _run_installer(tmp_path, {"FAKE_NO_SOLUTION": "1"})
+
+    assert run.returncode == 1
+    assert "optional extras it had (layout)" in run.stdout
+    assert "still installed" not in run.stdout
+    assert "to update without the extras, run:" in run.stdout
+    assert "error: Tomecast wasn't updated." in run.stderr
+
+
+def _wheel(
+    folder: Path,
+    version: str,
+    *,
+    name: str = "tomecast",
+    layout: str | None = "",
+) -> None:
+    """A made-up wheel with a command, for real uv. ``layout`` is what its ``layout`` extra
+    needs ("" for nothing, ``None`` for no extra at all, as in Tomecast 0.2)."""
     folder.mkdir(parents=True, exist_ok=True)
-    info = f"tomecast-{version}.dist-info"
+    info = f"{name.replace('-', '_')}-{version}.dist-info"
+    metadata = f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n"
+    if layout is not None:
+        metadata += "Provides-Extra: layout\n"
+        if layout:
+            metadata += f"Requires-Dist: {layout} ; extra == 'layout'\n"
+    package = name.replace("-", "_")
     files = {
-        "tomecast/__init__.py": "def main() -> None:\n    pass\n",
-        f"{info}/METADATA": (
-            f"Metadata-Version: 2.1\nName: tomecast\nVersion: {version}\nProvides-Extra: layout\n"
-        ),
+        f"{package}/__init__.py": f"def main() -> None:\n    print('{name} {version}')\n",
+        f"{info}/METADATA": metadata,
         f"{info}/WHEEL": "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\n"
         "Tag: py3-none-any\n",
-        f"{info}/entry_points.txt": "[console_scripts]\ntomecast = tomecast:main\n",
     }
-    with zipfile.ZipFile(folder / f"tomecast-{version}-py3-none-any.whl", "w") as wheel:
+    if name == "tomecast":
+        files[f"{info}/entry_points.txt"] = "[console_scripts]\ntomecast = tomecast:main\n"
+    wheel_name = f"{name.replace('-', '_')}-{version}-py3-none-any.whl"
+    with zipfile.ZipFile(folder / wheel_name, "w") as wheel:
         record = []
-        for name, text in files.items():
+        for path, text in files.items():
             data = text.encode()
             digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=")
-            record.append(f"{name},sha256={digest.decode()},{len(data)}")
-            wheel.writestr(name, data)
+            record.append(f"{path},sha256={digest.decode()},{len(data)}")
+            wheel.writestr(path, data)
         wheel.writestr(f"{info}/RECORD", "\n".join([*record, f"{info}/RECORD,,"]) + "\n")
 
 
@@ -416,7 +513,7 @@ def test_reads_the_extras_from_the_record_uv_itself_writes(tmp_path: Path) -> No
     run = _run_installer(tmp_path, {})
 
     assert run.returncode == 0, run.stdout + run.stderr
-    assert _install_calls(tmp_path)[0].endswith(" --refresh-package tomecast tomecast[layout]>=0.2")
+    assert _install_calls(tmp_path)[0].endswith(" --refresh-package tomecast tomecast[layout]>=0.3")
 
 
 def test_fails_plainly_if_uv_still_comes_back_with_an_early_preview(tmp_path: Path) -> None:
@@ -609,3 +706,74 @@ def test_the_readme_and_the_script_give_a_wget_line_beside_the_curl_line() -> No
         assert f"curl -fsSL {URL} | sh" in text
         assert f"wget -qO- {URL} | sh" in text
     assert re.search(r"distro upgrade", install)
+
+
+def _real_uv_install(tmp_path: Path, wheels: str, *args: str) -> subprocess.CompletedProcess[str]:
+    """Real uv, offline, from the made-up wheels in ``tmp_path / wheels`` only."""
+    uv = shutil.which("uv")
+    assert uv is not None
+    return subprocess.run(
+        [
+            uv, "tool", "install", "--offline", "--no-config", "--no-index",
+            "--find-links", str(tmp_path / wheels), "--python", sys.executable, *args,
+        ],
+        env={
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": str(tmp_path / "home"),
+            "UV_TOOL_DIR": str(tmp_path / "tools-uv"),
+            "UV_TOOL_BIN_DIR": str(tmp_path / "uv-bin"),
+            "UV_CACHE_DIR": str(tmp_path / "uv-cache"),
+        },
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )  # fmt: skip
+
+
+def _installed_tomecast(tmp_path: Path) -> list[str]:
+    """The tomecast and fake-onnx versions in the tool's environment, by their dist-info."""
+    return sorted(
+        info.name.removesuffix(".dist-info")
+        for info in (tmp_path / "tools-uv" / "tomecast").glob("lib/*/site-packages/*.dist-info")
+    )
+
+
+@pytest.mark.skipif(shutil.which("uv") is None, reason="needs uv")
+@pytest.mark.parametrize("floor", ["0.2", "0.3"])
+def test_with_real_uv_an_update_whose_extra_cant_install_never_downgrades(
+    tmp_path: Path, floor: str
+) -> None:
+    """Tomecast 0.3.0 is installed with its layout extra. The update finds 0.3.1, whose
+    extra needs a package the index doesn't have, and 0.2.0, which has no extras. With the
+    installer's floor (0.3) uv stops and the install is left as it was. The old floor (0.2)
+    shows the bug: uv moves to 0.2.0 without the extra."""
+    real = tmp_path / "real"
+    _wheel(real / "before", "0.3.0", layout="fake-onnx")
+    _wheel(real / "before", "1.0", name="fake-onnx", layout=None)
+    installed = _real_uv_install(real, "before", "tomecast[layout]>=0.3")
+    assert installed.returncode == 0, installed.stdout + installed.stderr
+    before = _installed_tomecast(real)
+    assert before == ["fake_onnx-1.0", "tomecast-0.3.0"]
+    # What the installer asks uv for, given the record uv just wrote (on the fake uv).
+    receipt = (real / "tools-uv" / "tomecast" / "uv-receipt.toml").read_text(encoding="utf-8")
+    (tmp_path / "tools-uv" / "tomecast").mkdir(parents=True)
+    (tmp_path / "tools-uv" / "tomecast" / "uv-receipt.toml").write_text(receipt, "utf-8")
+    run = _run_installer(tmp_path, {})
+    assert run.returncode == 0, run.stdout + run.stderr
+    package = _install_calls(tmp_path)[0].rpartition(" ")[2]
+    assert package == "tomecast[layout]>=0.3"
+
+    _wheel(real / "update", "0.2.0", layout=None)
+    _wheel(real / "update", "0.3.1", layout="fake-onnx>=2")
+    _wheel(real / "update", "1.0", name="fake-onnx", layout=None)
+    update = _real_uv_install(
+        real, "update", "--force", "--upgrade", package.replace(">=0.3", f">={floor}")
+    )
+
+    if floor == "0.3":
+        assert update.returncode != 0
+        assert _installed_tomecast(real) == before
+    else:
+        assert update.returncode == 0, update.stdout + update.stderr
+        assert _installed_tomecast(real) == ["tomecast-0.2.0"]

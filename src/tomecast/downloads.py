@@ -187,7 +187,8 @@ class AddOn:
         newest = (3, 14)
         major, minor = min((sys.version_info.major, sys.version_info.minor), newest)
         series = re.match(r"\d+\.\d+", __version__)
-        floor = series.group() if series else "0.2"  # install.sh's MIN_VERSION
+        # Never below the first release with extras (install.sh's EXTRAS_MIN_VERSION).
+        floor = series.group() if series else "0.3"
         return (
             f"uv tool install --managed-python --python {major}.{minor} "
             f"'tomecast[{self.extra}]>={floor}'"

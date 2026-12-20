@@ -1865,6 +1865,8 @@ def _extra_command(
         ("0.4.1", (3, 15), "--python 3.14 'tomecast[layout]>=0.4'"),
         ("1.10.0", (3, 16), "--python 3.14 'tomecast[layout]>=1.10'"),
         ("0.3.1.dev4+g1234abc", (3, 14), "--python 3.14 'tomecast[layout]>=0.3'"),
+        # A version it can't read: never below the first release with extras.
+        ("unknown", (3, 14), "--python 3.14 'tomecast[layout]>=0.3'"),
     ],
 )
 def test_the_command_that_adds_an_extra_keeps_uvs_python_and_a_version_floor(
@@ -1889,6 +1891,19 @@ def test_the_newest_python_in_the_command_is_the_installers(
     command = _extra_command(monkeypatch, version="0.3.0", python=(3, 99))
 
     assert f" --python {match.group(1)} " in command
+
+
+def test_the_floor_is_never_below_the_installers_floor_for_extras(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The printed command and the installer agree on the first release with extras."""
+    installer = (ROOT / "install.sh").read_text(encoding="utf-8")
+    match = re.search(r'^EXTRAS_MIN_VERSION="([0-9.]+)"$', installer, re.MULTILINE)
+    assert match is not None
+
+    command = _extra_command(monkeypatch, version="0.3.0", python=(3, 14))
+
+    assert command.endswith(f">={match.group(1)}'")
 
 
 def test_the_readme_gives_the_same_command(monkeypatch: pytest.MonkeyPatch) -> None:

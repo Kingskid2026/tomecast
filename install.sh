@@ -26,6 +26,11 @@ UV_VERSION="0.13.7"
 # PyPI still has two early previews (0.0.1 and 0.0.2) that run on Python 3.11 and need no Qt.
 # Without a floor, uv falls back to them where the real thing can't install.
 MIN_VERSION="0.2"
+# When the installed Tomecast has extras (such as layout), the floor is the first release that
+# has them. With 0.2's floor, where an extra's packages can't be installed, uv quietly picks
+# 0.2.0 (which has none, so uv only warns) and an update becomes a downgrade. With this one,
+# uv stops instead and leaves the install as it was. A new extra raises it to its own release.
+EXTRAS_MIN_VERSION="0.3"
 # uv's own Python, not the distro's: the newest version the whole of Tomecast (the optional
 # layout add-on's ONNX Runtime included) has builds for, and the tests cover.
 PYTHON_VERSION="3.14"
@@ -149,7 +154,7 @@ fi
 # The extras (such as layout, for --ai-layout) of the Tomecast that uv installed, from uv's
 # record of the install, so that updating doesn't take them away: --force below rebuilds the
 # tool with only what it's asked for. uv 0.13.7 writes the line as
-#   requirements = [{ name = "tomecast", extras = ["layout"], specifier = ">=0.2" }]
+#   requirements = [{ name = "tomecast", extras = ["layout"], specifier = ">=0.3" }]
 # or, with other requirements, each on a line of its own below "requirements = [".
 # Prints them comma-separated, or nothing if there's no record, it lists none, or any of them
 # isn't a plain name (so the record can't change what's installed).
@@ -196,12 +201,16 @@ installed_extras() {
     done <"$receipt"
 }
 
+# The oldest Tomecast this may install: checked below, after uv is done.
+floor="$MIN_VERSION"
+extras=""
 if [ -z "$PACKAGE" ]; then
     extras="$(installed_extras)" || extras=""
-    PACKAGE="tomecast${extras:+[$extras]}>=$MIN_VERSION"
     if [ -n "$extras" ]; then
+        floor="$EXTRAS_MIN_VERSION"
         say "keeping its optional extras: $extras"
     fi
+    PACKAGE="tomecast${extras:+[$extras]}>=$floor"
 fi
 
 # Install and update in one: --force builds the tool's environment afresh, so an install on
@@ -215,12 +224,23 @@ install_tomecast() {
 }
 # uv remembers PyPI's package list for a few minutes; this flag asks again for Tomecast only,
 # so a release published moments ago is picked up. Older uv versions get the plain command.
-install_tomecast --refresh-package tomecast 2>/dev/null || install_tomecast ||
+if ! { install_tomecast --refresh-package tomecast 2>/dev/null || install_tomecast; }; then
+    if [ -n "$extras" ]; then
+        # uv stops before it changes anything when it can't find versions that fit, so the
+        # Tomecast that was there usually still runs. Say so, and how to update without them.
+        say "uv couldn't install Tomecast with the optional extras it had ($extras). Its message is above."
+        if old="$("$BIN_DIR/tomecast" --version 2>/dev/null)"; then
+            say "the Tomecast you had${old:+ ($old)} is still installed and works."
+        fi
+        say "to update without the extras, run: $UV tool install --force --managed-python --python $PYTHON_VERSION 'tomecast>=$MIN_VERSION'"
+        fail "Tomecast wasn't updated. See $HELP"
+    fi
     fail "uv couldn't install Tomecast (its message is above). See $HELP"
+fi
 
 version="$("$BIN_DIR/tomecast" --version)" || fail "Tomecast installed, but didn't start. Please open an issue."
-at_least "${version##* }" "$MIN_VERSION" ||
-    fail "uv installed $version, but Tomecast $MIN_VERSION or newer is needed. Please open an issue."
+at_least "${version##* }" "$floor" ||
+    fail "uv installed $version, but Tomecast $floor or newer is needed. Please open an issue."
 
 say "done! $version is installed."
 
