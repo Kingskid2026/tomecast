@@ -31,20 +31,23 @@ the book from where the characters are:
    columns, two or more. Lines that cross a gap (a title over the columns, a short heading
    centred over the gutter) split the page into bands that are read in turn; within a band
    of columns they're read left to right, each top to bottom.
-5. **Lines → blocks:** lines are grouped into blocks (paragraphs) by size changes, wide gaps,
-   indents, a flush line after a short one that ended a sentence (where paragraphs don't
-   start with an indent), and a flush line after a centred title. Text set narrower than the
-   column (beside a figure) isn't a run of one-line paragraphs. Small raised characters
-   ("Della¹", "Della[1]") are footnote markers and get wrapped in
-   :data:`~tomecast.book.MARKER_START` and :data:`~tomecast.book.MARKER_END`, unless they are
-   an exponent ("10⁶" reads "10^6"), the top of a stacked fraction ("8⁄9", with the fraction
-   slash, which text prep always reads as a fraction), or a label in round brackets
-   ("f⁽ᵏ⁾(x)" reads "f(k)(x)").
-6. **Roles:** small text at the foot of a page is a footnote if it shows it: it starts with a
-   raised marker, or with a plain label ("1. ") that a raised marker in the page's text or a
-   rule drawn above it confirms. Text noticeably larger than the body, or a centred title in
-   body type, is a heading; rows of three or more aligned cells are a table, but never cells
-   of running text (the lines of columns that share their baselines).
+5. **Lines → blocks:** lines are grouped into blocks (paragraphs) by size changes, wide
+   gaps, indents, a flush line after a short one that ended a sentence (where paragraphs
+   don't start with an indent), and a flush line after a centred title. A caption keeps just
+   its own lines: the lines it wraps onto (where it breaks a word, wraps after "the", "of"
+   or "and", or is set flush and wraps like a paragraph), but not the verse or text grouped
+   with it. Text set narrower than the column (beside a figure) isn't a run of one-line
+   paragraphs. Small raised characters ("Della¹", "Della[1]") are footnote markers and get
+   wrapped in :data:`~tomecast.book.MARKER_START` and :data:`~tomecast.book.MARKER_END`,
+   unless they are an exponent ("10⁶" reads "10^6"), the top of a stacked fraction ("8⁄9",
+   with the fraction slash, which text prep always reads as a fraction), or a label in round
+   brackets ("f⁽ᵏ⁾(x)" reads "f(k)(x)").
+6. **Roles:** small text at the foot of a page is a footnote if it shows it: it starts with
+   a raised marker, or with a plain label ("1. ", or "1The" as LibreOffice sets it) that a
+   raised marker in the page's text or a rule drawn above it confirms ("1A" only a raised
+   marker). Text noticeably larger than the body, or a centred title in body type, is a
+   heading; rows of three or more aligned cells are a table, but never cells of running text
+   (the lines of columns that share their baselines).
 7. **Chapters** come from the PDF's bookmarks (its outline) when it has them. A "Contents"
    heading partway through a bookmarked section starts a section of its own, which ends
    after its last entry when other text follows on the same page, or at the first page
@@ -259,13 +262,24 @@ _FUNCTIONS = frozenset(
      "arcsin", "arccos", "arctan", "log", "ln", "exp")
 )  # fmt: skip
 _TRAILING_LETTERS = re.compile(r"[^\W\d_]+$")
-# A footnote's label: a raised marker, or a plain number or symbol ("1.", "12)", "*").
+# A footnote's label: a raised marker, or a plain number or symbol ("1.", "12)", "*"). A
+# number may also run straight into the note's first word, as LibreOffice sets a note's own
+# label on the baseline with no space after it: a capitalised word ("1The White Rabbit…",
+# "1“The…"), or the words "A" and "I" ("1A recent…", "1I have…"). Not another capital
+# letter: "3D models", "4K" and "2D figures" are words of their own.
 _RAISED_LABEL = re.compile(rf"^\s*{MARKER_START}([^{MARKER_END}]*){MARKER_END}")
-_PLAIN_LABEL = re.compile(r"^\s*(\d{1,3}|[*\u2020\u2021\u00a7\u00b6]+)[.)]?\s")
+_UPPER = "A-Z\u00c0-\u00d6\u00d8-\u00de"
+_LOWER = "a-z\u00df-\u00f6\u00f8-\u00ff"
+_RUN_IN_WORD = rf"[\"'\u2018\u201c]?[{_UPPER}][{_LOWER}]"
+_RUN_IN_LETTER = r"[AI]\s"
+_RUN_IN_WORD_START = re.compile(_RUN_IN_WORD)
+_PLAIN_LABEL = re.compile(
+    r"^\s*(\d{1,3}|[*\u2020\u2021\u00a7\u00b6]+)"
+    rf"(?:[.)]?\s|(?<=\d)(?={_RUN_IN_WORD}|{_RUN_IN_LETTER}))"
+)
 # A block that starts with either label. The AI layout pass (readers/pdf_layout.py) uses it for
 # the footnotes its model finds: a note without a label carries on the one before it.
 _NOTE_START = re.compile(f"{_RAISED_LABEL.pattern}|{_PLAIN_LABEL.pattern}")
-_WORD = re.compile(r"[^\W\d_]{2}")
 _SENTENCE_END = re.compile(r"[.!?\u2026:][\"'\u201d\u2019)\]]*$")
 _LETTER_RUN = re.compile(r"[^\W\d_]+")  # a run of letters
 # A line of a contents page ends in a page number: "Down the Rabbit-Hole . . . . 1", "Preface xi".
@@ -283,6 +297,13 @@ _CHAPTER_NUMBER = re.compile(
 _LAST_NUMBER = re.compile(r"(\d+)\s*$")
 # "II" or "II." on its own: a section's number, or a page's.
 _SECTION_NUMBER = re.compile(rf"(?:{ROMAN_PATTERN})\.?")
+# Words a caption's line can't end on, so the line under it carries it on: "Figure 2: The
+# Duchess, the cook and the" / "Cheshire Cat in the kitchen." Only articles, "of", joining
+# words and possessives, in lowercase: a word that can close a phrase ("by", "in", "over":
+# "the Rabbit hurrying by") or a label ("Plate A") isn't one.
+_CAPTION_GOES_ON = frozenset(
+    {"the", "an", "of", "and", "or", "nor", "its", "their", "our", "your", "&"}
+)
 _MARKER_SPAN = re.compile(f"{MARKER_START}[^{MARKER_END}]*{MARKER_END}")
 _LINE_NUMBER = re.compile(r"^[1-9][0-9]{0,3}$")
 _WORD = re.compile(r"[^\W\d_]{2,}")  # a word, not a symbol, a number or a variable
@@ -2517,6 +2538,7 @@ def _unit_blocks(lines: Sequence[_Line], page: int, unit: int) -> list[_PageBloc
         current.append(line)
     if current:
         blocks.append(_PageBlock(current, page, unit))
+    blocks = _join_captions(blocks, left, right, main_size)
     for number, block in enumerate(blocks):
         first = block.lines[0]
         flush = first.x0 <= left + 0.8 * first.size
@@ -2631,6 +2653,165 @@ def _narrower_lines(lines: Sequence[_Line], left: float, pitch: float) -> set[in
         run = [line] if deep else []
     finish()
     return narrow
+
+
+def _join_captions(
+    blocks: Sequence[_PageBlock], left: float, right: float, main_size: float
+) -> list[_PageBlock]:
+    """Give each caption ("Figure 1: …") a block of its own lines, no more and no less: the
+    captions rule in cleanup leaves out the whole block that starts with the label.
+
+    A caption takes the lines after it one at a time, only while each carries it on (see
+    :func:`_caption_goes_on`): the next line in its block, then the first line of the next
+    block (a centred caption's shorter second line is indented from its first, so it starts
+    a block of its own). The first line that doesn't carry it on, and every line after it,
+    are read, in the block they were in. So lines grouped with a caption by mistake, like
+    centred verse set level under it or text set flush under a centred caption, aren't left
+    out with it. A block that isn't a caption as a whole (over CAPTION_MAX_WORDS) is read
+    whole by cleanup, so it stays as it is."""
+    edges = (left, right)
+    result: list[_PageBlock] = []
+    queue = list(reversed(blocks))  # popped from the end: in reading order
+    while queue:
+        block = queue.pop()
+        if not is_caption(block.text):
+            result.append(block)
+            continue
+        caption, rest, holder = block.lines[:1], block.lines[1:], block
+        while True:
+            # The caption's lines are set no wider than the block they're in: a caption
+            # beside a figure is set narrower than the column.
+            measure = max(line.x1 for line in holder.lines)
+            paragraph = _one_paragraph(holder.lines, left, measure)
+            while rest and _caption_goes_on(
+                caption, rest[0], edges, main_size, measure, paragraph=paragraph
+            ):
+                caption.append(rest.pop(0))
+            if rest or not queue:
+                break
+            after = queue[-1]
+            if not _caption_goes_on(caption, after.lines[0], edges, main_size, None):
+                break
+            queue.pop()
+            caption.append(after.lines[0])
+            rest, holder = after.lines[1:], after
+        result.append(replace(block, lines=caption))
+        if rest:
+            queue.append(replace(holder, lines=rest))  # read, as the block it was in
+    return result
+
+
+def _caption_goes_on(
+    caption: Sequence[_Line],
+    line: _Line,
+    edges: tuple[float, float],
+    main_size: float,
+    measure: float | None,
+    *,
+    paragraph: bool = False,
+) -> bool:
+    """Whether ``line`` is the next line of the caption whose lines so far are ``caption``,
+    in a column whose text runs between ``edges`` in ``main_size`` type. ``measure`` is
+    where the lines of the block that holds both end, if the caption's last line and
+    ``line`` were grouped in one block, else None; ``paragraph`` is whether that block's
+    lines from the caption on read as one paragraph set flush (see :func:`_one_paragraph`).
+
+    A caption set as a paragraph, flush with the column's left edge, goes on to the line
+    flush under it in its block where its words go on (see :func:`_goes_on`), or where its
+    line wrapped there and its block is one paragraph: the line's first word wouldn't have
+    fitted before the ``measure`` (give or take an em: ragged lines aren't always broken as
+    late as they could be). One that ends shorter is finished, and text or verse set flush
+    under it, in its type, is the page's own. Where the block isn't one paragraph (verse
+    set flush under the caption, its lines broken on purpose), the measure may be the
+    verse's own, so a caption line about as long as the verse's longest line would seem
+    to wrap into it: there only the caption's words carry it on. Otherwise (a centred
+    caption, or a line the caption's block didn't take) it goes on only as
+    :func:`_carries_caption` says. A line that starts a caption of its own ("Figure 2: …")
+    never carries on the one above, whatever that ends in: it's the next caption, and takes
+    its own lines."""
+    if is_caption(line.text):
+        return False
+    left = edges[0]
+    last = caption[-1]
+    if measure is not None and last.x0 <= left + 0.8 * last.size:
+        wrapped = paragraph and _wraps(last, line, measure)
+        return line.x0 <= left + 0.8 * line.size and (_goes_on(last.text) or wrapped)
+    return _carries_caption(caption, line, edges, main_size)
+
+
+def _one_paragraph(lines: Sequence[_Line], left: float, measure: float) -> bool:
+    """Whether the lines set flush from a caption's first line on (up to the first line
+    that isn't flush with the column's ``left`` edge or starts a caption of its own) read as
+    one paragraph: each but the last broken where it had to be, the next line's first word
+    not fitting before ``measure`` (give or take an em), or in a hyphen or a word that
+    always has more after it (see :func:`_goes_on`). A caption that wraps like a paragraph,
+    across the column or in a narrow box beside a figure, does. Verse set flush under a
+    caption, in its type and with no space between, doesn't: its lines are broken on
+    purpose, where the next line's first word would still have fitted."""
+    flush = [lines[0]]
+    for line in lines[1:]:
+        if line.x0 > left + 0.8 * line.size or is_caption(line.text):
+            break
+        flush.append(line)
+    return all(_goes_on(a.text) or _wraps(a, b, measure) for a, b in itertools.pairwise(flush))
+
+
+def _wraps(line: _Line, below: _Line, measure: float) -> bool:
+    """Whether ``line`` was broken only because the first word of the line ``below`` it
+    wouldn't have fitted before ``measure``, give or take an em: ragged lines aren't always
+    broken as late as they could be."""
+    return _first_word_width(below) >= measure - line.size - (line.x1 + 0.3 * line.size)
+
+
+def _carries_caption(
+    caption: Sequence[_Line], line: _Line, edges: tuple[float, float], main_size: float
+) -> bool:
+    """Whether ``line``, right under a caption whose lines so far are ``caption``, carries
+    it on, in a column whose text runs between ``edges`` in ``main_size`` type.
+
+    Where it sits can't tell: centred verse or a motto set right under a caption, in its
+    type, looks just like the caption's next line, wherever the caption ends (a bare label,
+    "Plate IV.", or a line that reaches across the column), and a line joined to a caption
+    is left out with it. So the caption's own words must show it isn't finished: its last
+    line ends in a hyphen (a word broken in two) or in a word that can't end a caption
+    ("the", "of", "and": see :data:`_CAPTION_GOES_ON`). Nothing about the line under it is
+    enough, not even a lowercase start (a poem's first line may have one). A caption that
+    wraps anywhere else has the rest read on its own, out of place: a doubtful line read
+    rather than verse lost.
+
+    The line must also be in the caption's type size, right under it (a line apart, no
+    more), and clear of the column's left edge (text set flush there is the column's own,
+    even in lowercase), and either centred under the caption's last line or under a caption
+    set smaller than the text. And the two together must still be a caption to cleanup, or
+    cleanup would read the caption too. Only the line joins: the lines after it join only
+    while each carries the caption on in turn."""
+    left, right = edges
+    last = caption[-1]
+    size = last.size
+    centred = (
+        last.x0 > left + 0.8 * size
+        and last.x1 < right - 0.8 * size
+        and abs((line.x0 + line.x1) - (last.x0 + last.x1)) <= 2 * size
+    )
+    return (
+        _goes_on(last.text)
+        and is_caption(join_lines(before.text for before in caption))
+        and is_caption(join_lines(before.text for before in (*caption, line)))
+        and abs(line.size - size) <= 0.1 * size
+        and 0 < last.baseline - line.baseline <= 1.6 * size
+        and line.x0 > left + 0.8 * line.size
+        and (centred or size < 0.95 * main_size)
+    )
+
+
+def _goes_on(text: str) -> bool:
+    """Whether a caption's line can't be its last: it ends in a hyphen (a word broken over
+    the line) or in a word that always has more after it ("the", "of", "and")."""
+    text = _MARKER_SPAN.sub("", text).rstrip()
+    if text.endswith(("-", "\u00ad", "\u2010")):
+        return True
+    words = text.split()
+    return bool(words) and words[-1] in _CAPTION_GOES_ON
 
 
 def _labelled(line: _Line) -> bool:
@@ -2912,6 +3093,11 @@ def _first_note(
     evidence than a marker, so it confirms a plain label only if every label from there to
     the foot's end has a raised marker or number in the text too: "1 Annalen…" under
     "1905¹ and" is a note, but exercises "1.", "2.", "3." under "AB² is" stay text.
+
+    A label run into its first word (see :func:`_run_in`) is weaker still: it may be a word
+    of the text ("1A Baker Street", "2I and 2J"). A raised number that may be an exponent
+    never confirms one ("2The" under "a²"), and one run into "A" or "I" needs a raised
+    marker with its number in the text, as LibreOffice's notes have: a rule isn't enough.
     """
     markers, maybes = raised
 
@@ -2919,16 +3105,24 @@ def _first_note(
         over = foot[index - 1].lines[-1] if index else above
         return _ruled(foot[index], over, left, rules)
 
-    def pointed_at(label: tuple[str, bool] | None) -> bool:
-        return label is None or label[1] or label[0] in markers or label[0] in maybes
+    def pointed_at(block: _PageBlock) -> bool:
+        label = _note_label(block)
+        if label is None or label[1] or label[0] in markers:
+            return True
+        return label[0] in maybes and _run_in(block) is None
 
     def is_note(index: int) -> bool:
         label = _note_label(foot[index])
         if label is None:
             return False
-        if label[1] or label[0] in markers or ruled(index):
+        if label[1] or label[0] in markers:
             return True
-        return label[0] in maybes and all(pointed_at(_note_label(b)) for b in foot[index:])
+        run_in = _run_in(foot[index])
+        if run_in == "letter":
+            return False
+        if ruled(index):
+            return True
+        return run_in is None and label[0] in maybes and all(map(pointed_at, foot[index:]))
 
     for index, block in enumerate(foot):
         if _note_label(block) is not None:
@@ -2954,6 +3148,16 @@ def _note_label(block: _PageBlock) -> tuple[str, bool] | None:
     if plain is None or not _WORD.search(text, plain.end()):
         return None
     return plain.group(1), False
+
+
+def _run_in(block: _PageBlock) -> str | None:
+    """How a block's plain label runs into its first word, if it does: "word" for "1The…"
+    or "1“The…", "letter" for "1A…" or "1I…" (see :data:`_PLAIN_LABEL`), else None."""
+    text = block.lines[0].text
+    plain = _PLAIN_LABEL.match(text)
+    if plain is None or plain.end() > plain.end(1):
+        return None  # no label, or one set apart by a space, a stop or a bracket
+    return "word" if _RUN_IN_WORD_START.match(text, plain.end()) else "letter"
 
 
 def _marker_keys(marker: str) -> list[str]:
