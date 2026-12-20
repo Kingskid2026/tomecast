@@ -50,6 +50,26 @@ class GpuDevice:
     kind: str  # "gpu" (discrete) or "igpu" (built in)
     free_bytes: int
     total_bytes: int
+    # Where the card sits on the PCI bus, e.g. "0000:0a:00.0" (:func:`bus_id`): the one thing
+    # that tells two of the same card apart from one build to another, whatever order each
+    # lists them in. None from builds before audio.cpp 0.9.8, and for devices with no bus ID.
+    pci_bus_id: str | None = None
+
+
+def bus_id(value: object) -> str | None:
+    """A PCI bus ID as one spelling, so two builds' (or drivers') answers compare equal:
+    ``"00000000:0A:00.0"`` and ``"0000:0a:00.0"`` both become ``"0000:0a:00.0"``. A bus ID
+    without the domain gets domain 0. Anything that isn't a bus ID in that form is None, so
+    the card is matched by what it is, as with a build that doesn't say: an odd spelling
+    must never make a card look missing."""
+    if not isinstance(value, str):
+        return None
+    pattern = r"(?:([0-9a-f]{1,8}):)?([0-9a-f]{1,2}):([0-9a-f]{1,2})\.([0-7])"
+    match = re.fullmatch(pattern, value.strip().lower())
+    if match is None:
+        return None
+    domain, bus, device, function = match.groups()
+    return f"{int(domain or '0', 16):04x}:{int(bus, 16):02x}:{int(device, 16):02x}.{function}"
 
 
 def vulkan_possible() -> bool:
@@ -157,6 +177,7 @@ def _parse_devices(payload: object) -> list[GpuDevice] | None:
                 kind=str(entry.get("type", "")),
                 free_bytes=_count(memory.get("free_bytes")),
                 total_bytes=_count(memory.get("total_bytes")),
+                pci_bus_id=bus_id(entry.get("pci_bus_id")),
             )
         )
     return devices
@@ -181,9 +202,25 @@ CARD_KINDS = ("gpu", "igpu")  # a real graphics card: not a CPU, nor a software 
 
 
 def same_card(one: GpuDevice, other: GpuDevice) -> bool:
-    """Whether two builds' listings name the same card: by what it is (its description and
-    kind), not by its index or how much memory is free just then."""
+    """Whether two builds' listings name the same card: by where it is on the PCI bus when
+    both say (so two of the same card are told apart), else by what it is (its description
+    and kind); never by its index or how much memory is free just then."""
+    if one.pci_bus_id is not None and other.pci_bus_id is not None:
+        return one.pci_bus_id == other.pci_bus_id
     return (one.description, one.kind) == (other.description, other.kind)
+
+
+def index_in(listed: Sequence[GpuDevice] | None, card: GpuDevice) -> int:
+    """The index another build's listing, ``listed``, gives ``card`` (a card from one build's
+    listing): a build's ``device`` setting takes its own index, and two builds can list the
+    same cards in different orders. Matched by bus ID only, since two of the same card are
+    otherwise alike. Without one on both sides (a build before audio.cpp 0.9.8, or no
+    listing), or with no card at that bus ID, it's ``card``'s own index, as before bus IDs."""
+    if card.pci_bus_id is not None:
+        for device in listed or ():
+            if device.pci_bus_id == card.pci_bus_id:
+                return device.index
+    return card.index
 
 
 def cards_missing(seen: Sequence[GpuDevice], listed: Sequence[GpuDevice]) -> list[GpuDevice]:

@@ -142,6 +142,33 @@ CPU_NOTE = (
     "CPU, which is much slower: the time left is measured again from here."
 )
 STOPPED_NOTE = "The graphics card stopped working, so Tomecast stopped."
+# As the book starts, why the card wasn't used: from AutoKokoro's own note for it. The premium
+# voice isn't offered without a card, so each is the card failing.
+_WHY_AT_START = {
+    audiocpp.NO_DEVICE_NOTE: "No usable graphics card was found",
+    audiocpp.OUT_OF_MEMORY_NOTE: "The graphics card didn't have enough free memory",
+}
+_DIDNT_WORK = "The graphics card didn't work"
+
+
+def cpu_at_start_note(note: str) -> str:
+    """The sentence for a book that starts on the CPU with the premium voice (``"cpu"``),
+    from AutoKokoro's ``note`` for why the card wasn't used. It says the CPU is much slower:
+    the premium voice there is many times slower than on a card, and AutoKokoro's own notes
+    say only "used the CPU"."""
+    why = _WHY_AT_START.get(note, _DIDNT_WORK)
+    return f"{why}, so Tomecast used the premium voice on the CPU, which is much slower."
+
+
+def stopped_at_start_note(note: str) -> str:
+    """The sentence for a book stopped (``"stop"``) as it starts, from AutoKokoro's ``note``
+    for why the card wasn't used: the card never worked in this run, so it didn't "stop
+    working", and nothing was voiced in it. "This time": a book picked up again has pieces
+    from earlier runs, which are kept."""
+    why = _WHY_AT_START.get(note, _DIDNT_WORK)
+    return f"{why}, so Tomecast stopped before voicing anything this time."
+
+
 # How the notes name the premium voice (the listen-back check's note, for one).
 VOICE_NAME = "the premium voice"
 
@@ -500,8 +527,13 @@ class AutoMing(MingServer, AutoKokoro):
     def _use_cpu(self, note: str, *, fell_back: bool = True) -> None:
         """As the book starts, the card didn't work or isn't there (AutoKokoro would use the
         CPU). The premium voice isn't offered without a card, so either is the card failing."""
-        if self.switched_to is not None or self.if_card_fails == "cpu":
-            super()._use_cpu(note, fell_back=fell_back)
+        if self.switched_to is not None:
+            super()._use_cpu(note, fell_back=fell_back)  # Kokoro, as AutoKokoro does
+            return
+        if self.if_card_fails == "cpu":
+            # The premium voice on the CPU is much slower than AutoKokoro's "used the CPU"
+            # says: say so, with why the card wasn't used.
+            super()._use_cpu(cpu_at_start_note(note), fell_back=fell_back)
             return
         self._card_failed(note, at_start=True)
 
@@ -521,7 +553,8 @@ class AutoMing(MingServer, AutoKokoro):
     def _card_failed(self, reason: str, *, at_start: bool) -> None:
         if self.if_card_fails == "stop":
             self._stop_process()
-            raise CardStopped(STOPPED_NOTE)
+            # As the book starts, the card never worked: "stopped working" would be wrong.
+            raise CardStopped(stopped_at_start_note(reason) if at_start else STOPPED_NOTE)
         if self.if_card_fails == "cpu":
             self._ming_on_cpu()
             return
