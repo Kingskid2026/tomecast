@@ -2,18 +2,23 @@
 
 import io
 import re
+import time
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from xml.sax.saxutils import escape
 
 import pytest
 from docx import Document
+from docx.opc.constants import CONTENT_TYPE as CT
 from docx.opc.constants import RELATIONSHIP_TYPE as RT
 from docx.opc.packuri import PackURI
 from docx.opc.part import Part
 from docx.oxml import parse_xml
 from docx.oxml.ns import nsdecls
 from docx.shared import Inches
+from epub_factory import DEFLATE64, break_checksum, damage_file, mark_compression
 from format_factory import (
     ALICE_1,
     ALICE_2,
@@ -32,7 +37,7 @@ from format_factory import (
 
 from tomecast.book import MARKER_END, MARKER_START, Role
 from tomecast.cleanup import CleanupOptions, clean
-from tomecast.readers import InvalidEbookError, docx, read_docx
+from tomecast.readers import InvalidEbookError, _markup, docx, read_docx
 
 
 def _chapter_items() -> list[tuple[str, str]]:
@@ -213,7 +218,10 @@ def test_a_zip_bomb_is_refused_before_it_is_expanded(tmp_path: Path) -> None:
     path = zip_bomb(tmp_path / "bomb.docx", member="word/document.xml", size=70 * 1024 * 1024)
     assert path.stat().st_size < 1024 * 1024  # a small file that claims to be huge
 
-    with pytest.raises(InvalidEbookError, match=r"too large to read safely"):
+    with pytest.raises(
+        InvalidEbookError,
+        match=r"^word/document\.xml is too large to read safely \(possible zip bomb\)$",
+    ):
         read_docx(path)
 
 
@@ -817,3 +825,1059 @@ def test_a_notes_part_that_is_not_xml_is_refused(tmp_path: Path) -> None:
 
     with pytest.raises(InvalidEbookError, match="isn't well-formed XML"):
         read_docx(path)
+
+
+# --- Damaged files and XML entities --------------------------------------------------------
+
+
+def _rewrite_part(path: Path, name: str, change: Callable[[bytes], bytes]) -> Path:
+    """Rewrite one part of a DOCX."""
+    with zipfile.ZipFile(path) as original:
+        contents = [(info, original.read(info)) for info in original.infolist()]
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as rewritten:
+        for info, data in contents:
+            rewritten.writestr(info, change(data) if info.filename == name else data)
+    return path
+
+
+def _with_body(path: Path, body: str) -> Path:
+    """Replace the paragraphs of a DOCX's document with ``body`` (WordprocessingML)."""
+
+    def replace(xml: bytes) -> bytes:
+        start = xml.index(b"<w:body>") + len(b"<w:body>")
+        return xml[:start] + body.encode("utf-8") + xml[xml.index(b"<w:sectPr", start) :]
+
+    return _rewrite_part(path, "word/document.xml", replace)
+
+
+def _paragraph(text: str, style: str = "") -> str:
+    properties = f'<w:pPr><w:pStyle w:val="{style}"/></w:pPr>' if style else ""
+    return f"<w:p>{properties}<w:r><w:t>{escape(text)}</w:t></w:r></w:p>"
+
+
+@pytest.mark.parametrize(
+    "doctype",
+    [
+        '<!DOCTYPE w:document [<!ENTITY hero "the brave knight Sir Galahad">]>',
+        '<!DOCTYPE w:document [<!ENTITY hero SYSTEM "file:///etc/hostname">]>',
+        '<!DOCTYPE w:document SYSTEM "entities.dtd">',
+    ],
+    ids=["text-entity", "file-entity", "outside-dtd"],
+)
+def test_a_document_that_defines_xml_entities_is_refused(tmp_path: Path, doctype: str) -> None:
+    """python-docx doesn't expand entities, so the text of each reference would be lost:
+    "Alpha &hero; rode out at dawn." was read as "Alpha". Word never writes one, so a book that
+    uses one is refused, whether its DOCTYPE defines it or leaves it to another file."""
+    path = build_docx(tmp_path / "book.docx", [("Normal", "PLACEHOLDER")])
+    _rewrite_part(
+        path,
+        "word/document.xml",
+        lambda xml: (
+            xml.replace(b"<w:document", f"{doctype}\n<w:document".encode(), 1)
+            .replace(b"PLACEHOLDER", b"Alpha &hero; rode out at dawn.")
+            # A standalone document can't use an entity another file defines: libxml2 refuses
+            # it, and so does python-docx.
+            .replace(b" standalone='yes'", b"", 1)
+        ),
+    )
+
+    with pytest.raises(
+        InvalidEbookError,
+        match=r"^book\.docx uses XML entities in word/document\.xml, which Tomecast doesn't "
+        "read$",
+    ):
+        read_docx(path)
+
+
+def _use_an_entity_in_styles(xml: bytes) -> bytes:
+    """Styles whose DOCTYPE defines an entity that a style's description uses."""
+    xml = xml.replace(b"<w:styles", b'<!DOCTYPE w:styles [<!ENTITY x "y">]>\n<w:styles', 1)
+    return xml.replace(b"</w:styles>", b"<w:latentStyles>&x;</w:latentStyles></w:styles>", 1)
+
+
+def test_entities_in_any_part_python_docx_parses_are_refused(tmp_path: Path) -> None:
+    path = build_docx(tmp_path / "book.docx", [("Normal", "Text.")])
+    _rewrite_part(path, "word/styles.xml", _use_an_entity_in_styles)
+
+    with pytest.raises(InvalidEbookError, match=r"uses XML entities in word/styles\.xml"):
+        read_docx(path)
+
+
+def test_entities_in_relationships_are_refused(tmp_path: Path) -> None:
+    """python-docx parses the relationships as XML whatever their type says. libxml2 leaves an
+    entity that another file defines out of an attribute, so "styl&x;es.xml" would be read as
+    "styles.xml" without a word."""
+    path = build_docx(tmp_path / "book.docx", [("Normal", "Text.")])
+    _rewrite_part(
+        path,
+        "word/_rels/document.xml.rels",
+        lambda xml: (
+            xml.replace(
+                b"<Relationships", b'<!DOCTYPE Relationships SYSTEM "rels.dtd">\n<Relationships', 1
+            )
+            .replace(b'Target="styles.xml"', b'Target="styl&x;es.xml"', 1)
+            .replace(b" standalone='yes'", b"", 1)
+        ),
+    )
+
+    with pytest.raises(
+        InvalidEbookError, match=r"uses XML entities in word/_rels/document\.xml\.rels"
+    ):
+        read_docx(path)
+
+
+def _all_text(book: Any) -> list[str]:
+    """Every line of a book as found, notes included, in order."""
+    return [line for chapter in book.raw for block in chapter.blocks for line in block.lines]
+
+
+_UNUSED_DOCTYPES = [
+    pytest.param("<!DOCTYPE {root}>", id="plain"),
+    pytest.param('<!DOCTYPE {root} [<!ENTITY hero "the hero">]>', id="unused-entity"),
+    pytest.param('<!DOCTYPE {root} SYSTEM "outside.dtd">', id="outside-dtd"),
+    pytest.param(
+        '<!DOCTYPE {root} PUBLIC "-//Tomecast//DTD Test//EN" "test.dtd" '
+        "[ <!ENTITY hero SYSTEM 'hero.txt'> <!-- Who rides out. --> <?tool keep?> ]>",
+        id="unused-file-entity-and-comments",
+    ),
+]
+
+
+@pytest.mark.parametrize("doctype", _UNUSED_DOCTYPES)
+@pytest.mark.parametrize(
+    ("part", "root"),
+    [("word/document.xml", "w:document"), ("word/styles.xml", "w:styles")],
+    ids=["document", "styles"],
+)
+def test_a_doctype_that_no_text_uses_doesnt_refuse_the_book(
+    tmp_path: Path, doctype: str, part: str, root: str
+) -> None:
+    """A DOCTYPE that only defines entities, or names an outside DTD, changes nothing, so a
+    book whose parts have one, but use no entity, is read in full. (They were refused as
+    "defines XML entities", though nothing did.)"""
+    path = tmp_path / "book.docx"
+    document = Document()
+    document.add_heading("Chapter 1", level=1)
+    document.add_paragraph("The river ran fast and cold under the bridge.")
+    document.save(str(path))
+    _rewrite_part(
+        path,
+        part,
+        lambda xml: xml.replace(
+            f"<{root}".encode(), f"{doctype.format(root=root)}\n<{root}".encode(), 1
+        ),
+    )
+
+    book = read_docx(path)
+
+    assert titles_of(book) == ["Chapter 1"]
+    assert paragraphs_of(book) == [["The river ran fast and cold under the bridge."]]
+
+
+@pytest.mark.parametrize("doctype", _UNUSED_DOCTYPES)
+def test_notes_with_a_doctype_that_no_text_uses_are_read_in_full(
+    tmp_path: Path, doctype: str
+) -> None:
+    """The reader checks the notes it parses itself the same way: a DOCTYPE that only defines
+    entities doesn't refuse the book, and every note is read."""
+    path = _book_with_notes(tmp_path)
+    expected = _all_text(read_docx(path))
+    _rewrite_part(
+        path,
+        "word/footnotes.xml",
+        lambda xml: xml.replace(
+            b"<w:footnotes", f"{doctype.format(root='w:footnotes')}\n<w:footnotes".encode(), 1
+        ),
+    )
+
+    book = read_docx(path)
+
+    assert _all_text(book) == expected
+    assert any(FOOTNOTE in line for line in expected)
+    assert any(ENDNOTE in line for line in expected)
+
+
+def test_an_entity_a_doctype_defines_is_expanded_in_an_attribute(tmp_path: Path) -> None:
+    """libxml2 expands an entity the DOCTYPE defines in an attribute, so it loses nothing
+    there, and the book is read: the style that makes the heading comes through the entity."""
+    path = build_docx(tmp_path / "book.docx", [("Heading 1", "Chapter 1"), ("Normal", "Text.")])
+    _rewrite_part(
+        path,
+        "word/document.xml",
+        lambda xml: xml.replace(
+            b"<w:document", b'<!DOCTYPE w:document [<!ENTITY h "Heading1">]>\n<w:document', 1
+        ).replace(b'w:val="Heading1"', b'w:val="&h;"', 1),
+    )
+
+    book = read_docx(path)
+
+    assert titles_of(book) == ["Chapter 1"]
+    assert paragraphs_of(book) == [["Text."]]
+
+
+def _with_doctype(root: str, subset: str) -> Callable[[bytes], bytes]:
+    """Put a DOCTYPE with an internal subset before a part's root element."""
+    return lambda xml: xml.replace(
+        f"<{root}".encode(), f"<!DOCTYPE {root} [{subset}]>\n<{root}".encode(), 1
+    )
+
+
+_NOT_READ = "that could change its text, which Tomecast doesn't read$"
+
+
+@pytest.mark.parametrize(
+    ("part", "kind", "note_type"),
+    [
+        ("word/footnotes.xml", "footnote", "separator"),
+        ("word/footnotes.xml", "footnote", "continuationNotice"),
+        ("word/endnotes.xml", "endnote", "separator"),
+    ],
+)
+def test_a_doctype_that_gives_every_note_a_type_is_refused(
+    tmp_path: Path, part: str, kind: str, note_type: str
+) -> None:
+    """libxml2 gives an attribute the default its DOCTYPE declares, though it loads no DTD, so
+    every note without a w:type was taken for a separator line, which isn't read: the notes
+    were lost without a word, while the text kept their markers."""
+    path = _book_with_notes(tmp_path)
+    _rewrite_part(
+        path,
+        part,
+        _with_doctype(f"w:{kind}s", f'<!ATTLIST w:{kind} w:type CDATA "{note_type}">'),
+    )
+
+    with pytest.raises(
+        InvalidEbookError, match=rf"^notes\.docx has a DOCTYPE in {re.escape(part)} {_NOT_READ}"
+    ):
+        read_docx(path)
+
+
+@pytest.mark.parametrize(
+    ("part", "root", "subset"),
+    [
+        # The text after each note reference was taken for the note's own mark, and dropped.
+        pytest.param(
+            "word/document.xml",
+            "w:document",
+            '<!ATTLIST w:footnoteReference w:customMarkFollows CDATA "1">',
+            id="default-in-the-document",
+        ),
+        # Every note was put in another namespace, where its w:id isn't, so none was found.
+        pytest.param(
+            "word/footnotes.xml",
+            "w:footnotes",
+            '<!ATTLIST w:footnote xmlns:w CDATA "urn:elsewhere">',
+            id="namespace",
+        ),
+        pytest.param(
+            "word/footnotes.xml",
+            "w:footnotes",
+            "<!ENTITY % separator \"<!ATTLIST w:footnote w:type CDATA 'separator'>\"> %separator;",
+            id="parameter-entity",
+        ),
+        # libxml2 still applies the declarations after one it can't read.
+        pytest.param(
+            "word/footnotes.xml",
+            "w:footnotes",
+            '%outside; <!ATTLIST w:footnote w:type CDATA "separator">',
+            id="after-an-outside-parameter-entity",
+        ),
+        pytest.param(
+            "word/_rels/document.xml.rels",
+            "Relationships",
+            '<!ATTLIST Relationship TargetMode CDATA "External">',
+            id="relationships",
+        ),
+        pytest.param(
+            "[Content_Types].xml",
+            "Types",
+            '<!ATTLIST Override ContentType CDATA "image/png">',
+            id="content-types",
+        ),
+        # Harmless, but only what is known to be harmless is read.
+        pytest.param(
+            "word/styles.xml", "w:styles", '<!NOTATION gif SYSTEM "image/gif">', id="notation"
+        ),
+        pytest.param(
+            "word/footnotes.xml",
+            "w:footnotes",
+            '<!ENTITY hero "the %hero;">',
+            id="parameter-entity-in-an-entity",
+        ),
+    ],
+)
+def test_a_doctype_that_does_more_than_define_entities_is_refused(
+    tmp_path: Path, part: str, root: str, subset: str
+) -> None:
+    """A DOCTYPE may do more than define entities, and libxml2 applies it all as python-docx
+    and the reader parse a part, so anything else in one refuses the book."""
+    path = _book_with_notes(tmp_path)
+    _rewrite_part(path, part, _with_doctype(root, subset))
+
+    with pytest.raises(
+        InvalidEbookError, match=rf"^notes\.docx has a DOCTYPE in {re.escape(part)} {_NOT_READ}"
+    ):
+        read_docx(path)
+
+
+def test_a_doctype_that_makes_the_space_between_words_layout_is_refused(tmp_path: Path) -> None:
+    """python-docx drops the whitespace between elements as layout, and a DOCTYPE that says
+    w:t holds only elements makes a space run that: "Alpha rode out at dawn." was read as
+    "Alpharode out at dawn." """
+    path = build_docx(tmp_path / "book.docx", [("Normal", "Text.")])
+    _with_body(
+        path,
+        "<w:p><w:r><w:t>Alpha</w:t></w:r><w:r><w:t> </w:t></w:r>"
+        "<w:r><w:t>rode out at dawn.</w:t></w:r></w:p>",
+    )
+    assert paragraphs_of(read_docx(path)) == [["Alpha rode out at dawn."]]
+    _rewrite_part(path, "word/document.xml", _with_doctype("w:document", "<!ELEMENT w:t (w:x)*>"))
+
+    with pytest.raises(InvalidEbookError, match=r"^book\.docx has a DOCTYPE in word/document"):
+        read_docx(path)
+
+
+@pytest.mark.parametrize(
+    ("subset", "read"),
+    [("<!ENTITY hero 'the hero'>", True), ('<!ATTLIST w:p w:rsidR CDATA "00A1">', False)],
+    ids=["entity", "attribute-list"],
+)
+def test_a_doctype_after_a_byte_order_mark_is_checked_like_any_other(
+    tmp_path: Path, subset: str, *, read: bool
+) -> None:
+    """A byte-order mark before the XML declaration neither hides a DOCTYPE from the check nor
+    makes one that only defines entities refused."""
+    path = build_docx(tmp_path / "book.docx", [("Normal", "The river ran fast.")])
+    change = _with_doctype("w:document", subset)
+    _rewrite_part(path, "word/document.xml", lambda xml: b"\xef\xbb\xbf" + change(xml))
+
+    if read:
+        assert paragraphs_of(read_docx(path)) == [["The river ran fast."]]
+    else:
+        with pytest.raises(InvalidEbookError, match=_NOT_READ):
+            read_docx(path)
+
+
+def test_a_doctype_in_a_part_that_isnt_utf8_is_refused(tmp_path: Path) -> None:
+    """Word writes every part in UTF-8. In another encoding, the bytes of a DOCTYPE may not be
+    the characters they look like, so it can't be checked, and is refused. Without one, the
+    part is read as before."""
+    path = build_docx(tmp_path / "book.docx", [("Normal", "The river ran fast.")])
+
+    def utf16(xml: bytes) -> bytes:
+        text = xml.decode("utf-8").replace("encoding='UTF-8'", "encoding='UTF-16'", 1)
+        return text.encode("utf-16")
+
+    _rewrite_part(path, "word/document.xml", utf16)
+    assert paragraphs_of(read_docx(path)) == [["The river ran fast."]]
+    _rewrite_part(
+        path,
+        "word/document.xml",
+        lambda xml: utf16(_with_doctype("w:document", "")(xml.decode("utf-16").encode("utf-8"))),
+    )
+
+    with pytest.raises(InvalidEbookError, match=_NOT_READ):
+        read_docx(path)
+
+
+@pytest.mark.parametrize(
+    ("text", "items"),
+    [
+        ("<?xml version='1.0'?>\n<!DOCTYPE a>\n<a/>", []),
+        ('<!DOCTYPE a SYSTEM "x[y>z.dtd"><a/>', []),
+        ('<!DOCTYPE a [ <!ENTITY e "]>"> ]><a/>', ['<!ENTITY e "]>">']),
+        (
+            '<!-- <!DOCTYPE x> --><?pi <!DOCTYPE y>?><!DOCTYPE a [<!ATTLIST b c CDATA "d">]><a/>',
+            ['<!ATTLIST b c CDATA "d">'],
+        ),
+        (
+            '<!DOCTYPE a [<!-- <!ATTLIST b c CDATA "d"> --> %p; <?pi?>]><a/>',
+            ['<!-- <!ATTLIST b c CDATA "d"> -->', "%p;", "<?pi?>"],
+        ),
+        ("<a/>", None),  # no DOCTYPE
+        ('<!DOCTYPE a [<!ENTITY e "x">', None),  # not ended
+        ('<!DOCTYPE a SYSTEM "x.dtd', None),  # a quoted string not ended
+        ('<!DOCTYPE a [<!ENTITY e "x"> junk ]><a/>', None),  # not a declaration
+        ('<!DOCTYPE a [<!--x> <!ENTITY e "x">]><a/>', None),  # a comment not ended
+    ],
+)
+def test_the_doctype_subset_is_read_as_xml_reads_it(text: str, items: list[str] | None) -> None:
+    """Quoted strings, comments and processing instructions end where XML ends them, so no
+    item can hide another, and a DOCTYPE that can't be read isn't taken for an empty one."""
+    assert _markup.doctype_subset(text) == items
+
+
+def test_a_doctype_full_of_comments_that_never_end_is_refused_quickly(tmp_path: Path) -> None:
+    """Each "<!--x>" was read as a declaration once it was found to be a comment that never
+    ends, after looking for its end to the end of the part, so 100,000 of them (600 KB) took
+    minutes, and the time grew with the square of their number."""
+    path = build_docx(tmp_path / "book.docx", [("Normal", "The river ran fast.")])
+    _rewrite_part(path, "word/document.xml", _with_doctype("w:document", "<!--x>" * 100_000))
+    started = time.monotonic()
+
+    with pytest.raises(InvalidEbookError, match=_NOT_READ):
+        read_docx(path)
+    assert time.monotonic() - started < 5
+
+
+# A processing instruction in a DOCTYPE holding "]>", long enough to end past libxml2's first
+# 4 KB: its push parser fails there, though a parse of the whole part, as python-docx does it,
+# doesn't.
+_LONG_INSTRUCTION = f"<?note {'x' * 5000}]>{'x' * 5000}?>"
+
+
+def test_a_doctype_the_quick_look_cant_parse_is_still_checked(tmp_path: Path) -> None:
+    """A part was checked for a DOCTYPE by parsing only its start, a little at a time, and that
+    parser failed on this one, so the part wasn't checked: "Alpha &hero; rode out at dawn." was
+    read as "Alpha"."""
+    path = build_docx(tmp_path / "book.docx", [("Normal", "PLACEHOLDER")])
+    _rewrite_part(
+        path,
+        "word/document.xml",
+        lambda xml: _with_doctype("w:document", f'{_LONG_INSTRUCTION}<!ENTITY hero "the hero">')(
+            xml
+        ).replace(b"PLACEHOLDER", b"Alpha &hero; rode out at dawn."),
+    )
+
+    with pytest.raises(InvalidEbookError, match=r"^book\.docx uses XML entities in word/document"):
+        read_docx(path)
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16"])
+def test_a_doctype_is_found_where_the_quick_look_fails(encoding: str) -> None:
+    """In UTF-8 the DOCTYPE is found by reading what comes before it. In another encoding,
+    libxml2 looks, and parses the whole part when its quick look fails."""
+    declaration = f'<?xml version="1.0" encoding="{encoding.upper()}"?>'
+    doctype = f"<!DOCTYPE w:document [{_LONG_INSTRUCTION}]>"
+    root = f'<w:document xmlns:w="{_W_NAMESPACE}"/>'
+
+    assert docx._declares_doctype(f"{declaration}{doctype}{root}".encode(encoding))
+    assert not docx._declares_doctype(f"{declaration}{root}".encode(encoding))
+
+
+def _notes_under_an_html_root(note: bytes) -> Callable[[bytes], bytes]:
+    """Footnotes whose root is <html>, defining "&hero;": the reader keeps any child named
+    footnote, whatever the root."""
+
+    def change(xml: bytes) -> bytes:
+        start = xml.index(b"<w:footnotes")
+        tag_end = xml.index(b">", start) + 1
+        attributes = xml[start + len(b"<w:footnotes") : tag_end - 1]
+        inner = xml[tag_end : xml.index(b"</w:footnotes>")]
+        return (
+            b'<?xml version="1.0"?>\n<!DOCTYPE html [<!ENTITY hero "the hero">]>\n<html'
+            + attributes
+            + b">"
+            + inner.replace(FOOTNOTE.encode(), note)
+            + b"</html>"
+        )
+
+    return change
+
+
+def test_entities_in_notes_with_an_html_root_are_refused(tmp_path: Path) -> None:
+    """Notes are parsed as XML whatever their root, so an <html> root doesn't excuse them: the
+    first note was read as just "Alpha", losing "the hero rode out at dawn." without a word."""
+    path = _book_with_notes(tmp_path)
+    _rewrite_part(
+        path, "word/footnotes.xml", _notes_under_an_html_root(b"Alpha &hero; rode out at dawn.")
+    )
+
+    with pytest.raises(
+        InvalidEbookError,
+        match=r"^notes\.docx uses XML entities in word/footnotes\.xml, which Tomecast",
+    ):
+        read_docx(path)
+
+
+def test_notes_with_an_html_root_that_use_no_entity_are_read(tmp_path: Path) -> None:
+    path = _book_with_notes(tmp_path)
+    expected = _all_text(read_docx(path))
+    _rewrite_part(path, "word/footnotes.xml", _notes_under_an_html_root(FOOTNOTE.encode()))
+
+    assert _all_text(read_docx(path)) == expected
+
+
+def test_the_parts_python_docx_parses_are_known() -> None:
+    """The DOCTYPE check goes by the types python-docx parses as XML, so the book's text and
+    the styles that make its chapters must be among them."""
+    for content_type in (CT.WML_DOCUMENT_MAIN, CT.WML_STYLES, CT.OPC_CORE_PROPERTIES):
+        assert content_type.lower() in docx._PARSED_TYPES
+
+
+def _book_with_a_part(path: Path, name: str, media_type: str, reltype: str, data: bytes) -> Path:
+    """A short book with a part python-docx keeps as bytes, related to its document."""
+    document = Document()
+    document.add_heading("Chapter 1", level=1)
+    document.add_paragraph("The river ran fast and cold under the bridge.")
+    part = Part(PackURI(f"/{name}"), media_type, data, document.part.package)
+    document.part.relate_to(part, reltype)
+    document.save(str(path))
+    return path
+
+
+_DOCTYPE_PROPERTIES = (
+    b'<?xml version="1.0"?>\n<!DOCTYPE props SYSTEM "props.dtd">\n<props><p name="x">1</p></props>'
+)
+
+
+@pytest.mark.parametrize(
+    ("name", "media_type", "reltype"),
+    [
+        ("customXml/item9.xml", "application/xml", RT.CUSTOM_XML),
+        (
+            "word/charts/chart1.xml",
+            "application/vnd.openxmlformats-officedocument.drawingml.chart+xml",
+            RT.CHART,
+        ),
+        ("word/data/extra.xml", "application/octet-stream", RT.PACKAGE),
+    ],
+    ids=["custom-xml", "chart", "untyped"],
+)
+def test_a_doctype_in_a_part_python_docx_keeps_as_bytes_is_not_refused(
+    tmp_path: Path, name: str, media_type: str, reltype: str
+) -> None:
+    """python-docx parses only the parts it knows as XML, and keeps the others (custom XML,
+    charts, anything typed as bytes) as bytes, unparsed. An entity in one can't lose text, so
+    a DOCTYPE there doesn't refuse a book that reads in full."""
+    path = _book_with_a_part(tmp_path / "book.docx", name, media_type, reltype, _DOCTYPE_PROPERTIES)
+
+    book = read_docx(path)
+
+    assert titles_of(book) == ["Chapter 1"]
+    assert paragraphs_of(book) == [["The river ran fast and cold under the bridge."]]
+
+
+def test_an_orphan_part_with_a_doctype_is_not_refused(tmp_path: Path) -> None:
+    """A part nothing relates to isn't parsed at all."""
+    path = build_docx(tmp_path / "book.docx", [("Normal", "Text.")])
+    with zipfile.ZipFile(path, "a") as archive:
+        archive.writestr("customXml/item9.xml", _DOCTYPE_PROPERTIES)
+
+    assert paragraphs_of(read_docx(path)) == [["Text."]]
+
+
+@pytest.mark.parametrize(
+    "html",
+    [
+        b"<!DOCTYPE html>\n<body><p>Alpha rode out at dawn.</p></body>",
+        b"<!DOCTYPE html>\n<p>Alpha rode out at dawn.</p>",
+        b'<!DOCTYPE html><meta charset="utf-8"><p>Alpha rode out at dawn.</p>',
+        b'<!DOCTYPE html [<!ENTITY hero "out">]><body><p>Alpha rode &hero; at dawn.</p></body>',
+    ],
+    ids=["body", "paragraph", "meta", "entity"],
+)
+def test_imported_html_with_a_doctype_is_read(tmp_path: Path, html: bytes) -> None:
+    """Imported HTML isn't parsed as Word XML, and the markup reader expands its entities
+    itself, so its DOCTYPE isn't refused, though HTML5 leaves out the <html> tag."""
+    document = Document()
+    document.add_paragraph("Before.")
+    _import(document, "chunk1.htm", "text/html", html)
+    document.add_paragraph("After.")
+    path = tmp_path / "book.docx"
+    document.save(str(path))
+
+    assert paragraphs_of(read_docx(path)) == [["Before.", "Alpha rode out at dawn.", "After."]]
+
+
+@pytest.mark.parametrize("media_type", ["application/octet-stream", "application/x-unknown"])
+def test_imported_html_named_as_html_with_a_doctype_is_read(
+    tmp_path: Path, media_type: str
+) -> None:
+    """An imported file named .htm is read as HTML whatever its type. python-docx keeps a part
+    of a type it doesn't know as bytes, so its DOCTYPE isn't refused."""
+    document = Document()
+    document.add_paragraph("Before.")
+    _import(
+        document,
+        "chunk1.htm",
+        media_type,
+        b"<!DOCTYPE html>\n<body><p>Alpha rode out at dawn.</p></body>",
+    )
+    document.add_paragraph("After.")
+    path = tmp_path / "alt-octet.docx"
+    document.save(str(path))
+
+    assert paragraphs_of(read_docx(path)) == [["Before.", "Alpha rode out at dawn.", "After."]]
+
+
+def test_imported_plain_text_that_starts_with_a_doctype_is_read(tmp_path: Path) -> None:
+    """Imported plain text is read as text, never parsed as XML: a listing in a programming
+    book may start with an XML prolog and a DOCTYPE."""
+    listing = '<?xml version="1.0"?>\n<!DOCTYPE note [<!ENTITY who "Alice">]>\n<note>&who;</note>'
+    document = Document()
+    document.add_paragraph("Before.")
+    _import(document, "listing.txt", "text/plain", listing.encode())
+    document.add_paragraph("After.")
+    path = tmp_path / "book.docx"
+    document.save(str(path))
+
+    assert paragraphs_of(read_docx(path)) == [["Before.", *listing.split("\n"), "After."]]
+
+
+def test_entities_in_notes_whose_type_says_they_are_imported_html_are_refused(
+    tmp_path: Path,
+) -> None:
+    """python-docx doesn't parse a part typed as HTML, so it isn't checked as the file is
+    opened. But the reader parses the notes as Word XML whatever their part's type says, so
+    notes typed as HTML are checked when they're read."""
+    path = _book_with_notes(tmp_path)
+    _rewrite_part(
+        path,
+        "[Content_Types].xml",
+        lambda xml: re.sub(
+            rb'(PartName="/word/footnotes.xml" ContentType=")[^"]*"', rb'\1text/html"', xml
+        ),
+    )
+    _rewrite_part(
+        path,
+        "word/footnotes.xml",
+        lambda xml: (
+            b'<!DOCTYPE w:footnotes [<!ENTITY hero "Sir Galahad">]>'
+            + xml[xml.index(b"<w:footnotes") :].replace(
+                FOOTNOTE.encode(), b"The &hero; rode out at dawn."
+            )
+        ),
+    )
+
+    with pytest.raises(
+        InvalidEbookError,
+        match=r"^notes\.docx uses XML entities in word/footnotes\.xml, which Tomecast",
+    ):
+        read_docx(path)
+
+
+def test_a_part_typed_as_html_that_python_docx_parses_is_still_checked(tmp_path: Path) -> None:
+    """A part is checked if any type it's given is one python-docx parses. It takes the last of
+    two, so styles typed as HTML and then as Word's styles are parsed as XML, and are checked."""
+    path = build_docx(tmp_path / "book.docx", [("Normal", "Text.")])
+    _rewrite_part(
+        path,
+        "[Content_Types].xml",
+        lambda xml: xml.replace(
+            b"<Override ",
+            b'<Override PartName="/word/styles.xml" ContentType="text/html"/><Override ',
+            1,
+        ),
+    )
+    _rewrite_part(path, "word/styles.xml", _use_an_entity_in_styles)
+
+    with pytest.raises(InvalidEbookError, match=r"uses XML entities in word/styles\.xml"):
+        read_docx(path)
+
+
+def test_a_picture_with_a_doctype_is_not_refused(tmp_path: Path) -> None:
+    """An SVG picture often has a DOCTYPE. It's a picture, not text, so it isn't checked."""
+    path = build_docx(tmp_path / "book.docx", [("Normal", "Text.")])
+    _rewrite_part(
+        path,
+        "[Content_Types].xml",
+        lambda xml: xml.replace(
+            b"<Default ", b'<Default Extension="svg" ContentType="image/svg+xml"/><Default ', 1
+        ),
+    )
+    svg = (
+        b'<?xml version="1.0"?><!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" '
+        b'"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg/>'
+    )
+    with zipfile.ZipFile(path, "a") as archive:
+        archive.writestr("word/media/logo.svg", svg)
+
+    assert paragraphs_of(read_docx(path)) == [["Text."]]
+
+
+@pytest.mark.parametrize("damage", [break_checksum, damage_file])
+def test_a_damaged_picture_doesnt_stop_the_text(
+    tmp_path: Path, damage: Callable[[Path, str], Path]
+) -> None:
+    """python-docx loads every part, so a damaged picture made the whole file "not a zip file".
+    The text is read without it, and a damaged cover is no cover."""
+    path = build_docx(tmp_path / "book.docx", _chapter_items(), picture=(png(600, 900), 4, 6))
+    assert read_docx(path).cover is not None
+    with zipfile.ZipFile(path) as archive:
+        picture = next(name for name in archive.namelist() if name.startswith("word/media/"))
+
+    book = read_docx(damage(path, picture))
+
+    assert titles_of(book) == [title for title, _ in CHAPTERS]
+    assert paragraphs_of(book) == [list(paragraphs) for _, paragraphs in CHAPTERS]
+    assert book.cover is None
+
+
+def test_a_picture_compressed_in_a_way_zipfile_cant_read_doesnt_stop_the_text(
+    tmp_path: Path,
+) -> None:
+    """A picture compressed with Deflate64 can't be read, so it's left out like a damaged one.
+    The copy made without it is written so zipfile can write it: it can't write Deflate64
+    either, so copying the picture's compression raised NotImplementedError."""
+    path = build_docx(tmp_path / "book.docx", _chapter_items(), picture=(png(600, 900), 4, 6))
+    with zipfile.ZipFile(path) as archive:
+        picture = next(name for name in archive.namelist() if name.startswith("word/media/"))
+
+    book = read_docx(mark_compression(path, picture, DEFLATE64))
+
+    assert paragraphs_of(book) == [list(paragraphs) for _, paragraphs in CHAPTERS]
+    assert book.cover is None
+
+
+def test_a_part_that_holds_text_compressed_in_a_way_zipfile_cant_read_is_refused(
+    tmp_path: Path,
+) -> None:
+    path = build_docx(tmp_path / "book.docx", _chapter_items())
+
+    with pytest.raises(
+        InvalidEbookError,
+        match=r"^book\.docx can't be read: word/document\.xml is compressed in a way Tomecast "
+        "can't read$",
+    ):
+        read_docx(mark_compression(path, "word/document.xml", DEFLATE64))
+
+
+@pytest.mark.parametrize(
+    ("damage", "problem"),
+    [(break_checksum, "fails its checksum"), (damage_file, "can't be decompressed")],
+)
+@pytest.mark.parametrize("part", ["word/document.xml", "word/styles.xml"])
+def test_a_damaged_part_that_holds_text_is_refused_by_name(
+    tmp_path: Path, damage: Callable[[Path, str], Path], problem: str, part: str
+) -> None:
+    path = damage(build_docx(tmp_path / "book.docx", _chapter_items()), part)
+
+    with pytest.raises(
+        InvalidEbookError, match=rf"^book\.docx is damaged: {re.escape(part)} {problem}$"
+    ):
+        read_docx(path)
+
+
+# --- Limits on markup ----------------------------------------------------------------------
+
+
+def test_dense_markup_is_refused_before_it_is_parsed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """16 MB of one-letter paragraphs, in an 85 KB file, took 450 MB to read. With the real
+    limits, a document of 2.1 million tags is refused before python-docx opens it."""
+    path = _with_body(
+        build_docx(tmp_path / "dense.docx", [("Normal", "Text.")]),
+        "<w:p><w:r><w:t>a</w:t></w:r></w:p>" * 350_000,
+    )
+    assert path.stat().st_size < 200_000
+
+    def open_document(source: object) -> None:
+        raise AssertionError("python-docx opened it")
+
+    monkeypatch.setattr(docx, "Document", open_document)
+
+    with pytest.raises(
+        InvalidEbookError, match=r"^dense\.docx has more text than Tomecast can read safely$"
+    ):
+        read_docx(path)
+
+
+def test_many_attributes_are_refused_before_they_are_parsed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """python-docx keeps every part's tree, and each attribute in it takes about 240 bytes:
+    64 MB of short attributes, with few tags, took 1.9 GB. With the real limits, 2.6 million
+    attributes are refused before python-docx opens the file."""
+    attributes = "".join(f' a{n}=""' for n in range(2_000))
+    path = _with_body(
+        build_docx(tmp_path / "attributes.docx", [("Normal", "Text.")]),
+        f"<w:p{attributes}><w:r><w:t>a</w:t></w:r></w:p>" * 1_300,
+    )
+
+    def open_document(source: object) -> None:
+        raise AssertionError("python-docx opened it")
+
+    monkeypatch.setattr(docx, "Document", open_document)
+
+    with pytest.raises(
+        InvalidEbookError, match=r"^attributes\.docx has more text than Tomecast can read safely$"
+    ):
+        read_docx(path)
+
+
+def test_too_many_attributes_in_all_are_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(docx, "MAX_ATTRIBUTES", 30_000)  # the empty document has 22,000
+    path = _with_body(build_docx(tmp_path / "book.docx", []), _word_paragraph("Text.") * 1_000)
+
+    with pytest.raises(InvalidEbookError, match="has more text than Tomecast can read safely"):
+        read_docx(path)
+
+
+def test_too_much_markup_in_all_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(docx, "MAX_MARKUP_BYTES", 900_000)  # the empty document's is 820 KB
+    path = _with_body(build_docx(tmp_path / "book.docx", []), _paragraph("word " * 20_000))
+
+    with pytest.raises(
+        InvalidEbookError, match=r"^book\.docx has more text than Tomecast can read safely$"
+    ):
+        read_docx(path)
+
+
+def test_too_many_tags_are_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_markup, "MAX_TAGS", 30_000)  # the empty document has 25,000
+    path = _with_body(build_docx(tmp_path / "book.docx", []), _paragraph("a") * 2_000)
+
+    with pytest.raises(InvalidEbookError, match="has more text than Tomecast can read safely"):
+        read_docx(path)
+
+
+def test_pictures_dont_count_toward_the_limits_on_markup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(docx, "MAX_MARKUP_BYTES", 900_000)
+    path = build_docx(tmp_path / "book.docx", [("Normal", "Text.")])
+    with zipfile.ZipFile(path, "a") as archive:
+        archive.writestr("word/media/big.png", png(1, 1) + b"<" * 1_000_000)
+
+    assert paragraphs_of(read_docx(path)) == [["Text."]]
+
+
+def test_base64_in_text_counts_toward_the_limit_on_markup_in_all(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Base64 that's text is text the reader keeps, so it counts toward the book's limit: a
+    482 KB DOCX of eight parts of it in <w:t> took 915 MB to read when it didn't."""
+    monkeypatch.setattr(docx, "MAX_MARKUP_BYTES", 900_000)  # the empty document's is 820 KB
+    text = "data:text/plain;base64," + "QUJD" * 25_000
+    path = _with_body(build_docx(tmp_path / "book.docx", []), _paragraph(text))
+
+    with pytest.raises(
+        InvalidEbookError, match=r"^book\.docx has more text than Tomecast can read safely$"
+    ):
+        read_docx(path)
+
+
+def _tags(path: Path, *, leave_out: str = "") -> int:
+    """The tags (their "<") in every part of a DOCX but its pictures and ``leave_out``."""
+    with zipfile.ZipFile(path) as archive:
+        return sum(
+            archive.read(info).count(b"<")
+            for info in archive.infolist()
+            if not info.filename.startswith("word/media/") and info.filename != leave_out
+        )
+
+
+@pytest.mark.parametrize("imports", [1, 2])
+def test_an_imported_file_counts_each_time_it_is_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, imports: int
+) -> None:
+    """Each w:altChunk that points to a file reads it again, so a file of 1 MB pointed to by a
+    thousand would be a gigabyte of text, counted as 1 MB. It counts each time it's read, and
+    only once when it's read once."""
+    html = "<html><body>" + "<p>a</p>" * 2_000 + "</body></html>"
+    document = Document()
+    part = Part(PackURI("/word/chunk.htm"), "text/html", html.encode(), document.part.package)
+    rid = document.part.relate_to(part, RT.A_F_CHUNK)
+    for _ in range(imports):
+        _add_to_body(document, f"<w:altChunk {nsdecls('w', 'r')} r:id='{rid}'/>")
+    path = tmp_path / "book.docx"
+    document.save(str(path))
+    monkeypatch.setattr(_markup, "MAX_TAGS", _tags(path) + html.count("<") // 2)
+
+    if imports == 1:
+        assert paragraphs_of(read_docx(path)) == [["a"] * 2_000]
+    else:
+        with pytest.raises(InvalidEbookError, match="has more text than Tomecast can read safely"):
+            read_docx(path)
+
+
+def _notes_typed_as_a_picture(path: Path) -> Path:
+    """Give a DOCX's footnotes part a picture's type in [Content_Types].xml."""
+    _rewrite_part(
+        path,
+        "[Content_Types].xml",
+        lambda xml: re.sub(
+            rb'(PartName="/word/footnotes.xml" ContentType=")[^"]*"', rb'\1image/png"', xml
+        ),
+    )
+    with zipfile.ZipFile(path) as archive:
+        types = archive.read("[Content_Types].xml")
+    assert b'/word/footnotes.xml" ContentType="image/png"' in types
+    return path
+
+
+def test_notes_in_a_part_whose_type_says_it_is_a_picture_still_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The notes are parsed whatever their part's type says, so they count toward the limits
+    even when it says they're a picture, and aren't counted before python-docx opens the book."""
+    path = _notes_typed_as_a_picture(_book_with_notes(tmp_path))
+    assert FOOTNOTE in str(read_docx(path).raw)  # they're read
+    notes = "".join(
+        f"<w:footnote w:id='{n}'><w:p><w:r><w:t>a</w:t></w:r></w:p></w:footnote>"
+        for n in range(10, 2_010)
+    )
+    _rewrite_part(
+        path,
+        "word/footnotes.xml",
+        lambda xml: xml.replace(b"</w:footnotes>", notes.encode() + b"</w:footnotes>"),
+    )
+    with zipfile.ZipFile(path) as archive:
+        footnotes = archive.read("word/footnotes.xml").count(b"<")
+    monkeypatch.setattr(
+        _markup, "MAX_TAGS", _tags(path, leave_out="word/footnotes.xml") + footnotes // 2
+    )
+
+    with pytest.raises(InvalidEbookError, match="has more text than Tomecast can read safely"):
+        read_docx(path)
+
+
+def test_entities_in_notes_whose_type_says_they_are_a_picture_are_refused(
+    tmp_path: Path,
+) -> None:
+    """The notes' DOCTYPE isn't checked with the parts that hold text, since their type says
+    they're a picture, so it's checked when they're read: the text after "&hero;" would be
+    lost."""
+    path = _notes_typed_as_a_picture(_book_with_notes(tmp_path))
+    _rewrite_part(
+        path,
+        "word/footnotes.xml",
+        lambda xml: (
+            b'<!DOCTYPE w:footnotes [<!ENTITY hero "Sir Galahad">]>'
+            + xml[xml.index(b"<w:footnotes") :].replace(
+                FOOTNOTE.encode(), b"The &hero; rode out at dawn."
+            )
+        ),
+    )
+
+    with pytest.raises(
+        InvalidEbookError,
+        match=r"^notes\.docx uses XML entities in word/footnotes\.xml, which Tomecast",
+    ):
+        read_docx(path)
+
+
+@pytest.mark.parametrize("media_type", ["image/png", "text/html"])
+def test_notes_python_docx_doesnt_parse_are_checked_for_any_doctype_as_they_are_read(
+    tmp_path: Path, media_type: str
+) -> None:
+    """Notes typed as a picture or as HTML are parsed only by the reader, and their DOCTYPE is
+    checked then, for all it can do, not only for entities: one that makes every note a
+    separator line lost them all."""
+    path = _book_with_notes(tmp_path)
+    _rewrite_part(
+        path,
+        "[Content_Types].xml",
+        lambda xml: re.sub(
+            rb'(PartName="/word/footnotes.xml" ContentType=")[^"]*"',
+            rb"\g<1>" + media_type.encode() + b'"',
+            xml,
+        ),
+    )
+    with zipfile.ZipFile(path) as archive:
+        types = archive.read("[Content_Types].xml")
+    assert f'/word/footnotes.xml" ContentType="{media_type}"'.encode() in types
+    _rewrite_part(
+        path,
+        "word/footnotes.xml",
+        _with_doctype("w:footnotes", '<!ATTLIST w:footnote w:type CDATA "separator">'),
+    )
+
+    with pytest.raises(
+        InvalidEbookError, match=rf"^notes\.docx has a DOCTYPE in word/footnotes\.xml {_NOT_READ}"
+    ):
+        read_docx(path)
+
+
+def test_a_part_given_two_types_counts_if_either_is_markup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """python-docx takes the last type a crafted [Content_Types].xml gives a part. So the
+    document, typed first as a picture and then as Word's document, is markup, and dense
+    markup in it is still refused before python-docx opens the file."""
+    path = _with_body(
+        build_docx(tmp_path / "dense.docx", [("Normal", "Text.")]),
+        "<w:p><w:r><w:t>a</w:t></w:r></w:p>" * 350_000,
+    )
+    _rewrite_part(
+        path,
+        "[Content_Types].xml",
+        lambda xml: xml.replace(
+            b"<Override ",
+            b'<Override PartName="/word/document.xml" ContentType="image/png"/><Override ',
+            1,
+        ),
+    )
+
+    def open_document(source: object) -> None:
+        raise AssertionError("python-docx opened it")
+
+    monkeypatch.setattr(docx, "Document", open_document)
+
+    with pytest.raises(
+        InvalidEbookError, match=r"^dense\.docx has more text than Tomecast can read safely$"
+    ):
+        read_docx(path)
+
+
+def _word_paragraph(text: str, style: str = "", *, runs: int = 1) -> str:
+    """A paragraph with the markup Word writes around it: IDs and revision marks, and the
+    formatting of the paragraph and of each run (``text`` is split into ``runs`` runs)."""
+    font = (
+        '<w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" '
+        'w:cs="Times New Roman"/><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr>'
+    )
+    words = text.split(" ")
+    size = -(-len(words) // runs)
+    pieces = [" ".join(words[start : start + size]) for start in range(0, len(words), size)]
+    style_xml = f'<w:pStyle w:val="{style}"/>' if style else ""
+    return (
+        '<w:p w14:paraId="1F2E3D4C" w14:textId="5B6A7988" w:rsidR="00A12B3C" '
+        'w:rsidRDefault="00A12B3C" w:rsidP="00D45E6F"><w:pPr>'
+        f'{style_xml}<w:spacing w:after="0" w:line="360" w:lineRule="auto"/>'
+        f'<w:ind w:firstLine="720"/><w:jc w:val="both"/>{font}</w:pPr>'
+        + "".join(
+            f'<w:r w:rsidRPr="00C67D8E">{font}<w:t xml:space="preserve">'
+            f"{escape(piece)}{' ' if n < len(pieces) - 1 else ''}</w:t></w:r>"
+            for n, piece in enumerate(pieces)
+        )
+        + "</w:p>"
+    )
+
+
+def test_a_long_book_written_in_word_is_read_completely(tmp_path: Path) -> None:
+    """Word writes a few hundred bytes of markup around each paragraph, so a long book written
+    in Word has far more markup than text. This one is War and Peace's size (365 chapters and
+    12,000 paragraphs of public-domain text) with Word's markup and four runs in each
+    paragraph: its document is larger than an EPUB's file may be, and every paragraph is read.
+    (The Complete Works of Shakespeare made this way has 44 MB of markup and 1.6 million tags,
+    and reads too.)"""
+    texts = [ALICE_1, ALICE_2, ALICE_3, ISHMAEL]
+    body: list[str] = []
+    expected: list[list[str]] = []
+    for chapter in range(1, 366):
+        body.append(_word_paragraph(f"Chapter {chapter}", "Heading1"))
+        paragraphs = [f"{chapter}.{n}. {texts[n % len(texts)]}" for n in range(33)]
+        body.extend(_word_paragraph(text, runs=4) for text in paragraphs)
+        expected.append(paragraphs)
+    markup = "".join(body)
+    assert len(markup.encode()) > _markup.MAX_DOCUMENT_BYTES
+    path = _with_body(build_docx(tmp_path / "war-and-peace.docx", []), markup)
+
+    book = read_docx(path)
+
+    assert titles_of(book) == [f"Chapter {chapter}" for chapter in range(1, 366)]
+    assert paragraphs_of(book) == expected
+
+
+def test_a_document_as_large_as_war_and_peace_is_read_completely(tmp_path: Path) -> None:
+    """The limits leave real books far below them. War and Peace has 365 chapters and 12,000
+    paragraphs; so does this document (of public-domain text), and every paragraph is read."""
+    texts = [ALICE_1, ALICE_2, ALICE_3, ISHMAEL]
+    body: list[str] = []
+    expected: list[list[str]] = []
+    for chapter in range(1, 366):
+        body.append(_paragraph(f"Chapter {chapter}", "Heading1"))
+        paragraphs = [f"{chapter}.{n}. {texts[n % len(texts)]}" for n in range(33)]
+        body.extend(_paragraph(text) for text in paragraphs)
+        expected.append(paragraphs)
+    path = _with_body(build_docx(tmp_path / "war-and-peace.docx", []), "".join(body))
+
+    book = read_docx(path)
+
+    assert titles_of(book) == [f"Chapter {chapter}" for chapter in range(1, 366)]
+    assert paragraphs_of(book) == expected

@@ -15,8 +15,10 @@ cleanup decides whether they're read: the result keeps the blocks in ``Book.raw`
 ``Book.chapters`` holds every block as found. A book that can't be read completely raises
 :class:`InvalidEbookError` instead of coming back partial.
 
-EPUBs are untrusted input. The zip is read in memory with size limits (a zip-bomb guard), and
-XML is parsed without expanding entities, loading DTDs or touching the network.
+EPUBs are untrusted input. The zip is read in memory with size limits (a zip-bomb guard), the
+markup with limits on its size and tags (see :class:`~tomecast.readers._markup.MarkupBudget`),
+and XML is parsed without expanding entities, loading DTDs or touching the network. A damaged
+file that holds no book text (the cover, the table of contents) doesn't stop the book.
 """
 
 from __future__ import annotations
@@ -37,7 +39,9 @@ from tomecast.readers._markup import (
     ChapterStart,
     DocumentWalker,
     Event,
+    MarkupBudget,
     SkippedSection,
+    TooMuchTextError,
     anchor_names,
     assemble_raw_chapters,
     chapters_as_found,
@@ -128,6 +132,7 @@ def read_epub(path: Path) -> Book:
         return Book(
             title=title or path.stem,
             authors=authors,
+            warnings=tuple(archive.warnings),
             language=language,
             chapters=chapters,
             cover=_read_cover(package, manifest, archive),
@@ -139,7 +144,10 @@ def read_epub(path: Path) -> Book:
 
 
 class _Archive:
-    """The files inside an EPUB, read into memory (never extracted) with zip-bomb limits."""
+    """The files inside an EPUB, read into memory (never extracted) with zip-bomb limits.
+
+    It also collects the book's warnings: sentences about what couldn't be read.
+    """
 
     def __init__(self, zip_file: zipfile.ZipFile) -> None:
         self._zip = zip_file
@@ -150,6 +158,8 @@ class _Archive:
         for name in self._members:
             self._folded_names.setdefault(name.casefold(), name)
         self._bytes_read = 0
+        self._markup = MarkupBudget(Path(zip_file.filename or "").name or "The EPUB")
+        self.warnings: list[str] = []
 
     def find(self, name: str) -> str | None:
         """Return the name of the file matching ``name``, or None if there's no such file."""
@@ -161,24 +171,50 @@ class _Archive:
         """Return the stored spelling of ``name``, or ``name`` itself if there's no such file."""
         return self.find(name) or name
 
-    def read(self, name: str) -> bytes:
-        """Read one file into memory, refusing files too large to read safely."""
+    def read(self, name: str, *, markup: bool = True) -> bytes:
+        """Read one file into memory, refusing files too large to read safely.
+
+        Markup is also held to the book's limits on markup. The limit on the book's markup in
+        all is checked against the size the zip declares, before anything is decompressed. The
+        others, the limit on one file among them, are checked once it is, since pictures
+        carried inside the markup (base64 data: URIs) don't count toward that one (see
+        :meth:`~tomecast.readers._markup.MarkupBudget.take`). A picture (``markup=False``)
+        isn't held to them.
+
+        Messages about the EPUB's insides follow "couldn't read book.epub:", as the window and
+        the command line show them (see :func:`~tomecast.readers.errors.naming_the_book`).
+        """
         member = self.find(name)
         if member is None:
-            raise InvalidEbookError(f"the EPUB is missing {name}")
+            raise InvalidEbookError(f"it's damaged: {name} is missing")
         info = self._members[member]
         if info.file_size > MAX_MEMBER_BYTES or self._bytes_read + info.file_size > MAX_TOTAL_BYTES:
             raise InvalidEbookError(f"{member} is too large to read safely (possible zip bomb)")
+        if markup:
+            self._markup.check_size(info.file_size)
         try:
             with self._zip.open(info) as stream:
                 # zipfile stops at the declared size; the limit here is a second safety net.
                 data = stream.read(MAX_MEMBER_BYTES + 1)
         except _ZIP_READ_ERRORS as error:
-            raise InvalidEbookError(f"{member} can't be read from the zip: {error}") from error
+            raise InvalidEbookError(_unreadable(member, error)) from error
         self._bytes_read += len(data)
         if len(data) > MAX_MEMBER_BYTES or self._bytes_read > MAX_TOTAL_BYTES:
             raise InvalidEbookError(f"{member} is too large to read safely (possible zip bomb)")
+        if markup:
+            self._markup.take(member, data)
         return data
+
+
+def _unreadable(member: str, error: Exception) -> str:
+    """Say why a file can't be read from the zip."""
+    if isinstance(error, NotImplementedError):  # a RuntimeError too, so it's checked first
+        return f"{member} is compressed in a way Tomecast can't read"
+    if isinstance(error, RuntimeError):  # zipfile's "File ... is encrypted, password required"
+        return f"{member} is locked with a password"
+    if isinstance(error, zipfile.BadZipFile) and "CRC" in str(error):
+        return f"it's damaged: {member} fails its checksum"
+    return f"it's damaged: {member} can't be decompressed"
 
 
 # --- The package document: metadata, manifest, spine, cover --------------------------------
@@ -198,13 +234,15 @@ def _find_package_path(archive: _Archive) -> str:
     """Find the package document (the OPF) through ``META-INF/container.xml``."""
     container_name = archive.find(_CONTAINER_PATH)
     if container_name is None:
-        raise InvalidEbookError(f"the EPUB has no {_CONTAINER_PATH}")
+        raise InvalidEbookError(f"it's damaged: it has no {_CONTAINER_PATH}")
     container = parse_xml(archive.read(container_name), container_name)
     rootfiles = [
         element for element in descendants(container, "rootfile") if element.get("full-path")
     ]
     if not rootfiles:
-        raise InvalidEbookError(f"{_CONTAINER_PATH} doesn't name a package document")
+        raise InvalidEbookError(
+            f"it's damaged: its {_CONTAINER_PATH} doesn't name a package document"
+        )
     # A container may list several renditions; the first package document is the default.
     rootfile = next(
         (element for element in rootfiles if element.get("media-type") == _PACKAGE_MEDIA_TYPE),
@@ -213,7 +251,7 @@ def _find_package_path(archive: _Archive) -> str:
     path, _ = _resolve_href("", rootfile.get("full-path", ""))
     package_path = archive.find(path)
     if package_path is None:
-        raise InvalidEbookError(f"the package document {path} is missing")
+        raise InvalidEbookError(f"it's damaged: its package document {path} is missing")
     return package_path
 
 
@@ -223,7 +261,7 @@ def _read_manifest(
     """Map manifest item IDs to the files they name."""
     manifest_element = first(package, "manifest")
     if manifest_element is None:
-        raise InvalidEbookError("the package document has no manifest")
+        raise InvalidEbookError("it's damaged: its package document has no manifest")
     manifest: dict[str, _Item] = {}
     for element in descendants(manifest_element, "item"):
         item_id, href = element.get("id"), element.get("href")
@@ -247,7 +285,7 @@ def _read_spine(package: etree._Element, manifest: Mapping[str, _Item]) -> list[
     """
     spine = first(package, "spine")
     if spine is None:
-        raise InvalidEbookError("the package document has no spine (reading order)")
+        raise InvalidEbookError("it's damaged: its package document has no reading order (spine)")
     # Some books get the case of IDs wrong, so they're also matched case-insensitively.
     folded_ids: dict[str, str] = {}
     for item_id in manifest:
@@ -260,7 +298,7 @@ def _read_spine(package: etree._Element, manifest: Mapping[str, _Item]) -> list[
         item = manifest.get(idref) or manifest.get(folded_ids.get(idref.casefold(), ""))
         if item is None:
             raise InvalidEbookError(
-                f"the reading order names {idref!r}, which isn't in the manifest"
+                f"it's damaged: its reading order names {idref!r}, which isn't in its manifest"
             )
         document = _document_to_read(item, manifest)
         if document is not None:
@@ -313,7 +351,7 @@ def _read_cover(
     if item is None or archive.find(item.path) is None:
         return None
     try:
-        data = archive.read(item.path)
+        data = archive.read(item.path, markup=False)
     except InvalidEbookError:
         return None  # the cover is optional: a damaged one leaves the book without a cover
     media_type = image_type(data)
@@ -344,7 +382,7 @@ def _reject_drm(archive: _Archive, spine: Sequence[_Item]) -> None:
             path, _ = _resolve_href("", reference.get("URI") or "")
             encrypted.add(archive.canonical(path))
     if any(item.path in encrypted for item in spine):
-        raise InvalidEbookError("the EPUB is DRM-protected; only DRM-free books can be read")
+        raise InvalidEbookError("it's DRM-protected, and Tomecast can only read DRM-free books")
 
 
 # --- The table of contents -----------------------------------------------------------------
@@ -363,15 +401,32 @@ class _TocEntry:
 def _read_toc(
     package: etree._Element, manifest: Mapping[str, _Item], archive: _Archive
 ) -> list[_TocEntry]:
-    """Read the table of contents, preferring the EPUB 3 nav document to the EPUB 2 NCX."""
+    """Read the table of contents, preferring the EPUB 3 nav document to the EPUB 2 NCX.
+
+    The table of contents isn't book text, so one that can't be read (damaged in the zip, say)
+    doesn't stop the book: the other one is used, or with neither, the chapters come from the
+    files and their headings, and the book gets a warning. A book over the limits on markup is
+    still refused.
+    """
     nav = next((item for item in manifest.values() if "nav" in item.properties), None)
-    if nav is not None and archive.find(nav.path) is not None:
-        entries = _read_nav(archive, nav.path)
+    ncx = _find_ncx(package, manifest)
+    unreadable = False
+    for item, read in ((nav, _read_nav), (ncx, _read_ncx)):
+        if item is None or archive.find(item.path) is None:
+            continue
+        try:
+            entries = read(archive, item.path)
+        except TooMuchTextError:
+            raise
+        except InvalidEbookError:
+            unreadable = True
+            continue
         if entries:
             return entries
-    ncx = _find_ncx(package, manifest)
-    if ncx is not None and archive.find(ncx.path) is not None:
-        return _read_ncx(archive, ncx.path)
+    if unreadable:
+        archive.warnings.append(
+            "The book's table of contents is damaged, so its chapters come from its headings."
+        )
     return []
 
 

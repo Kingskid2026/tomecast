@@ -53,8 +53,45 @@ from tomecast.cleanup import CAPTION_MAX_WORDS, FRONT_MATTER_WORDS, is_numbered_
 from tomecast.readers._decoding import decode_markup, needs_readable_text, readable_text
 from tomecast.readers.errors import InvalidEbookError
 
-# The most bytes read from a single-file book (HTML, FB2, TXT), so a huge file can't use all memory.
+# The most bytes read from a single-file book (HTML, FB2, TXT), so a huge file can't use all
+# memory. An HTML book's markup has the tighter limit on one file below; its pictures, carried
+# inside the page, only this one and the book's.
 MAX_FILE_BYTES = 64 * 1024 * 1024
+
+# Limits on the markup a book may have, checked before it's parsed (see MarkupBudget). A small
+# zip can hold a lot of markup, and parsed markup takes far more memory than its bytes: a 25 KB
+# EPUB holding 16 MB of "<p>a</p>" took 700 MB to read. Real books are far below these: the
+# Complete Works of Shakespeare (Project Gutenberg's EPUB) has 7 MB of markup, 230,000 tags and
+# no file over 0.3 MB.
+MAX_DOCUMENT_BYTES = 16 * 1024 * 1024  # one markup file: an EPUB's XHTML, or an HTML book
+# All the bytes of a book's markup files, pictures inside them included (but not the pictures
+# that are files of their own). It's no less than MAX_FILE_BYTES, so an HTML book of that size,
+# its pictures inside it, is read.
+MAX_BOOK_MARKUP_BYTES = 64 * 1024 * 1024
+MAX_TAGS = 2_000_000  # all the tags in a book's markup, counted by their "<"
+
+# A picture (or other file) carried inside the markup as a base64 data: URI, as an HTML book
+# saved as one file has them (pandoc's --embed-resources, a browser's "save as one file"). Its
+# base64 isn't counted toward the limit on one file (see MarkupBudget.take). It may be wrapped
+# in lines (at 76 characters, as MIME and Python's base64.encodebytes write it), so whitespace
+# is part of it. The media type is kept short and has no ":", so a file full of "data:" can't
+# make the search slow.
+_EMBEDDED_FILE = re.compile(
+    rb"data:[\w.+/;=-]{0,128};base64,([A-Za-z0-9+/\s]+(?:=\s*){0,2})", re.IGNORECASE
+)
+# Each "/" or run of whitespace in that base64 counts as this many bytes of markup. Out of
+# place (in a tag, not in a quoted value), either one starts a new attribute (a run of spaces
+# starts only one). Ordinary markup needs at least two bytes for one (a space and a letter), and
+# these count twice that, which leaves room for the bytes around them that aren't counted. The
+# densest such page under the limit took 530 MB to read, and one of ordinary markup, with an
+# attribute in every two bytes, 580 MB. A picture's base64 has a "/" in about every 64
+# characters, and wrapped, a line break in every 77 (however far its lines are indented), so
+# pictures count for a sixteenth to an eighth of their size.
+_SLASH_BYTES = 4
+_WHITESPACE_RUN = re.compile(rb"\s+")
+# A data: URI that's the value of an attribute (src="data:…"), as a picture inside a page is.
+# It only says which a book has too much of, pictures or text, when it's refused.
+_PICTURE_VALUE = re.compile(rb"=\s*[\"']?\Z")
 
 _EPUB_TYPE = "{http://www.idpf.org/2007/ops}type"
 
@@ -1312,6 +1349,11 @@ _SUBSET_ITEM = re.compile(
     r"""\s+|<!--.*?-->|<\?.*?\?>|%[^\s%;]+;|<!(?:[^>"']|"[^"]*"|'[^']*')*>""", re.DOTALL
 )
 _SUBSET_END = re.compile(r"\]\s*>")
+# The same items, read strictly, as XML reads them (see doctype_subset): a declaration can't
+# start "<!--", which always starts a comment.
+_DOCTYPE_ITEM = re.compile(
+    r"""\s+|<!--.*?-->|<\?.*?\?>|%[^\s%;]+;|<!(?!--)(?:[^>"']|"[^"]*"|'[^']*')*>""", re.DOTALL
+)
 _ENTITY = re.compile(r"""<!ENTITY\s+(%\s+)?([^\s%&;<>"']+)""")
 _EXTERNAL_ENTITY = re.compile(r"""<!ENTITY\s+(?:%\s+)?[^\s%&;<>"']+\s+(?:SYSTEM|PUBLIC)\b""")
 _TEXT_ENTITY = re.compile(r"""<!ENTITY\s+[^\s%&;<>"']+\s+(?:"([^"]*)"|'([^']*)')\s*>""")
@@ -1327,6 +1369,11 @@ _ENTITY_REFERENCE_OR_UNEXPANDED = re.compile(
 # entity sets ("xhtml-lat1.ent", "xhtml-symbol.ent" and "xhtml-special.ent").
 _HTML_ENTITIES = frozenset(entity.removesuffix(";") for entity in html5)
 _SNIFF_BYTES = 4096
+# The error types libxml2 stops at a limit with, and the option names its messages suggest.
+_LIMIT_ERRORS = frozenset(
+    {etree.ErrorTypes.ERR_RESOURCE_LIMIT, etree.ErrorTypes.ERR_INTERNAL_ERROR}
+)
+_PARSER_OPTION = re.compile(r",?\s*(?:use|try)\s+XML_PARSE_\w+(?:\s+option)?", re.IGNORECASE)
 
 
 def xml_parser(*, encoding: str | None = None, huge_tree: bool = False) -> etree.XMLParser:
@@ -1370,7 +1417,8 @@ def parse_document(data: bytes, name: str) -> etree._Element:
 
     The HTML parser recovers from almost anything, but when it hits a resource limit (nesting
     deeper than 256 levels, or a single text over about 10 MB) it stops and returns what it
-    has so far. That would silently lose the rest of the file, so it raises instead.
+    has so far. That would silently lose the rest of the file, so it raises instead, with a
+    sentence that says which limit (see :func:`_unparsed`).
     """
     source = _expand_internal_subset(readable_source(data), name).encode("utf-8")
     try:
@@ -1387,8 +1435,27 @@ def parse_document(data: bytes, name: str) -> etree._Element:
         root = etree.Element("html")
     fatal = next((e for e in parser.error_log if e.level == etree.ErrorLevels.FATAL), None)
     if fatal is not None:
-        raise InvalidEbookError(f"{name} can't be read completely: {fatal.message}")
+        raise InvalidEbookError(_unparsed(name, fatal))
     return readable_tree(root)
+
+
+def _unparsed(name: str, error: etree._LogEntry) -> str:
+    """Say in a plain sentence why the parser stopped partway through a file.
+
+    libxml2's limits come as one error type, whose message says which limit it was
+    ("Excessive depth in document: 256, use XML_PARSE_HUGE option", "Buffer size limit
+    exceeded, try XML_PARSE_HUGE"); older versions give the depth limit as an internal error.
+    Those option names mean nothing to a reader, so they're never shown.
+    """
+    if error.type in _LIMIT_ERRORS and "depth" in error.message.lower():
+        return f"{name} is nested too deeply to read safely"
+    if error.type == etree.ErrorTypes.ERR_RESOURCE_LIMIT:
+        # The same limit stops a text and an attribute (a picture inside the page) over 10 MB.
+        return f"{name} has a picture or a single block of text too large to read safely"
+    if error.type == etree.ErrorTypes.ERR_NO_MEMORY:
+        return f"{name} is too large to read safely"
+    detail = _PARSER_OPTION.sub("", error.message).strip().rstrip(".")
+    return f"{name} can't be read completely ({detail})" if detail else f"{name} can't be read"
 
 
 def _html_parser() -> lxml.html.HTMLParser:
@@ -1542,6 +1609,44 @@ def _subset_start(text: str, position: int) -> int | None:
     return None
 
 
+def doctype_subset(text: str) -> list[str] | None:
+    """The items of the internal subset of the DOCTYPE an XML document starts with, in order:
+    its declarations, comments, processing instructions and parameter entity references. []
+    if the DOCTYPE has no internal subset.
+
+    None if the document doesn't start with a DOCTYPE (after its XML declaration, comments and
+    processing instructions), or this can't find where the DOCTYPE ends as XML does, so a
+    DOCTYPE that can't be read is never taken for one with nothing in it. Quoted strings,
+    comments and processing instructions end where XML ends them (at the first closing quote,
+    "-->" and "?>"), so an item can't hide another. A comment that never ends is an error in
+    XML, and here it ends the items, so the DOCTYPE isn't read to its end. (Read as a
+    declaration instead, each such item would look for "-->" to the end of the text, and a
+    subset of many would take time that grows with the square of its size.)
+    """
+    position = 0
+    while (prolog := _PROLOG_ITEM.match(text, position)) is not None:
+        position = prolog.end()
+    if not text.startswith("<!DOCTYPE", position):
+        return None
+    position += len("<!DOCTYPE")
+    while (part := _DOCTYPE_PART.search(text, position)) is not None and part.group() != "[":
+        if part.group() == ">":
+            return []
+        close = text.find(part.group(), part.end())  # the end of a quoted string
+        if close < 0:
+            return None
+        position = close + 1
+    if part is None:
+        return None
+    position = part.end()
+    items: list[str] = []
+    while (item := _DOCTYPE_ITEM.match(text, position)) is not None:
+        if not item.group().isspace():
+            items.append(item.group())
+        position = item.end()
+    return items if _SUBSET_END.match(text, position) else None
+
+
 def looks_like_markup(data: bytes) -> bool:
     """Return whether a file is text that starts with a tag, as (X)HTML does."""
     return decode_markup(data[:_SNIFF_BYTES]).lstrip(" \t\r\n").startswith("<")
@@ -1602,6 +1707,129 @@ def read_limited(path: Path) -> bytes:
     if len(data) > MAX_FILE_BYTES:
         raise InvalidEbookError(f"{path.name} is too large to read safely")
     return data
+
+
+def read_markup(path: Path) -> bytes:
+    """Read a whole single-file markup book (HTML), refusing one too large to read safely, or
+    with more markup than can be parsed safely (see :class:`MarkupBudget`).
+
+    Its pictures may be carried inside it (as data: URIs), so the file may be as large as any
+    single-file book, though its markup is held to the limit on one markup file.
+    """
+    data = read_limited(path)
+    MarkupBudget(path.name).take(path.name, data)
+    return data
+
+
+class TooMuchTextError(InvalidEbookError):
+    """Raised when a book has more markup in all than can be read safely."""
+
+
+class MarkupBudget:
+    """Counts the markup a book has read, and refuses a file or a book with more than is safe.
+
+    Parsing builds a tree with a node for every element and every piece of text between them,
+    and the readers keep a paragraph for every block, so memory grows with the number of tags
+    more than with the bytes. Tags are counted by their "<", which every element needs, so the
+    count is known before parsing. The bytes are limited too, for each file (which bounds the
+    tree of one file, attributes included) and for the whole book (which bounds the text kept,
+    since any byte may be text). Pictures carried inside the markup (base64 data: URIs) don't
+    count toward the limit on one file: they're bytes, not markup (see :meth:`take`). They do
+    count toward the book's. A reader that keeps every file's tree at once (python-docx does)
+    also limits the attributes, counted by their "=": each takes about 240 bytes once parsed,
+    many times its own size. A file or book over a limit is refused with an error, so no text
+    is ever dropped silently.
+    """
+
+    def __init__(
+        self,
+        book: str,
+        *,
+        max_document_bytes: int | None = None,
+        max_bytes: int | None = None,
+        max_attributes: int | None = None,
+    ) -> None:
+        """``book`` names the book in errors. The limits on one file and on the book default to
+        ``MAX_DOCUMENT_BYTES`` and ``MAX_BOOK_MARKUP_BYTES``; attributes aren't limited unless
+        ``max_attributes`` is given."""
+        self._book = book
+        self._max_document_bytes = max_document_bytes
+        self._max_bytes = max_bytes
+        self._max_attributes = max_attributes
+        self._bytes = 0
+        self._pictures = 0  # of those bytes, the base64 of pictures inside the pages
+        self._tags = 0
+        self._attributes = 0
+
+    def check_size(self, size: int) -> None:
+        """Refuse a markup file of ``size`` bytes, before it's read (from the size a zip
+        declares), if it would take the book past its limit.
+
+        Only the book's limit is checked here, since every byte counts toward it. The limit on
+        one file waits for :meth:`take`: pictures carried inside the markup don't count toward
+        it, and they can't be told apart until the file is read. (A zip's own limits bound
+        what's read until then.)"""
+        self._check_book(size)
+
+    def take(self, name: str, data: bytes) -> None:
+        """Count a markup file that's about to be parsed, refusing it if it's too large, or if
+        it takes the book past its limit on bytes, tags (or attributes).
+
+        The base64 of a picture carried inside the markup (a data: URI) doesn't count toward
+        the limit on one file, wherever it is. It has no "<", quote or ">", so in a quoted
+        value, in text or anywhere else it's one value or text, with no tags. Only its "/" and
+        the whitespace it's wrapped with can make more: out of place, in a tag, each "/" and
+        each run of whitespace ends one attribute and starts another. So each counts as markup,
+        twice as much as the smallest attribute (see ``_SLASH_BYTES``), and the tree a page can
+        make stays as bounded as one of ordinary markup.
+
+        Every byte counts toward the book's limit, base64 too. That limit bounds the text the
+        reader keeps, and base64 in text (not in an attribute) is text that's kept. A book
+        saved as one page is one file, which may be no larger than the book's limit, so its
+        pictures still let it be read; many files of base64 can't get past it.
+        """
+        markup = len(data)
+        pictures = 0
+        for embedded in _EMBEDDED_FILE.finditer(data):
+            base64 = embedded.group(1)
+            breaks = base64.count(b"/") + sum(1 for _ in _WHITESPACE_RUN.finditer(base64))
+            markup -= len(base64) - _SLASH_BYTES * breaks
+            if _PICTURE_VALUE.search(data, max(0, embedded.start() - 4), embedded.start()):
+                pictures += len(base64)
+        self._check_file(name, markup)
+        self._check_book(len(data), pictures)
+        self._bytes += len(data)
+        self._pictures += pictures
+        self._tags += data.count(b"<")
+        if self._max_attributes is not None:
+            self._attributes += data.count(b"=")
+        if self._tags > MAX_TAGS or (
+            self._max_attributes is not None and self._attributes > self._max_attributes
+        ):
+            raise TooMuchTextError(f"{self._book} has more text than Tomecast can read safely")
+
+    def _check_file(self, name: str, size: int) -> None:
+        largest = (
+            MAX_DOCUMENT_BYTES if self._max_document_bytes is None else self._max_document_bytes
+        )
+        if size > largest:
+            raise InvalidEbookError(f"{name} is too large to read safely")
+
+    def _check_book(self, size: int, pictures: int | None = None) -> None:
+        """Refuse a file of ``size`` bytes that takes the book past its limit. ``pictures``
+        is how many of them are the base64 of pictures inside the page, if it's been read.
+
+        The error says the book has too many pictures when they're most of what's known of
+        it (the file in hand only once it's read), and too much text otherwise."""
+        limit = MAX_BOOK_MARKUP_BYTES if self._max_bytes is None else self._max_bytes
+        if self._bytes + size <= limit:
+            return
+        known = self._bytes + (size if pictures is not None else 0)
+        if 2 * (self._pictures + (pictures or 0)) > known > 0:
+            raise TooMuchTextError(
+                f"{self._book} has more pictures inside its pages than Tomecast can read safely"
+            )
+        raise TooMuchTextError(f"{self._book} has more text than Tomecast can read safely")
 
 
 def child_elements(element: etree._Element, name: str) -> Iterator[etree._Element]:
