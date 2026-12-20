@@ -466,6 +466,7 @@ def _prepared_and_kept(written: str) -> str:
         ("x² + y² = r²", "x squared + y squared = r squared"),
         ("then 2x³, (a + b)² and [x]⁴", "then two x cubed, (a + b) squared and "
          "[x] to the power of four"),
+        ("so (2πr)² and ((a + b)c)³", "so (two πr) squared and ((a + b)c) cubed"),
         # A superscript minus: eSpeak dropped it and the digits after it.
         ("a size of 10⁻⁶ m", "a size of ten to the power of minus six m"),
         ("at 9.8 ms⁻² and s⁻¹", "at nine point eight ms to the power of "
@@ -494,9 +495,43 @@ def test_a_power_is_said_in_words(written: str, spoken: str) -> None:
         ("an O²⁻ ion", "an O²⁻ ion"),
         ("Average 1 1 3¹/³", "Average one one three¹/³"),
         ("y^e King and M^{rs} Bennet", "y^e King and M^{rs} Bennet"),
+        # A superscript one is a note marker ("page 45¹"), and so is a raised number after
+        # brackets with a word in them; a minus is never a marker's.
+        ("See page 45¹ for it.", "See page forty-five¹ for it."),
+        ("As he wrote (in his diary)¹ the war", "As he wrote (in his diary)¹ the war"),
+        ("(see above)² and [sic]³", "(see above)² and [sic]³"),
+        ("10¹ and 10⁻¹", "ten¹ and ten to the power of minus one"),
     ],
 )  # fmt: skip
 def test_a_raised_number_that_may_be_a_note_reads_as_before(written: str, spoken: str) -> None:
+    assert _prepared_and_kept(written) == spoken
+
+
+# The guards after an exponent look past all of it. A two-digit power before a slash, a
+# decimal point or a comma and digits used to give back digits until a guard let it through:
+# "x^13/2" became "x to the power of one March second", and "10^23.5" "ten squared three
+# point five". Now the whole exponent reads as before, and a slash after "^-" is no date.
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        ("The rate was 3 × 10^10/s.", "The rate was three × ten^ten/s."),
+        ("Then p^12/27 is small.", "Then p^twelve slash twenty-seven is small."),
+        ("Take x^13/2 here.", "Take x^thirteen slash two here."),
+        ("Take 10^12/5 here.", "Take ten^twelve slash five here."),
+        ("The value 10^23.5 is large.", "The value ten^twenty-three point five is large."),
+        ("Let y = x^10.5 now.", "Let y = x^ten point five now."),
+        ("The 2^10,000 ways.", "The two^ten thousand ways."),
+        ("The values 2^10,2^11", "The values two^ten,two to the power of eleven"),
+        ("x^-12/3 and x^−3/2", "x^-twelve slash three and x^−three slash two"),
+        ("A density of 10¹²/cm³", "A density of ten¹²/cm³"),
+        ("Take x¹³/² here.", "Take x¹³/² here."),
+        ("Take 2⁶⁴.5 here.", "Take two⁶⁴.five here."),
+        # A whole exponent with nothing after it is still said.
+        ("It was 10¹² wide, 2^10 = 1024.", "It was ten to the power of twelve wide, two to "
+         "the power of ten = one thousand twenty-four."),
+    ],
+)  # fmt: skip
+def test_a_long_exponent_is_never_split(written: str, spoken: str) -> None:
     assert _prepared_and_kept(written) == spoken
 
 
@@ -780,6 +815,12 @@ def test_degree_signs_and_primes_are_said(written: str, spoken: str) -> None:
         ("o′ the night", "o′ the night"),
         ("the angle AB′R", "the angle AB′R"),
         ("f′′′′(x)", "f′′′′(x)"),
+        # A prime as a quotation mark around a letter.
+        ("rock ′n′ roll and the letter ′x′ is", "rock ′n′ roll and the letter ′x′ is"),
+        # An "a" is primed, as in Euclid, which is far more common than the Scots "a" (all)
+        # written with a prime.
+        ("Then a′ is greater than c′, so a′ = 2a", "Then a prime is greater than c prime, so "
+         "a prime = two a"),
     ],
 )  # fmt: skip
 def test_a_prime_after_a_letter_is_said(written: str, spoken: str) -> None:

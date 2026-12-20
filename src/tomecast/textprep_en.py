@@ -2277,14 +2277,18 @@ def _fractions(text: str) -> str:
     return _FRACTION.sub(simple, text)
 
 
+_AFTER_A_CARET = re.compile(r"\^[-\u2212]?$")
+
+
 def _slashed_numbers(text: str) -> str:
     """12/25 and 12/25/2020 are dates (month first); any other ``a/b`` says "a slash b", and
-    so does one after "^" ("p^3/27", p cubed over 27)."""
+    so does one after "^" or "^-" ("p^3/27", p cubed over 27; "x^-3/2")."""
 
     def replace(match: re.Match[str]) -> str:
         first, second, third = match["a"], match["b"], match["c"]
         month, day = int(first), int(second)
-        exponent = match.string[match.start() - 1 : match.start()] == "^"
+        before = match.string[max(0, match.start() - 2) : match.start()]
+        exponent = _AFTER_A_CARET.search(before) is not None
         is_date = (
             not exponent
             and len(first) <= 2
@@ -2498,7 +2502,9 @@ _PRIME_UNITS = {
 # after a lone letter or two or three capitals, not after a longer word ("the boys\u2032
 # toys"), and not before a letter, where the mark is an apostrophe ("O\u2032Brien"), unless
 # that letter has a prime of its own ("P\u2032T\u2032"). Not after a lone "o", "i" or "I"
-# either, which verse elides that way ("o\u2032 the").
+# either, which verse elides that way ("o\u2032 the"), and not after a letter that opens with a
+# prime, which is a quotation mark there ("\u2032n\u2032", "the letter \u2032x\u2032"). An "a"
+# is primed: in maths "a\u2032 is greater than c\u2032" is common, and Scots "a\u2032 the" rare.
 _PRIMES = "\u2032\u2033\u2034"
 _LETTER_PRIME = re.compile(
     rf"(?<![^\W\d_'\u2019])(?P<base>[^\W\d_]|[A-Z]{{2,3}})(?P<marks>[{_PRIMES}]{{1,3}})"
@@ -2514,6 +2520,13 @@ def _letter_prime(match: re.Match[str]) -> str:
     count = sum(_PRIME_COUNTS[mark] for mark in match["marks"])
     if not base.isalpha() or base in _NOT_PRIMED or count not in _PRIME_NAMES:
         return match.group(0)
+    start = match.start()
+    if (
+        start
+        and match.string[start - 1] in _PRIMES
+        and not match.string[start - 2 : start - 1].isalpha()
+    ):
+        return match.group(0)  # a quotation mark: "rock \u2032n\u2032 roll"
     following = match.string[match.end() : match.end() + 1]
     space = " " if following.isalnum() or (following and following in _OPENERS) else ""
     return f"{base} {_PRIME_NAMES[count]}{space}"
@@ -2563,12 +2576,16 @@ _FROM_SUPERSCRIPT = str.maketrans(_SUPERSCRIPT_DIGITS, "0123456789")
 # before a slash ("p^3/27", "x^1/2", "3¹/³"), where the power may or may not take in the
 # fraction, so those read as before; not before a decimal point; and not superscripts before
 # a sign, which is an ion's charge ("O²⁻"), or before subscripts, a fraction's ("⁹⁄₁₃").
+# The guards look past the whole exponent: a digit is not allowed after it either, so the
+# match can't give back digits to dodge them ("x^13/2" is never "x to the power of one" and
+# "3/2"). Superscripts don't start in the middle of a run of them.
 _CARET_POWER = re.compile(
-    r"(?<=[^\W_]|[)\]}])\^(?P<minus>[-\u2212])?(?P<n>\d+)(?![/\u2044]|[.,]\d)"
+    r"(?<=[^\W_]|[)\]}])\^(?P<minus>[-\u2212])?(?P<n>\d+)(?![\d/\u2044]|[.,]\d)"
 )
 _RAISED_POWER = re.compile(
-    rf"(?<=[^\W_]|[)\]}}])(?P<minus>\u207b)?(?P<n>[{_SUPERSCRIPT_DIGITS}]+)"
-    r"(?![\u207a\u207b/\u2044\u2080-\u2089]|[.,]\d)"
+    rf"(?<![{_SUPERSCRIPT_DIGITS}])(?<=[^\W_]|[)\]}}])(?P<minus>\u207b)?"
+    rf"(?P<n>[{_SUPERSCRIPT_DIGITS}]+)"
+    rf"(?![{_SUPERSCRIPT_DIGITS}\u207a\u207b/\u2044\u2080-\u2089]|[.,]\d)"
 )
 _A_POWER = re.compile(rf"\^|[{_SUPERSCRIPT_DIGITS}]")
 # A year right before a raised number, or a year in brackets: "1905¹" or the PDF reader's
@@ -2580,6 +2597,27 @@ _YEAR_BEFORE_A_POWER = re.compile(r"(?<![\d.,])(?:1\d{3}|20\d{2})[)\]]?$")
 _IN_A_WORD = "'\u2019.-\u2010\u2011"
 
 
+_CLOSING_BRACKETS = {")": "(", "]": "[", "}": "{"}
+# A word in brackets: three letters in a row ("(in his diary)", "(see above)"), more than a
+# letter or two of maths ("(a + b)", "(2πr)") has.
+_A_WORD = re.compile(r"[^\W\d_]{3}")
+
+
+def _words_in_brackets(text: str, close: int) -> bool:
+    """Whether the brackets that close at ``close`` hold a word, or can't be matched within
+    a line's length. Either way a superscript after them reads as a note marker."""
+    opening, depth = _CLOSING_BRACKETS[text[close]], 0
+    for index in range(close - 1, max(-1, close - 81), -1):
+        character = text[index]
+        if character == text[close]:
+            depth += 1
+        elif character == opening:
+            if depth == 0:
+                return _A_WORD.search(text, index + 1, close) is not None
+            depth -= 1
+    return True
+
+
 def _can_be_raised(text: str, start: int, digits: str, *, caret: bool, minus: bool) -> bool:
     """Whether what ends at ``start`` can be raised to the power there: a number ("10⁶"),
     a closing bracket ("(a + b)²") or a letter, but not a year ("1905¹", "(1905)¹").
@@ -2587,14 +2625,21 @@ def _can_be_raised(text: str, start: int, digits: str, *, caret: bool, minus: bo
     Before "^", which the PDF reader writes only for an exponent, any letter ("cos^2 x"), but
     a power of one only after a lone letter ("x^1"): after a word, "USA^1", it is a note.
     Before superscript digits, only a letter on its own ("x²", "2x²"): after a word they are
-    a note marker ("Paris¹"), and so after the pronoun "I" and the "s" of "1990s¹". A minus
-    is never a marker's, so with one, anything is raised ("ms⁻¹", "10⁻⁶")."""
+    a note marker ("Paris¹"), and so after the pronoun "I" and the "s" of "1990s¹". A
+    superscript one is a marker too ("page 45¹"): a power of one is seldom written that way.
+    So are superscripts after brackets with a word in them ("(in his diary)²"), unlike
+    "(a + b)²". A minus is never a marker's, so with one, anything is raised ("ms⁻¹",
+    "10⁻⁶")."""
     if minus:
         return True
     if _YEAR_BEFORE_A_POWER.search(text, max(0, start - 6), start) is not None:
         return False
+    if not caret and digits == "1":
+        return False
     before = text[start - 1]
-    if before.isdecimal() or before in ")]}":
+    if before in ")]}":
+        return caret or not _words_in_brackets(text, start - 1)
+    if before.isdecimal():
         return True
     if not before.isalpha():
         return False
