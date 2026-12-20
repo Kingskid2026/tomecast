@@ -716,14 +716,17 @@ def test_front_matter_can_be_ticked_and_skipped_again(
 
 def test_alice_is_listed_as_in_the_mockup() -> None:
     sections = DEMO["sections"]
+
+    def text(section: dict[str, Any]) -> tuple[str, ...]:
+        if section["title"] == "Contents":  # its list: the chapters' titles
+            return tuple(s["title"] for s in sections if s["title"].startswith("CHAPTER"))
+        return (" ".join(["word"] * section["words"]),) if section["words"] else ()
+
     book = Book(
         title=DEMO["title"],
         authors=tuple(DEMO["authors"]),
         language="en",
-        chapters=tuple(
-            Chapter(s["title"], (" ".join(["word"] * s["words"]),) if s["words"] else ())
-            for s in sections
-        ),
+        chapters=tuple(Chapter(s["title"], text(s)) for s in sections),
     )
     model = ChapterModel()
     model.set_book(book, skip_front_matter=True)
