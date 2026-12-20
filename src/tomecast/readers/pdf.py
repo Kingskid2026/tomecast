@@ -527,7 +527,8 @@ def _picture_pages(pages: Sequence[_Page]) -> tuple[list[int], list[int], list[i
     """The pages (0-based indices) that are pictures with no text of their own, as a scanned
     page of text is: pictures cover more than half of each. First the pages with no text at
     all, then the pages whose only text is a stamp that other such pages have too (see
-    :func:`_stamp`)."""
+    :func:`_stamp`), then the pages whose text has a stamp's shape but is on no other page,
+    found only when such lines are all the PDF's text (empty otherwise)."""
     stamps = {page.index: stamp for page in pages if (stamp := _stamp(page)) is not None}
     repeats = Counter(stamps.values())
     blank = [page.index for page in pages if page.picture_share > 0.5 and page.chars == 0]
