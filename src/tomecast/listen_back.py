@@ -134,6 +134,7 @@ class KokoroFallback:
         self._engine: KokoroServer | None = None
         self._scratch: tempfile.TemporaryDirectory[str] | None = None
         self._numbers = itertools.count()
+        self._aborted = False  # see abort
 
     @property
     def name(self) -> str:
@@ -151,8 +152,14 @@ class KokoroFallback:
                 builds=self._builds,
                 threads=self._threads,
             )
-            engine.start()
-            self._engine = engine
+            self._engine = engine  # before the start, so abort() can stop it
+            if self._aborted:
+                engine.abort()  # its start then raises Cancelled
+            try:
+                engine.start()
+            except BaseException:
+                self._engine = None  # the next chunk that needs it starts it again
+                raise
         assert self._scratch is not None
         number = next(self._numbers)
         spoken = Path(self._scratch.name) / f"{number}.wav"
@@ -162,6 +169,14 @@ class KokoroFallback:
         matched = Path(self._scratch.name) / f"{number}-{self._sample_rate}.wav"
         resample_wav(spoken, matched, self._sample_rate)
         return matched
+
+    def abort(self) -> None:
+        """Stop Kokoro's start-up or request in flight, from any thread (the window's Cancel):
+        it raises :class:`~tomecast.downloads.Cancelled`, and so does every later call."""
+        self._aborted = True
+        engine = self._engine
+        if engine is not None:
+            engine.abort()
 
     def close(self) -> None:
         if self._engine is not None:
@@ -254,6 +269,17 @@ class SpokenTextCheck:
             except BaseException:
                 self.close()
                 raise
+
+    def abort(self) -> None:
+        """Stop the recogniser's and the fallback voice's start-up or request in flight, from
+        any thread (the window's Cancel, through :meth:`ConversionControl.abort_on_cancel
+        <tomecast.convert.ConversionControl.abort_on_cancel>`). Each raises
+        :class:`~tomecast.downloads.Cancelled`; the conversion then stops as cancelled."""
+        if self._recogniser is not None:
+            self._recogniser.abort()
+        abort = getattr(self._fallback, "abort", None)
+        if callable(abort):
+            abort()
 
     def close(self) -> None:
         """Stop the recogniser and the fallback voice, if they were started."""

@@ -42,6 +42,7 @@ from tomecast.convert import (
     ConversionProgress,
     MissingAudioError,
     VoiceEngine,
+    abort_of,
     audio_problem,
     convert_book,
     plan_chunks,
@@ -480,6 +481,12 @@ class _Meter:
     def tempo(self) -> float:
         """The time-stretch the packager applies to the whole book."""
         return float(getattr(self._engine, "tempo", 1.0))
+
+    def abort(self) -> None:
+        """Stop the engine's request in flight (the window's Cancel: see
+        :meth:`ConversionControl.abort_on_cancel`)."""
+        if (abort := abort_of(self._engine)) is not None:
+            abort()
 
     def synthesize(self, text: str, output: Path) -> None:
         if self._started is None:
@@ -1266,7 +1273,11 @@ class ConversionWorker(QObject):
             engine.where = position.where
             engine.resume_from(workdir)  # a book Kokoro took over finishes in Kokoro
         check: listen_back.SpokenTextCheck | None = None
+        # Cancel stops the engine (and the listen-back check, once it's made) at once: as it
+        # starts, and the piece in flight. That ends the run as cancelled, never as a failure.
+        stops = contextlib.ExitStack()
         try:
+            stops.enter_context(control.abort_on_cancel(abort_of(engine)))
             engine.start()
             if engine.out_of_memory:
                 tell_moved_to_cpu()
@@ -1285,6 +1296,7 @@ class ConversionWorker(QObject):
                     raise listen_back.UncheckablePiece(
                         f"this book can't be checked for skipped words: {reason}"
                     ) from UncheckableTextError(reason)
+                stops.enter_context(control.abort_on_cancel(check.abort))
                 check.start()
             started = time.monotonic()
             paused_before = control.paused_seconds
@@ -1302,7 +1314,14 @@ class ConversionWorker(QObject):
                 checked=check,
             )  # fmt: skip
             taken = time.monotonic() - started - (control.paused_seconds - paused_before)
+        except Exception as error:
+            # What the engine or the check raised once Cancel stopped them (as they started,
+            # say) is the stop, not a failure: nothing is rolled back or blamed on the card.
+            if control.cancelled and not isinstance(error, ConversionCancelled | Cancelled):
+                raise ConversionCancelled from error
+            raise
         finally:
+            stops.close()
             engine.close()
             if check is not None:
                 check.close()

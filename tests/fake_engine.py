@@ -21,6 +21,9 @@ with it) change how it behaves:
                           logging this instead after a restart; ``FAKE_DIE_STARTS``: only in
                           the first this many starts)
 ``FAKE_DELAY``            seconds each request takes
+``FAKE_HANG_AT``          this server's Nth request (voicing or transcribing) logs a ``hang``
+                          event and then hangs for ``FAKE_HANG`` seconds (600 by default): a
+                          request stuck on a slow CPU, which only stopping the engine ends
 ``FAKE_SLOW_FIRST``       seconds the first request to each of the first ``FAKE_SLOW_STARTS``
                           starts (every start, by default) takes; while it runs, every other
                           request gets HTTP 503 "model ... is busy", as audio.cpp's busy guard
@@ -267,6 +270,11 @@ FAKE_SERVER = textwrap.dedent(
                     "cannot be cancelled", status=503)
             if SLOW_FIRST and REQUESTS[0] == 1:
                 time.sleep(SLOW_FIRST)
+            hang_at = os.environ.get("FAKE_HANG_AT")
+            if TARGETED and hang_at is not None and REQUESTS[0] == int(hang_at):
+                log.write(json.dumps({"event": "hang", "model": MODEL}) + "\\n")
+                log.flush()
+                time.sleep(float(os.environ.get("FAKE_HANG", "600")))
             if os.environ.get("FAKE_BUSY"):
                 open(os.environ["FAKE_BUSY"], "a").close()
             time.sleep(float(os.environ.get("FAKE_DELAY", "0")))

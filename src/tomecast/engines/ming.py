@@ -521,6 +521,7 @@ class AutoMing(MingServer, AutoKokoro):
             reason = str(failure)
         except (GpuUnavailable, EngineCrashed) as error:  # the engine died or hung on the card
             reason = str(error)
+        self._stop_if_asked()  # stopped on purpose (Cancel): not the card failing
         self._card_failed(reason, at_start=False)
         self.synthesize(text, output)  # the same piece again, once, on what runs now
 

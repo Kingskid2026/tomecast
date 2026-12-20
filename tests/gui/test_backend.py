@@ -4535,6 +4535,82 @@ def test_books_that_fail_after_losing_the_card_count_too_in_the_window(
     assert engines.made[-1].pinned == {"engine": legacy}
 
 
+class AbortableEngine(FakeEngine):
+    """As AutoKokoro does: :meth:`abort` (the window's Cancel) stops a request in flight at
+    once, by killing the engine, and the request then fails with an engine error."""
+
+    def __init__(self, engines: Engines, voice: str, speed: float, use_gpu: bool = False) -> None:
+        super().__init__(engines, voice, speed, use_gpu)
+        self.aborted = threading.Event()
+
+    def abort(self) -> None:
+        self.aborted.set()
+
+    def synthesize(self, text: str, output: Path) -> None:
+        engines = self._engines
+        if self.aborted.is_set():
+            raise EngineError("the voice engine isn't running")
+        if engines.block_at == len(engines.texts) + 1:  # stuck, as on a slow CPU
+            engines.texts.append(text)
+            engines.blocked.set()
+            if not self.aborted.wait(timeout=60):  # the real one: up to 25 or 55 minutes
+                raise AssertionError("never stopped")
+            raise EngineCrashed("the voice engine crashed and didn't recover. Its log:\n")
+        super().synthesize(text, output)
+
+
+class AbortableEngines(Engines):
+    def __call__(
+        self, root: Path, voice: str, speed: float, use_gpu: bool = False
+    ) -> AbortableEngine:
+        engine = AbortableEngine(self, voice, speed, use_gpu)
+        self.made.append(engine)
+        return engine
+
+
+def test_cancel_stops_the_engines_request_in_flight_and_blames_nothing(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
+) -> None:
+    """The window's Cancel doesn't wait for a piece stuck on a slow CPU: the engine is
+    stopped at once, the run ends as stopped (not failed), a just-switched build isn't rolled
+    back or counted, the pieces made are kept, and Start finishes the book with no text lost."""
+    engines = AbortableEngines()
+    asset, _, new_build, backend = _card_update(tmp_path, make_backend, engines)
+    engines.block_at = 3
+    failed: list[str] = []
+    backend._worker.failed.connect(lambda job, message: failed.append(message))
+    _open(qtbot, backend, _short_book(tmp_path))
+    backend.goTo("voice")
+    backend.startConversion()
+    qtbot.waitUntil(engines.blocked.is_set)
+
+    started = time.monotonic()
+    backend.cancelConversion()
+
+    assert backend.screen == "voice"
+    assert backend.errorMessage == STOPPED_MESSAGE
+    # Not released: only stopping the engine ends the stuck request.
+    qtbot.waitUntil(lambda: engines.made[0].closed, timeout=5000)
+    assert time.monotonic() - started < 5
+    stuck = engines.made[0]
+    assert isinstance(stuck, AbortableEngine) and stuck.aborted.is_set()
+    qtbot.wait(300)
+    assert failed == []  # stopped, not failed
+    assert backend.errorMessage == STOPPED_MESSAGE
+    assert build_in_use(asset, tmp_path / "data") == new_build  # not rolled back
+    assert failure(asset, tmp_path / "data") is None
+    assert "lost_card" not in _installed_state(tmp_path)["slots"]["engine"]
+    assert not engines.made[0].fell_back
+    assert len(engines.texts) == 3
+
+    backend.startConversion()
+    qtbot.waitUntil(lambda: backend.screen == "done", timeout=CONVERSION_TIMEOUT)
+    texts = _speakable_texts(backend)
+    # The two pieces made are kept; the one cut off is voiced again, then the rest, once each.
+    assert engines.texts == texts[:3] + texts[2:]
+    assert (tmp_path / "Short Book.m4b").is_file()
+
+
 def test_stopping_after_the_card_was_lost_doesnt_count(
     qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
 ) -> None:

@@ -1422,8 +1422,10 @@ class Backend(QObject):
 
     @Slot()
     def cancelConversion(self) -> None:
-        """Stop after the current sentence. The work is kept, so starting again resumes.
-        Once packaging has begun the book is written regardless, so this does nothing."""
+        """Stop now: the engine's request in flight is stopped too (see
+        :meth:`ConversionControl.abort_on_cancel`), and the piece it was voicing is voiced
+        again next time. The work is kept, so starting again resumes. Once packaging has
+        begun the book is written regardless, so this does nothing."""
         if self._control is None or self._stage == "packaging":
             return
         if not self._control.cancel():  # packaging began a moment ago

@@ -12,6 +12,7 @@ the checks is reused, and anything else is voiced again.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import itertools
 import logging
@@ -19,7 +20,7 @@ import shutil
 import tempfile
 import threading
 import wave
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol
@@ -107,9 +108,17 @@ class ConversionControl:
     """Pause, resume and cancel a running conversion from another thread (the window).
 
     :func:`convert_book` checks it before each chunk and once more just before packaging:
-    while paused it waits, and once cancelled it raises :class:`ConversionCancelled`. A chunk
-    already being voiced finishes. Packaging itself can't be stopped: once it has begun
-    (:meth:`commit`), :meth:`cancel` and :meth:`pause` do nothing and say so.
+    while paused it waits, and once cancelled it raises :class:`ConversionCancelled`.
+
+    Cancel doesn't wait for the chunk being voiced: :func:`convert_book` registers the
+    engine's ``abort`` (:meth:`abort_on_cancel`), and :meth:`cancel` calls it, so a request
+    that could run for many minutes on a slow CPU stops at once. What the engine raises then
+    comes out as :class:`ConversionCancelled`, never as an engine failure, and the chunk that
+    was cut off is voiced again on the next run. Pause still waits for the chunk being voiced:
+    it finishes, and the conversion holds before the next one.
+
+    Packaging itself can't be stopped: once it has begun (:meth:`commit`), :meth:`cancel` and
+    :meth:`pause` do nothing and say so.
     """
 
     def __init__(self) -> None:
@@ -118,6 +127,7 @@ class ConversionControl:
         self._cancelled = threading.Event()
         self._lock = threading.Lock()
         self._committed = False
+        self._aborts: list[Callable[[], None]] = []  # see abort_on_cancel
 
     @property
     def paused(self) -> bool:
@@ -151,7 +161,30 @@ class ConversionControl:
                 return False
             self._cancelled.set()
             self._running.set()  # wake a paused conversion so it can stop
-            return True
+            aborts = list(self._aborts)
+        for abort in aborts:  # outside the lock: an abort may take a moment
+            _abort_quietly(abort)
+        return True
+
+    @contextlib.contextmanager
+    def abort_on_cancel(self, abort: Callable[[], None] | None) -> Iterator[None]:
+        """While in this block, :meth:`cancel` also calls ``abort``, which stops the work in
+        flight (an engine's request, say) from any thread. If the conversion is cancelled
+        already, ``abort`` is called at once. ``None`` does nothing, for an engine that can't
+        be stopped that way."""
+        if abort is None:
+            yield
+            return
+        with self._lock:
+            self._aborts.append(abort)
+            cancelled = self._cancelled.is_set()
+        try:
+            if cancelled:
+                _abort_quietly(abort)
+            yield
+        finally:
+            with self._lock:
+                self._aborts.remove(abort)
 
     def commit(self) -> None:
         """Called by :func:`convert_book` right after its last checkpoint, as packaging
@@ -167,6 +200,23 @@ class ConversionControl:
         self._running.wait()
         if self._cancelled.is_set():
             raise ConversionCancelled
+
+
+def _abort_quietly(abort: Callable[[], None]) -> None:
+    """Call an abort hook from :meth:`ConversionControl.cancel`. It runs on the window's
+    thread, so a hook that fails is logged, not raised: the conversion still stops at its next
+    checkpoint."""
+    try:
+        abort()
+    except Exception:
+        _log.exception("stopping the work in flight failed")
+
+
+def abort_of(thing: object) -> Callable[[], None] | None:
+    """``thing.abort``, if it has one (a voice engine, or the listen-back check): what
+    :meth:`ConversionControl.abort_on_cancel` takes. Test fakes may have none."""
+    abort = getattr(thing, "abort", None)
+    return abort if callable(abort) else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -383,7 +433,9 @@ def convert_book(
 
     Chunk audio is written to ``workdir``. Running again with the same ``workdir`` after an
     interruption reuses the chunks that were already voiced. ``control`` lets another thread
-    pause, resume or cancel the conversion between chunks (and just before packaging).
+    pause, resume or cancel the conversion between chunks (and just before packaging). A
+    cancel also stops the chunk being voiced at once, through the engine's ``abort`` (and the
+    listen-back check's), if it has one: see :class:`ConversionControl`.
 
     ``chapters`` are the indices into ``book.chapters`` to voice (``None``: all). Chunk IDs
     keep each chapter's index in the whole book, so a run with some chapters unticked reuses
@@ -432,35 +484,54 @@ def convert_book(
                 )
             )  # fmt: skip
 
+    def cancelled() -> bool:
+        return control is not None and control.cancelled
+
     audio: list[ChapterAudio] = []
     done = reused = 0
     audio_seconds = 0.0
     report(0, next((i for i, chunks in enumerate(plan) if chunks), 0), 0.0)
-    for chapter_index, (book_index, chunks) in enumerate(zip(selected, plan, strict=True)):
-        chapter = book.chapters[book_index]
-        if not chunks:
-            continue
-        segments: list[Path] = []
-        gaps: list[float] = []
-        for position, chunk in enumerate(chunks):
-            if control:
-                control.checkpoint()
-            wav = chunk_dir / _chunk_file_name(chunk)
-            if _is_reusable(wav, chunk, voice_speed, engine.sample_rate):
-                reused += 1
-            elif chunk.speakable:
-                _voice_chunk(engine, chunk, wav, retries, voice_speed, checked)
-            else:
-                partial = wav.with_name(wav.name + ".partial")
-                write_silence(partial, SCENE_BREAK_SECONDS, engine.sample_rate)
-                partial.replace(wav)
-            segments.append(wav)
-            is_last = position == len(chunks) - 1
-            gaps.append(_gap_after(chunk, is_title=bool(chapter.title), is_last=is_last))
-            done += 1
-            audio_seconds += wav_info(wav).seconds
-            report(done, chapter_index, audio_seconds)
-        audio.append(ChapterAudio(chapter.title, tuple(segments), tuple(gaps)))
+    with contextlib.ExitStack() as stops:
+        if control:
+            # Cancel stops the engine's request in flight (and the listen-back check's), so
+            # it never waits for a chunk that can take many minutes on a slow CPU.
+            stops.enter_context(control.abort_on_cancel(abort_of(engine)))
+            stops.enter_context(control.abort_on_cancel(abort_of(checked)))
+        for chapter_index, (book_index, chunks) in enumerate(zip(selected, plan, strict=True)):
+            chapter = book.chapters[book_index]
+            if not chunks:
+                continue
+            segments: list[Path] = []
+            gaps: list[float] = []
+            for position, chunk in enumerate(chunks):
+                if control:
+                    control.checkpoint()
+                wav = chunk_dir / _chunk_file_name(chunk)
+                if _is_reusable(wav, chunk, voice_speed, engine.sample_rate):
+                    reused += 1
+                elif chunk.speakable:
+                    try:
+                        _voice_chunk(engine, chunk, wav, retries, voice_speed, checked, cancelled)
+                    except ConversionCancelled:
+                        raise
+                    except Exception as error:
+                        # Whatever the engine raised once Cancel stopped it (its request cut
+                        # off, the engine killed) is the stop, not a failure: no retry, no
+                        # rollback, no "the card failed". The chunk is voiced again next time.
+                        if cancelled():
+                            raise ConversionCancelled from error
+                        raise
+                else:
+                    partial = wav.with_name(wav.name + ".partial")
+                    write_silence(partial, SCENE_BREAK_SECONDS, engine.sample_rate)
+                    partial.replace(wav)
+                segments.append(wav)
+                is_last = position == len(chunks) - 1
+                gaps.append(_gap_after(chunk, is_title=bool(chapter.title), is_last=is_last))
+                done += 1
+                audio_seconds += wav_info(wav).seconds
+                report(done, chapter_index, audio_seconds)
+            audio.append(ChapterAudio(chapter.title, tuple(segments), tuple(gaps)))
 
     # The last chance to stop: once packaging starts the book is written, so a cancel that
     # comes later is refused (see ConversionControl.commit) instead of being reported as a stop.
@@ -529,15 +600,19 @@ def _voice_chunk(
     retries: int,
     speed: float = 1.0,
     checked: CheckedVoicing | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> None:
     """Voice ``chunk`` into ``wav`` (through the listen-back check ``checked``, if given). The
     file only appears once its audio, all of it, passed the checks, so a resumed run never
-    picks up half a chunk."""
+    picks up half a chunk. Once ``cancelled`` says so, a failed try isn't tried again: the
+    engine was stopped on purpose, and :class:`ConversionCancelled` is raised."""
     partial = wav.with_name(wav.name + ".partial")
     problem = ""
     failure: RuntimeError | None = None  # the engine's own error, kept as the cause
     for _attempt in range(retries + 1):
         partial.unlink(missing_ok=True)
+        if failure is not None and cancelled is not None and cancelled():
+            raise ConversionCancelled from failure
         try:
             if checked is None:
                 engine.synthesize(chunk.text, partial)
@@ -549,6 +624,9 @@ def _voice_chunk(
         except RuntimeError as error:
             problem, failure = str(error), error
             continue
+        except BaseException:  # stopped (Cancel, Ctrl-C): no half-made file is left behind
+            partial.unlink(missing_ok=True)
+            raise
         problem, failure = audio_problem(partial, chunk.text, speed), None
         if not problem:
             partial.replace(wav)
