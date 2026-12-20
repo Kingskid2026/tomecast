@@ -32,6 +32,7 @@ from tomecast.cleanup import (
     is_numbered_chapter,
     is_page_number,
     join_lines,
+    matter_by_chapter,
 )
 from tomecast.convert import plan_chunks
 from tomecast.gui.models import display_title
@@ -889,6 +890,29 @@ def test_a_copyright_notice_over_the_authors_prose_is_not_a_copyright_page() -> 
     )
 
     assert find_matter(book) == (None, Matter.COPYRIGHT, None)
+
+
+def test_matter_by_chapter_is_one_kind_per_chapter_of_the_book_given() -> None:
+    """Cleanup drops a chapter with nothing left in it (an illustration's caption alone), so
+    its result has fewer chapters than the book. matter_by_chapter lines the kinds up with
+    the book's own chapters again, so a reader can tell which of its sections is which."""
+    book = _book(
+        ("", ("A BOOK", "by Someone")),
+        ("", ("[Illustration: The frontispiece.]",)),
+        ("Contents", ("Chapter 1. ..... 1", "Chapter 2. ..... 9", "Chapter 3. ..... 20")),
+        ("Chapter 1", (WORDS_200,)),
+        ("Chapter 2", (WORDS_200,)),
+    )
+
+    assert len(clean(book).book.chapters) == 4
+    assert matter_by_chapter(book) == [Matter.FRONT, None, Matter.CONTENTS, None, None]
+    assert matter_by_chapter(book, CleanupOptions.keep_everything()) == [
+        Matter.FRONT,
+        Matter.FRONT,
+        Matter.CONTENTS,
+        None,
+        None,
+    ]
 
 
 def test_back_matter_after_the_last_numbered_chapter() -> None:

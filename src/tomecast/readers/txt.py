@@ -36,7 +36,9 @@ Plain text has no structure, so this reader finds it:
   comes again later, in order, on a line of its own, a chapter, and the list contents. A title
   cleanup could skip a story by ("The Law of Copyright") starts none. A short line standing
   alone over the text between the list and the first title ("Dramatis Personæ" over Hamlet's
-  cast) titles that text's section, unless cleanup could skip the section by it.
+  cast) titles that text's section, unless cleanup could skip the section by it. These
+  sections are guesses, so none may get text skipped: one that cleanup would skip, other
+  than the title page, the list, an "INDEX" or a half-title line, joins its neighbour.
 - **Paragraphs:** blank lines separate paragraphs, and lines wrapped inside a paragraph are
   joined. A word hyphenated at a line end ("pen-" + "nies") is rejoined only if the book spells
   it whole somewhere else, since most hyphens left at line ends are real ("sea-" + "nymphs").
@@ -52,17 +54,21 @@ from __future__ import annotations
 import bisect
 import itertools
 import re
+import sys
 from collections import Counter
 from collections.abc import Iterator, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
 
-from tomecast.book import Book
+from tomecast.book import Book, Chapter
 from tomecast.chunking import normalize_whitespace
 from tomecast.cleanup import (
     CAPTION_MAX_WORDS,
+    CleanupOptions,
     is_matter_name,
     is_numbered_chapter,
+    matter_by_chapter,
     skippable_by_title,
 )
 from tomecast.readers._decoding import decode_text, readable_text
@@ -118,11 +124,17 @@ _FIRST_WORD = re.compile(r"[^\W\d_]+")
 # next underscore ends the italics ("the 1_st_", read "one saint", "6_th October_ 1891"). One
 # between letters ("snake_case") or between a number and letters with no italics' end after
 # them ("h2_chapters"), alone, or in a run ("Mr. ____", a blank) is text. "M^{r.}" is a
-# raised "r." ("Mr."); "10^{6}" is a power.
+# raised "r." ("Mr."), as are "y^{e}" ("ye") and "1^{st}"; "10^{6}", "a^{n}" and "2^{n}" are
+# powers, and stay as they are.
 _ITALIC_MARK = re.compile(
     r"(?<!\w)_(?=[^\s_])|(?<=[^\s_])_(?!\w)|(?<=\d)_(?=[^\W\d_][^_]*(?<=[^\s_])_(?!\w))"
 )
-_RAISED_LETTERS = re.compile(r"(?<=[^\W_])\^\{([^\W\d_](?:[^\W\d_]|[.'\u2019]){0,5})\}")
+_RAISED_LETTERS = re.compile(r"(?<![^\W_])([^\W_]+)\^\{([^\W\d_](?:[^\W\d_]|[.'\u2019]){0,5})\}")
+# What raised letters after a number say, when they're part of it ("1^{st}", "2^{d}").
+_ORDINAL_ENDINGS = frozenset({"st", "nd", "rd", "th", "d"})
+# A letter on its own that raised letters shorten a word with ("y^{e}" is "the"), where
+# after another lone letter they're a power ("x^{y}").
+_SHORTENED_LETTERS = frozenset("yw")
 # An illustration, as Gutenberg marks one: "[Illustration: caption]". Its caption may run over
 # blank lines, and it's joined into one paragraph across them when its bracket closes within
 # this many lines (and the caption is short enough for cleanup to call it one).
@@ -211,7 +223,7 @@ def read_txt(path: Path) -> Book:
     title, authors, language = _gutenberg_details(text)
     text = _without_gutenberg_boilerplate(text)
     book_title = title or path.stem
-    events = _events(text, book_title)
+    events = _events(text, book_title, authors)
     chapters = assemble_chapters(events)
     if not chapters:
         raise InvalidEbookError(f"{path.name} has no readable text")
@@ -306,47 +318,91 @@ class _Heading:
 @dataclass(frozen=True, slots=True)
 class _Contents:
     """A table of contents: lines ``first`` to ``last`` are its list, read as one paragraph.
-    ``heading`` is its "Contents" line, which titles a chapter of its own, if it has one."""
+    ``heading`` is its "Contents" line, which titles a chapter of its own, if it has one.
+    ``titles`` are a list of titles' entries, as :func:`_title_key` gives them."""
 
     heading: int | None
     first: int
     last: int
+    titles: frozenset[str] = frozenset()
 
 
-def _events(text: str, book_title: str) -> list[Event]:
+@dataclass(frozen=True, slots=True)
+class _Layout:
+    """A book's events, and what starts each of its sections: ``keys[0]`` is None, for the
+    text before the first chapter start, and ``keys[n]`` is the line that the ``n``-th
+    :class:`ChapterStart` stands for (a heading, or the last line of the contents list that
+    the section after it follows)."""
+
+    events: list[Event]
+    keys: list[int | None]
+    contents: frozenset[int]  # the keys that are "Contents" lines
+
+
+# How many times the reader may move the sections it guessed before it gives up on them.
+_MAX_GUESS_PASSES = 10
+
+
+def _events(text: str, book_title: str, authors: Sequence[str] = ()) -> list[Event]:
     lines = text.replace("\r\n", "\n").replace("\r", "\n").replace("\f", "\n\n").split("\n")
     headings = _headings(lines)
     contents = _contents_lists(lines, headings)
     listed = {i for found in contents for i in range(found.first, found.last + 1)}
     chapter_lines = set(headings) - listed or _bare_roman_lines(lines) - listed
-    of_titles: list[_Contents] = []
-    if not chapter_lines:  # maybe titles without numbers, named by a contents list
-        of_titles, named = _contents_of_titles(lines, listed)
-        chapter_lines = {i for i in named if _starts_named_section(lines[i], book_title)}
-        if not chapter_lines:
-            of_titles = []
-        contents = [*contents, *of_titles]
-        listed |= {i for found in of_titles for i in range(found.first, found.last + 1)}
+    words = _Words(text)
+    if chapter_lines:
+        return _layout(lines, words, contents, chapter_lines, book_title).events
+    # Maybe titles without numbers, named by a contents list. Those sections are guesses, so
+    # none may get text skipped that the book as one chapter would read (see _guesses_to_undo).
+    of_titles, named = _contents_of_titles(lines, listed)
+    named_lines = {i for i in named if _starts_named_section(lines[i], book_title)}
+    undone: set[int] = set()
+    for _ in range(_MAX_GUESS_PASSES):
+        if not named_lines - undone:
+            break
+        layout = _layout(
+            lines, words, [*contents, *of_titles], named_lines - undone, book_title, undone
+        )
+        more = _guesses_to_undo(layout, undone, book_title, authors)
+        if not more:
+            return layout.events
+        undone |= more
+    return _layout(lines, words, contents, set(), book_title).events
+
+
+def _layout(
+    lines: Sequence[str],
+    words: _Words,
+    contents: Sequence[_Contents],
+    chapter_lines: set[int],
+    book_title: str,
+    undone: AbstractSet[int] = frozenset(),
+) -> _Layout:
+    """The events of a book whose chapters start at ``chapter_lines``, with ``contents`` its
+    contents lists. A key in ``undone`` (see :class:`_Layout`) starts no section."""
+    listed = {i for found in contents for i in range(found.first, found.last + 1)}
     # Only a book with chapters has a story to tell its contents apart from.
-    titled = {found.heading for found in contents if chapter_lines and found.heading is not None}
+    titled = {
+        found.heading for found in contents if chapter_lines and found.heading is not None
+    } - set(undone)
     lists = {found.first: found for found in contents}
     ends = {found.last: found for found in contents}
     taken = chapter_lines | titled | listed
-    # The text between a list of titles and the first one may have a title of its own.
+    # The text after a list (Moby-Dick's Etymology) is a section of its own, which may have a
+    # title of its own when the list is one of titles.
+    after_lists = {i for i, found in ends.items() if found.heading in titled} - undone
     section_titles: dict[int, int] = {}  # a list's last line, and the line titling what follows
-    for found in of_titles:
-        title_line = (
-            _section_title(lines, found.last, taken, book_title)
-            if found.heading in titled
-            else None
-        )
-        if title_line is not None:
-            section_titles[found.last] = title_line
-    starts = chapter_lines | titled | set(section_titles.values())
+    for i in after_lists:
+        if ends[i].titles:
+            title_line = _section_title(lines, ends[i], taken, book_title)
+            if title_line is not None:
+                section_titles[i] = title_line
+    starts = chapter_lines | titled
+    titles_after = {line: i for i, line in section_titles.items()}
     bridged = _illustration_gaps(lines, taken)
-    words = _Words(text)
 
     events: list[Event] = []
+    keys: list[int | None] = [None]
     paragraph: list[str] = []
 
     def end_paragraph() -> None:
@@ -355,10 +411,16 @@ def _events(text: str, book_title: str) -> list[Event]:
         if joined:
             events.append(Block(joined))
 
+    def start(key: int, title: str) -> None:
+        end_paragraph()
+        events.append(ChapterStart(normalize_whitespace(_without_markup(title))))
+        keys.append(key)
+
     for i, line in enumerate(lines):
         if i in starts:
-            end_paragraph()
-            events.append(ChapterStart(normalize_whitespace(_without_markup(line))))
+            start(i, line)
+        elif i in titles_after:
+            start(titles_after[i], line)
         elif i in listed:  # blank lines inside a contents list don't end it
             if i in lists:
                 end_paragraph()
@@ -366,9 +428,8 @@ def _events(text: str, book_title: str) -> list[Event]:
                 paragraph.append(line)
             if i in ends:
                 end_paragraph()
-                # What follows the list isn't part of it.
-                if ends[i].heading in titled and i not in section_titles:
-                    events.append(ChapterStart(""))
+                if i in after_lists and i not in section_titles:
+                    start(i, "")  # what follows the list isn't part of it
         elif line.strip():
             paragraph.append(line)
         elif i not in bridged:
@@ -376,7 +437,68 @@ def _events(text: str, book_title: str) -> list[Event]:
     end_paragraph()
     if not chapter_lines and any(isinstance(event, Block) for event in events):
         events.insert(0, ChapterStart(book_title))
-    return events
+        keys.insert(0, None)
+    return _Layout(events, keys, frozenset(titled))
+
+
+def _guesses_to_undo(
+    layout: _Layout, undone: set[int], book_title: str, authors: Sequence[str]
+) -> set[int]:
+    """The section starts to undo so that no section the reader guessed gets text skipped.
+
+    As one chapter, a book is read whole. Split at the titles its contents list names, its
+    title page (the text before the list) and the list may be skipped, and so may a section
+    whose title is only the name of such matter ("INDEX"). Any other section that cleanup
+    would skip (as front or back matter, with any options) joins a neighbour, with every line
+    where it was printed: in the opening run, it takes in the section after it (a 61-word
+    title poem titled like the book, an epigraph before the first title); later, it joins the
+    section before it (a last poem that ends with a copyright line). A section that has
+    taken in another is judged again as a whole, and is never let go as matter.
+    """
+    groups: list[list[Event]] = [[]]
+    for event in layout.events:
+        if isinstance(event, ChapterStart):
+            groups.append([])
+        groups[-1].append(event)
+    keys = layout.keys
+    chapters: list[Chapter] = []
+    owners: list[int] = []  # the group each chapter is made from
+    for number, events in enumerate(groups):
+        for chapter in assemble_chapters(events):
+            chapters.append(chapter)
+            owners.append(number)
+    book = Book(book_title, tuple(authors), None, tuple(chapters))
+    flagged = [
+        any(kind is not None for kind in kinds)
+        for kinds in zip(
+            matter_by_chapter(book),
+            matter_by_chapter(book, CleanupOptions.keep_everything()),
+            strict=True,
+        )
+    ]
+    story = next((index for index, kind in enumerate(flagged) if not kind), len(chapters))
+    # Where each group starts: a group holds another's text when an undone key is inside it.
+    places = [-1 if key is None else key for key in keys]
+    ends = [*places[1:], sys.maxsize]
+    undo: set[int] = set()
+    for index, chapter in enumerate(chapters):
+        if not flagged[index]:
+            continue
+        group = owners[index]
+        key = keys[group]
+        whole = not any(places[group] < line < ends[group] for line in undone)
+        if whole and (
+            key is None
+            or key in layout.contents
+            or is_matter_name(chapter.title, book_title)
+            or _is_lone_heading(chapter)
+        ):
+            continue  # a title page, a contents list, an index, a half-title: as cleanup finds
+        after = keys[owners[index + 1]] if index + 1 < len(chapters) else None
+        target = after if (index < story or key is None) and after is not None else key
+        if target is not None:
+            undo.add(target)
+    return undo
 
 
 class _Words:
@@ -768,14 +890,37 @@ def _bare_roman_lines(lines: list[str]) -> set[int]:
     return found if len(found) >= 2 else set()
 
 
+def _is_lone_heading(chapter: Chapter) -> bool:
+    """Whether an untitled section is one line in capitals and nothing else: Grimm's "THE
+    BROTHERS GRIMM FAIRY TALES" or Utopia's "UTOPIA" between the contents list and the first
+    title, a half-title, which cleanup may skip like the title page."""
+    if chapter.title or len(chapter.paragraphs) != 1:
+        return False
+    line = chapter.paragraphs[0]
+    return len(line) <= _MAX_CHAPTER_LINE and not any(c.islower() for c in line)
+
+
 def _without_markup(text: str) -> str:
     """Text without Project Gutenberg's markup for italics ("_The Times._" is "The Times.")
     and raised letters ("M^{r.}" is "Mr.")."""
     if "_" in text:
         text = _ITALIC_MARK.sub("", text)
     if "^{" in text:
-        text = _RAISED_LETTERS.sub(r"\1", text)
+        text = _RAISED_LETTERS.sub(_raised_letters, text)
     return text
+
+
+def _raised_letters(match: re.Match[str]) -> str:
+    """A word and the raised letters after it, as one word ("M^{r.}" is "Mr."), unless they're
+    a power: after a number, letters that aren't an ordinal's ending ("2^{n}"), and after a
+    letter on its own, letters other than a shortened word's ("a^{n}", "x^{y}"; not "y^{e}")."""
+    word, raised = match.groups()
+    if word.isdigit():
+        ordinal = raised.rstrip(".'\u2019").casefold() in _ORDINAL_ENDINGS
+        return word + raised if ordinal else match.group()
+    if len(word) == 1 and word.islower() and word not in _SHORTENED_LETTERS:
+        return match.group()
+    return word + raised
 
 
 def _illustration_gaps(lines: Sequence[str], taken: set[int]) -> set[int]:
@@ -842,7 +987,8 @@ def _contents_of_titles(lines: Sequence[str], listed: set[int]) -> tuple[list[_C
                 if entry in main or entry != end + 1:
                     break
                 end = entry  # a part listed right under the last entry found ("Darzee's Chant")
-            found.append(_Contents(heading, entries[0], end))
+            titles = frozenset(_entry_key(lines[entry]) for entry in main) - {""}
+            found.append(_Contents(heading, entries[0], end, titles))
             headings.update(named.values())
     return found, headings
 
@@ -906,7 +1052,7 @@ def _named_headings(
     after = where.start - 1
     for entry in entries:
         stripped = lines[entry].strip()
-        keys = {_title_key(stripped), _title_key(_PAGE_NUMBER.sub("", stripped))} - {""}
+        keys = {_title_key(stripped), _entry_key(stripped)} - {""}
         pools = (plain, quoted) if stripped[0] in _OPENING_QUOTES else (plain,)
         places = [
             found[position]
@@ -920,25 +1066,28 @@ def _named_headings(
     return named
 
 
-def _section_title(lines: Sequence[str], last: int, taken: set[int], book_title: str) -> int | None:
-    """The line that titles the text between a list of titles (ending on line ``last``) and
-    the first title it names, if one does: a short line standing alone that opens it, with
-    more text after it before the next heading or list (``taken``). Hamlet's "Dramatis
-    Personæ" titles its cast, as the play's EPUB titles the section. A line that opens with a
-    quotation mark or a bracket (an epigraph, an "[Illustration]") doesn't.
+def _section_title(
+    lines: Sequence[str], found: _Contents, taken: set[int], book_title: str
+) -> int | None:
+    """The line that titles the text between a list of titles (``found``) and the first title
+    it names, if one does: a short line standing alone that opens it, with more text after it
+    before the next heading or list (``taken``). Hamlet's "Dramatis Personæ" titles its cast,
+    as the play's EPUB titles the section. A line that says one of the list's titles needs no
+    blank line under it ("THE SHEPHERD" over "(From the Engraved Plate)", a first poem whose
+    heading wasn't found as one). A line that opens with a quotation mark or a bracket (an
+    epigraph, an "[Illustration]") doesn't title it.
 
-    Untitled, cleanup judges the section by its text, and skips it if it's short. The title
-    is only a guess, so it's never one that could get the section skipped by itself: one
-    cleanup takes for front or back matter ("Copyright, 1905, by Charles Scribner's Sons"
-    over a long preface), or one that looks numbered ("I."), which would change how cleanup
-    looks for front and back matter in the whole book.
+    The title is only a guess, so it's never one that could get the section skipped by
+    itself: one cleanup takes for front or back matter ("Copyright, 1905, by Charles
+    Scribner's Sons" over a long preface), or one that looks numbered ("I."), which would
+    change how cleanup looks for front and back matter in the whole book.
     """
-    first = next((i for i in range(last + 1, len(lines)) if lines[i].strip()), None)
-    if first is None or first in taken or not _blank(lines, first + 1):
-        return None
-    if not _blank(lines, first - 1):
-        return None  # more of the list, or of what's under it
+    first = next((i for i in range(found.last + 1, len(lines)) if lines[i].strip()), None)
+    if first is None or first in taken or not _blank(lines, first - 1):
+        return None  # nothing, or more of the list, or of what's under it
     title = normalize_whitespace(_without_markup(lines[first]))
+    if not _blank(lines, first + 1) and _entry_key(title) not in found.titles:
+        return None
     if (
         len(title) > _MAX_CHAPTER_LINE
         or not title[:1].isupper()
@@ -959,6 +1108,11 @@ def _starts_named_section(line: str, book_title: str) -> bool:
     only such a name ("INDEX", "DEDICATION") is the section it names."""
     title = normalize_whitespace(_without_markup(line))
     return not skippable_by_title(title, book_title) or is_matter_name(title, book_title)
+
+
+def _entry_key(text: str) -> str:
+    """A contents entry as :func:`_title_key` gives it, without a page number after it."""
+    return _title_key(_PAGE_NUMBER.sub("", text.strip()))
 
 
 def _title_key(text: str) -> str:

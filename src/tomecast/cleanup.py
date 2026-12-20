@@ -153,6 +153,25 @@ def clean(book: Book, options: CleanupOptions | None = None) -> CleanupResult:
     cleaned paragraph by paragraph, and their sections checked for front and back matter.
     """
     options = options if options is not None else CleanupOptions()
+    result, _ = _clean(book, options)
+    return result
+
+
+def matter_by_chapter(book: Book, options: CleanupOptions | None = None) -> list[Matter | None]:
+    """What :func:`clean` takes each of ``book``'s chapters for, one per chapter of ``book``
+    itself: its kind of matter, or None for a chapter of the book (or one cleanup drops
+    because nothing of it is left). A reader that guesses where sections start (the
+    plain-text reader) uses this to check that no guess gets text skipped."""
+    result, sources = _clean(book, options if options is not None else CleanupOptions())
+    kinds: list[Matter | None] = [None] * len(book.raw or book.chapters)
+    for index, source in enumerate(sources):
+        kinds[source] = result.matter[index]
+    return kinds
+
+
+def _clean(book: Book, options: CleanupOptions) -> tuple[CleanupResult, list[int]]:
+    """:func:`clean`, and for each chapter of the cleaned book the index of the raw chapter
+    (or of ``book``'s chapter) it came from."""
     raw = book.raw or tuple(
         RawChapter(chapter.title, tuple(Block((paragraph,)) for paragraph in chapter.paragraphs))
         for chapter in book.chapters
@@ -168,6 +187,7 @@ def clean(book: Book, options: CleanupOptions | None = None) -> CleanupResult:
     chapter_lines: list[list[str]] = []
     index_lines: list[list[str]] = []
     removed: list[Removal] = []
+    sources: list[int] = []
     for raw_index, raw_chapter in enumerate(raw):
         log: list[tuple[str, str, int | None]] = []
         cleaned_chapter = _clean_chapter(raw_chapter, raw_index, furniture, options, log, words)
@@ -176,6 +196,7 @@ def clean(book: Book, options: CleanupOptions | None = None) -> CleanupResult:
         if cleaned_chapter is not None:
             chapter, own_text, lines, listed = cleaned_chapter
             chapters.append(chapter)
+            sources.append(raw_index)
             own_texts.append(own_text)
             chapter_lines.append(lines)
             index_lines.append(listed)
@@ -195,7 +216,7 @@ def clean(book: Book, options: CleanupOptions | None = None) -> CleanupResult:
         kind = matter[index]
         assert kind is not None
         removed.append(Removal(kind, _section_name(chapters[index]), index))
-    return CleanupResult(cleaned, matter, skipped, tuple(removed))
+    return CleanupResult(cleaned, matter, skipped, tuple(removed)), sources
 
 
 def find_matter(book: Book) -> tuple[Matter | None, ...]:
