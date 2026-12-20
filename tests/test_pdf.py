@@ -4217,34 +4217,116 @@ def test_looking_for_drop_caps_on_a_page_of_short_cells_is_quick(sizes: str) -> 
     assert DROP_CAP_LOOKS * len(cells) < len(cells) ** 2 / 100
 
 
+ALICE = (
+    "LICE was beginning to get very tired of sitting by her sister",
+    "on the bank, and of having nothing to do: once or twice she had",
+    "peeped into the book her sister was reading, but it had no",
+    "pictures or conversations in it.",
+)  # Lewis Carroll, "Alice's Adventures in Wonderland" (1865)
+INITIAL_WIDTHS = {"I": 0.333, "O": 0.722, "A": 0.722}  # in Times, in ems
+
+
 @pytest.mark.parametrize(
-    ("lines", "space", "lines_beside", "expected"),
+    ("initial", "lines", "space", "lines_beside", "expected"),
     [
-        (CRUSOE, 2.75, 2, "I " + " ".join(CRUSOE)),
-        (TWO_CITIES, 0.0, 2, "I" + " ".join(TWO_CITIES)),
-        (CRUSOE, 2.75, 1, "I " + " ".join(CRUSOE)),
-        (TWO_CITIES, 0.0, 1, "I" + " ".join(TWO_CITIES)),
+        ("I", CRUSOE, 2.75, 2, "I " + " ".join(CRUSOE)),
+        ("I", TWO_CITIES, 0.0, 2, "I" + " ".join(TWO_CITIES)),
+        ("I", CRUSOE, 2.75, 1, "I " + " ".join(CRUSOE)),
+        ("I", TWO_CITIES, 0.0, 1, "I" + " ".join(TWO_CITIES)),
+        # With no space on the page, the words decide.
+        ("I", CRUSOE, 0.0, 2, "I " + " ".join(CRUSOE)),
+        ("I", CRUSOE, 0.0, 1, "I " + " ".join(CRUSOE)),
+        ("O", DROP_CAP_LINES, 0.0, 2, "O" + " ".join(DROP_CAP_LINES)),
+        ("O", DROP_CAP_LINES, 0.0, 1, "O" + " ".join(DROP_CAP_LINES)),
+        ("A", ALICE, 0.0, 2, "A" + " ".join(ALICE)),
+        ("A", ALICE, 0.0, 1, "A" + " ".join(ALICE)),
     ],
-    ids=["drop-cap-word", "drop-cap-letter", "raised-word", "raised-letter"],
+    ids=[
+        "drop-cap-word",
+        "drop-cap-letter",
+        "raised-word",
+        "raised-letter",
+        "drop-cap-word-set-evenly",
+        "raised-word-set-close",
+        "drop-cap-one-dollar",
+        "raised-one-dollar",
+        "drop-cap-alice",
+        "raised-alice",
+    ],
 )
 def test_an_initial_that_is_a_word_of_its_own_keeps_its_space(
-    tmp_path: Path, lines: tuple[str, ...], space: float, lines_beside: int, expected: str
+    tmp_path: Path,
+    initial: str,
+    lines: tuple[str, ...],
+    space: float,
+    lines_beside: int,
+    expected: str,
 ) -> None:
     """An initial that's a word of its own ("I" + "WAS born") is set a space apart from its
     first line's text. Beside a drop cap, that shows as the first line starting a space
     further from it than the line below; a raised initial (drawn here after its line, so
     it isn't read with it as it's drawn) is followed by a space like any letter. An
-    initial that starts a word ("I" + "T was") is joined to it."""
+    initial that starts a word ("I" + "T was") is joined to it.
+
+    When the page shows no space (every line beside the drop cap set the same distance
+    from it, or the raised initial right against its line), the words decide: "I" and
+    "WAS" are words and "IWAS" isn't, so they stay apart, while "IT", "ONE" and "ALICE"
+    join. Every letter is read either way."""
     page = PageBuilder()
     top = page.y
     for number, text in enumerate(lines):
-        indent = 0.333 * 30.0 + (2.0 if lines_beside > 1 else 0.0)  # an I is 0.333 em wide
+        indent = INITIAL_WIDTHS[initial] * 30.0 + (2.0 if lines_beside > 1 else 0.0)
         x = MARGIN + (indent if number < lines_beside else 0.0) + (space if number == 0 else 0.0)
         page.line(text, y=top - number * LEADING, x=x)
-    page.line("I", size=30.0, y=top - (lines_beside - 1) * LEADING, x=MARGIN)
+    page.line(initial, size=30.0, y=top - (lines_beside - 1) * LEADING, x=MARGIN)
     path = build_pdf(tmp_path / "initial.pdf", [page.page])
 
     assert read_pdf(path).chapters[0].paragraphs == (expected,)
+
+
+def _set(text: str, x: float, size: float) -> list[_Char]:
+    """``text`` as characters half an em wide, from ``x``, a space before each word."""
+    width = 0.5 * size
+    return [
+        _Char(char, x + n * width, x + (n + 1) * width, 500.0, size, n > 0 and text[n - 1] == " ")
+        for n, char in enumerate(text)
+        if char != " "
+    ]
+
+
+@pytest.mark.parametrize(
+    ("initial", "line", "on_the_page", "alone"),
+    [
+        ("I", "WAS born", "", True),
+        ("A", "MAN came", "", True),
+        ("I", "was born", "", True),
+        ("I", "T was", "", False),  # "IT" is a word
+        ("A", "LONG the", "", False),  # "ALONG" is a word
+        ("O", "NE dollar", "", False),  # "ONE" is a word, and "O" isn't in the list
+        ("A", "LICE was", "", False),  # "LICE" isn't a word
+        ("A", "DAM was", "", True),
+        ("A", "DAM was", "Adam went", False),  # the page names Adam
+        ("\u201cI", "WAS born", "", True),  # an opening quote isn't a letter
+        ("AL", "ICE was", "", False),  # only a single letter can be a word of its own
+        ("I", "\u2019LL go", "", False),  # the line doesn't start with a word
+    ],
+)
+def test_the_words_decide_whether_an_initial_stands_alone(
+    initial: str, line: str, on_the_page: str, alone: bool
+) -> None:
+    """A big initial with no space after it on the page is a word of its own only when it
+    and the line's first word are both words, and the two joined aren't one (or a word on
+    the page). Only a space is ever added: no letter is dropped."""
+    cap = _Segment(_set(initial, 10.0, 30.0)).finish()
+    first = _Segment(_set(line, cap.x1, 11.0)).finish()
+    other = [_Segment(_set(on_the_page, 300.0, 11.0)).finish()] if on_the_page else []
+
+    joined = _join_drop_caps([first, cap, *other])
+
+    texts = ["".join(char.text for char in segment.chars) for segment in joined]
+    assert texts[0] == initial + line.replace(" ", "")  # every letter, in order
+    starts = joined[0].chars[len(initial)]
+    assert starts.space_before is alone
 
 
 def _typeset_lines(text: str, width: float) -> list[str]:
