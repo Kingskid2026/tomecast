@@ -8,11 +8,12 @@ and text, and llama-server is tests/fake_llama.py. No network.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -518,7 +519,7 @@ def _on_card(
     monkeypatch.setattr(downloads, "is_installed", lambda asset, root: True)
     server = fake_server(tmp_path / "bin")
     where = Placement(server, "Vulkan0", "NVIDIA RTX PRO 1000")
-    monkeypatch.setattr(llamacpp, "placement", lambda root, use_gpu: where)
+    monkeypatch.setattr(llamacpp, "placement", lambda root, use_gpu, cancelled=None: where)
     record = tmp_path / "record.jsonl"
     monkeypatch.setenv("FAKE_RECORD", str(record))
     for name, value in env.items():
@@ -557,6 +558,56 @@ def test_when_the_card_fails_ocr_runs_on_the_cpu_and_says_so(
     assert (started.card, started.warning) == ("", ocr.CARD_FAILED_NOTE)
     assert _started_on(record) == ["Vulkan0", "none"]
     assert not llamacpp._RUNNING
+
+
+def test_when_the_card_wanted_can_t_be_placed_ocr_runs_on_the_cpu_and_says_why(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """placement() gave the CPU with a reason (the card didn't answer in time, say): the
+    server starts on the CPU, and the reason is the job's warning, not silence."""
+    record, started = _on_card(tmp_path, monkeypatch)
+    where = Placement(fake_server(tmp_path / "cpu"), reason=llamacpp.CARD_NO_ANSWER_NOTE)
+    monkeypatch.setattr(llamacpp, "placement", lambda root, use_gpu, cancelled=None: where)
+    with ocr.llama_reader(tmp_path, use_gpu=True, threads=2, started=started) as reader:
+        read = reader.read(Crop(0, 1, 1, b"png"), max_tokens=64, temperature=0.0, guard=_never)
+    assert read.text == "Hello."
+    assert (started.card, started.warning) == ("", llamacpp.CARD_NO_ANSWER_NOTE)
+    assert _started_on(record) == ["none"]
+
+
+def test_reading_on_the_cpu_instead_of_the_card_says_why_and_the_cpu_s_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The offer's time was the card's; once the CPU reads instead, the reason and the CPU's
+    time are given, the time left counts at the CPU's pace, and every page is still read."""
+    path = _all_scans(tmp_path)
+
+    @contextlib.contextmanager
+    def on_the_cpu(*args: Any, started: Any = None, **kwargs: Any) -> Iterator[FakeReader]:
+        started.warning = llamacpp.CARD_NO_ANSWER_NOTE
+        yield FakeReader(PAGES)
+
+    monkeypatch.setattr(ocr, "llama_reader", on_the_cpu)
+    said: list[ocr.Reading] = []
+    seen: list[ocr.Progress] = []
+    result = ocr.read_scan(
+        path,
+        [0, 1, 2],
+        root=tmp_path / "data",
+        use_gpu=True,
+        threads=8,
+        progress=seen.append,
+        on_reading=said.append,
+        detector=FakeDetector(),
+    )
+    cpu = seconds_per_page(threads=8)
+    assert [(where.card, where.warning) for where in said] == [("", llamacpp.CARD_NO_ANSWER_NOTE)]
+    assert said[0].seconds == pytest.approx(3 * cpu)
+    assert seen[0].seconds_left == pytest.approx(3 * seconds_per_page(threads=8, gpu=True))
+    assert seen[1].seconds_left == pytest.approx(2 * cpu)
+    assert result.warning == llamacpp.CARD_NO_ANSWER_NOTE
+    assert result.book is not None
+    assert _words(_spoken(result.book)) == _words(" ".join(PAGES))
 
 
 def test_cancel_stops_the_server_part_way_through_a_page(
@@ -599,7 +650,7 @@ def test_a_cancel_before_the_server_starts_never_loads_the_model(
 def test_without_llama_cpp_ocr_is_refused_clearly(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(llamacpp, "placement", lambda root, use_gpu: None)
+    monkeypatch.setattr(llamacpp, "placement", lambda root, use_gpu, cancelled=None: None)
     reading = ocr.llama_reader(tmp_path, use_gpu=False, threads=2)
     with pytest.raises(OcrUnavailable, match=r"needs llama\.cpp"):
         reading.__enter__()

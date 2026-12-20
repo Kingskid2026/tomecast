@@ -31,7 +31,7 @@ from tomecast import __version__, cli, listen_back, machine, manifest, ocr, pack
 from tomecast.audio import wav_info
 from tomecast.convert import ConversionProgress
 from tomecast.downloads import UPDATE_FAILED_NOTE, Asset, build_in_use, failure, roll_back
-from tomecast.engines import audiocpp
+from tomecast.engines import audiocpp, llamacpp
 from tomecast.engines.audiocpp import EngineError
 from tomecast.engines.llamacpp import LlamaServerError
 from tomecast.hardware import GpuDevice
@@ -2887,6 +2887,27 @@ def test_ocr_says_which_card_it_reads_on(
     assert cli.main(["convert", str(_scan_pdf(tmp_path)), "--ocr"]) == 0
 
     assert "Reading the pages on the graphics card: NVIDIA RTX PRO 1000." in capsys.readouterr().out
+
+
+def test_ocr_says_why_it_reads_on_the_cpu_when_the_card_was_wanted_and_how_long_that_takes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The card didn't answer in time (a busy machine): the time first said was the card's,
+    so the reason and the CPU's time follow, once (not again as a note at the end)."""
+    _eight_threads(monkeypatch, tmp_path)
+    no_real_ocr(monkeypatch, FakeReader(SCANNED), warning=llamacpp.CARD_NO_ANSWER_NOTE)
+    monkeypatch.setattr(cli, "vulkan_possible", lambda: True)
+
+    assert cli.main(["convert", str(_scan_pdf(tmp_path)), "--ocr"]) == 0
+
+    out = capsys.readouterr().out
+    assert "Reading 3 scanned pages with OCR: under 1 min here." in out  # the card's time
+    said = (
+        "The graphics card didn't answer in time, so Tomecast reads the pages on the CPU.\n"
+        "Reading the pages on the CPU (8 threads): about 1 min here.\n"
+    )
+    assert said in out
+    assert out.count("didn't answer in time") == 1
 
 
 def test_ctrl_c_while_reading_pages_keeps_them_and_the_next_run_carries_on(

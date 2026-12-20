@@ -496,32 +496,92 @@ def parse_devices(text: str) -> list[LlamaDevice]:
     return devices
 
 
-def llama_devices(executable: Path, timeout: float = 30.0) -> list[LlamaDevice] | None:
+# How long to wait for a build to list the cards. It takes moments, but on a machine busy with
+# other work, llama-server took up to 76 s and audio.cpp 43 s (two RTX 3090s, load ~120).
+LISTING_TIMEOUT = 120.0
+
+# Why the card that was wanted isn't used (one sentence each, said before reading starts).
+CARD_NO_ANSWER_NOTE = (
+    "The graphics card didn't answer in time, so Tomecast reads the pages on the CPU."
+)
+CARD_NOT_LISTED_NOTE = (
+    "The graphics cards couldn't be listed, so Tomecast reads the pages on the CPU."
+)
+NO_CARD_NOTE = "There's no graphics card worth using here, so Tomecast reads the pages on the CPU."
+NO_VOICE_BUILD_NOTE = (
+    "The voice engine's graphics card build isn't installed, so Tomecast reads the pages "
+    "on the CPU."
+)
+NO_LLAMA_BUILD_NOTE = (
+    "llama.cpp's graphics card build isn't installed, so Tomecast reads the pages on the CPU."
+)
+CARD_NOT_SEEN_NOTE = (
+    "llama.cpp doesn't see the graphics card the voice uses, so Tomecast reads the pages on "
+    "the CPU."
+)
+
+
+def llama_devices(
+    executable: Path,
+    timeout: float = LISTING_TIMEOUT,
+    cancelled: Callable[[], bool] | None = None,
+) -> list[LlamaDevice] | None:
     """The cards ``executable`` (llama-server) sees, or ``None`` if it couldn't tell (it's
-    missing, failed or hung). Never raises."""
+    missing, failed, hung past ``timeout``, or ``cancelled`` said the user stopped). Never
+    raises."""
     try:
-        result = subprocess.run(
+        process = subprocess.Popen(
             [str(executable), "--list-devices"],
             stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=timeout,
-            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
         )
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
-    if result.returncode != 0:
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            try:
+                output, _ = process.communicate(timeout=0.2)
+                break
+            except subprocess.TimeoutExpired:
+                if time.monotonic() >= deadline or (cancelled is not None and cancelled()):
+                    return None
+    finally:
+        if process.returncode is None:
+            process.kill()
+            with contextlib.suppress(subprocess.SubprocessError):
+                process.wait(timeout=5)
+        if process.stdout is not None:
+            process.stdout.close()
+    if process.returncode != 0:
         return None
-    output = result.stdout.decode(errors="replace") + result.stderr.decode(errors="replace")
-    return parse_devices(output)
+    return parse_devices(output.decode(errors="replace"))
 
 
-def device_for(card: GpuDevice | None, devices: Sequence[LlamaDevice]) -> LlamaDevice | None:
-    """The llama.cpp device that is ``card`` (the voice engine's choice), matched by its
-    description, as two builds may number the cards differently. ``None`` if it isn't
-    there."""
+def device_for(
+    card: GpuDevice | None,
+    devices: Sequence[LlamaDevice],
+    voice_devices: Sequence[GpuDevice] = (),
+) -> LlamaDevice | None:
+    """The llama.cpp device that is ``card`` (the voice engine's choice, from its listing
+    ``voice_devices``), matched by its description, as two builds may number the cards
+    differently. ``None`` if it isn't there.
+
+    Two or more cards of the same model (two RTX 3090s) are told apart by their place among
+    the cards of that model, which both builds list in the same order. If the two listings
+    don't line up (not the same number of them), the one with the most free memory is used,
+    as the voice engine picks."""
     if card is None:
         return None
-    return next((device for device in devices if device.description == card.description), None)
+    same = [device for device in devices if device.description == card.description]
+    if len(same) <= 1:
+        return same[0] if same else None
+    twins = [device for device in voice_devices if device.description == card.description]
+    places = [number for number, twin in enumerate(twins) if twin.index == card.index]
+    if len(twins) == len(same) and len(places) == 1:
+        return same[places[0]]
+    return max(same, key=lambda device: device.free_mib)
 
 
 def build_for(use_card: bool) -> Asset:
@@ -539,39 +599,64 @@ def executable(asset: Asset, root: Path) -> Path | None:
     return program if program.is_file() and os.access(program, os.X_OK) else None
 
 
-def voice_card(root: Path, use_gpu: bool) -> GpuDevice | None:
-    """The graphics card the voice engine would use (``pick_device`` on what its own Vulkan
-    build lists), or ``None``: not wanted, no Vulkan voice engine build installed yet, or no
-    card worth using."""
-    if not use_gpu:
-        return None
-    from tomecast.engines.audiocpp import AUDIOCPP_VULKAN, EXECUTABLE
-
-    folder = build_in_use(AUDIOCPP_VULKAN, root)
-    if folder is None:
-        return None
-    return pick_device(list_devices(folder / EXECUTABLE) or [])
-
-
 @dataclass(frozen=True, slots=True)
 class Placement:
     """Where an add-on's model runs: ``executable`` is llama-server, ``device`` the card
-    (``None``: the CPU) and ``description`` the card's full name (``""`` on the CPU)."""
+    (``None``: the CPU) and ``description`` the card's full name (``""`` on the CPU).
+    ``reason`` says why the CPU is used when the card was wanted (``None`` otherwise)."""
 
     executable: Path
     device: str | None = None
     description: str = ""
+    reason: str | None = None
 
 
-def placement(root: Path, use_gpu: bool) -> Placement | None:
-    """Where to run: on the card the voice engine would use (:func:`voice_card`), through
-    the Vulkan build, when the card is wanted and that build sees it; otherwise on the CPU,
-    with whichever build is installed (the CPU build, else the Vulkan build with ``--device
-    none``). ``None`` if no llama.cpp build is installed."""
+def placement(
+    root: Path, use_gpu: bool, cancelled: Callable[[], bool] | None = None
+) -> Placement | None:
+    """Where to run: on the graphics card the voice engine would use (``pick_device`` on what
+    its own Vulkan build lists), through llama.cpp's Vulkan build, when the card is wanted and
+    that build sees it; otherwise on the CPU, with whichever build is installed (the CPU
+    build, else the Vulkan build with ``--device none``), and with the ``reason`` if the card
+    was wanted. ``None`` if no llama.cpp build is installed. Each listing waits up to
+    :data:`LISTING_TIMEOUT` seconds, or until ``cancelled`` says the user stopped."""
     vulkan = executable(manifest.LLAMACPP_VULKAN, root)
-    if use_gpu and vulkan is not None:
-        card = device_for(voice_card(root, use_gpu), llama_devices(vulkan) or [])
-        if card is not None:
-            return Placement(vulkan, card.name, card.description)
+    reason: str | None = None
+    if use_gpu and vulkan is None:
+        reason = NO_LLAMA_BUILD_NOTE
+    elif use_gpu and vulkan is not None:
+        found = _card(root, vulkan, cancelled)
+        if isinstance(found, LlamaDevice):
+            return Placement(vulkan, found.name, found.description)
+        reason = found
     cpu = executable(manifest.LLAMACPP_CPU, root) or vulkan
-    return Placement(cpu) if cpu is not None else None
+    return Placement(cpu, reason=reason) if cpu is not None else None
+
+
+def _card(root: Path, vulkan: Path, cancelled: Callable[[], bool] | None) -> LlamaDevice | str:
+    """The llama.cpp device for the voice engine's card, or why there's none."""
+    from tomecast.engines.audiocpp import AUDIOCPP_VULKAN, EXECUTABLE
+
+    folder = build_in_use(AUDIOCPP_VULKAN, root)
+    if folder is None:
+        return NO_VOICE_BUILD_NOTE
+    began = time.monotonic()
+    cards = list_devices(folder / EXECUTABLE, timeout=LISTING_TIMEOUT, cancelled=cancelled)
+    if cards is None:
+        return _no_listing(began)
+    card = pick_device(cards)
+    if card is None:
+        return NO_CARD_NOTE
+    began = time.monotonic()
+    devices = llama_devices(vulkan, LISTING_TIMEOUT, cancelled)
+    if devices is None:
+        return _no_listing(began)
+    device = device_for(card, devices, cards)
+    return device if device is not None else CARD_NOT_SEEN_NOTE
+
+
+def _no_listing(began: float) -> str:
+    """Why a listing that gave no answer didn't: it ran out of time, or it failed."""
+    if time.monotonic() - began >= LISTING_TIMEOUT:
+        return CARD_NO_ANSWER_NOTE
+    return CARD_NOT_LISTED_NOTE
