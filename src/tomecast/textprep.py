@@ -48,10 +48,19 @@ from tomecast.textprep_en import NUMBERED_I_BEFORE, ROMAN_PATTERN, EnglishRules,
 
 
 class TextRules(Protocol):
-    """The rules for one language."""
+    """The rules for one language.
+
+    ``consumed_words`` are the lowercase words the rules say as other words on purpose
+    (abbreviations, the endings of "1st" and "1990s", units). One may go only right after a
+    number ("5 ft", "1st") or as an abbreviation with its full stop ("Dr.", "e.g.", "et al."):
+    see :func:`words_lost`. ``bare_abbreviations`` are the consumed words the rules also say in
+    full without a full stop, away from a number ("Kalila vs Dimnah", "vol ii", "Sep 11"),
+    so one of these may go wherever it stands.
+    """
 
     language: str
     consumed_words: frozenset[str]
+    bare_abbreviations: frozenset[str]
 
     def heading(self, text: str) -> str:
         """Prepare a chapter title."""
@@ -67,6 +76,7 @@ class PassthroughRules:
 
     language = "und"
     consumed_words: frozenset[str] = frozenset()
+    bare_abbreviations: frozenset[str] = frozenset()
 
     def heading(self, text: str) -> str:
         return text
@@ -121,9 +131,18 @@ def _is_numeral(word: str) -> bool:
     )
 
 
-def words_lost(before: str, after: str, consumed: Iterable[str] = ()) -> list[str]:
+def words_lost(
+    before: str, after: str, consumed: Iterable[str] = (), bare: Iterable[str] = ()
+) -> list[str]:
     """The words of ``before`` that are not in ``after``, other than the ones a rule turns
     into other words on purpose (``consumed``: "Dr", "p.m." and so on, and Roman numerals).
+
+    A consumed word may go only where a rule reads it that way: right after a number ("5 ft",
+    "1st", "1990s", "50 km/h") or as an abbreviation with its full stop ("Dr.", "e.g.", "et
+    al."). Anywhere else it is counted like the pronoun below, so "He came in a hurry"
+    losing its "in" or "a" is a lost word, even though "5 in." may become "five inches" and
+    "a.m." "eh em". The ``bare`` ones (a subset of ``consumed``: "vs", "vol", "Sep") may go
+    wherever they stand.
 
     The pronoun "I" is counted, not just looked for: "The War I fought in" losing its "I"
     is a lost word even if another "I" is left, and even though "I" is also a numeral. So is
@@ -132,19 +151,68 @@ def words_lost(before: str, after: str, consumed: Iterable[str] = ()) -> list[st
 
     An empty result means no word of the original went missing.
     """
-    kept = {word.lower() for word in _words(after)}
-    allowed = set(consumed)
+    kept = Counter(word.lower() for word in _words(after))
+    allowed = frozenset(consumed)
+    anywhere = frozenset(bare)
     lost = []
-    for word in _words(before):
-        if word.lower() in kept or word.lower() in allowed:
-            continue
+    counted: dict[str, list[str]] = {}  # consumed words that may not go, by lowercase
+    for start, word in _word_starts(before):
+        low = word.lower()
         if _is_numeral(word):
             continue
-        lost.append(word)
+        if low in allowed:
+            if low not in anywhere and not _may_go(before, start, start + len(word), allowed):
+                counted.setdefault(low, []).append(word)
+            continue
+        if low not in kept:
+            lost.append(word)
+    for low, words in counted.items():
+        lost.extend(words[: max(0, len(words) - kept[low])])
     pronouns_gone = len(_PRONOUN_I.findall(before)) - len(_PRONOUN_I.findall(after))
     lost.extend(["I"] * pronouns_gone)
     lost.extend((_joined_letters(before) - _joined_letters(after)).elements())
     return lost
+
+
+# Runs of letters and of other word characters: "x²y" is the letters "x" and "y".
+_WORD_RUN = re.compile(r"[^\W\d_]+")
+# Right after a number, where the rules read a consumed word with it: "5 ft", "1st", "1990s",
+# "1990's", "2/3rds", "⅘ths", "$5bn", "£3 10s." and the "h" of "50 km/h".
+_AFTER_A_NUMBER = re.compile(
+    r"[\d\u00bc-\u00be\u2150-\u215e\u2189]['\u2019]?[ \u00a0]?(?:[^\W\d_]+/)?$"
+)
+# The rest of an abbreviation whose full stop comes a word later: the "al." of "et al.".
+_WORD_AND_FULL_STOP = re.compile(r"\s+([^\W\d_]+)\.")
+
+
+def _word_starts(text: str) -> Iterable[tuple[int, str]]:
+    """The words of ``text`` as :func:`_words` finds them, each with where it starts."""
+    for match in _WORD_RUN.finditer(text):
+        run = match.group()
+        if run.isalpha():
+            yield match.start(), run
+            continue
+        # A run with a number in it that isn't a digit ("½", "²"): only its letters count.
+        start = None
+        for index, character in enumerate(run, match.start()):
+            if character.isalpha():
+                start = index if start is None else start
+            elif start is not None:
+                yield start, text[start:index]
+                start = None
+        if start is not None:
+            yield start, text[start : match.end()]
+
+
+def _may_go(text: str, start: int, end: int, consumed: frozenset[str]) -> bool:
+    """Whether the consumed word at ``text[start:end]`` stands where a rule may say it as
+    other words: with its full stop, or right after a number."""
+    if text[end : end + 1] == ".":
+        return True
+    if _AFTER_A_NUMBER.search(text, max(0, start - 12), start) is not None:
+        return True
+    later = _WORD_AND_FULL_STOP.match(text, end)
+    return later is not None and later.group(1).lower() in consumed
 
 
 def _joined_letters(text: str) -> Counter[str]:
@@ -262,7 +330,7 @@ class TextPrep:
     def _keeps_every_word(self, before: str, after: str) -> bool:
         """True if ``after`` has every word of ``before`` (or a known expansion of it), and
         still has something to say if ``before`` did."""
-        if words_lost(before, after, self.rules.consumed_words):
+        if words_lost(before, after, self.rules.consumed_words, self.rules.bare_abbreviations):
             return False
         return _has_content(after) or not _has_content(before)
 
