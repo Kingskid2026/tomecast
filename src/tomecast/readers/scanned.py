@@ -45,10 +45,11 @@ A scanned PDF's pages are pictures. Tomecast reads them like this:
    are handled by the same rules as any PDF. A page number in digits the layout model drew
    inside the first or last paragraph becomes a header or footer line, as on a text page, if
    it carries on the page numbers of the pages near it; any other number there (a citation,
-   a section's "II", any roman numeral) is text. A heading the layout model drew where the
-   running heads go is a header line only if other pages have it as a header at that height
-   (:class:`Furniture`): a story's title, set lower on its opening page, is spoken. Every word
-   the model returns ends up in the book (tested).
+   a section's "II", any roman numeral) is text. So is a capital roman numeral alone in a
+   header or footer box the layout model wasn't sure of: it may be a section's number. A
+   heading the layout model drew where the running heads go is a header line only if other
+   pages have it as a header at that height (:class:`Furniture`): a story's title, set lower
+   on its opening page, is spoken. Every word the model returns ends up in the book (tested).
 """
 
 from __future__ import annotations
@@ -1905,9 +1906,9 @@ class Furniture:
         numbered one a page count up just as page numbers do, so section numerals the layout
         model took for page headers or footers agree with each other and with the rest, and
         nothing on the page tells them apart. A roman page number spoken is noise; a
-        section's number left out is a word lost. (A capital numeral the layout model marked
-        as an unsure page header at the top may still number a section, as a text layer's
-        does: see :func:`page_blocks`.)"""
+        section's number left out is a word lost. (Nor is a capital numeral alone in a header
+        or footer box the layout model wasn't sure of: it's read as text, see
+        :func:`page_blocks`.)"""
         found = _page_value(text)
         if found is None:
             return False
@@ -2007,6 +2008,18 @@ def page_blocks(
     page that has them already (:meth:`Furniture.runs_at`; cleanup removes those). Otherwise
     it stays a heading: a story's title its running heads repeat, on its opening page, is the
     story's, and a section's numeral ("VI") is the section's.
+
+    The lines of a header or footer box the layout model wasn't sure of are header or footer
+    lines (confident ones aren't read at all), but a capital roman numeral alone on its line
+    ("III", "XX") is read as a line of the text, where it stands, as if the model had drawn
+    it in the text's box: it may be a section's number, and nothing on the page tells it
+    from a roman page number. Whether it counts on from the numerals around it is no test
+    either: a line in the section before that's only a numeral ("in the reign of Henry /
+    VIII.") breaks the count. A page number spoken is a number too many; a section's number
+    left out is a word lost. As any numeral in the text, it stands apart after a sentence's
+    end, and is read in a sentence that goes on across it ("The framework into / XX / which
+    we wish"), so a page number there doesn't split the sentence (see
+    :func:`_numerals_apart`).
     """
     furniture = furniture or Furniture.of((page,))
     body = statistics.median(
@@ -2018,6 +2031,7 @@ def page_blocks(
         or [0.0]
     )
     blocks: list[_PageBlock] = []
+    numerals: list[_PageBlock] = []  # lone capital numerals in header and footer boxes
     column_starts: set[int] = set()  # id() of the first block of each column
     columns_seen: set[int] = set()
     for block in page.blocks:
@@ -2048,13 +2062,12 @@ def page_blocks(
             first = lines[0].text
             if paragraph_index == 0 and top_of_column:
                 column_starts.add(id(built))
-            if band is Band.TOP and total == 1 and _SECTION_NUMBER.fullmatch(first):
-                # A capital numeral at the top may be a section's number the layout model
-                # took for a page header: the reader makes it a heading if it counts on
-                # with the numerals around it, as it does for a text layer's, and a page
-                # number otherwise. Other pages' numerals are no evidence here: sections
-                # numbered one a page count like page numbers (Furniture.is_page_number).
-                built.section = True
+            if (
+                block.label in _BANDS
+                and len(paragraph) == 1
+                and _SECTION_NUMBER.fullmatch(first) is not None
+            ):
+                numerals.append(built)  # read as text, after the page numbers are split off
             elif role is Role.FOOTNOTE:
                 built.continues = paragraph_index > 0 or not _NOTE_START.match(first)
             elif role is Role.BODY and band is None:
@@ -2063,11 +2076,13 @@ def page_blocks(
                 )
             blocks.append(built)
     _split_page_numbers(blocks, height, page.page, furniture)
+    for numeral in numerals:  # a line of the text, as if it were in the text's box
+        numeral.band, numeral.continues = None, True
     _numerals_apart(blocks, column_starts)
     return blocks
 
 
-def _numerals_apart(blocks: Sequence[_PageBlock], column_starts: Set[int]) -> None:
+def _numerals_apart(blocks: list[_PageBlock], column_starts: Set[int]) -> None:
     """A section's number on a line of its own in the text ("II") isn't run into the line
     after it ("II The night was"), as the rules reader has it: the line after starts a new
     paragraph, unless it starts in lowercase ("designating by K / L / the fraction").
@@ -2083,12 +2098,15 @@ def _numerals_apart(blocks: Sequence[_PageBlock], column_starts: Set[int]) -> No
     The numeral itself is cut from the text before it only where that's sure: right after a
     heading, or after a line that ended a sentence ("The first part ends. / II"). Anywhere
     else it stays in the sentence before it, which it often ends: "taller by a head than /
-    I.", "in the reign of Henry / VIII.", "under Louis / XIV". At the top of a page or
-    column, the text before it is on another page or in another column, so cleanup makes
-    that call: it joins the numeral on only if that text didn't end a sentence
+    I.", "in the reign of Henry / VIII.", "under Louis / XIV". There it's put in the block
+    of the line before (``blocks`` loses its own), as a text layer has it, so the PDF
+    reader never takes it for a section's or a chapter's number on a line of its own: one
+    it counted that way broke the count of the section numbers after it. At the top of a
+    page or column, the text before it is on another page or in another column, so cleanup
+    makes that call: it joins the numeral on only if that text didn't end a sentence
     (``carries_on``). So a section's number after verse with no full stop stays at the
     verse's end ("and the sea II"): out of place, never lost. Nothing here drops a word: it
-    only says which lines start paragraphs."""
+    only says which lines start paragraphs, and which lines are one."""
     flow: list[tuple[_PageBlock, bool]] = []  # the text, and whether a heading came before
     heading = False
     for block in blocks:
@@ -2099,22 +2117,29 @@ def _numerals_apart(blocks: Sequence[_PageBlock], column_starts: Set[int]) -> No
             heading = False
         elif block.role is Role.HEADING:
             heading = True
+    joined: set[int] = set()  # id() of the numerals put in the block before them
     for number, (block, after_heading) in enumerate(flow):
         text = block.lines[0].text.strip()
         if len(block.lines) != 1 or not _SECTION_NUMBER.fullmatch(text):
             continue
         after = flow[number + 1][0] if number + 1 < len(flow) else None
-        if after is not None and _first_letter_is_lowercase(after.lines[0].text):
-            continue  # the sentence goes on after it
         before = flow[number - 1][0] if number > 0 else None
         top = before is None or id(block) in column_starts
         ended = before is not None and not carries_on([line.text for line in before.lines], [text])
+        if before is not None and block.continues and not (top or after_heading or ended):
+            # In the sentence before it, on the same page: cleanup would join it on anyway.
+            before.lines.append(block.lines[0])
+            flow[number] = (before, flow[number - 1][1])
+            joined.add(id(block))
+        if after is not None and _first_letter_is_lowercase(after.lines[0].text):
+            continue  # the sentence goes on after it
         if after_heading or (ended and not top):
             block.continues = False
         if after is not None and (
             after_heading or top or ended or _SMALL_NUMERAL.fullmatch(text) is not None
         ):
             after.continues = False
+    blocks[:] = [block for block in blocks if id(block) not in joined]
 
 
 # A section's number that a formula's or a figure's letters ("M", "CD") or the pronoun ("I")

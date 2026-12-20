@@ -2372,6 +2372,19 @@ def _section_pages(mislabelled: Sequence[int], footers: bool) -> dict[int, Scann
     return pages
 
 
+def _text_section_pages() -> list[PdfPage]:
+    """Three pages with a text layer, each opening with a section's numeral ("I" to "III")
+    centred in body type over its text, with the page's number in the footer: the rules
+    reader reads such a numeral as the section's heading when it counts on."""
+    pages = []
+    for number, numeral in enumerate(("I", "II", "III"), start=1):
+        page = PageBuilder()
+        page.line(numeral, x=PAGE_WIDTH / 2 - 4).gap(28)
+        page.paragraph(wrap(f"Section {numeral} has its words, and they are read. " * 3))
+        pages.append(page.footer(str(number)).page)
+    return pages
+
+
 @pytest.mark.parametrize("footers", [False, True])
 def test_section_numerals_taken_for_page_headers_don_t_drop_the_rest(
     tmp_path: Path, footers: bool
@@ -2427,6 +2440,85 @@ def test_a_section_numeral_at_a_page_s_foot_is_spoken_whatever_heron_took_for_pa
     ))  # fmt: skip
     blocks = page_blocks(foot, PAGE_HEIGHT, Furniture.of(pages.values()))
     assert [(block.lines[-1].text, block.band) for block in blocks][-1] == ("VI", None)
+
+
+@pytest.mark.parametrize(
+    "verse",
+    [
+        "Verse 2 was set down in the reign of Henry\nVIII.\nAnd the end of it.",
+        "Verse 2: he was taller by a head than\nI.\nAnd the end of it.",
+        "Verse 2: see Chapter\nXII.\nAnd the end of it.",
+        "Verse 2 under Louis\nXIV\nand the end of it.",
+    ],
+)
+@pytest.mark.parametrize("footers", [False, True])
+def test_a_numeral_ending_a_sentence_doesn_t_drop_a_later_section_s_number(
+    tmp_path: Path, verse: str, footers: bool
+) -> None:
+    """Section 2 has a line that's only a numeral, which ends its sentence (a king's, the
+    pronoun, a chapter's), and the layout model took section 3's numeral, or every
+    section's, for a page header it wasn't sure of. Every section's number is spoken, and
+    the numeral stays in its sentence. (Found in review: the reader counted "VIII." as a
+    numeral on a line of its own, so "III" didn't count on from it and was left out as a
+    page number. With every numeral taken for a page header, six were.)"""
+    path = build_pdf(tmp_path / "poems.pdf", [_scan() for _ in range(8)])
+    first, numeral, last = verse.splitlines()
+    for mislabelled in ((2,), tuple(range(8))):
+        pages = _section_pages(mislabelled, footers)
+        head, _, *rest = pages[1].blocks
+        pages[1] = ScannedPage(1, (head, _block(verse, (54, 300, 378, 590), lines=3), *rest))
+        book = clean(read_pdf(path, scanned=ScannedText(pages))).book
+        paragraphs = [p for chapter in book.chapters for p in chapter.paragraphs]
+        assert [p for p in paragraphs if p in _ROMANS] == _ROMANS
+        assert f"{first} {numeral}" in " ".join(paragraphs)
+        assert _words("\n".join(paragraphs)).count(last.split()[-1].strip(".")) == 8
+        assert not any(p.isdigit() for p in paragraphs)  # the page numbers in the footers
+    # The numeral is in its sentence's block, as a text layer has it, so the PDF reader
+    # never counts it as a numeral on a line of its own. After a sentence's end it's apart.
+    for text, kept in (
+        (verse, [[first, numeral], [last]]),
+        (f"{first}.\n{numeral}\n{last}", [[f"{first}."], [numeral], [last]]),
+    ):
+        blocks = page_blocks(ScannedPage(1, (_block(text, (54, 300, 378, 500)),)), PAGE_HEIGHT)
+        assert [[line.text for line in block.lines] for block in blocks] == kept
+
+
+def test_a_numeral_ending_a_sentence_isn_t_taken_for_the_next_chapter_s_number(
+    tmp_path: Path,
+) -> None:
+    """A paragraph ending "in the reign of Henry / VIII." right before a chapter's title on
+    the same page: the numeral is the king's, not the chapter's number over its title, so it
+    stays in its sentence and the title is the chapter's own."""
+    path = build_pdf(tmp_path / "reign.pdf", [_scan()])
+    blocks = (
+        _block("The abbeys were closed in the reign of Henry\nVIII.", (54, 420, 378, 590)),
+        _block("CHAPTER IX", (54, 360, 378, 380), label=Label.SECTION_HEADER, role=Role.HEADING,
+               lines=1),
+        _block("The king died in 1547.", (54, 80, 378, 340)),
+    )  # fmt: skip
+    book = clean(read_pdf(path, scanned=ScannedText({0: ScannedPage(0, blocks)}))).book
+    assert [(chapter.title, list(chapter.paragraphs)) for chapter in book.chapters] == [
+        ("", ["The abbeys were closed in the reign of Henry VIII."]),
+        ("CHAPTER IX", ["The king died in 1547."]),
+    ]
+
+
+def test_a_scanned_page_s_numerals_don_t_drop_a_text_page_s_section_numbers(
+    tmp_path: Path,
+) -> None:
+    """A mixed PDF: three pages of text with their sections' numbers at the top and their page
+    numbers in the footer, and a scanned page between the first two whose text has a line
+    that's only a numeral ending its sentence. The text pages' numerals are read as they
+    are without OCR: "VIII." in the scanned page's sentence doesn't break their count."""
+    pages = _text_section_pages()
+    pages.insert(1, _scan())
+    path = build_pdf(tmp_path / "mixed.pdf", pages)
+    reign = "The abbeys were closed in the reign of Henry\nVIII.\nThe king died in 1547."
+    scanned = ScannedText({1: ScannedPage(1, (_block(reign, (54, 300, 378, 590)),))})
+    paragraphs = [p for c in clean(read_pdf(path, scanned=scanned)).book.chapters
+                  for p in c.paragraphs]  # fmt: skip
+    assert [p for p in paragraphs if p in _ROMANS] == ["I", "II", "III"]
+    assert "The abbeys were closed in the reign of Henry VIII." in paragraphs
 
 
 @pytest.mark.parametrize(
@@ -2653,39 +2745,75 @@ def test_a_section_s_numeral_is_not_a_page_number_in_digits() -> None:
     assert not numbered.is_page_number(1, "ii") and not numbered.is_page_number(1, "II")
 
 
-def _preface(path: Path, numerals: Sequence[str], heading: int | None) -> str:
-    """A preface numbered in capital roman numerals at the top of its pages, which the layout
-    model called page headers it wasn't sure of, but ``heading`` (0-based) a section header."""
+def _preface(
+    path: Path, numerals: Sequence[str], heading: int | None = None, *, foot: bool = False
+) -> list[str]:
+    """A preface numbered in roman numerals at the top of its pages (at the foot with
+    ``foot``), which the layout model called page headers (or footers) it wasn't sure of, but
+    ``heading`` (0-based) a section header. Returns the paragraphs spoken."""
     pages = {}
     for index, numeral in enumerate(numerals):
-        band: Band | None = Band.TOP
-        label, role = Label.PAGE_HEADER, Role.BODY
+        band: Band | None = Band.BOTTOM if foot else Band.TOP
+        label, role = (Label.PAGE_FOOTER if foot else Label.PAGE_HEADER), Role.BODY
         if index == heading:
             label, role, band = Label.SECTION_HEADER, Role.HEADING, None
-        head = _block(numeral, (200, 600, 230, 612), label=label, role=role, band=band, lines=1)
+        box = (200, 30, 230, 42) if foot else (200, 600, 230, 612)
+        mark = _block(numeral, box, label=label, role=role, band=band, lines=1)
         text = _block(f"Preface, page {index + 1}, has its words.", (54, 80, 378, 590))
-        pages[index] = ScannedPage(index, (head, text))
-    return _spoken(path, ScannedText(pages))
+        pages[index] = ScannedPage(index, (text, mark) if foot else (mark, text))
+    return _spoken(path, ScannedText(pages)).splitlines()
 
 
-def test_capital_roman_page_numbers_at_the_top_are_counted_as_a_text_layer_s(
-    tmp_path: Path,
+@pytest.mark.parametrize("numerals", [["III", "IV", "V", "VI", "VII"], _ROMANS[:5]])
+def test_capital_roman_numerals_in_unsure_page_headers_and_footers_are_spoken(
+    tmp_path: Path, numerals: list[str]
 ) -> None:
-    """Capital roman page numbers at the top of a preface's pages count up just as sections
-    numbered one a page do, so other pages' numerals can't make one a page number. They are
-    counted as a text layer's are: numerals that don't count up from "I" are page numbers
-    and left out; ones that do can't be told from sections, so they're spoken. One the
-    layout model called a heading is spoken whatever the count, and the ones that count on
-    from it too. A page number spoken is the safe side: no text is ever lost."""
+    """Capital roman numerals at the top or the foot of a preface's pages, which the layout
+    model called page headers or footers it wasn't sure of, can't be told from sections
+    numbered one a page. They're spoken, each where it stands, whether they count up from
+    "I" or not, and whether the layout model called one of them a heading: a roman page
+    number spoken is a number too many, never a word lost. (A count of the numerals used to
+    decide, and left out those that didn't count on, but a line in the text that was only a
+    numeral broke the count in review.) At the foot, one without a full stop runs into the
+    next page's first line, as a numeral at the foot of a box of text does: out of place,
+    never lost. Lowercase ones stay page numbers, as on a text page."""
     path = build_pdf(tmp_path / "preface.pdf", [_scan() for _ in range(5)])
     words = [f"Preface, page {index + 1}, has its words." for index in range(5)]
-    later = ["III", "IV", "V", "VI", "VII"]  # the preface starts on its third page
-    assert _preface(path, later, None).splitlines() == words
-    counted_on = [*words[:2], "V", words[2], "VI", words[3], "VII", words[4]]
-    assert _preface(path, later, 2).splitlines() == counted_on
-    from_one = _preface(path, _ROMANS[:5], None).splitlines()
-    assert from_one == [line for pair in zip(_ROMANS[:5], words, strict=True) for line in pair]
-    assert _preface(path, _ROMANS[:5], 3).splitlines() == from_one
+    at_top = [line for pair in zip(numerals, words, strict=True) for line in pair]
+    at_foot = [words[0], *(f"{n} {w}" for n, w in zip(numerals, words[1:], strict=False))]
+    at_foot.append(numerals[-1])
+    for heading in (None, 2):
+        assert _preface(path, numerals, heading) == at_top
+    assert _preface(path, numerals, foot=True) == at_foot
+    stopped = [f"{numeral}." for numeral in numerals]
+    after = [line for pair in zip(words, stopped, strict=True) for line in pair]
+    assert _preface(path, stopped, foot=True) == after
+    lowercase = ["xix", "xx", "xxi", "xxii", "xxiii"]
+    assert _preface(path, lowercase) == _preface(path, lowercase, foot=True) == words
+
+
+@pytest.mark.parametrize("foot", [False, True])
+def test_a_roman_page_number_in_a_sentence_that_runs_on_is_read_in_it(
+    tmp_path: Path, foot: bool
+) -> None:
+    """A capital roman page number the layout model called an unsure page header (or
+    footer), where a sentence runs on from one page to the next, is read in the sentence as
+    a line of the text would be: a number too many, but the sentence isn't split in two and
+    no word is lost. (Found on a scanned preface, whose page number "xx" the model read as
+    "XX".)"""
+    path = build_pdf(tmp_path / "preface.pdf", [_scan(), _scan()])
+    box = (200, 30, 230, 42) if foot else (200, 600, 230, 612)
+    label, band = (Label.PAGE_FOOTER, Band.BOTTOM) if foot else (Label.PAGE_HEADER, Band.TOP)
+    mark = _block("XX", box, label=label, band=band, lines=1)
+    before = _block("We see a divergence. The framework\ninto", (54, 80, 378, 590), lines=2)
+    after = _block("which we wish to make everything fit is ours.", (54, 80, 378, 590))
+    pages = {
+        0: ScannedPage(0, (before, mark) if foot else (before,)),
+        1: ScannedPage(1, (after,) if foot else (mark, after)),
+    }
+    assert _spoken(path, ScannedText(pages)).splitlines() == [
+        "We see a divergence. The framework into XX which we wish to make everything fit is ours."
+    ]
 
 
 def test_a_number_ending_text_in_the_middle_of_the_page_stays() -> None:
