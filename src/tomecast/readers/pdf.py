@@ -159,6 +159,7 @@ ENTRY_LOOKAHEAD = 3  # one-line blocks allowed between a "Chapter N" contents li
 PAGE_NUMBER_LIMIT = 999  # a bigger number is a page number only in a PDF with that many pages
 DROP_CAP_RATIO = 1.6  # an initial this many times the size of the text beside it is a drop cap
 DROP_CAP_LOOKS = 50  # lines a page may look at, per segment, to find its drop caps
+DROP_CAP_REACH = 0.72  # how much of the lines beside it a drop cap set clear of them spans
 MARGIN_GAP_EMS = 2.0  # a line number this far from its line's text is in the margin
 LABEL_BASELINE_EMS = 0.2  # a label in the margin is this close to a line's baseline
 TABLE_WORDS = 2.5  # cells of running text hold this many words or more, on average
@@ -1225,6 +1226,7 @@ def _join_drop_caps(segments: Sequence[_Segment]) -> list[_Segment]:
     joined_ids: set[int] = set()
     looks = DROP_CAP_LOOKS * len(segments)
     vocabulary = functools.cache(lambda: _page_words(segments))
+    marks = functools.cache(lambda: _by_baseline(segments))  # every segment, big ones too
     for cap in caps:
         if id(cap) in joined_ids or id(cap) in now:
             continue
@@ -1242,6 +1244,7 @@ def _join_drop_caps(segments: Sequence[_Segment]) -> list[_Segment]:
                 segment is not None and segment is not cap
                 and DROP_CAP_RATIO * segment.size <= cap.size
                 and cap.x1 - 0.5 * segment.size <= segment.x0 <= box + segment.size
+                and segment.x0 > 0.5 * (cap.x0 + cap.x1)  # a line can't start in the cap
                 and cap.baseline - 0.5 * segment.size <= segment.baseline < cap.baseline + cap.size
             ):  # fmt: skip
                 near = segment.x0 <= cap.x1 + segment.size
@@ -1252,7 +1255,7 @@ def _join_drop_caps(segments: Sequence[_Segment]) -> list[_Segment]:
             lines = [*beside, *clear]
             limit = min(looks, DROP_CAP_LOOKS)  # the lines below it may look at
             block, looked = _set_beside(
-                cap, [segment for _, segment in lines], pool, baselines, now, limit
+                cap, [segment for _, segment in lines], pool, baselines, now, limit, marks
             )
             looks -= looked
             if block:
@@ -1298,6 +1301,7 @@ def _set_beside(
     baselines: Sequence[float],
     now: Mapping[int, _Segment | None],
     limit: int,
+    marks: Callable[[], tuple[Sequence[_Segment], Sequence[float]]],
 ) -> tuple[bool, int]:
     """Whether lines that start more than 1 em right of a big initial are set beside it, and
     how many segments were looked at to tell (at most ``limit``).
@@ -1306,6 +1310,14 @@ def _set_beside(
     up to a cap's em from its left edge. They're taken for its paragraph only as a block of
     their own: two lines or more within its height (so not a raised initial), lined up (the
     first may start a space further on), and not carrying on below it.
+
+    A big label raised on its own line has the line above it within its height too, so the
+    two can look like such a block. They aren't one when the top line has a label of its own
+    in the margin (a single-spaced list), when the line above the top line starts where the
+    block does in the same size (the block carries on above the initial, as a list does: a
+    drop cap starts its paragraph), or when the initial's cap height spans less than
+    DROP_CAP_REACH of the way from its baseline to the top line's top (a drop cap reaches
+    its first line's top; a label raised on the line below falls well short of it).
 
     A big letter in the margin beside a paragraph has the paragraph's lines carry on under
     it: the next line, a line down, starts where the lines beside it do (within 0.2 em), in
@@ -1328,8 +1340,41 @@ def _set_beside(
         -0.2 * size <= ordered[0].x0 - edge <= 0.75 * size
     ):
         return False, 0
+    top, step = ordered[0], max(steps)
+    span = top.baseline + 0.7 * top.size - cap.baseline  # from its baseline to the top line's top
+    if 0.7 * cap.size < DROP_CAP_REACH * span:
+        return False, 0  # a label raised on a line, with the line above it in its height
+    everything, levels = marks()
+    low = bisect.bisect_left(levels, top.baseline - 0.5 * top.size)
+    high = bisect.bisect_right(levels, top.baseline + 0.5 * top.size)
+    looked = high - low
+    if looked > limit:
+        return False, limit
+    for original in everything[low:high]:
+        segment = now.get(id(original), original)
+        if (
+            segment is not None
+            and original is not cap
+            and all(segment is not line for line in ordered)
+            and cap.x0 - cap.size <= segment.x0
+            and segment.x1 <= top.x0
+        ):
+            return False, looked  # the top line has a label of its own: a list
+    low = bisect.bisect_left(baselines, top.baseline + 0.75 * step)
+    high = bisect.bisect_right(baselines, top.baseline + 1.25 * step)
+    if high - low > limit - looked:
+        return False, limit
+    looked += high - low
+    for original in pool[low:high]:
+        segment = now.get(id(original), original)
+        if (
+            segment is not None
+            and abs(segment.x0 - edge) <= 0.2 * segment.size
+            and abs(segment.size - size) <= 0.05 * size
+        ):
+            return False, looked  # the block carries on above the initial: a list
     right = max(segment.x1 for segment in ordered)  # a line below starts short of this
-    step, baseline, looked = max(steps), ordered[-1].baseline, 0
+    baseline = ordered[-1].baseline
     starts: list[_Segment | None] = []  # where the next line below starts, then the one after
     while len(starts) < 2:
         low = bisect.bisect_left(baselines, baseline - 1.25 * step)
@@ -1385,20 +1430,24 @@ def _stands_alone(
     lost either way.
 
     Any initial stands alone when the line's first word is a capital followed by lowercase
-    ("What", "It", "Mr"): the rest of a drop cap's word never starts that way ("he", "NE",
-    "LICE"), so it's a label in the margin ("Q" + "What is…" reads "Q What is…", not
-    "QWhat"), or a word of its own ("A" + "Christmas").
+    ("What", "It", "Mr"): the rest of a drop cap's word hardly ever starts that way ("he",
+    "NE", "LICE"), so it's a label in the margin ("Q" + "What is…" reads "Q What is…", not
+    "QWhat"), or a word of its own ("A" + "Christmas"). Unless the rest isn't a word and the
+    two joined are one, or one on the page: "O" + "Nce upon" reads "ONce upon". A rest that's
+    a word keeps its space ("T" + "He" reads "T He"): a label beside "And" or "He" is far
+    more likely than a drop cap set that way, and no letter is lost.
     """
     letters = "".join(char.text for char in initial if char.text.isalpha()).lower()
     if not letters or not line or not line[0].text.isalpha():
         return False
     word = next(_words(line), "")
-    if len(word) > 1 and word[0].isupper() and word[1].islower():
-        return True
-    if len(letters) != 1:
-        return False
     rest = word.lower()
     common = _common_words()
+    if len(word) > 1 and word[0].isupper() and word[1].islower():
+        joined = letters + rest
+        return rest in common or (joined not in common and joined not in vocabulary())
+    if len(letters) != 1:
+        return False
     return (
         letters in common
         and rest in common
@@ -1422,6 +1471,12 @@ def _words(chars: Sequence[_Char]) -> Iterator[str]:
             word += char.text
     if word:
         yield word
+
+
+def _by_baseline(segments: Iterable[_Segment]) -> tuple[list[_Segment], list[float]]:
+    """``segments`` in order of baseline, and their baselines, to look up by bisection."""
+    ordered = sorted(segments, key=lambda segment: segment.baseline)
+    return ordered, [segment.baseline for segment in ordered]
 
 
 def _page_words(segments: Sequence[_Segment]) -> frozenset[str]:

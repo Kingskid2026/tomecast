@@ -6,6 +6,7 @@ of the Magi", 1905), so each test knows exactly where every line, header and foo
 
 from __future__ import annotations
 
+import functools
 import logging
 import random
 import struct
@@ -52,6 +53,7 @@ from tomecast.readers import pdf as pdf_reader
 from tomecast.readers.pdf import (
     DROP_CAP_LOOKS,
     MARGIN_OPEN_RUNS,
+    _by_baseline,
     _Char,
     _character,
     _combine_accents,
@@ -4778,13 +4780,20 @@ def test_telling_a_narrow_drop_cap_from_a_label_stays_within_the_budget() -> Non
     page = _narrow_cap_page(20_000, x=90.0)
     cap, lines, pool = page[0], page[1:3], sorted(page[1:], key=lambda s: s.baseline)
     baselines = [segment.baseline for segment in pool]
-    assert _set_beside(cap, lines, pool, baselines, {}, DROP_CAP_LOOKS) == (
+    marks = functools.partial(_by_baseline, page)
+    assert _set_beside(cap, lines, pool, baselines, {}, DROP_CAP_LOOKS, marks) == (
         False,
         DROP_CAP_LOOKS,
     )
-    few = sorted(_narrow_cap_page(3, x=90.0)[1:], key=lambda s: s.baseline)
-    looked = _set_beside(cap, lines, few, [s.baseline for s in few], {}, DROP_CAP_LOOKS)
-    assert looked == (False, 3)  # lined up a line below, then nothing: a label, as before
+    small = _narrow_cap_page(3, x=90.0)
+    few = sorted(small[1:], key=lambda s: s.baseline)
+    looked = _set_beside(
+        cap, lines, few, [s.baseline for s in few], {}, DROP_CAP_LOOKS,
+        functools.partial(_by_baseline, small),
+    )  # fmt: skip
+    # The top line's own baseline (1), the line above it (none), three segments a line
+    # below: lined up, then nothing, so a label, as before.
+    assert looked == (False, 4)
 
 
 @pytest.mark.parametrize(("label", "gap"), [("A", 35.0), ("I", 23.6), ("A", 60.0), ("IV", 50.0)])
@@ -4806,6 +4815,88 @@ def test_a_big_label_in_the_margin_beside_a_paragraph_is_not_a_drop_cap(
 
     assert paragraphs[0].startswith(CRUSOE[0])
     assert sorted(" ".join(paragraphs).split()) == sorted((label, *" ".join(CRUSOE).split()))
+
+
+VOYAGE = "The voyage out from Hull to the coast of Guinea."
+TRADE = "and the trade there in gold dust and ivory."
+WRECK = "The wreck, and the long years upon the island."
+
+
+def _reads_in_order(tmp_path: Path, page: PageBuilder, expected: Sequence[str]) -> str:
+    """The page's text, after checking that every letter is read once, in order."""
+    path = build_pdf(tmp_path / "labels.pdf", [page.page])
+    text = " ".join(read_pdf(path).chapters[0].paragraphs)
+    assert "".join(text.split()) == "".join("".join(expected).split())
+    return text
+
+
+@pytest.mark.parametrize("size", [20.0, 22.0])
+@pytest.mark.parametrize("hang", [28.0, 30.0, 32.0])
+@pytest.mark.parametrize("labels", [("I", "J"), ("1", "I"), ("I", "J", "I", "J")])
+@pytest.mark.parametrize("after", [False, True])
+def test_a_raised_label_doesnt_move_onto_the_item_above(
+    tmp_path: Path, size: float, hang: float, labels: tuple[str, ...], after: bool
+) -> None:
+    """Big labels raised on their items' lines, the text hanging more than 1 em from them,
+    single-spaced. The line above a label is within its height, so the two lines once passed
+    for a narrow drop cap's block and the label moved onto the item above ("J The voyage…
+    I The wreck…"). That line has a label of its own, so it isn't a drop cap's line."""
+    page = PageBuilder()
+    y = page.y
+    expected: list[str] = []
+    for label, text in zip(labels, (VOYAGE, WRECK, VOYAGE, WRECK), strict=False):
+        page.line(label, size=size, y=y, x=MARGIN)
+        page.line(text, y=y, x=MARGIN + hang)
+        expected += [label, text]
+        y -= LEADING
+    page.y = y
+    if after:
+        for number, text in enumerate(NEXT_PARAGRAPH):
+            page.line(text, x=MARGIN + (18.0 if number == 0 else 0.0))
+        expected += NEXT_PARAGRAPH
+
+    _reads_in_order(tmp_path, page, expected)
+
+
+@pytest.mark.parametrize("size", [20.0, 22.0])
+@pytest.mark.parametrize("hang", [28.0, 30.0, 32.0])
+def test_a_raised_label_doesnt_move_onto_the_line_of_the_item_above(
+    tmp_path: Path, size: float, hang: float
+) -> None:
+    """The item above runs on to a second line, which has no label: it lines up with the
+    line above it, so the block carries on above the label, as a list does. A drop cap
+    starts its paragraph."""
+    page = PageBuilder()
+    y = page.y
+    page.line("I", size=size, y=y, x=MARGIN)
+    page.line(VOYAGE, y=y, x=MARGIN + hang)
+    page.line(TRADE, y=y - LEADING, x=MARGIN + hang)
+    page.line("J", size=size, y=y - 2 * LEADING, x=MARGIN)
+    page.line(WRECK, y=y - 2 * LEADING, x=MARGIN + hang)
+
+    text = _reads_in_order(tmp_path, page, ["I", VOYAGE, TRADE, "J", WRECK])
+
+    assert f"J {WRECK}" in text
+
+
+@pytest.mark.parametrize("size", [20.0, 22.0])
+@pytest.mark.parametrize("hang", [28.0, 30.0, 32.0])
+def test_a_raised_label_doesnt_reach_up_to_the_line_above(
+    tmp_path: Path, size: float, hang: float
+) -> None:
+    """A line above a raised label, set where its item is, with nothing above it and no
+    label: the label's top falls well short of that line's top, so it isn't a drop cap
+    beside both."""
+    page = PageBuilder()
+    y = page.y
+    intro = "The chapters are these."
+    page.line(intro, y=y, x=MARGIN + hang)
+    page.line("J", size=size, y=y - LEADING, x=MARGIN)
+    page.line(WRECK, y=y - LEADING, x=MARGIN + hang)
+
+    text = _reads_in_order(tmp_path, page, [intro, "J", WRECK])
+
+    assert text.startswith(intro)
 
 
 def _set(text: str, x: float, size: float) -> list[_Char]:
@@ -4836,7 +4927,10 @@ def _set(text: str, x: float, size: float) -> list[_Char]:
         ("Q", "What is", "", True),  # a label: a drop cap's word never goes on "What"
         ("A", "Christmas carol", "", True),
         ("II", "Mr Smith", "", True),
-        ("I", "Ndia", "", True),  # read with a space; no letter is lost
+        ("I", "Ndia", "", True),  # "India" isn't in the list: a space, but no letter lost
+        ("I", "Ndia", "to India", False),  # the page names India
+        ("O", "Nce upon", "", False),  # "nce" isn't a word, "once" is: a drop cap
+        ("B", "And then", "", True),  # "And" is a word: a label, though "band" is one too
         ("M", "cDonald", "", False),
     ],
 )
