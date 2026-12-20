@@ -15,9 +15,10 @@ PDF with a few picture pages names them in ``Book.picture_pages``). Then:
    or the CPU. Each page is cached as soon as it's read, so a stopped job carries on where it
    was, and the book is then read with those pages (``read_book(path, scanned=...)``).
 
-Pages that couldn't be read in full (the model kept looping, or kept stopping early, or
-couldn't read printed lines the layout model left out of its boxes, or a layout box cut its
-lines short, so part of them was read apart) keep the text that was read, and are named: in
+Pages that couldn't be read in full or cleanly (the model kept looping, or kept stopping
+early, or couldn't read printed lines the layout model left out of its boxes, or a layout box
+cut its lines short, so part of them was read apart, or it wrote formula markup that couldn't
+be turned into words) keep the text that was read, and are named: in
 the book's warnings, and by :func:`unread_banner` for the window's banner. Pages the layout
 model failed on, read as one block each, are named in the book's warnings too. Nothing is
 dropped without a word.
@@ -217,7 +218,7 @@ def make_offer(
 @dataclass(frozen=True, slots=True)
 class Progress:
     """How far reading has got. ``unread`` are positions in the pages being read (not page
-    numbers) that couldn't be read in full, so a page grid can leave their dots dim."""
+    numbers) that couldn't be read in full or cleanly, so a page grid can leave their dots dim."""
 
     done: int  # pages read, an earlier job's included
     total: int
@@ -232,7 +233,7 @@ class ScanResult:
 
     book: Book | None
     pages: tuple[int, ...]  # the pages read (0-based)
-    unread: tuple[int, ...]  # pages (0-based) that couldn't be read in full
+    unread: tuple[int, ...]  # pages (0-based) that couldn't be read in full or cleanly
     seconds: float  # reading this time (not an earlier job's)
     card: str  # the card's description, "" for the CPU
     warning: str | None = None  # why the card wasn't used, if it was wanted and didn't work
@@ -463,10 +464,10 @@ def read_scan(
 
 
 def unread_pages(scanned: ScannedText) -> tuple[int, ...]:
-    """The pages (0-based) that couldn't be read in full: the model kept looping or stopping
-    early on a box, or couldn't read printed lines the layout model left out of its boxes, or
-    a layout box cut its lines short, so part of them was read apart from the rest, or it
-    wrote formula markup that couldn't be turned into words."""
+    """The pages (0-based) that couldn't be read in full or cleanly: the model kept looping
+    or stopping early on a box, or couldn't read printed lines the layout model left out of
+    its boxes, or a layout box cut its lines short, so part of them was read apart from the
+    rest, or it wrote formula markup that couldn't be turned into words."""
     return tuple(sorted(page for page, read in scanned.pages.items() if read.problem))
 
 
@@ -496,13 +497,14 @@ def page_list(pages: Sequence[int]) -> str:
 
 
 def unread_warning(unread: Sequence[int]) -> str:
-    """The book's warning for pages the model couldn't read in full: "3 scanned pages couldn't
-    be read in full: 12, 96 and 97." (the done screen shows it in capitals)."""
+    """The book's warning for pages the model couldn't read in full or cleanly
+    (:func:`unread_pages`): "3 scanned pages couldn't be read cleanly: 12, 96 and 97." (the
+    done screen shows it in capitals)."""
     pages = _page_list(unread)
     numbers = pages.removeprefix("pages ").removeprefix("page ")
     if len(unread) == 1:
-        return f"Scanned page {numbers} couldn't be read in full."
-    return f"{len(unread)} scanned pages couldn't be read in full: {numbers}."
+        return f"Scanned page {numbers} couldn't be read cleanly."
+    return f"{len(unread)} scanned pages couldn't be read cleanly: {numbers}."
 
 
 def layout_failed_warning(pages: Sequence[int]) -> str:
@@ -522,12 +524,12 @@ def layout_failed_warning(pages: Sequence[int]) -> str:
 
 def unread_banner(unread: Sequence[int], total: int) -> str:
     """The window's banner for them, on the chapter list: "Tomecast couldn't read all of the
-    text on 3 of the 192 pages (12, 96 and 97), so some of it may be missing. Every other
-    page is here." """
+    text cleanly on 3 of the 192 pages (12, 96 and 97), so some of it may be missing or
+    garbled. Every other page is here." """
     numbers = _page_list(unread).removeprefix("pages ").removeprefix("page ")
     count = len(unread)
     which = f"page {numbers}" if count == 1 else numbers
     return (
-        f"Tomecast couldn't read all of the text on {count:,} of the {total:,} pages ({which}), "
-        "so some of it may be missing. Every other page is here."
+        f"Tomecast couldn't read all of the text cleanly on {count:,} of the {total:,} pages "
+        f"({which}), so some of it may be missing or garbled. Every other page is here."
     )

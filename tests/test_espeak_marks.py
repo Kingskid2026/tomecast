@@ -448,6 +448,23 @@ def test_tables_relations_and_stars_are_said_with_every_sign(
     assert said in phonemes(_spoken(reply))
 
 
+# The ninth review: a raised range with nothing to raise ("^{1-3}", notes one to three) was
+# said as a subtraction, "one minus three". It's a range, as text prep reads one in prose.
+@pytest.mark.parametrize(
+    ("reply", "said"),
+    [
+        ("as shown by many\\(^{1-3}\\) that", "wˈʌn tə θɹˈiː"),
+        ("as shown by many\\(^{12-14}\\) that", "twˈɛlv tə fˈɔːɹtiːn"),
+        ("as \\(\\text{Smith}^{1-3}\\) said", "wˈʌn tə θɹˈiː"),
+    ],
+)
+def test_a_raised_range_is_said_as_a_range(
+    phonemes: Callable[[str], str], reply: str, said: str
+) -> None:
+    spoken = phonemes(_spoken(reply))
+    assert said in spoken and "mˈaɪnəs" not in spoken
+
+
 def test_a_minus_in_a_formula_is_said_each_time(phonemes: Callable[[str], str]) -> None:
     said = phonemes(
         TextPrep.for_language("en").body(plain_text("\\(y^{3}+12y^{2}-32y-256=0\\)").text)

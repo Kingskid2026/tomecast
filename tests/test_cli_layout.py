@@ -542,7 +542,7 @@ def test_a_page_ocr_read_only_in_part_is_still_named_after_the_pass(
 
     out = capsys.readouterr().out
     # Once when it's read, and once more in the notes at the end (the book's warnings).
-    assert out.count("Scanned page 3 couldn't be read in full.") == 2
+    assert out.count("Scanned page 3 couldn't be read cleanly.") == 2
 
 
 def test_with_ocr_a_pdf_without_picture_pages_is_read_by_the_pass_as_asked(

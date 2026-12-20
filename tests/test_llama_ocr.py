@@ -303,6 +303,12 @@ def test_the_reader_returns_plain_text_and_names_markup_it_cannot_read(
     with _reader(tmp_path, monkeypatch, FAKE_PIECES=pieces) as server:
         result = LlamaOcrReader(server).read(CROP, max_tokens=64, temperature=0.0, guard=_never)
     assert (result.text, result.stopped, result.problem) == ("at 9.30½.", None, None)
+    # Measured on what the model wrote (the ninth review): markup isn't a read stopped early.
+    assert result.written == len("at 9.30\\(\\frac{1}{2}\\).")
+    pieces = json.dumps(["So Della did it."])
+    with _reader(tmp_path, monkeypatch, FAKE_PIECES=pieces) as server:
+        result = LlamaOcrReader(server).read(CROP, max_tokens=64, temperature=0.0, guard=_never)
+    assert (result.text, result.written) == ("So Della did it.", 0)
     pieces = json.dumps(["by \\(\\Wobble\\) here"])
     with _reader(tmp_path, monkeypatch, FAKE_PIECES=pieces) as server:
         result = LlamaOcrReader(server).read(CROP, max_tokens=64, temperature=0.0, guard=_never)
@@ -1069,6 +1075,61 @@ EIGHTH_REVIEW = [
     ("the value x\\(^{-1}\\) and y\\(^{-2}\\).", "the value x \u22121 and y \u22122."),
     ("where x\\(^{2}\\) is", "where x2 is"),  # an unsigned number stays joined
 ]
+
+
+# The ninth review: a table's first cell in brackets or braces was taken for its placement or
+# its column layout and lost, with no flag. A raised range with nothing to raise ("^{1-3}",
+# notes one to three) was said as a subtraction ("one minus three"). A raised star after a
+# "\\text" word ran into it ("see*"), which the note finder takes for a note's marker.
+NINTH_REVIEW = [
+    ("\\(\\begin{array} [0, 1] & 2 \\\\ 3 & 4 \\end{array}\\)", "[0, 1] 2 3 4"),
+    ("\\(\\begin{array}[0, 1] & 2\\end{array}\\)", "[0, 1] 2"),
+    ("\\(\\begin{array} {12} & 13\\end{array}\\)", "12 13"),
+    ("\\(\\begin{tabular}{1} & 2\\end{tabular}\\)", "1 2"),
+    ("\\(\\begin{array}{p{12}} & 2\\end{array}\\)", "p12 2"),
+    # A real placement, width and column layout still go.
+    ("\\(\\begin{array}[b] {c} 5\\end{array}\\)", "5"),
+    ("\\(\\begin{array} [ t ]{rl} 5 & 6\\end{array}\\)", "5 6"),
+    ("\\(\\begin{array}{p{2cm}@{}l} 1 & 2\\end{array}\\)", "1 2"),
+    ("\\(\\begin{array}{*{3}{c}} 1 & 2 & 3\\end{array}\\)", "1 2 3"),
+    ("\\(\\begin{array}{>{\\bfseries}l|m{0.3\\linewidth}} 5 & 6\\end{array}\\)", "5 6"),
+    (
+        "\\(\\begin{tabular*}{\\textwidth}{@{\\extracolsep{\\fill}}cc} 1 & 2\\end{tabular*}\\)",
+        "1 2",
+    ),
+    ("as shown by many\\(^{1-3}\\) that", "as shown by many 1-3 that"),
+    ("as shown by many \\(^{12-14}\\) that", "as shown by many 12-14 that"),
+    ("as shown by many\\(^{1-3,5}\\) that", "as shown by many 1-3,5 that"),
+    ("as shown by many\\(^{1 - 3}\\) that", "as shown by many 1 - 3 that"),
+    ("as \\(\\text{Smith}^{1-3}\\) said", "as Smith 1-3 said"),
+    ("the value x\\(^{-1}\\) here", "the value x \u22121 here"),  # a sign stays one
+    ("\\(x^{1-3}\\)", "x to the power of (1\u22123)"),  # a power is math
+    ("\\(\\text{see}^{*}\\) and \\(\\text{x}^{*}\\)", "see ∗ and x ∗"),
+]
+
+
+@pytest.mark.parametrize(("reply", "plain"), NINTH_REVIEW)
+def test_table_cells_ranges_and_stars_after_words_are_kept(reply: str, plain: str) -> None:
+    assert _read(reply) == PlainText(plain)
+    test_plain_text_is_already_plain(reply)
+    # Every digit outside the markup (and a real layout's widths and counts) is still there,
+    # in order.
+    outside = re.sub(
+        r"\\(?:begin|end)\{[a-z*]+\}|\\[a-z]+|\{[a-z|@>*]*\}|[\d.]+(?:cm|\\linewidth)|\*\{\d\}",
+        "",
+        reply,
+    )
+    assert re.findall(r"\d", plain) == re.findall(r"\d", outside)
+
+
+def test_a_raised_range_is_said_as_a_range() -> None:
+    rules = EnglishRules()
+    for reply, said in (
+        ("as shown by many\\(^{1-3}\\) that", "as shown by many one to three that"),
+        ("as shown by many\\(^{12-14}\\) that", "as shown by many twelve to fourteen that"),
+    ):
+        book = clean(Book("B", (), "en", (Chapter("One", (_read(reply).text,)),))).book
+        assert rules.body(book.chapters[0].paragraphs[0]) == said
 
 
 @pytest.mark.parametrize(("reply", "plain"), EIGHTH_REVIEW)

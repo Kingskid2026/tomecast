@@ -635,6 +635,11 @@ class ReadResult:
     # couldn't turn into words). Reading again wouldn't settle it, and could come back worse
     # with nothing to show it, so the text is kept and its page named.
     problem: str | None = None
+    # How many characters the model wrote, if the reader changed its text (it turned formula
+    # markup into plain text), else 0. A read is measured against its box's least on what the
+    # model wrote (:func:`short_reason`): markup that became fewer words isn't a read that
+    # stopped early, which would be read again and could be replaced with nothing to show it.
+    written: int = 0
 
 
 class BlockReader(Protocol):
@@ -688,9 +693,11 @@ def fewest_chars(region: Region, lines: int, line_height: float, full: float) ->
     return math.ceil(share * span)
 
 
-def short_reason(text: str, least: int) -> str | None:
-    """Why ``text`` is too short for a box that should hold ``least`` characters, or ``None``."""
-    written = len(text.strip())
+def short_reason(text: str, least: int, written: int = 0) -> str | None:
+    """Why ``text`` is too short for a box that should hold ``least`` characters, or ``None``.
+    ``written`` is how many characters the model wrote, if the reader changed its text
+    (:attr:`ReadResult.written`): that's what's measured, unless no text is left."""
+    written = max(len(text.strip()), written) if text.strip() else 0
     if written >= least:
         return None
     if not written:
@@ -815,18 +822,18 @@ def read_block(
 
     failed: list[tuple[str, str]] = []  # (text, problem) of each failed read
 
-    def accept(text: str, stopped: str | None) -> bool:
-        if stopped is not None:
-            failed.append((trim_loop(text), stopped))
+    def accept(result: ReadResult) -> bool:
+        if result.stopped is not None:
+            failed.append((trim_loop(result.text), result.stopped))
             return False
-        if (short := short_reason(text, least)) is not None:
-            failed.append((text.strip(), short))
+        if (short := short_reason(result.text, least, result.written)) is not None:
+            failed.append((result.text.strip(), short))
             return False
         return True
 
     for temperature in (0.0, RETRY_TEMPERATURE):
         result = attempt(pixels, temperature, limit)
-        if accept(result.text, result.stopped):
+        if accept(result):
             # A read that ran to its end is kept, even with a doubt the reader names
             # (``problem``): that's flagged, not read again.
             return result.text.strip(), seconds, attempts, result.problem
@@ -861,6 +868,7 @@ class _Parts(NamedTuple):
     short: str | None  # a part (or the whole) has fewer characters than its share
     cut: str | None  # a part was cut through printed lines (:data:`CUT_THROUGH_LINES`)
     doubt: str | None = None  # a part read in full has a doubt (:attr:`ReadResult.problem`)
+    written: int = 0  # characters the model wrote in the parts (:attr:`ReadResult.written`)
 
 
 def _read_halves(
@@ -885,13 +893,17 @@ def _read_halves(
     shorts: list[str] = []
     cut = CUT_THROUGH_LINES if split.through else None
     doubt: str | None = None
+    written: list[int] = []  # each part's characters as the model wrote them
     for half, share in zip(split.halves, _shares(image, split.halves), strict=True):
         part_least = math.ceil(least * share)
         result = read(half)
+        measure = 0
         if result.stopped is None:
             text = result.text.strip()
-            shorts += [reason] if (reason := short_reason(text, part_least)) else []
+            reason = short_reason(text, part_least, result.written)
+            shorts += [reason] if reason else []
             doubt = doubt or result.problem
+            measure = result.written
         else:
             text = trim_loop(result.text)
             loops.append(result.stopped)
@@ -905,10 +917,14 @@ def _read_halves(
                     shorts += [parts.short] if parts.short is not None else []
                     cut = cut or parts.cut
                     doubt = doubt or parts.doubt
+                    measure = parts.written
         texts.append(text)
+        if text:
+            written.append(max(len(text), measure))
     joined = "\n".join(text for text in texts if text)
-    short = short_reason(joined, least) or (shorts[0] if shorts else None)
-    return _Parts(joined, loops[0] if loops else None, short, cut, doubt)
+    measured = sum(written) + len(written) - 1 if written else 0
+    short = short_reason(joined, least, measured) or (shorts[0] if shorts else None)
+    return _Parts(joined, loops[0] if loops else None, short, cut, doubt, measured)
 
 
 def _shares(image: PageImage, boxes: Sequence[tuple[int, int, int, int]]) -> list[float]:

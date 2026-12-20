@@ -397,6 +397,15 @@ _MATH = re.compile(
     r"|(?<![\\$\d])\$(?![\s\d$]|\.\d)(?P<single>[^$\n]*?[^\s\\$])\$(?![\d$])",
     re.DOTALL,
 )
+# What comes after "\begin{array}" or "\begin{tabular}" before the first cell, if the model
+# wrote it: a placement, a width ("tabular*") and the column layout's letters. Anything else
+# is the first cell's (_Markup.table_layout).
+_TABLE_PLACEMENT = re.compile(r"\[\s*[tbc]\s*\]")
+_LENGTH = re.compile(
+    r"\s*(?:-?(?:\d+\.?\d*|\.\d+)\s*(?:pt|mm|cm|in|em|ex|bp|pc|dd|cc|sp|mu|\\[A-Za-z]+)"
+    r"|\\[A-Za-z]+)\s*"
+)
+_COLUMN_LETTERS = frozenset("lcrXS")
 _TOO_DEEP = "markup nested too deep"
 _GONE = "\x00"  # stands where markup was taken out, so a line left empty can go too
 _NO_EDGES = (False, False)  # a formula with no word written for it at either end
@@ -435,6 +444,9 @@ _BARE_NUMBER_END = re.compile(r"(?<![\w.,^])\d+(?:[.,]\d+)*$")
 # foot that starts with a star, which it read as text before.
 _STUCK_TO = re.compile(r"[\w.,;:!?'\"\u2018\u2019\u201c\u201d)\]}\u2032]")
 _STUCK_STAR = re.compile(rf"(?<={_STUCK_TO.pattern})∗")
+# A minus sign math reading wrote between two numbers in a raised part with nothing to raise:
+# the hyphen of a range ("^{1-3}", "^{12-14}"), as the model raised it (_Markup.unraised).
+_RANGE_MINUS = re.compile(rf"(?<=\d)( ?){MINUS}( ?)(?=\d)")
 _LONE_START = "\ue002"
 _LONE_END = "\ue003"
 _LONE = re.compile(f"{_LONE_START}([^{_LONE_START}{_LONE_END}]*){_LONE_END}")
@@ -643,10 +655,22 @@ def _formula(
     if (lone := _LONE.fullmatch(converted)) is not None:  # "asserted\(^{1}\)": for the note finder
         converted = f"{MARKER_START}{lone.group(1)}{MARKER_END}"
     else:
+        # A raised mark with nothing to raise in a longer formula ("\(\text{see}^{*}\)") is
+        # the star a formula writes, kept apart as any is ("see ∗"), not a note's marker.
+        converted = _LONE.sub(_raised_mark, converted)
         converted = _STUCK_STAR.sub(" ∗", converted)
         if converted.startswith("∗") and _STUCK_TO.fullmatch(before):
             converted = " " + converted
     return converted, (words[:1].isspace(), words[-1:].isspace())
+
+
+def _raised_mark(match: re.Match[str]) -> str:
+    """A raised part in ``_LONE`` brackets, with a star in it written "∗" if it holds no letter
+    or digit (a mark, which :data:`_STUCK_STAR` keeps apart), else as it is."""
+    raised = match.group(1)
+    if any(char.isalnum() for char in raised):
+        return match.group(0)
+    return raised.replace("*", "∗")
 
 
 def _apart(parts: list[str], edges: dict[int, tuple[bool, bool]]) -> list[str]:
@@ -905,7 +929,7 @@ class _Markup:
         """A subscript ("a_1") or a superscript. A raised part is said for what it is: a prime
         or a degree ("f prime", "90°"); the top of an integral or a sum, its upper limit ("∫_0
         to 1"); an ordinal's ending ("4th", "nth"); a mark or a label in brackets, kept as
-        written ("z∗", "f(n)"); and otherwise a power of what the formula has before it, in
+        written ("z ∗", "f(n)"); and otherwise a power of what the formula has before it, in
         words ("x squared", "x to the power of n"), as eSpeak says nothing for "^". One with
         nothing in its formula to raise is :meth:`unraised`: a formula of nothing but it
         ("asserted\\(^{1}\\)", "\\({}^{1}\\)"), one that starts a formula
@@ -972,6 +996,10 @@ class _Markup:
         (see _LONE), never a power and never taken out. An ordinal's ending raised right after
         its number or a letter stays with it ("4\\(^{th}\\)" is "4th")."""
         content = content.translate(_BRACKETS)  # "^{^{1}}": one raised part
+        # The plain text the model raised: a "-" between two numbers is a range's hyphen
+        # ("^{1-3}", notes one to three), as text prep reads it, never the minus sign math
+        # reading made it ("one minus three"). A sign before a number stays one ("x −1").
+        content = _RANGE_MINUS.sub(r"\1-\2", content)
         if (
             before[-1:].strip()
             and content in _ORDINAL_ENDINGS
@@ -1011,8 +1039,8 @@ class _Markup:
             if name in "([":
                 # A formula that never closes: a read cut off, or a model that forgot to close
                 # it. Nothing tells whether what follows is math or prose, so it's read as
-                # written (prose keeps its apostrophes and hyphens), and the read counts as
-                # failed: read again, and flagged if that keeps happening.
+                # written (prose keeps its apostrophes and hyphens), and the read is kept as it
+                # is and its page flagged (PlainText.problem), never read again.
                 self.unresolved.append("\\" + name)
                 self.stray_opener = True
             return _GONE
@@ -1052,20 +1080,24 @@ class _Markup:
 
     def table_layout(self, environment: str) -> None:
         """Skip what comes after ``\begin{array}`` or ``\begin{tabular}`` before the table's
-        first cell: a placement ("[t]"), a width ("tabular*"), and the column layout
-        ("{cc}"). Each only if it's there, in its brackets: a table written without a layout
-        keeps its first cell ("\begin{array} 12 & 13" is "12 13", not "2 13")."""
+        first cell: a placement ("[t]"), a width ("tabular*", "{5cm}") and the column layout
+        ("{cc}", "{|p{2cm}|r|}"). Each only if it's there and is what it says: a table written
+        without a layout keeps its first cell, even one in brackets or braces ("\begin{array}
+        12 & 13" is "12 13", "\begin{array} [0, 1] & 2" "[0, 1] 2", and "\begin{array} {12} &
+        13" "12 13")."""
         while self.peek().isspace():
             self.at += 1
-        if self.peek() == "[":
-            self.optional()
-        braces = 2 if environment == "tabular*" else 1  # its width, then the layout
-        for _ in range(braces):
-            while self.peek().isspace():
-                self.at += 1
-            if self.peek() != "{":
+        if (placement := _TABLE_PLACEMENT.match(self.source, self.at)) is not None:
+            self.at = placement.end()
+        wanted = (_is_length, _is_column_layout)
+        for check in wanted if environment == "tabular*" else wanted[1:]:
+            at = self.at
+            while at < len(self.source) and self.source[at].isspace():
+                at += 1
+            close = _closing_brace(self.source, at)
+            if close is None or not check(self.source[at + 1 : close]):
                 return
-            self.argument()
+            self.at = close + 1
 
     def known(self, name: str) -> str | None:
         """A command it knows, as text, or ``None``. In plain text, a command that takes an
@@ -1178,6 +1210,66 @@ class _Markup:
             negated = {"=": "≠", "in": "not in", "∈": "not in"}
             return negated.get(following.strip(), "not " + following)
         return None
+
+
+def _closing_brace(source: str, at: int) -> int | None:
+    """Where the "}" that closes the "{" at ``at`` is, or ``None`` if there's no "{" there or
+    it never closes. An escaped brace ("\\{") doesn't count."""
+    if source[at : at + 1] != "{":
+        return None
+    depth = 0
+    index = at
+    while index < len(source):
+        char = source[index]
+        if char == "\\":
+            index += 2
+            continue
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return index
+        index += 1
+    return None
+
+
+def _is_length(text: str) -> bool:
+    """Whether ``text`` is a length, as a "tabular*" table's width is ("5cm", "\\textwidth",
+    "0.8\\linewidth")."""
+    return _LENGTH.fullmatch(text) is not None
+
+
+def _is_column_layout(text: str) -> bool:
+    """Whether ``text`` is a table's column layout and nothing else ("cc", "|l|r|",
+    "p{2cm}@{}l", "*{3}{c}"): never a cell's text, so a first cell written in braces ("{12}")
+    isn't taken for one and lost."""
+    at = 0
+    columns = 0
+    while at < len(text):
+        char = text[at]
+        if char.isspace() or char in "|:":
+            at += 1
+            continue
+        if char in _COLUMN_LETTERS:
+            at += 1
+            columns += 1
+            continue
+        close = _closing_brace(text, at + 1)
+        if char in "pmb" and close is not None and _is_length(text[at + 2 : close]):
+            at = close + 1  # a paragraph column and its width
+            columns += 1
+        elif char in "@!<>" and close is not None:
+            at = close + 1  # what goes between columns, or before or after one
+        elif char == "*" and close is not None and text[at + 2 : close].strip().isdigit():
+            repeated = _closing_brace(text, close + 1)
+            if repeated is None or not _is_column_layout(text[close + 2 : repeated]):
+                return False
+            at = repeated + 1
+            columns += 1
+        else:
+            return False
+    return columns > 0
 
 
 def _accented(base: str, mark: str) -> str:

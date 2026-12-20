@@ -6168,8 +6168,8 @@ def test_pages_read_only_in_part_are_named_on_chapters_and_on_done(
 
     assert any(status.endswith("· 1 PAGE COULDN’T BE READ") for status in statuses)
     assert backend.errorMessage == (
-        "Tomecast couldn't read all of the text on 1 of the 3 pages (page 2), so some of it may "
-        "be missing. Every other page is here."
+        "Tomecast couldn't read all of the text cleanly on 1 of the 3 pages (page 2), so some of "
+        "it may be missing or garbled. Every other page is here."
     )
     words = _chapter_words(backend)
     assert "pennies." in words and "howl." in words  # every other page, in full
@@ -6177,7 +6177,7 @@ def test_pages_read_only_in_part_are_named_on_chapters_and_on_done(
     backend.dismissError()
     _convert(qtbot, backend)
     assert backend.screen == "done"
-    assert "Scanned page 2 couldn't be read in full." in backend.warnings
+    assert "Scanned page 2 couldn't be read cleanly." in backend.warnings
 
 
 def test_a_failed_read_says_why_and_asks_again(

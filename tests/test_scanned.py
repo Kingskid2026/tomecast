@@ -179,7 +179,8 @@ class LatexReader(FakeReader):
     ) -> ReadResult:
         result = super().read(crop, max_tokens=max_tokens, temperature=temperature, guard=guard)
         plain = plain_text(result.text)
-        return replace(result, text=plain.text, problem=plain.problem)
+        written = len(result.text.strip()) if plain.text != result.text else 0
+        return replace(result, text=plain.text, problem=plain.problem, written=written)
 
 
 class FakeDetector:
@@ -800,6 +801,40 @@ def test_header_and_footer_lines_with_markup_left_are_read_on_their_own() -> Non
         ["THE γ MAGI", "[16]"],
         2.0,
     )
+
+
+# The ninth review of #160: a read was measured against its box's least on its plain text, not
+# on what the model wrote, as main measured it. A box whose markup became fewer words counted
+# as "stopped early" and was read again, warmer and then in halves, and a clean second read
+# replaced the first with no flag: the eighth review's silent replacement, another way.
+_ACCENTS = "\\(\\hat{a}\\) \\(\\hat{e}\\) \\(\\hat{i}\\) \\(\\hat{o}\\) \\(\\hat{u}\\)"
+
+
+def test_a_read_is_measured_on_what_the_model_wrote() -> None:
+    image = _lines_image(4, height=6, gap=4)
+    box = (0, 0, image.width, image.height)
+    plain = plain_text(_ACCENTS).text
+    assert len(plain) < 30 <= len(_ACCENTS)  # short as plain text, not as the model wrote it
+    reader = LatexReader([_ACCENTS, "something else", "read", "again"])
+    text, _, attempts, problem = read_block(reader, image, box, 500, least=30)
+    assert (text, attempts, problem) == (plain, 1, None)  # read once, kept
+    # Too short as written too: read again, as on main.
+    reader = LatexReader([_ACCENTS, _ACCENTS, _ACCENTS, _ACCENTS])
+    *_, attempts, problem = read_block(reader, image, box, 500, least=3 * len(_ACCENTS))
+    assert attempts == 4 and problem is not None and "stopped early" in problem
+    # Markup that became no text at all is still a read of nothing.
+    reader = LatexReader(["\\(\\quad\\)", "So Della did it, and that was all she could do."])
+    text, _, attempts, problem = read_block(reader, image, box, 500, least=5)
+    assert (text, attempts, problem) == ("So Della did it, and that was all she could do.", 2, None)
+
+
+def test_halves_are_measured_on_what_the_model_wrote() -> None:
+    image = _lines_image(4, height=6, gap=4)
+    box = (0, 0, image.width, image.height)
+    reader = LatexReader([LOOP, LOOP, _ACCENTS, _ACCENTS])
+    text, _, attempts, problem = read_block(reader, image, box, 500, least=2 * len(_ACCENTS))
+    assert attempts == 4 and problem is None
+    assert text == f"{plain_text(_ACCENTS).text}\n{plain_text(_ACCENTS).text}"
 
 
 TWINKLE = "Twinkle, twinkle, " * 30  # a refrain the book really repeats: the model loops on it
@@ -2238,7 +2273,7 @@ def test_the_cache_is_emptied_when_the_settings_change(tmp_path: Path) -> None:
 def test_a_cached_page_with_latex_in_it_is_spoken_without_it(tmp_path: Path) -> None:
     """A page saved by a build that left MiniCPM-OCR's LaTeX in (an older one, or another
     change merged with the same pipeline version) is turned into plain text as it's loaded,
-    and read again if some markup can't be turned into words."""
+    and flagged (not read again) if some markup can't be turned into words."""
     cache = OcrCache(tmp_path / "cache", "key")
     reply = "under the wire at the Reverend's at 9.30\\(\\frac{1}{2}\\). She's up"
     _put_as_an_older_build(
@@ -3024,6 +3059,10 @@ def test_a_note_the_model_raised_is_found_as_in_its_reply_and_its_marker_is_spok
         ),
         (
             "The product \\(x \\star y\\) and the word\\(\\star\\) are both here.",
+            "* Every firm in the market sets its price the same way.",
+        ),
+        (  # the ninth review: a star after a "\\text" word
+            "The value \\(\\text{see}^{*}\\) is where the curve turns, and the firm stops there.",
             "* Every firm in the market sets its price the same way.",
         ),
     ],

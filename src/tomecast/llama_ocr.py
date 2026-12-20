@@ -139,6 +139,8 @@ class LlamaOcrReader:
             # read again. A warmer read or the box's halves can lose a sign or put numbers out
             # of order, and nothing would show it.
             problem=plain.problem,
+            # A read is measured on what the model wrote, as before its markup was plain text.
+            written=len(reply.text.strip()) if plain.text != reply.text else 0,
             prompt_tokens=reply.prompt_tokens,
             generated_tokens=reply.generated_tokens,
         )
