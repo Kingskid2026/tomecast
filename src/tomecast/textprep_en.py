@@ -2691,8 +2691,11 @@ _FROM_SUPERSCRIPT = str.maketrans(_SUPERSCRIPT_DIGITS, "0123456789")
 # The guards look past the whole exponent: a digit is not allowed after it either, so the
 # match can't give back digits to dodge them ("x^13/2" is never "x to the power of one" and
 # "3/2"). Superscripts don't start in the middle of a run of them.
+# A caret may also follow an abbreviated unit's full stop: the PDF reader keeps "3 m.²" as
+# "3 m.^2".
 _CARET_POWER = re.compile(
-    r"(?<=[^\W_]|[)\]}])\^(?P<minus>[-\u2212])?(?P<n>\d+)(?![\d/\u2044]|[.,]\d)"
+    r"(?:(?<=[^\W_]|[)\]}])|(?<=[^\W\d_]\.))"
+    r"\^(?P<minus>[-\u2212])?(?P<n>\d+)(?![\d/\u2044]|[.,]\d)"
 )
 _RAISED_POWER = re.compile(
     rf"(?<![{_SUPERSCRIPT_DIGITS}])(?<=[^\W_]|[)\]}}])(?P<minus>\u207b)?"
@@ -2734,16 +2737,17 @@ def _can_be_raised(text: str, start: int, digits: str, *, caret: bool, minus: bo
     """Whether what ends at ``start`` can be raised to the power there: a number ("10⁶"),
     a closing bracket ("(a + b)²") or a letter, but not a year ("1905¹", "(1905)¹").
 
-    Before "^", which the PDF reader writes only for an exponent, any letter ("cos^2 x"), but
-    a power of one only after a lone letter ("x^1"): after a word, "USA^1", it is a note.
+    Before "^", which the PDF reader writes only for an exponent, any letter ("cos^2 x") or a
+    unit's full stop ("3 m.^2"), but a power of one only after a lone letter ("x^1"): after a
+    word, "USA^1", it is a note.
     Before superscript digits, only a letter on its own ("x²", "2x²"): after a word they are
     a note marker ("Paris¹"), and so after the pronoun "I" and the "s" of "1990s¹". A
     superscript one is a marker too ("page 45¹"): a power of one is seldom written that way.
     So are superscripts after brackets with a word in them ("(in his diary)²"), unlike
     "(a + b)²". A minus is never a marker's, so with one, anything is raised ("ms⁻¹",
     "10⁻⁶")."""
-    if minus:
-        return True
+    if minus or (caret and text[start - 1] == "."):
+        return True  # the PDF reader writes "^" after a full stop only for a unit ("3 m.^2")
     if _YEAR_BEFORE_A_POWER.search(text, max(0, start - 6), start) is not None:
         return False
     if not caret and digits == "1":
@@ -2822,7 +2826,9 @@ def _enclosed_numbers(text: str) -> str:
 # --- Units ----------------------------------------------------------------------------------
 
 # Unit abbreviations said in full after a number: abbreviation -> (one, more than one). "in"
-# only with its full stop ("5 in."), since in "5 in the house" it is the word "in". "st." is
+# only with its full stop ("5 in.") or before a power ("40 in²"), since in "5 in the house" it
+# is the word "in". "mi" likewise ("3 mi.", "3 mi²"), and "m" only before a power ("5 m³"),
+# since "5 m" may be minutes or millions too. "st." is
 # stone ("9 st. 4 lb."), only with a space and its full stop, since "1st." is an ordinal.
 _UNITS = {
     "ft": ("foot", "feet"), "in": ("inch", "inches"), "yd": ("yard", "yards"),
@@ -2837,7 +2843,7 @@ _UNITS = {
     "mph": ("mile per hour", "miles per hour"),
     "kph": ("kilometre per hour", "kilometres per hour"),
     "km/h": ("kilometre per hour", "kilometres per hour"), "hp": ("horsepower", "horsepower"),
-    "st": ("stone", "stone"),
+    "st": ("stone", "stone"), "mi": ("mile", "miles"), "m": ("metre", "metres"),
 }  # fmt: skip
 _UNIT_NAMES = "|".join(re.escape(unit) for unit in sorted(_UNITS, key=len, reverse=True))
 _ABBREVIATED_UNIT_AFTER = re.compile(rf"\s?(?P<unit>{_UNIT_NAMES})(?P<dot>\.?)(?![\w/])")
@@ -2858,13 +2864,20 @@ _POUNDS_AFTER = re.compile(rf"\s*(?:{_NUMBER})(?:\.\d+)?(?:\s?[{_FRACTION_CHARAC
 _TAKES_ST = re.compile(r"(?<!1)1$")
 
 
+# A power after a unit, as _powers says it: "40 in²" is "40 in squared" by then.
+_POWER_AFTER_UNIT = re.compile(r" (?:squared|cubed)\b")
+
+
 def _is_unit(match: re.Match[str]) -> bool:
     """False for "in" written without its full stop: that is the word "in". "st" is stone
     after a space and with its full stop ("9 st."), or before a number of pounds ("9 st 4
-    lbs", "12st 7lb"), and never after a number that takes "st" ("21 st.", "the 1st 4 lbs")."""
+    lbs", "12st 7lb"), and never after a number that takes "st" ("21 st.", "the 1st 4 lbs").
+    "in" and "mi" need their full stop or a power after them, and "m" a power (_powers has
+    said it already: "40 in squared")."""
     unit = match["unit"]
-    if unit == "in":
-        return bool(match["dot"])
+    if unit in ("in", "mi", "m"):
+        power = _POWER_AFTER_UNIT.match(match.string, match.end()) is not None
+        return power or (unit != "m" and bool(match["dot"]))
     if unit == "st":
         start = match.start("unit")
         before = match.string[max(0, start - 3) : start]

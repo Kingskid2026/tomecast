@@ -267,12 +267,30 @@ _FUNCTIONS = frozenset(
      "arcsin", "arccos", "arctan", "log", "ln", "exp")
 )  # fmt: skip
 _TRAILING_LETTERS = re.compile(r"[^\W\d_]+$")
-# Units of length that a raised 2 or 3 squares or cubes after a number ("12 cm²", "40 in²",
-# "3 mi²", "5 m³", "12cm²"): there the 2 or 3 is a power, not a footnote marker, even before
-# a word ("12 cm² in all"). Kept here, apart from text prep's own list of units.
-_LENGTH_UNITS = frozenset(("mm", "cm", "dm", "m", "km", "in", "ft", "yd", "mi"))
-_NUMBER = re.compile(r"\d(?:[\d.,\u2044]*\d)?")
-_NUMBER_AND_UNIT = re.compile(r"(\d(?:[\d.,\u2044]*\d)?)([^\W\d_]+)")
+# Units of length that a raised 2 or 3 squares or cubes ("12 cm²", "40 in²", "3 mi²", "5 m³"):
+# there the 2 or 3 is a power, not a footnote marker, even before a word ("12 cm² in all").
+# Kept here, apart from text prep's own list of units. These are never words, so a raised 2 or
+# 3 right after one is a power whatever comes before it ("cm²", "(12 cm²)", "10-12 cm²",
+# "Ft²"), see _is_unit_power.
+_UNIT_ABBREVIATIONS = frozenset(
+    ("mm", "cm", "dm", "km", "ft", "yd", "mi", "nm", "\u00b5m", "\u03bcm")
+)
+# "in" and "m" are a word and a letter too ("believed in¹ the"): they take a power only after
+# a number ("40 in²", "3½ m²", "~40 m²", "12⏎m²" over a line's end).
+_LENGTH_UNITS = _UNIT_ABBREVIATIONS | {"in", "m"}
+# The last part of a compound unit: "g/cm³", "m/s²", "kg·m²".
+_PER_UNITS = _LENGTH_UNITS | {"s", "sec"}
+_COMPOUND_UNIT = re.compile(r"[^\W_][/\u00b7\u22c5]([^\W\d_]+)$")
+_VULGAR_FRACTIONS = "\u00bc-\u00be\u2150-\u215e"
+# A word that ends in a number: "12", "(12", "10-12", "~40", "$5", "3½", "½", "1/2".
+_ENDS_IN_NUMBER = re.compile(rf"[\d{_VULGAR_FRACTIONS}]$")
+# A number with its unit stuck to it, maybe by a hyphen: "12cm", "a 12-cm sheet", "3½in".
+_GLUED_UNIT = re.compile(rf"[\d{_VULGAR_FRACTIONS}][-\u2010\u2011]?([^\W\d_]+)$")
+# A raised 2 or 3 at a line's start, after its first word (see _powers_over_line_ends).
+_RAISED_AT_START = re.compile(
+    f"^([^\\s{MARKER_START}{_MAYBE_START}]+)"
+    f"(?:{MARKER_START}([23]){MARKER_END}|{_MAYBE_START}([23]){_MAYBE_END})"
+)
 # A footnote's label: a raised marker, or a plain number or symbol ("1.", "12)", "*"). A
 # number may also run straight into the note's first word, as LibreOffice sets a note's own
 # label on the baseline with no space after it: a capitalised word ("1The White Rabbit…",
@@ -1424,6 +1442,8 @@ def _raised(run: str, before: str, after: str, after_spaced: bool) -> str:
     """
     if not _MARKER_TEXT.match(run):
         return run
+    if run in ("2", "3") and _is_unit_power(before):
+        return f"^{run}"
     if run.isalpha():  # a letter: a marker after a word, but not after a number ("2a")
         return run if before[-1:].isdigit() else f"{MARKER_START}{run}{MARKER_END}"
     implausible = run.isdigit() and (run.startswith("0") or len(run) > 3)
@@ -1436,7 +1456,7 @@ def _raised(run: str, before: str, after: str, after_spaced: bool) -> str:
     sign = after in _OPERATORS
     # A number after it counts only with no space between: "Paris¹ 30 years" is a marker.
     stuck = not after_spaced and (after.isalnum() or after in ("(", "[", "-"))
-    if implausible or sign or stuck or (run in ("2", "3") and _is_unit_power(before)):
+    if implausible or sign or stuck:
         return f"^{run}"
     if formula:
         return f"{_MAYBE_START}{run}{_MAYBE_END}"
@@ -1444,19 +1464,49 @@ def _raised(run: str, before: str, after: str, after_spaced: bool) -> str:
 
 
 def _is_unit_power(before: str) -> bool:
-    """Whether ``before`` (a line's text up to a raised 2 or 3) ends in a number and a unit of
-    length, so the 2 or 3 squares or cubes it: "12 cm", "3.5 m", "12cm" (see
-    :data:`_LENGTH_UNITS`). A unit-like word after anything else ("believed in¹ the") isn't
-    one, so a number raised after it stays a marker."""
+    """Whether ``before`` (a line's text up to a raised 2 or 3) ends in a unit of length, so
+    the 2 or 3 squares or cubes it (see :data:`_LENGTH_UNITS`):
+
+    - a unit that is never a word, in lowercase or with a capital ("cm", "(cm", "Ft", "µm"),
+      whatever comes before it;
+    - any unit after a number, written in any case and maybe with a full stop ("40 in", "3½
+      m", "~40 m", "1/2 IN", "3 m."), or stuck to it ("12cm", "a 12-in", "(3½m");
+    - a compound unit ending in one, or in seconds ("g/cm", "9.8 m/s", "kg·m").
+
+    "in" or "m" after anything else ("believed in¹ the") isn't one, so a number raised after
+    it is still read by :func:`_raised`'s other rules."""
     words = before.split()
     if not words:
         return False
-    glued = _NUMBER_AND_UNIT.fullmatch(words[-1])
+    word = words[-1].removesuffix(".").lstrip("([{")
+    compound = _COMPOUND_UNIT.search(word)
+    if compound is not None:
+        return compound.group(1).lower() in _PER_UNITS
+    glued = _GLUED_UNIT.search(word)
     if glued is not None:
-        return glued.group(2) in _LENGTH_UNITS
+        return glued.group(1).lower() in _LENGTH_UNITS
+    unit = word.lower()
+    if unit in _UNIT_ABBREVIATIONS and not word[1:].isupper():
+        return True  # "cm", "Cm", "Ft", "µm", but not "MM" or "DM", which may be numerals
     return (
-        words[-1] in _LENGTH_UNITS and len(words) > 1 and _NUMBER.fullmatch(words[-2]) is not None
+        unit in _LENGTH_UNITS and len(words) > 1 and _ENDS_IN_NUMBER.search(words[-2]) is not None
     )
+
+
+def _powers_over_line_ends(page: _Page) -> None:
+    """Make a raised 2 or 3 after a line's first word a power when that word is a unit and
+    the line before it in its paragraph ends in a number (see :func:`_is_unit_power`): a
+    line may break between a number and its unit ("about 12⏎in² across"). On its own line
+    the unit had no number before it, so the run was left a marker or for
+    :func:`_settle_raised`, which would take it for a note's marker and lose the power."""
+    for block in page.blocks:
+        for above, line in itertools.pairwise(block.lines):
+            match = _RAISED_AT_START.match(line.text)
+            if match is None or not above.text.split():
+                continue
+            if _is_unit_power(f"{above.text.split()[-1]} {match.group(1)}"):
+                run = match.group(2) or match.group(3)
+                line.text = f"{match.group(1)}^{run}{line.text[match.end() :]}"
 
 
 def _is_formula(token: str) -> bool:
@@ -3211,6 +3261,7 @@ def _classify(pages: Sequence[_Page], body: float) -> list[_PageBlock]:
     unfinished_note = False  # the last page's last footnote ran on to this page
     result: list[_PageBlock] = []
     for page in pages:
+        _powers_over_line_ends(page)
         if page.labelled:
             # The layout model already found the headers, footers and footnotes.
             unfinished_note = False

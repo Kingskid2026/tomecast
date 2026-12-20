@@ -2413,6 +2413,14 @@ def test_latin_and_references(written: str, spoken: str) -> None:
         ("the 1st 4 lbs, 21 st 4 lbs", "the first four pounds, twenty-one st four pounds"),
         ("He was 9 st", "He was nine st"),
         ("10 St. James's Square", "ten Saint James's Square"),
+        # "in", "mi" and "m" before a power are units: a PDF keeps "40 in²" as "40 in^2".
+        ("It was 40 in^2 or so.", "It was forty inches squared or so."),
+        ("3 mi^2 across and 3 mi. more", "three miles squared across and three miles more"),
+        ("It held 5 m^3 of water.", "It held five metres cubed of water."),
+        ("1 m^2 of it", "one metre squared of it"),
+        ("and 3 m.^2 more", "and three metres squared more"),
+        # ...but not without one: "3 mi", "5 m" (minutes or millions) and "5 m." stay.
+        ("3 mi across, 5 m later, 5 m.", "three mi across, five m later, five m."),
     ],
 )  # fmt: skip
 def test_units_after_a_number(written: str, spoken: str) -> None:

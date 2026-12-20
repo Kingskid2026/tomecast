@@ -2633,6 +2633,78 @@ def test_a_raised_number_after_a_word_like_a_unit_is_still_a_marker(tmp_path: Pa
     ]
 
 
+MORE_UNIT_POWERS = [
+    "The plate was (12 cm^2^) and then 10\u201312 cm^2^ in all, and a 12-cm^2^ sheet, a",
+    "\u00bd in^2^ piece and 1/2 in^2^ more, ~40 cm^2^ wide, the metal 7 g/cm^3^ of it,",
+    "a cell 5 \u00b5m^2^ in all, falling at 9.8 m/s^2^ then, 3\u00bd m^2^ and more, a",
+    "plot of 30 Ft^2^ too, and 3 m.^2^ more, which Della thought a great deal.",
+]
+
+
+def test_a_raised_number_after_a_unit_in_any_form_is_its_power(tmp_path: Path) -> None:
+    """A unit's power is kept however its number is written: in brackets, as a range, with a
+    hyphen, as a fraction, after "~", in a compound unit ("g/cm³", "m/s²"), for "µm", with a
+    capital ("Ft²") or a full stop ("3 m.²"). With notes numbered 2 and 3 on the page, none
+    is taken for a marker, and every word and power is spoken in order."""
+    page = PageBuilder()
+    page.paragraph(MORE_UNIT_POWERS)
+    page.footnotes(["^2^ Or 13.", "^3^ Or 14."]).footer("3")
+    result = clean(read_pdf(build_pdf(tmp_path / "units.pdf", [page.page])))
+
+    assert not any(r.rule == "footnote-markers" for r in result.removed)
+    text = _spoken_text(result)
+    written = " ".join(MORE_UNIT_POWERS).replace("^2^", "^2").replace("^3^", "^3")
+    assert text == written  # every word and every power, in order
+    said = rules_for("en").body(text)
+    assert said.count("squared") == 11
+    assert said.count("cubed") == 1
+
+
+@pytest.mark.parametrize("unit", ["cm", "in", "m"])
+def test_a_unit_power_over_a_line_break_is_kept(tmp_path: Path, unit: str) -> None:
+    """A line may break between a number and its unit ("about 12⏎cm² across"). The unit's
+    power is still a power, even with a note numbered 2 on the page, and every word is
+    spoken. "in" at a line's start after a word, not a number, is still a word with a
+    marker."""
+    page = PageBuilder()
+    page.paragraph(
+        [
+            "The field, as Della paced it out that morning, ran to about 12",
+            f"{unit}^2^ across, and she believed",
+            "in^2^ the Magi, which she thought a great deal.",
+        ]
+    )
+    page.footnotes(["^2^ Or 13."]).footer("3")
+    result = clean(read_pdf(build_pdf(tmp_path / "break.pdf", [page.page])))
+
+    assert spoken(result) == [
+        ("", (
+            f"The field, as Della paced it out that morning, ran to about 12 {unit}^2 across, "
+            "and she believed in the Magi, which she thought a great deal.",
+        )),
+    ]  # fmt: skip
+    assert [(r.rule, r.text) for r in result.removed if r.rule == "footnote-markers"] == [
+        ("footnote-markers", "2"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("before", "power"),
+    [
+        ("12 cm", True), ("(12 cm", True), ("12\u201315 cm", True), ("12-15 cm", True),
+        ("~40 cm", True), ("\u224840 cm", True), ("$5 m", True), ("cm", True), ("Ft", True),
+        ("30 FT", True), ("a 12-cm", True), ("1/2 in", True), ("\u00bd in", True),
+        ("3\u00bd m", True), ("7 g/cm", True), ("9.8 m/s", True), ("5 \u00b5m", True),
+        ("5 \u03bcm", True), ("12cm", True), ("12in", True), ("3 m.", True),
+        ("kg\u00b7m", True),
+        ("believed in", False), ("came in.", False), ("in", False), ("m", False),
+        ("MM", False), ("DM", False), ("and/or", False), ("Paris", False), ("", False),
+    ],
+)  # fmt: skip
+def test_is_unit_power(before: str, power: bool) -> None:
+    assert pdf_reader._is_unit_power(before) is power
+
+
 def test_raised_markers_in_brackets_are_markers(tmp_path: Path) -> None:
     """Browsers print Wikisource and Wikipedia's footnote references as raised "[1]"."""
     page = PageBuilder()
