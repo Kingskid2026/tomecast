@@ -1421,7 +1421,10 @@ class Furniture:
         numeral near it fit. A section's "II" on a page whose neighbours are numbered in
         digits isn't its page number, even on the book's second page, and nor is a roman
         numeral on a page whose header or footer gives its number in digits. A roman numeral
-        on such a page is no evidence for the pages near it either."""
+        on such a page is no evidence for the pages near it either. Two pages aren't enough
+        for a capital numeral at the top of a page ("IV"), as two section numerals can both
+        be mislabelled, so the callers don't ask then: the reader counts those as it does a
+        text layer's (see :func:`page_blocks`)."""
         found = _page_value(text)
         if found is None:
             return False
@@ -1564,9 +1567,12 @@ def page_blocks(
             if paragraph_index == 0 and top_of_column:
                 column_starts.add(id(built))
             if band is Band.TOP and total == 1 and _SECTION_NUMBER.fullmatch(first):
-                # A section's number the layout model took for a page header: the reader
-                # makes it a heading if it counts on with the section numbers around it.
-                built.section = not furniture.is_page_number(page.page, first)
+                # A capital numeral at the top may be a section's number the layout model
+                # took for a page header: the reader makes it a heading if it counts on
+                # with the numerals around it, as it does for a text layer's, and a page
+                # number otherwise. Other pages' numerals are no evidence here: sections
+                # numbered one a page count like page numbers (see _heading_band).
+                built.section = True
             elif role is Role.FOOTNOTE:
                 built.continues = paragraph_index > 0 or not _NOTE_START.match(first)
             elif role is Role.BODY and band is None:
@@ -1583,20 +1589,33 @@ def _numerals_apart(blocks: Sequence[_PageBlock], column_starts: Set[int]) -> No
     """A section's number on a line of its own in the text ("II") is read on its own, as the
     rules reader has it, not run into the text before or after it ("II The night was").
 
-    Only where a section's number can be: first on the page or in its column
-    (``column_starts``, the id() of each column's first block), or after a line that ended a
-    sentence, and before a line that doesn't start in lowercase. A line that's only "I." or
-    "L" in the middle of a sentence ("taller by a head than / I. / We went", "designating by
-    K / L / the fraction"), even one the layout model boxed on its own, stays in it."""
-    flow = [block for block in blocks if block.band is None and block.role is Role.BODY]
-    for number, block in enumerate(flow):
+    Only where a section's number can be, and before a line that doesn't start in lowercase.
+    A numeral of two letters or more ("II", "IV") can be one anywhere, with text after it on
+    the page. A one-letter numeral ("I", "V", "L") must be first on the page or in its
+    column (``column_starts``, the id() of each column's first block), or come right after a
+    heading or a line that ended a sentence: a line that's only "I." or "L" in the middle of
+    a sentence ("taller by a head than / I. / We went", "designating by K / L / the
+    fraction"), even one the layout model boxed on its own, stays in it."""
+    flow: list[tuple[_PageBlock, bool]] = []  # the text, and whether a heading came before
+    heading = False
+    for block in blocks:
+        if block.band is not None:
+            continue
+        if block.role is Role.BODY:
+            flow.append((block, heading))
+            heading = False
+        elif block.role is Role.HEADING:
+            heading = True
+    for number, (block, after_heading) in enumerate(flow):
         text = block.lines[0].text.strip()
         if len(block.lines) != 1 or not _SECTION_NUMBER.fullmatch(text):
             continue
-        before = flow[number - 1] if number > 0 else None
-        after = flow[number + 1] if number + 1 < len(flow) else None
+        before = flow[number - 1][0] if number > 0 else None
+        after = flow[number + 1][0] if number + 1 < len(flow) else None
         starts = (
-            id(block) in column_starts
+            (len(text.rstrip(".")) > 1 and after is not None)
+            or after_heading
+            or id(block) in column_starts
             or before is None
             or not carries_on([line.text for line in before.lines], [text])
         )
@@ -1624,7 +1643,8 @@ def _split_page_numbers(
     Only the page's own number is split off: one that carries on the page numbers of the
     pages near it (:meth:`Furniture.is_page_number`). Any other number there is text, and
     stays: a citation ending a page ("in their paper [12]"), a reference list's label ("[12]
-    Smith, J."), or a section's number ("II")."""
+    Smith, J."), or a section's number ("II"). A capital roman numeral at the top always
+    stays, as it may be a section's number (see :func:`_heading_band`)."""
     flow = [block for block in blocks if block.band is None]
     if not flow:
         return
@@ -1635,7 +1655,7 @@ def _split_page_numbers(
         number, rest = line.text, None
         if (run_on := _RUN_ON_FIRST.match(line.text)) is not None:
             number, rest = run_on.groups()
-        if furniture.is_page_number(page, number):
+        if not _SECTION_NUMBER.fullmatch(number) and furniture.is_page_number(page, number):
             header = _PageBlock([replace(line, text=number)], first.page, 0, Band.TOP)
             if rest is not None:
                 first.lines[0] = replace(line, text=rest)
@@ -1676,7 +1696,9 @@ def _heading_band(
     ascenders or descenders, so it measures about as tall as lowercase text set smaller. A
     story's title on its opening page (the running heads that repeat it come after it), a
     numbered heading that differs from them in its number, or a section's number ("II") that
-    isn't the page's, stays a heading."""
+    isn't the page's, stays a heading. A capital roman numeral at the top ("IV") always
+    stays one: sections numbered one a page count up just as page numbers do, so other
+    pages' numerals can't tell them apart, and a page number read aloud loses no text."""
     text = block.text.strip()
     if block.lines > 1 or ratio > 1.1 or "\n" in text:
         return None
@@ -1686,6 +1708,8 @@ def _heading_band(
     elif y1 <= BAND_SHARE * height:
         band = Band.BOTTOM
     else:
+        return None
+    if band is Band.TOP and _SECTION_NUMBER.fullmatch(text):
         return None
     if _page_value(text) is not None:
         return band if furniture.is_page_number(page, text) else None
