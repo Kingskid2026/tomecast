@@ -2962,6 +2962,108 @@ def test_a_numeral_title_in_a_numbered_book_is_a_number() -> None:
     ]  # fmt: skip
 
 
+# A section number or page number on a line of its own. eSpeak said "Roman two" for "II."
+# (Moonshine heard 11 of the 16 in a public-domain PDF, Gutenberg #37157, that way).
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        ("II.", "two."),
+        ("III.", "three."),
+        ("VII.", "seven."),
+        ("XIV", "fourteen"),
+        ("iv", "four"),
+        ("vii", "seven"),
+        ("ix", "nine"),
+        ("xxv", "twenty-five"),
+        ("iv.", "four."),
+        ("I.", "one."),
+        ("V.", "five."),
+        ("XL.", "forty."),
+        ("vi.", "six."),
+        ("xi", "eleven"),
+        ("xxiv", "twenty-four"),
+        ("  II.  ", "  two.  "),
+    ],
+)
+def test_a_lone_numeral_is_said_as_a_number(written: str, spoken: str) -> None:
+    assert say(written) == spoken
+    assert prep_text(written) == spoken  # the safety net lets it through
+    assert TextPrep.for_language("en").heading(written) == spoken
+    assert words_lost(written, spoken, english.consumed_words) == []
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        "I",  # the pronoun
+        "X",  # a letter
+        "i",
+        "v",
+        "v.",  # "versus" in a case's caption: "SMITH" / "v." / "JONES"
+        "x.",
+        "i.",
+        "xx",  # kisses at the end of a letter
+        "xxx",
+        "xxx.",
+        "C.",  # an index's letter
+        "L.",
+        "D.",
+        "M.",
+        "mm",  # words and abbreviations
+        "cc",
+        "mix",
+        "Mix",
+        "MIX",
+        "di",
+        "li",
+        "vi",
+        "MD.",
+        "CD",
+        "XL",  # a size
+        "CV",
+        "IIII",  # not a numeral
+        "VX.",
+        "He was II.",  # a numeral in a sentence
+        "Part II. Space.",  # said by the keyword rule, not this one
+    ],
+)
+def test_a_lone_word_that_may_not_be_a_numeral_stays(written: str) -> None:
+    prepared = prep_text(written)
+    if written == "Part II. Space.":
+        assert prepared == "Part two. Space."
+    else:
+        assert prepared == written
+    assert words_lost(written, prepared, english.consumed_words) == []
+
+
+def test_a_lone_numeral_inside_a_paragraph_is_left_to_the_other_rules() -> None:
+    # Only the whole paragraph: "II." in running text isn't touched by this rule.
+    assert say("He wrote II. and then III.") == "He wrote II. and then III."
+
+
+class _LosesAWord(EnglishRules):
+    """The English rules, but one that drops the word "lost", as a broken rule might."""
+
+    def body(self, text: str) -> str:
+        return super().body(text).replace(" lost", "")
+
+
+def test_an_initial_cut_from_its_name_is_never_a_number() -> None:
+    # A paragraph that loses a word is prepared a sentence at a time, and the cuts leave
+    # "V." and "X." on their own. One letter there is an initial, not a section number; a
+    # longer numeral is still a number, with a capital where it starts a sentence (#140).
+    paragraph = "A note by J. V. Smith. X. A word lost here. II. Then more."
+    prepared = TextPrep(_LosesAWord()).body(paragraph)
+    assert prepared == "A note by J. V. Smith. X. A word lost here. Two. Then more."
+    assert words_lost(paragraph, prepared, english.consumed_words) == []
+
+
+@pytest.mark.parametrize("letter", ["I.", "V.", "X.", "C."])
+def test_a_letter_title_with_a_full_stop_stays_a_letter(letter: str) -> None:
+    chapter = Chapter(letter, ("CYNIC, n. A blackguard.",))
+    assert TextPrep.for_language("en").chapter(chapter, by_letter=True)[0] == letter
+
+
 def test_a_heading_that_is_only_a_year_is_a_year() -> None:
     assert english.heading("1865") == "eighteen sixty-five"
     assert english.heading(" 1914 ") == " nineteen fourteen "

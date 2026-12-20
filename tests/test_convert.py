@@ -1036,6 +1036,19 @@ def test_a_numbered_book_says_its_numerals_as_numbers() -> None:
     assert [chunks[0].text for chunks in plan] == ["one", "two", "five", "ten"]
 
 
+def test_a_section_numeral_on_its_own_line_is_voiced_as_a_number(tmp_path: Path) -> None:
+    # A PDF's section numbers come through as paragraphs of their own ("III."). They were
+    # sent to the voice as written, and Kokoro said "Roman three".
+    paragraphs = ("It began well.", "III.", "Then it went on.", "iv")
+    book = Book("Sections", ("A",), "en", (Chapter("One", paragraphs),))
+    engine = FakeEngine()
+    convert_book(book, engine, tmp_path / "sections.m4b", workdir=tmp_path / "work")
+    assert engine.texts == ["One", "It began well.", "three.", "Then it went on.", "four"]
+    spoken = " ".join(engine.texts)
+    written = " ".join(book.chapters[0].spoken_paragraphs())
+    assert words_lost(written, spoken, EnglishRules.consumed_words) == []
+
+
 def _numbered_poems(titles: tuple[str, ...]) -> Book:
     """A book of poems numbered past 1000, as Dickinson's are in Johnson's numbering, or of
     sections titled by year, as a diary's are."""

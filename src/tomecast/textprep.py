@@ -310,7 +310,12 @@ class TextPrep:
         if chapter.title:
             letter = by_letter and _LETTER_TITLE.fullmatch(chapter.title) is not None
             number = by_number and _NUMBER_TITLE.fullmatch(chapter.title) is not None
-            title = self.body(chapter.title) if letter or number else self.heading(chapter.title)
+            if letter:  # the letter itself, never a numbered section ("I.", "X.")
+                title = self._prepare(chapter.title, _as_written)
+            elif number:
+                title = self.body(chapter.title)
+            else:
+                title = self.heading(chapter.title)
             prepared.insert(0, title)
         return tuple(prepared)
 
@@ -347,7 +352,9 @@ class TextPrep:
             # sentence doesn't leave the whole paragraph unprepared.
             pieces = []
             for sentence, gap in _sentences(fixed, self.rules.consumed_words):
-                done = rule(sentence)
+                # One letter cut off here is an initial ("J. V. Smith" is cut after "J." and
+                # "V."), not a section numbered "V.", so it is read as written.
+                done = sentence if _LETTER_TITLE.fullmatch(sentence) else rule(sentence)
                 pieces.append(done if self._keeps_every_word(sentence, done) else sentence)
                 pieces.append(gap)
             prepared = "".join(pieces)
@@ -499,3 +506,7 @@ def _capitalise_sentence_starts(text: str) -> str:
 
 class _Rule(Protocol):
     def __call__(self, text: str, /) -> str: ...
+
+
+def _as_written(text: str) -> str:
+    return text

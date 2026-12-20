@@ -380,6 +380,24 @@ def test_the_listener_uses_the_book_s_numbers_and_respellings(tmp_path: Path) ->
     assert passed, comparison.describe()
 
 
+@pytest.mark.parametrize("letter", ["V", "X", "v", "x"])
+def test_a_letter_kept_as_written_passes_when_heard_with_a_full_stop(
+    tmp_path: Path, letter: str
+) -> None:
+    # Moonshine writes a lone "V" as "V.", which the book's text prep would read as "five."
+    # On a 3090 that failed every try of the premium voice, and Kokoro read the chunk.
+    class Recogniser:
+        def transcribe(self, wav: Path) -> str:
+            return heard(wav).upper() + "."
+
+    listener = listen_back.listener_for(Recogniser(), PREP)
+    wav = tmp_path / "a.wav"
+    assert PREP.body(letter) == letter
+    write_speech(wav, letter, RATE)
+    passed, comparison = listener.check(letter, wav)
+    assert passed, comparison.describe()
+
+
 # --- Building the check for an engine ---------------------------------------------------------
 
 

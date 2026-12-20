@@ -1843,6 +1843,40 @@ def _roman_numerals(text: str) -> str:
     return _AFTER_NAME.sub(after_name, text)
 
 
+# A paragraph or heading that is only a numeral, perhaps with a full stop: a section number
+# on a line of its own ("II.", "VII.") or a page number ("iv", "xxv"). eSpeak says "Roman
+# two" for "II.". Lowercase only with i, v and x, so "mm", "cc", "mix" and "di" are words.
+_LONE_NUMERAL = re.compile(
+    rf"(?P<lead>\s*)(?P<num>{ROMAN_PATTERN}|[ivx]+)(?P<dot>\.)?(?P<trail>\s*)"
+)
+
+
+def _lone_numeral(text: str) -> str:
+    """ "II." -> "two.", "xxv" -> "twenty-five". Only the whole text, never a numeral in a
+    sentence. Conservative where a numeral is also a letter, a word or an abbreviation: one
+    capital needs its full stop and is only I, V or X ("I" is the pronoun, "C." an index's
+    letter), and so does a two-letter numeral with an L or a C ("XL", "CV"); one small
+    letter is never a number ("v." is "versus" in a case's caption), "vi" needs its full
+    stop (Latin, and an editor), and only x's ("xx", "xxx") are kisses at a letter's end;
+    and up to two hundred only ("MD.", "MIX" stay)."""
+    match = _LONE_NUMERAL.fullmatch(text)
+    if match is None:
+        return text
+    numeral, stop = match["num"], match["dot"] is not None
+    upper = numeral.upper()
+    if _ROMAN_WORD.fullmatch(upper) is None or roman_value(upper) > 200:
+        return text
+    if numeral.isupper():
+        if len(numeral) == 1 and not (stop and numeral in "IVX"):
+            return text
+        if len(numeral) == 2 and set(numeral) & set("LC") and not stop:
+            return text
+    elif len(numeral) == 1 or set(numeral) == {"x"} or (numeral == "vi" and not stop):
+        return text
+    spoken = cardinal(roman_value(upper)) + ("." if stop else "")
+    return f"{match['lead']}{spoken}{match['trail']}"
+
+
 # A title that is only a year, from 1000 to 2099, as in a diary or a history: "1914". (In a
 # book whose sections are numbered, it is a number: see :func:`tomecast.textprep.titled_by_number`.)
 _YEAR_HEADING = re.compile(r"(?P<lead>\s*)(?P<y>1\d{3}|20\d{2})(?P<rest>\s*)")
@@ -2901,6 +2935,7 @@ _STEPS: tuple[Callable[[str], str], ...] = (
     _latin_and_references,
     _symbols,
     _degrees_and_primes,
+    _lone_numeral,
     _roman_numerals,
     _decades,
     _years,

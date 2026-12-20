@@ -222,6 +222,10 @@ class Gap:
     heard: tuple[str, ...]  # what the recogniser heard in their place (may be empty)
     respelled: int = 0  # expected words that are a respelling or another script's word
     respelled_runs: int = 0  # how many separate respellings those words make up
+    # Whether numbers on both sides are the same number written another way. Off for a
+    # transcript compared as heard: its digits were never made words, so "19" in place of
+    # "nineteen sixty five" would pass.
+    numbers_alike: bool = True
 
     @property
     def same_words(self) -> bool:
@@ -229,7 +233,7 @@ class Gap:
         number written differently."""
         if _joined(_letters(self.expected), _letters(self.heard)):
             return True
-        return _numbers_only(self.expected) and _numbers_only(self.heard)
+        return self.numbers_alike and _numbers_only(self.expected) and _numbers_only(self.heard)
 
     @property
     def lost(self) -> int:
@@ -404,7 +408,12 @@ def compare(
     goes through ``prepare_heard`` first: pass Tomecast's own text prep for the book's language
     (``TextPrep.for_language(lang).body``), and digits come out as the same words the voice was
     given. Numbers that still differ (``three fifteen`` and ``three hundred fifteen``) match
-    as long as both sides are only numbers.
+    as long as both sides are only numbers. When that loses words, the transcript as heard is
+    tried too, and the closer of the two is kept: text prep may change what the voice was
+    given unchanged (a chunk sent as "V", heard as "V.", which text prep makes "five."), and
+    a word heard as written was spoken. In that comparison numbers must match word for word:
+    its digits were never made words, so "19" heard for *nineteen sixty five* still loses
+    *sixty five*.
 
     ``respellings`` are the spoken sides of the book's pronunciation lists (``noo zee-lund``
     for *New Zealand*). The voice was given the respelling but the recogniser writes the
@@ -415,14 +424,38 @@ def compare(
     reason = uncheckable(expected_text)
     if reason:
         raise UncheckableTextError(reason)
-    if prepare_heard is not None:
-        heard_text = prepare_heard(heard_text)
+    marks = _respelled(_words_by_sentence(expected_text)[0], respellings)
+    if prepare_heard is None:
+        return _compared(expected_text, heard_text, marks)
+    prepared = _compared(expected_text, prepare_heard(heard_text), marks)
+    if not _loses_anything(prepared):
+        return prepared
+    as_heard = _compared(expected_text, heard_text, marks, numbers_alike=False)
+    return min(prepared, as_heard, key=_losses)  # the prepared one when they tie
+
+
+def _losses(comparison: Comparison) -> tuple[int, ...]:
+    return (
+        comparison.nothing_heard,
+        len(comparison.missing_sentences),
+        comparison.words_lost,
+        comparison.largest_gap,
+        comparison.most_unclear,
+    )
+
+
+def _loses_anything(comparison: Comparison) -> bool:
+    return any(_losses(comparison))
+
+
+def _compared(
+    expected_text: str, heard_text: str, marks: list[bool], *, numbers_alike: bool = True
+) -> Comparison:
     expected_words, sentences = _words_by_sentence(expected_text)
     expected = tuple(expected_words)
     heard = tuple(
         word for sentence in split_sentences(heard_text) for word in spoken_words(sentence)
     )
-    marks = _respelled(expected, respellings)
     gaps = tuple(
         Gap(
             start=a0,
@@ -430,6 +463,7 @@ def compare(
             heard=heard[b0:b1],
             respelled=sum(marks[a0:a1]),
             respelled_runs=_runs(marks[a0:a1]),
+            numbers_alike=numbers_alike,
         )
         for a0, a1, b0, b1 in _align(expected, heard)
         if a1 > a0  # words heard that weren't written (a repeated word, a filler) lose nothing
