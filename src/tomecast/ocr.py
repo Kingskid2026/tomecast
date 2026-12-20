@@ -15,11 +15,11 @@ PDF with a few picture pages names them in ``Book.picture_pages``). Then:
    or the CPU. Each page is cached as soon as it's read, so a stopped job carries on where it
    was, and the book is then read with those pages (``read_book(path, scanned=...)``).
 
-Pages that couldn't be read in full (the model kept looping, or kept stopping early, or the
-layout model left printed lines out of its boxes) keep the text that was read, and are named:
-in the book's warnings, and by :func:`unread_banner` for the window's banner. Pages the layout
-model failed on, read as one block each, are named in the book's warnings too. Nothing is
-dropped without a word.
+Pages that couldn't be read in full (the model kept looping, or kept stopping early, or
+couldn't read printed lines the layout model left out of its boxes) keep the text that was
+read, and are named: in the book's warnings, and by :func:`unread_banner` for the window's
+banner. Pages the layout model failed on, read as one block each, are named in the book's
+warnings too. Nothing is dropped without a word.
 """
 
 from __future__ import annotations
@@ -463,7 +463,7 @@ def read_scan(
 
 def unread_pages(scanned: ScannedText) -> tuple[int, ...]:
     """The pages (0-based) that couldn't be read in full: the model kept looping or stopping
-    early on a box, or the layout model left printed lines out of its boxes."""
+    early on a box, or couldn't read printed lines the layout model left out of its boxes."""
     return tuple(sorted(page for page, read in scanned.pages.items() if read.problem))
 
 

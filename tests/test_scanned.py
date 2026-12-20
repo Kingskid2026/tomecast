@@ -1091,6 +1091,30 @@ def test_a_mottled_background_is_not_drawn_in_strokes_as_type_is() -> None:
     assert [(line.marks, line.stroked) for line in found] == [(8, True), (4, False)]
 
 
+def test_a_line_with_a_column_gutter_in_it_is_two_parts() -> None:
+    """Ink more than two line heights apart on one line is in two columns: each side is a
+    part of its own, so reading it never mixes the columns."""
+    image = _image(_printed(100, 20, [(5, 5, 5, 6), (5, 60, 5, 6)]))
+    assert _found(image) == [((5, 5, 31, 11), 5, True), ((60, 5, 86, 11), 5, True)]
+    # A word space (here a mark's gap, under two line heights) stays one part.
+    near = _image(_printed(100, 20, [(5, 5, 5, 6), (5, 38, 5, 6)]))
+    assert _found(near) == [((5, 5, 64, 11), 10, True)]
+
+
+def test_a_stain_beside_a_heading_doesn_t_make_it_look_like_a_stain() -> None:
+    """A heading and a stain on the same rows, a gutter apart: whether ink is drawn in
+    strokes is measured for each part, so the heading still looks like type."""
+    grid = [list(row) for row in _printed(100, 20, [(5, 5, 8, 6)])]
+    for row in range(6, 9):
+        for column in range(70, 95):
+            grid[row][column] = "#"
+    image = _image(["".join(row) for row in grid])
+    assert [(line.marks, line.stroked) for line in unboxed_text(image, [], 1.0)] == [
+        (8, True),
+        (1, False),
+    ]
+
+
 def _ink_page(tmp_path: Path) -> Path:
     """A page of printed type with no text layer (as a scan's picture has it): a heading at
     the top and a paragraph of ten lines under it."""
@@ -1141,7 +1165,7 @@ def test_a_left_out_line_the_model_can_t_read_flags_its_page(tmp_path: Path) -> 
         "it read nothing in a box with printed lines"
     )
     assert [block.text for block in page.blocks] == ["", _TEN]
-    with pytest.raises(OcrProblem, match="left printed lines out"):
+    with pytest.raises(OcrProblem, match="printed lines the layout model left out"):
         ScannedText({0: page})
 
 
@@ -1203,6 +1227,28 @@ def test_text_under_an_unsure_picture_is_read_whatever_else_the_page_has(
     assert [block.text for block in page.blocks] == [*reads, _TEN]
     assert page.problem is None
     assert [block.text for block in plate.blocks] == reads and plate.problem is None
+
+
+def test_two_columns_under_an_unsure_picture_are_read_column_by_column(
+    tmp_path: Path,
+) -> None:
+    """A two-column page the layout model took for one picture it isn't sure of, with the
+    columns' lines level: each column is read as a box of its own, left then right, and
+    never one box across the gutter, where the model could read across the columns."""
+    builder = PageBuilder().ink_lines(10, y=500, x=50, marks=12)
+    builder.ink_lines(10, y=500, x=320, marks=12)
+    document = pdfium.PdfDocument(build_pdf(tmp_path / "columns.pdf", [builder.page]))
+    whole = Region(Label.PICTURE, 0.6, 0, 0, PAGE_WIDTH, PAGE_HEIGHT)
+    left = "\n".join(f"Left line {number}." for number in range(1, 11))
+    right = "\n".join(f"Right line {number}." for number in range(1, 11))
+    try:
+        page = read_page(document, 0, FakeDetector([[whole]]), FakeReader([left, right]))
+    finally:
+        document.close()
+    assert [block.text for block in page.blocks] == [left, right]
+    assert page.problem is None
+    first, second = (block.box for block in page.blocks)
+    assert first[2] < 200 < second[0]  # one box each side of the gutter
 
 
 def _mottled_page() -> PdfPage:
@@ -1344,11 +1390,14 @@ _FAN = (
 def _read_two(tmp_path: Path, lower: Region, replies: Sequence[str]) -> list[str]:
     """What two boxes, :data:`UPPER` and ``lower``, read on a scanned page: each box read on
     its own (not merged), with ``replies``."""
-    document = pdfium.PdfDocument(build_pdf(tmp_path / "two.pdf", [_scan()]))
+    return _read_boxes(tmp_path, [UPPER, lower], replies)
+
+
+def _read_boxes(tmp_path: Path, boxes: list[Region], replies: Sequence[str]) -> list[str]:
+    """What ``boxes`` read on a scanned page: each box read on its own (not merged)."""
+    document = pdfium.PdfDocument(build_pdf(tmp_path / "boxes.pdf", [_scan()]))
     try:
-        page = read_page(
-            document, 0, FakeDetector([[UPPER, lower]]), FakeReader(replies), merge_area=0.0
-        )
+        page = read_page(document, 0, FakeDetector([boxes]), FakeReader(replies), merge_area=0.0)
     finally:
         document.close()
     assert page.problem is None
@@ -1359,7 +1408,7 @@ def _read_two(tmp_path: Path, lower: Region, replies: Sequence[str]) -> list[str
     ("upper", "lower", "kept"),
     [
         (_ALICE, "Alice \u201cwithout pictures or conversations.\n" + _DAISY, _DAISY),
-        (_DAISY, "picking the daisies. " + _FAN, _FAN),
+        (_DAISY, "of getting up and picking the daisies. " + _FAN, _FAN),
         # The second copy misread: "fan and gloves" as "fall and grove".
         (_FAN, "of the house before she had found the fall and grove. Then", "Then"),
         # Two words, but a whole line of their own.
@@ -1426,6 +1475,87 @@ def test_text_repeated_where_boxes_do_not_share_a_line_is_kept(
 ) -> None:
     """Only the overlap's own repeat is dropped: a refrain that ends one paragraph and starts
     the next, in boxes that don't overlap, is spoken twice, as printed."""
+    texts = _read_two(tmp_path, lower_box, [upper, lower])
+    assert texts == [upper, lower]
+
+
+_SOUP = "Who for such dainties would not stoop?\nSoup of the evening, beautiful Soup!"
+
+
+@pytest.mark.parametrize("gap", [0.0, 2.0, 4.0])
+def test_boxes_that_touch_or_lie_a_few_points_apart_keep_their_text(
+    tmp_path: Path, gap: float
+) -> None:
+    """Boxes that only touch, or lie a few points apart, don't overlap, so no line was read
+    in both: the text's own repetition across them is spoken, and so is the start of a
+    paragraph under a heading set just above it (review of #161)."""
+    lower_box = Region(Label.TEXT, 0.98, 54, 380, 378, UPPER.y0 - gap)
+    lower = "Soup of the evening, beautiful Soup!\nBeau--ootiful Soo--oop!"
+    assert _read_two(tmp_path, lower_box, [_SOUP, lower]) == [_SOUP, lower]
+    heading = Region(Label.SECTION_HEADER, 0.9, 150, 462, 350, 478)
+    body = Region(Label.TEXT, 0.98, 54, 300, 378, 462 - 3 - gap)
+    replies = [
+        "OF THE WAGES OF LABOUR.",
+        "The produce of labour constitutes the natural recompence or wages of labour.",
+    ]
+    assert _read_boxes(tmp_path, [heading, body], replies) == replies
+
+
+@pytest.mark.parametrize(
+    ("upper", "lower"),
+    [
+        # Two words that only look alike: a question and its answer.
+        (
+            "\u201cWell, then, my Bouton-de-Rose-bud, have you seen the White Whale?\u201d",
+            "\u201cWhat whale?\u201d\nThe captain shook his head.",
+        ),
+        ("The end of the chapter.\nCHAPTER IX", "CHAPTER X\nIt was late."),
+        # A name in another case: a stage direction, then the speaker.
+        ("Music. Enter Lady Capulet.", "LADY CAPULET.\nWhat noise is here?"),
+        (
+            "Enter Falstaff disguised as an old woman, led by Mistress Page.",
+            "MISTRESS PAGE.\nCome, mother Prat; come, give me your hand.",
+        ),
+        # Lines that match over two lines: two speakers.
+        (
+            "MISTRESS FORD.\nWhat cause of suspicion?",
+            "MISTRESS PAGE.\nWhat cause of suspicion? Out upon you!",
+        ),
+        (
+            "Lord Thaliard from Antiochus is welcome.",
+            "THALIARD.\nFrom him I come",
+        ),
+        # A line of its own in the upper box: a reply, a caption and its paragraph.
+        (
+            "He said: \u201cAre you going?\u201d\n\u201cWith our train?\u201d",
+            "\u201cWith our train.\u201d\nThey left.",
+        ),
+        ("THE GREY MULLET.", "THE GREY MULLET.--This is quite a different fish."),
+        # A short reply that ends the speech before it.
+        (
+            "\u201cAll right. Tell them I\u2019ll be right there \u2026 Good night.\u201d",
+            "\u201cGood night.\u201d\nThe door closed.",
+        ),
+    ],
+    ids=[
+        "white-whale",
+        "chapter-ix-x",
+        "lady-capulet",
+        "mistress-page",
+        "two-speakers",
+        "thaliard",
+        "with-our-train",
+        "grey-mullet",
+        "good-night",
+    ],
+)
+def test_text_that_only_looks_like_a_repeat_is_kept_in_overlapping_boxes(
+    tmp_path: Path, upper: str, lower: str
+) -> None:
+    """Even where the boxes overlap, as on a skewed page, words that differ ("White" and
+    "What", "IX" and "X"), names in another case, two lines that match, and a line of its
+    own are real text, not a line read twice: every word is spoken (review of #161)."""
+    lower_box = Region(Label.TEXT, 0.98, 54, 380, 378, 459)  # 5 points into UPPER
     texts = _read_two(tmp_path, lower_box, [upper, lower])
     assert texts == [upper, lower]
 

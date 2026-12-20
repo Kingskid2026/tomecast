@@ -148,7 +148,9 @@ MAX_TOKENS = 4096
 # background 0.15 to 0.57). On a 284-page Internet Archive scan (1906), Heron left no printed
 # line out but on the back endpaper's library label. With each of Heron's boxes on 10 of its
 # pages left out in turn, every paragraph, heading and running head was found, and one page
-# number of the ten: "[16]", its brackets printed in pieces, is 7 marks.
+# number of the ten: "[16]", its brackets printed in pieces, is 7 marks. Ink more than
+# UNBOXED_GUTTER line heights apart on a line is in two columns (a gutter, not a word space),
+# so it's never one box: reading across the gutter would mix the columns' lines.
 UNBOXED_MARKS = 6
 UNBOXED_EDGE = 0.02
 UNBOXED_TALLEST = 72.0
@@ -157,6 +159,7 @@ UNBOXED_INK = 64
 UNBOXED_STROKES = 0.6
 STROKE_SHARE = 1 / 3
 UNBOXED_GROUP = 1.5
+UNBOXED_GUTTER = 2.0
 # A box the line finder sees as one "line" taller than this (points) holds several lines it
 # can't tell apart: a skewed, mottled or faint scan, where every row has ink above the floor,
 # or none has. On the 3090s' real reads of 12 test scans, 45 boxes of 17 to 360 words
@@ -170,7 +173,7 @@ CUT_THROUGH_LINES = (
 )
 INK_SHARE = 0.6  # a pixel is ink if it's darker than this share of the paper's brightness
 LIVE_AFTER = 2  # pages read before the time left comes from this machine's own timing
-PIPELINE_VERSION = "9"  # part of the cache key: bump it when reading changes
+PIPELINE_VERSION = "9"  # cache key: bump it when reading changes (9: lines in no box read)
 # Paragraphs in a column are read as one box up to this many square points: about a million
 # pixels at 144 dpi, within the nine tiles of about 448 x 448 MiniCPM-OCR cuts a picture
 # into, so the text isn't shrunk. Measured on a 1906 book: the same accuracy as box by box,
@@ -1064,20 +1067,30 @@ def unboxed_text(
             if not shortest <= bottom - top <= tallest:
                 continue
             across = 0
-            stroked = 0
             longest = max(2, int(STROKE_SHARE * (bottom - top)))
             for inked in range(top, bottom):
-                line = bytes(mask[inked * width : (inked + 1) * width])
-                across |= int.from_bytes(line)
-                stroked += sum(len(run) for run in _INK_RUN.findall(line) if len(run) <= longest)
+                across |= int.from_bytes(bytes(mask[inked * width : (inked + 1) * width]))
             pieces = [match.span() for match in _INK_RUN.finditer(across.to_bytes(width))]
             area = (bottom - top) * sum(end - begin for begin, end in pieces)
             total = sum(counts[top:bottom])
             if area and total <= UNBOXED_SOLID * area:
-                like_type = stroked >= UNBOXED_STROKES * total
                 for box, marks in _line_parts(mask, width, top, bottom, pieces, clamped):
-                    found.append(Unboxed(box, marks, like_type))
+                    found.append(Unboxed(box, marks, _stroked(mask, width, box, longest)))
     return found
+
+
+def _stroked(mask: bytearray, width: int, box: tuple[int, int, int, int], longest: int) -> bool:
+    """Whether the ink in ``box`` (pixels of ``mask``) is drawn in strokes, as type is: at
+    least :data:`UNBOXED_STROKES` of it in pieces of rows no longer than ``longest``. Measured
+    for each part of a line on its own, so a stain beside a heading on the same rows doesn't
+    make the heading's ink look like a stain's."""
+    x0, y0, x1, y1 = box
+    ink = stroked = 0
+    for row in range(y0, y1):
+        line = bytes(mask[row * width + x0 : row * width + x1])
+        ink += line.count(1)
+        stroked += sum(len(run) for run in _INK_RUN.findall(line) if len(run) <= longest)
+    return stroked >= UNBOXED_STROKES * ink
 
 
 def _line_parts(
@@ -1091,17 +1104,19 @@ def _line_parts(
     """A line's pieces of ink (``pieces``: columns, left to right, in rows ``top`` to
     ``bottom`` of ``mask``) as boxes that reach into none of ``boxes``, each with how many
     pieces it holds: a line beside a box, or above its top and beside it, is cut in two
-    there, so reading it doesn't read the box's lines again."""
+    there, so reading it doesn't read the box's lines again. So is a line with a gap wider
+    than :data:`UNBOXED_GUTTER` line heights in it: the gutter between two columns."""
     parts: list[tuple[tuple[int, int, int, int], int]] = []
+    gutter = UNBOXED_GUTTER * (bottom - top)
     for begin, end in pieces:
         rows = [
             row for row in range(top, bottom) if 1 in mask[row * width + begin : row * width + end]
         ]
         box = (begin, rows[0], end, rows[-1] + 1)
         if parts:
-            (x0, y0, _, y1), marks = parts[-1]
+            (x0, y0, x1, y1), marks = parts[-1]
             joined = (x0, min(y0, box[1]), end, max(y1, box[3]))
-            if not any(_crosses(joined, other) for other in boxes):
+            if begin - x1 <= gutter and not any(_crosses(joined, other) for other in boxes):
                 parts[-1] = (joined, marks + 1)
                 continue
         parts.append((box, 1))
@@ -1375,12 +1390,17 @@ def _left_out_lines(
             (gx0, gy0, gx1, gy1), stroked, tallest = groups[number]
             tallest = max(tallest, y1 - y0)
             union = (min(gx0, x0), min(gy0, y0), max(gx1, x1), max(gy1, y1))
-            if y0 - gy1 <= UNBOXED_GROUP * tallest and not any(
-                _crosses(union, other)
-                for other in [
-                    *boxes,
-                    *(group[0] for index, group in enumerate(groups) if index != number),
-                ]
+            apart = max(x0 - gx1, gx0 - x1)  # across: under 0 if they share columns
+            if (
+                y0 - gy1 <= UNBOXED_GROUP * tallest
+                and apart <= UNBOXED_GUTTER * tallest
+                and not any(
+                    _crosses(union, other)
+                    for other in [
+                        *boxes,
+                        *(group[0] for index, group in enumerate(groups) if index != number),
+                    ]
+                )
             ):
                 groups[number] = (union, stroked or line.stroked, tallest)
                 break
@@ -1424,12 +1444,19 @@ def _page_region(
 
 
 # A word read in two overlapping boxes may come out a little different each time ("fan and
-# gloves", "fall and grove"): two words are alike if REPEAT_WORD of their letters match. A
-# repeat has its first and last words alike, at most one word in REPEAT_UNLIKE unlike, and is
-# at least REPEAT_WORDS words long, or a whole line of two words or more ("vanished
-# completely." on a line of its own).
-REPEAT_WORD = 0.6
-REPEAT_WORDS = 3
+# gloves", "fall and grove"). Words are compared with punctuation aside, but not case: one
+# printed word read twice comes out in the same case, so "Rolling" and "rolling" are two
+# words. A word with REPEAT_LONG letters or more is near another if they start with the same
+# letter and REPEAT_WORD of their letters match ("gloves", "grove"); a shorter word only
+# loosely, by its first letter ("fan", "fall"). A repeat has its first and last words the same
+# or near, no word that's neither, and at most one loose word in REPEAT_UNLIKE. It lies on
+# one line of each box's text, and is at least REPEAT_PART words long. A shorter one must be
+# the lower box's whole first line, every word the same, starting with a small letter: the
+# end of the upper box's sentence ("vanished completely." on a line of its own), not a line
+# of its own ("Good night." answering "... Good night.").
+REPEAT_WORD = 0.7
+REPEAT_LONG = 4
+REPEAT_PART = 5
 REPEAT_UNLIKE = 4
 _WORD = re.compile(r"\S+")
 _LETTERS = re.compile(r"[\W_]+")
@@ -1439,11 +1466,13 @@ def _without_repeats(blocks: Sequence[BlockText]) -> list[BlockText]:
     """The blocks with the text two overlapping boxes both read said once.
 
     On a skewed or noisy scan the layout model's boxes can overlap by a few points, and a
-    line on the boundary is read in both. When the pictures read for two boxes in the same
-    column overlap (with their crop margins), and the words that end the upper box's text
-    are the ones that start the lower box's (:func:`_repeat_length`), they're dropped from
-    the lower box. Never more than the strip the two pictures share could hold
-    (:data:`CHAR_AREA` square points a character), nor any text of boxes that don't overlap.
+    line on the boundary is read in both. When two boxes in the same column overlap, and the
+    words that end the upper box's text are the ones that start the lower box's
+    (:func:`_repeat_length`), they're dropped from the lower box. Never more than the strip
+    the two pictures share could hold (:data:`CHAR_AREA` square points a character), nor any
+    text of boxes that don't overlap: boxes that only touch, or lie a few points apart (a
+    heading over its paragraph), can't have read one line twice, so their text's own
+    repetition is kept.
     """
     kept = list(blocks)
     for lower_number, lower in enumerate(kept):
@@ -1460,63 +1489,83 @@ def _without_repeats(blocks: Sequence[BlockText]) -> list[BlockText]:
 
 def _shared_strip(upper: BlockText, lower: BlockText) -> float:
     """How much of the page (square points) the pictures read for ``upper`` and the box
-    under it, ``lower``, both hold, if they're in the same column of text and ``upper`` is
-    the higher one: 0 otherwise."""
+    under it, ``lower``, both hold, if they're in the same column of text, ``upper`` is the
+    higher one, and the boxes themselves overlap: 0 otherwise."""
     if (
         upper.column != lower.column
         or upper.band is not None
         or lower.band is not None
         or upper.box[3] <= lower.box[3]  # y goes up: the upper box's top is higher
+        or lower.box[3] <= upper.box[1]  # the lower box's top is under the upper's bottom
     ):
         return 0.0
     width = min(upper.box[2], lower.box[2]) - max(upper.box[0], lower.box[0])
     height = lower.box[3] - upper.box[1] + 2 * CROP_MARGIN
-    return width * height if width > 0 and height > 0 else 0.0
+    return width * height if width > 0 else 0.0
 
 
 def _repeat_length(upper: str, lower: str, most: int) -> int:
     """How many characters at the start of ``lower`` repeat the end of ``upper``: the
     longest run of words that ends ``upper`` and starts ``lower``, word for word, allowing a
-    few misread words (:data:`REPEAT_WORD`, :data:`REPEAT_UNLIKE`), no more than ``most``
+    few misread words (:func:`_likeness`, :data:`REPEAT_UNLIKE`), no more than ``most``
     characters. 0 if there's none.
 
-    It must be :data:`REPEAT_WORDS` words or more, or ``lower``'s whole first line, and
-    start the same way, with a capital or not: "said the Mock Turtle." ending one box and
-    "The Mock Turtle sighed" starting the next aren't one line read twice. Words that repeat
-    a shorter piece ("twinkle, twinkle, twinkle"), or that ``upper`` already has just before
-    them, are the text's own repetition, which can't be told from a line read twice: they're
-    kept."""
-    tail = [(_LETTERS.sub("", match.group().casefold()), match) for match in _WORD.finditer(upper)]
-    head = [(_LETTERS.sub("", match.group().casefold()), match) for match in _WORD.finditer(lower)]
+    It must lie on one line of each text, and not be the whole of ``upper``'s last line. The
+    line read twice is the one on the boundary, the last printed line of the upper box's
+    paragraph, so in the upper box it ends a longer line: the model writes each paragraph on
+    a line. A line of its own in both is a paragraph answered ("What day would suit you?"
+    twice), or a title and the first line under it. Two lines that match ("MISTRESS FORD. /
+    What cause of suspicion?" then "MISTRESS PAGE. / What cause of suspicion?") are two
+    speakers. It must be :data:`REPEAT_PART` words or more, or the end of a sentence on
+    ``lower``'s first line, and the words must be in the same case: "said the Mock
+    Turtle." ending one box and "The Mock Turtle sighed" starting the next aren't one line
+    read twice. Words that repeat a shorter piece ("twinkle, twinkle, twinkle"), or that
+    ``upper`` already has just before them, are the text's own repetition, which can't be
+    told from a line read twice: they're kept."""
+    tail = [(_LETTERS.sub("", match.group()), match) for match in _WORD.finditer(upper)]
+    head = [(_LETTERS.sub("", match.group()), match) for match in _WORD.finditer(lower)]
     tail = [item for item in tail if item[0]]
     head = [item for item in head if item[0]]
     for count in range(min(len(tail), len(head)), 1, -1):
         end = head[count - 1][1].end()
-        if end > most:
+        start = tail[-count][1].start()
+        if end > most or "\n" in lower[:end] or "\n" in upper[start:]:
             continue
-        line = "\n" not in lower[:end] and lower[end:].lstrip(" \t")[:1] in ("\n", "")
-        if count < REPEAT_WORDS and not line:
-            continue
+        if not upper[:start].strip(" \t") or upper[:start].rstrip(" \t").endswith("\n"):
+            continue  # the whole of the upper box's last line
         words = [word for word, _ in head[:count]]
-        alike = [_alike(a, b) for (a, _), b in zip(tail[-count:], words, strict=True)]
-        if not (alike[0] and alike[-1] and alike.count(False) * REPEAT_UNLIKE <= count):
+        ends = [word for word, _ in tail[-count:]]
+        whole_line = lower[end:].lstrip(" \t")[:1] in ("\n", "")
+        if count < REPEAT_PART and not (whole_line and ends == words and words[0][0].islower()):
             continue
-        if _capital(tail[-count][1].group()) != _capital(head[0][1].group()):
+        likeness = [_likeness(a, b) for a, b in zip(ends, words, strict=True)]
+        if likeness[0] < 2 or likeness[-1] < 2 or 0 in likeness:
             continue
-        before = [word for word, _ in tail[-2 * count : -count]]
-        periodic = any(words[p:] == words[:-p] for p in range(1, count // 2 + 1))
-        if periodic or before == [word for word, _ in tail[-count:]]:
+        if likeness.count(1) * REPEAT_UNLIKE > count:
+            continue
+        folded = [word.casefold() for word in words]
+        before = [word.casefold() for word, _ in tail[-2 * count : -count]]
+        periodic = any(folded[p:] == folded[:-p] for p in range(1, count // 2 + 1))
+        if periodic or before == [word.casefold() for word in ends]:
             continue
         return end
     return 0
 
 
-def _capital(word: str) -> bool:
-    return next((char for char in word if char.isalpha()), "").isupper()
-
-
-def _alike(a: str, b: str) -> bool:
-    return a == b or difflib.SequenceMatcher(None, a, b).ratio() >= REPEAT_WORD
+def _likeness(a: str, b: str) -> int:
+    """How alike two words (punctuation left out) are, as one printed word read twice: 3 the
+    same, 2 near (a long word misread), 1 loose (a short word misread: the same first
+    letter), 0 two words."""
+    if a == b:
+        return 3
+    if a[0] != b[0] or a.casefold() == b.casefold():
+        return 0  # not one printed word: in another case, or another word
+    near = (
+        min(len(a), len(b)) >= REPEAT_LONG
+        and a.isupper() == b.isupper()
+        and difflib.SequenceMatcher(None, a, b).ratio() >= REPEAT_WORD
+    )
+    return 2 if near else 1
 
 
 # --- The job: every page, cached, with the time left -----------------------------------------
@@ -1700,8 +1749,8 @@ class ScannedText:
             which = f"page {numbers}" if len(flagged) == 1 else f"pages {numbers}{more}"
             raise OcrProblem(
                 f"Some pages couldn't be read cleanly ({which}): the OCR model kept repeating "
-                "itself or stopped early, or the layout model left printed lines out, so text "
-                "may be missing there",
+                "itself or stopped early, or couldn't read printed lines the layout model left "
+                "out, so text may be missing there",
                 flagged,
             )
 
