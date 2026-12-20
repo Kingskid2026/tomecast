@@ -40,8 +40,9 @@ _CHAPTER_PREFIX = re.compile(
     r"^\s*(?:chapter|chap\.)\s+"
     # a number, then ". ", ": ", " - " or "\u2014" (a bare hyphen belongs to "Twenty-One")
     rf"(?:{NUMBER_PATTERN}(?:\s*[.:]\s*|\s*[\u2014\u2013]\s*|\s+-\s+)"
-    # or digits or a Roman numeral, then a space: "Chapter 7 Seas", "CHAPTER VII Seas"
-    rf"|(?=(?:\d+|[ivxlcdm]+)\s){NUMBER_PATTERN}\s+)(?=\S)",
+    # or digits or a Roman numeral all in one case, then a space: "Chapter 7 Seas", "CHAPTER
+    # VII Seas". A word in mixed case is part of the title: "Mix" in "Chapter Mix Tape" is MIX.
+    rf"|(?=(?:\d+|(?-i:[IVXLCDM]+|[ivxlcdm]+))\s){NUMBER_PATTERN}\s+)(?=\S)",
     re.IGNORECASE,
 )
 # The "IV. " in "IV. Pig and Pepper" and the "12. " in "12. Home".
