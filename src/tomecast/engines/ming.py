@@ -163,9 +163,10 @@ def cpu_at_start_note(note: str) -> str:
 def stopped_at_start_note(note: str) -> str:
     """The sentence for a book stopped (``"stop"``) as it starts, from AutoKokoro's ``note``
     for why the card wasn't used: the card never worked in this run, so it didn't "stop
-    working", and nothing was voiced."""
+    working", and nothing was voiced in it. "This time": a book picked up again has pieces
+    from earlier runs, which are kept."""
     why = _WHY_AT_START.get(note, _DIDNT_WORK)
-    return f"{why}, so Tomecast stopped before voicing anything."
+    return f"{why}, so Tomecast stopped before voicing anything this time."
 
 
 # How the notes name the premium voice (the listen-back check's note, for one).

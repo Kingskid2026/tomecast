@@ -362,7 +362,7 @@ def test_with_stop_at_the_start_the_note_says_the_card_didnt_work_not_that_it_st
     )
     with pytest.raises(ming.CardStopped) as stopped:
         engine.start()
-    assert str(stopped.value) == f"{why}, so Tomecast stopped before voicing anything."
+    assert str(stopped.value) == f"{why}, so Tomecast stopped before voicing anything this time."
     assert "stopped working" not in str(stopped.value)
     assert engine._process is None  # nothing left running
     assert not _events(tmp_path, "voiced")
