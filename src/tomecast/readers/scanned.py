@@ -51,6 +51,7 @@ A scanned PDF's pages are pictures. Tomecast reads them like this:
 from __future__ import annotations
 
 import ctypes
+import difflib
 import hashlib
 import json
 import math
@@ -148,6 +149,9 @@ UNBOXED_EDGE = 0.02
 UNBOXED_TALLEST = 72.0
 UNBOXED_SOLID = 0.6
 UNBOXED_INK = 64
+UNBOXED_STROKES = 0.6
+STROKE_SHARE = 1 / 3
+UNBOXED_GROUP = 1.5
 # A box the line finder sees as one "line" taller than this (points) holds several lines it
 # can't tell apart: a skewed, mottled or faint scan, where every row has ink above the floor,
 # or none has. On the 3090s' real reads of 12 test scans, 45 boxes of 17 to 360 words
@@ -161,7 +165,7 @@ CUT_THROUGH_LINES = (
 )
 INK_SHARE = 0.6  # a pixel is ink if it's darker than this share of the paper's brightness
 LIVE_AFTER = 2  # pages read before the time left comes from this machine's own timing
-PIPELINE_VERSION = "8"  # part of the cache key: bump it when reading changes
+PIPELINE_VERSION = "9"  # part of the cache key: bump it when reading changes
 # Paragraphs in a column are read as one box up to this many square points: about a million
 # pixels at 144 dpi, within the nine tiles of about 448 x 448 MiniCPM-OCR cuts a picture
 # into, so the text isn't shrunk. Measured on a 1906 book: the same accuracy as box by box,
@@ -1006,24 +1010,29 @@ def _line_spans(rows: Sequence[int]) -> tuple[list[tuple[int, int, bool]], int]:
 
 
 class Unboxed(NamedTuple):
-    """Printed lines found outside every box of a page (:func:`unboxed_text`)."""
+    """A printed line found outside every box of a page (:func:`unboxed_text`)."""
 
-    lines: int  # how many
-    marks: int  # the separate marks (letters, or words whose letters touch) in them
+    box: tuple[int, int, int, int]  # where its ink is, in pixels (x0, y0, x1, y1, y going down)
+    marks: int  # the separate marks (letters, or words whose letters touch) in it
+    stroked: bool  # its ink is drawn in strokes, as type is (not a mottled background)
 
 
 def unboxed_text(
     image: PageImage, boxes: Sequence[tuple[int, int, int, int]], scale: float
-) -> Unboxed:
-    """The printed lines of ``image`` that lie outside every one of ``boxes`` (pixels): text
-    the layout model didn't put in a box, so it isn't read.
+) -> list[Unboxed]:
+    """The printed lines of ``image`` that lie outside every one of ``boxes`` (pixels), top
+    to bottom: text the layout model didn't put in a box.
 
     The ink outside the boxes, and away from the page's edge (:data:`UNBOXED_EDGE`: a scan's
     border or the shadow of its binding), is cut into runs of inked rows. A run is a line if
     it's as tall as a line of type can be (:data:`SHORT_LINE` to :data:`UNBOXED_TALLEST`
     points), and isn't solid (a bar, a blot: more than :data:`UNBOXED_SOLID` of it is ink).
-    Its marks are the pieces of ink with white between them, across the run: a word's letters,
-    a page number's digits, an ornament's one or two pieces.
+    Its marks are the pieces of ink with white between them, across the run: a word's
+    letters, a page number's digits, an ornament's one or two pieces. It's ``stroked`` if at
+    least :data:`UNBOXED_STROKES` of its ink lies in pieces of rows no longer than
+    :data:`STROKE_SHARE` of its height, as type's ink does; a mottled or stained background
+    is drawn in long stretches (and so is bold or typewritten type, now and then: a line
+    that isn't stroked may still be text).
     """
     width, height = image.width, image.height
     table = _ink_table(image.ink)
@@ -1040,24 +1049,32 @@ def unboxed_text(
             mask[row * width + x0 : row * width + x1] = empty
     counts = [mask.count(1, row * width, (row + 1) * width) for row in range(height)]
     shortest, tallest = SHORT_LINE * scale, UNBOXED_TALLEST * scale
-    lines = marks = 0
+    found: list[Unboxed] = []
     start: int | None = None
     for row, count in enumerate([*counts, 0]):
         if count and start is None:
             start = row
         elif not count and start is not None:
-            run, start = (start, row), None
-            if not shortest <= run[1] - run[0] <= tallest:
+            top, bottom, start = start, row, None
+            if not shortest <= bottom - top <= tallest:
                 continue
             across = 0
-            for inked in range(*run):
-                across |= int.from_bytes(mask[inked * width : (inked + 1) * width])
-            pieces = re.findall(rb"\x01+", across.to_bytes(width))
-            area = (run[1] - run[0]) * sum(len(piece) for piece in pieces)
-            if area and sum(counts[run[0] : run[1]]) <= UNBOXED_SOLID * area:
-                lines += 1
-                marks += len(pieces)
-    return Unboxed(lines, marks)
+            stroked = 0
+            longest = max(2, int(STROKE_SHARE * (bottom - top)))
+            for inked in range(top, bottom):
+                line = bytes(mask[inked * width : (inked + 1) * width])
+                across |= int.from_bytes(line)
+                stroked += sum(len(run) for run in _INK_RUN.findall(line) if len(run) <= longest)
+            pieces = [match.span() for match in _INK_RUN.finditer(across.to_bytes(width))]
+            area = (bottom - top) * sum(end - begin for begin, end in pieces)
+            total = sum(counts[top:bottom])
+            if area and total <= UNBOXED_SOLID * area:
+                box = (pieces[0][0], top, pieces[-1][1], bottom)
+                found.append(Unboxed(box, len(pieces), stroked >= UNBOXED_STROKES * total))
+    return found
+
+
+_INK_RUN = re.compile(rb"\x01+")
 
 
 # --- Reading a page --------------------------------------------------------------------------
@@ -1178,7 +1195,15 @@ def read_page(
         page.close()
     scale = image.scale  # lower than asked on a huge page
 
-    missed = _left_out_lines(image, to_pixel, [*regions, *drawn], planned, scale)
+    # Printed lines the layout model put in no box are read too, as boxes of their own.
+    unboxed = _left_out_lines(image, to_pixel, [*regions, *drawn], planned, scale)
+    to_page = _pixel_to_page(to_pixel)
+    extra = [_page_region(to_page, box) for box, _ in unboxed]
+    doubtful = {
+        id(region) for region, (_, stroked) in zip(extra, unboxed, strict=True) if not stroked
+    }
+    if extra:
+        planned, left_out = plan_page([*regions, *extra], merge_area=merge_area)
     if not planned:  # nothing to read: the model never sees the page, so it can't invent text
         return ScannedPage(
             index,
@@ -1186,13 +1211,14 @@ def read_page(
             tuple((r.label.value, r.score) for r in left_out),
             time.monotonic() - started,
             layout_failed,
-            missed,
         )
 
     # The printed lines of each box (not its margin), to tell a reply that stopped early.
     printed = [printed_lines(image, pixel_box(to_pixel, item.region, 0.0)) for item in planned]
     least = [
-        fewest_chars(item.region, lines.lines, lines.height / scale, lines.full)
+        0  # ink that doesn't look like type: an empty reply means there's no text in it
+        if id(item.region) in doubtful
+        else fewest_chars(item.region, lines.lines, lines.height / scale, lines.full)
         for item, lines in zip(planned, printed, strict=True)
     ]
     bands = [number for number, item in enumerate(planned) if item.band is not None]
@@ -1215,6 +1241,8 @@ def read_page(
             text, seconds, attempts, problem = read_block(
                 reader, image, pixels, max_chars(region), least[number]
             )
+        if problem is not None and region.label is Label.ORPHAN:
+            problem = f"printed lines the layout model left out of its boxes: {problem}"
         blocks.append(
             BlockText(
                 label=region.label,
@@ -1233,11 +1261,10 @@ def read_page(
         )
     return ScannedPage(
         index,
-        tuple(blocks),
+        tuple(_without_repeats(blocks)),
         tuple((r.label.value, r.score) for r in left_out),
         time.monotonic() - started,
         layout_failed,
-        missed,
     )
 
 
@@ -1261,29 +1288,152 @@ def _left_out_lines(
     regions: Sequence[Region],
     planned: Sequence[Planned],
     scale: float,
-) -> str | None:
-    """Why some of the page's printed text wasn't read, if some wasn't: printed lines outside
-    every box (:func:`unboxed_text`), as the layout model leaves out a paragraph or a heading
-    now and then. Furniture and pictures count as boxes, except a picture the layout model
+) -> list[tuple[tuple[int, int, int, int], bool]]:
+    """The page's printed lines outside every box (:func:`unboxed_text`), as the layout model
+    leaves out a paragraph or a heading now and then, gathered into boxes to read (pixels),
+    top to bottom, each with whether any of its lines is ``stroked`` like type.
+
+    None unless they have :data:`UNBOXED_MARKS` marks or more between them: an ornament, a
+    row of stars or a page number alone isn't read. Lines no more than
+    :data:`UNBOXED_GROUP` line heights apart are one box, unless that box would reach into
+    another box. Furniture and pictures count as boxes, except a picture the layout model
     isn't sure of (under :data:`FURNITURE_SCORE`), whatever else the page has: it can take
-    faint or decorated text for one, a whole page or the body under a chapter's heading, and
-    that text isn't read. A real picture's ink is mostly too tall or too solid to be taken
-    for printed lines (:func:`unboxed_text`)."""
+    faint or decorated text for one, a whole page or the body under a chapter's heading. A
+    real picture's ink is mostly too tall or too solid to be taken for printed lines
+    (:func:`unboxed_text`). A page with dark paper (its ink threshold under
+    :data:`UNBOXED_INK`) isn't checked: there, ink can't be told from the paper's grain."""
     if image.ink < UNBOXED_INK:
-        return None
+        return []
     boxes = [
-        region
+        pixel_box(to_pixel, region, CROP_MARGIN)
         for region in [*regions, *(item.region for item in planned)]
         if region.label is not Label.PICTURE or region.score >= FURNITURE_SCORE
     ]
-    found = unboxed_text(image, [pixel_box(to_pixel, r, CROP_MARGIN) for r in boxes], scale)
-    if found.marks < UNBOXED_MARKS:
-        return None
-    if found.lines == 1:
-        return "the layout model left a printed line out of its boxes, so it wasn't read"
-    return (
-        f"the layout model left {found.lines} printed lines out of its boxes, so they weren't read"
-    )
+    found = unboxed_text(image, boxes, scale)
+    if sum(line.marks for line in found) < UNBOXED_MARKS:
+        return []
+    groups: list[tuple[tuple[int, int, int, int], bool, int]] = []  # (box, stroked, height)
+    for line in found:
+        x0, y0, x1, y1 = line.box
+        if groups:
+            (gx0, gy0, gx1, gy1), stroked, tallest = groups[-1]
+            tallest = max(tallest, y1 - y0)
+            union = (min(gx0, x0), gy0, max(gx1, x1), y1)
+            if y0 - gy1 <= UNBOXED_GROUP * tallest and not any(
+                _crosses(union, box) for box in boxes
+            ):
+                groups[-1] = (union, stroked or line.stroked, tallest)
+                continue
+        groups.append((line.box, line.stroked, y1 - y0))
+    return [(box, stroked) for box, stroked, _ in groups]
+
+
+def _crosses(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> bool:
+    return min(a[2], b[2]) > max(a[0], b[0]) and min(a[3], b[3]) > max(a[1], b[1])
+
+
+def _pixel_to_page(
+    to_pixel: Callable[[float, float], tuple[float, float]],
+) -> Callable[[float, float], tuple[float, float]]:
+    """The inverse of ``to_pixel`` (:func:`_page_to_pixel`, an affine map): pixels to page
+    points."""
+    ox, oy = to_pixel(0.0, 0.0)
+    ax, ay = to_pixel(1.0, 0.0)
+    bx, by = to_pixel(0.0, 1.0)
+    ax, ay, bx, by = ax - ox, ay - oy, bx - ox, by - oy
+    determinant = ax * by - bx * ay
+
+    def transform(x: float, y: float) -> tuple[float, float]:
+        dx, dy = x - ox, y - oy
+        return (dx * by - bx * dy) / determinant, (ax * dy - dx * ay) / determinant
+
+    return transform
+
+
+def _page_region(
+    to_page: Callable[[float, float], tuple[float, float]], box: tuple[int, int, int, int]
+) -> Region:
+    """A box of pixels as a box on the page for text no layout box held (:data:`Label.ORPHAN`,
+    read as body text, never joined to another box before it's read)."""
+    x0, y0, x1, y1 = box
+    corners = [to_page(x, y) for x in (x0, x1) for y in (y0, y1)]
+    xs = [x for x, _ in corners]
+    ys = [y for _, y in corners]
+    return Region(Label.ORPHAN, 0.0, min(xs), min(ys), max(xs), max(ys))
+
+
+# A word read in two overlapping boxes may come out a little different each time ("fan and
+# gloves", "fall and grove"): two words are alike if REPEAT_WORD of their letters match. A
+# repeat is at least REPEAT_WORDS words long, its first and last words alike, and at most one
+# word in REPEAT_UNLIKE unlike.
+REPEAT_WORD = 0.6
+REPEAT_WORDS = 3
+REPEAT_UNLIKE = 4
+_WORD = re.compile(r"\S+")
+_LETTERS = re.compile(r"[\W_]+")
+
+
+def _without_repeats(blocks: Sequence[BlockText]) -> list[BlockText]:
+    """The blocks with the text two overlapping boxes both read said once.
+
+    On a skewed or noisy scan the layout model's boxes can overlap by a few points, and a
+    line on the boundary is read in both. When the pictures read for two boxes in the same
+    column overlap (with their crop margins), and the words that end the upper box's text
+    are the ones that start the lower box's (:func:`_repeat_length`), they're dropped from
+    the lower box. Never more than the strip the two pictures share could hold
+    (:data:`CHAR_AREA` square points a character), nor any text of boxes that don't overlap.
+    """
+    kept = list(blocks)
+    for lower_number, lower in enumerate(kept):
+        for upper in kept[:lower_number]:
+            strip = _shared_strip(upper, lower)
+            if strip <= 0:
+                continue
+            cut = _repeat_length(upper.text, lower.text, int(strip / CHAR_AREA))
+            if cut:
+                kept[lower_number] = lower = replace(lower, text=lower.text[cut:].lstrip())
+                break
+    return kept
+
+
+def _shared_strip(upper: BlockText, lower: BlockText) -> float:
+    """How much of the page (square points) the pictures read for ``upper`` and the box
+    under it, ``lower``, both hold, if they're in the same column of text and ``upper`` is
+    the higher one: 0 otherwise."""
+    if (
+        upper.column != lower.column
+        or upper.band is not None
+        or lower.band is not None
+        or upper.box[3] <= lower.box[3]  # y goes up: the upper box's top is higher
+    ):
+        return 0.0
+    width = min(upper.box[2], lower.box[2]) - max(upper.box[0], lower.box[0])
+    height = lower.box[3] - upper.box[1] + 2 * CROP_MARGIN
+    return width * height if width > 0 and height > 0 else 0.0
+
+
+def _repeat_length(upper: str, lower: str, most: int) -> int:
+    """How many characters at the start of ``lower`` repeat the end of ``upper``: the
+    longest run of words (:data:`REPEAT_WORDS` or more, no more than ``most`` characters)
+    that ends ``upper`` and starts ``lower``, word for word, allowing a few misread words
+    (:data:`REPEAT_WORD`, :data:`REPEAT_UNLIKE`). 0 if there's none."""
+    tail = [(_LETTERS.sub("", match.group().casefold()), match) for match in _WORD.finditer(upper)]
+    head = [(_LETTERS.sub("", match.group().casefold()), match) for match in _WORD.finditer(lower)]
+    tail = [item for item in tail if item[0]]
+    head = [item for item in head if item[0]]
+    for count in range(min(len(tail), len(head)), REPEAT_WORDS - 1, -1):
+        end = head[count - 1][1].end()
+        if end > most:
+            continue
+        alike = [_alike(a, b) for (a, _), (b, _) in zip(tail[-count:], head[:count], strict=True)]
+        unlike = alike.count(False)
+        if alike[0] and alike[-1] and unlike * REPEAT_UNLIKE <= count:
+            return end
+    return 0
+
+
+def _alike(a: str, b: str) -> bool:
+    return a == b or difflib.SequenceMatcher(None, a, b).ratio() >= REPEAT_WORD
 
 
 # --- The job: every page, cached, with the time left -----------------------------------------
