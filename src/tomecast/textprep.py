@@ -23,7 +23,15 @@ in NFC, without zero-width characters inside a word, and with compatibility lett
 and mathematical letters and digits, Roman numeral signs...) made plain. English text then has
 the letters eSpeak's English reads out by code ("ṛ", "ễ", "ǎ", polytonic Greek) folded to
 their base letters, after the pronunciation fixes, so a list can still say how "Kṛṣṇa" sounds
-(:func:`tomecast.marks.folded`).
+(:func:`tomecast.marks.folded`). Enclosed letters ("🅰", "🅿", "🄰") become plain capitals
+there too, set apart from any word next to them, since eSpeak NG 1.52 can crash on one
+joined to a word ("पार्किंग🅿"), and a joined word changes ("Park 🅿️here" -> "Park P here").
+
+Last of all, a hyphen-minus that eSpeak doesn't join to the character before it (a sign, a
+no-break space, a variation selector...) gets a space after it when a character of another
+script follows in the same word (:func:`tomecast.marks.hyphens_spaced`): '"-नमस्ते' becomes
+'"- नमस्ते'. eSpeak NG 1.52 crashes on the first, and reads both the same. English with
+nothing but Latin letters and punctuation after the hyphen stays as written ("“U.S.-led”").
 
 Language comes from the book (or ``--language``), however it writes it: "en-GB", "eng" and
 "English" are all English (:func:`tomecast.language.normalize_language`). English has rules
@@ -48,7 +56,7 @@ from typing import Protocol
 from tomecast.book import Chapter
 from tomecast.chunking import ABBREVIATIONS
 from tomecast.language import normalize_language
-from tomecast.marks import folded, normalised, speakable
+from tomecast.marks import folded, hyphens_spaced, normalised, speakable
 from tomecast.pronunciations import Pronunciations
 from tomecast.textprep_en import (
     CONSUMED_WORDS,
@@ -328,7 +336,10 @@ class TextPrep:
         if marked:
             written = _mark_sentence_starts(written)
         prepared = self._prepare_marked(text, written, rule, by_sentence=by_sentence)
-        return _capitalise_sentence_starts(prepared) if marked else prepared
+        if marked:
+            prepared = _capitalise_sentence_starts(prepared)
+        # Last, on the text that goes to the voice: a hyphen eSpeak would crash on gets a space.
+        return hyphens_spaced(prepared)
 
     def _prepare_marked(
         self, text: str, written: str, rule: _Rule, *, by_sentence: bool = False
