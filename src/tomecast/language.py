@@ -23,7 +23,8 @@ which reads Greek, Cyrillic, Hebrew, Arabic, Chinese or Thai letter by letter ("
 omicron gamma", "Chinese letter"). For Hangul and most Indic scripts, and for Latin
 letters in a Hindi voice, it reads each word in its own language instead (Korean, Hindi,
 English...), so the voice says it with its own accent (:func:`garbles`). A few of those
-scripts' letters it still spells out or drops, and the word with them (:func:`spelled_out`).
+scripts' letters and combining marks it still spells out or drops, and the word with them
+(:func:`spelled_out`, and the Vedic accents of "अ॒ग्निमी॑ळे").
 The Chinese voices pass Latin letters to the model as raw sounds ("iPhone" becomes "ihone"),
 and skip the rare Chinese characters outside Unicode's main CJK block (U+4E00 to U+9FFF).
 :func:`unreadable_counts` and :func:`unreadable_runs` find what a voice can't read.
@@ -230,12 +231,12 @@ def _within(ranges: list[tuple[int, int]], code: int) -> bool:
 # point ranges (hex). Each letter was measured with eSpeak NG 1.52, in each Kokoro language's
 # eSpeak voice (en-us, en, es, fr, hi, it, pt-br; all gave the same letters): alone, and in a
 # word eSpeak reads whole (in the middle, at the start and at the end), where it had to give
-# the word one switch of language and back, and sound different from the word without it. The
-# others are spelled out ("Bengali letter...", "letter 2D00"), and the word with them, or
-# dropped without a sound: Marathi's "ॲ", Assamese's "ৰ" and "ৱ", the avagraha, old Georgian
-# (Asomtavruli and Nuskhuri), old and halfwidth Hangul jamo. A list of the letters read, so a
-# letter newer than the measurement counts as garbled. tests/test_language.py measures it
-# again, every letter (-m integration).
+# the word one switch of language and back, read as one word, and sound different from the
+# word without it. The others are spelled out ("Bengali letter...", "letter 2D00"), and the
+# word with them, or dropped without a sound: Marathi's "ॲ", Assamese's "ৰ" and "ৱ", the
+# avagraha, old Georgian (Asomtavruli and Nuskhuri), old and halfwidth Hangul jamo. A list of
+# the letters read, so a letter newer than the measurement counts as garbled.
+# tests/test_language.py measures it again, every letter (-m integration).
 _SAID_LETTERS = """
     0905-0939 0950 0958-0961 0985-098C 098F-0990 0993-09A8 09AA-09B0 09B2 09B6-09B9 09CE
     09DC-09DD 09DF-09E1 0A05-0A0A 0A0F-0A10 0A13-0A28 0A2A-0A30 0A32-0A33 0A35-0A36
@@ -246,17 +247,28 @@ _SAID_LETTERS = """
     0DB3-0DBB 0DBD 0DC0-0DC6 10D0-10F8 1100-1112 1161-1175 11A8-11C1 1C90-1CB8 3131-3163
     AC00-D7A3
 """
-# And the Latin letters the Hindi voices' eSpeak reads as English, measured the same way:
-# those of ASCII, Latin-1 and Latin Extended-A and most of B, but not Latin Extended
-# Additional (the "ṛ ṣ ṇ" of transliterated Sanskrit, Vietnamese "ạ ế"), most IPA letters or
-# the later extensions, which it reads out by code, in Hindi ("akshar 1E5B").
+# And the Latin letters the Hindi voices' eSpeak reads as English, measured the same way, where
+# the English it switches to must also read the word as one word: those of ASCII, Latin-1 and
+# Latin Extended-A and most of B. Not Latin Extended Additional (the "ṛ ṣ ṇ" of transliterated
+# Sanskrit, Vietnamese "ạ ế") or the later extensions, which it reads out by code, in Hindi
+# ("akshar 1E5B"); nor "ª", "µ", "º" or the IPA letters, whose word its English spells out
+# ("ʃip" is "esh, I, P").
 _SAID_LETTERS_ALSO = {
     "hi": """
-    0041-005A 0061-007A 00AA 00B5 00BA 00C0-00D6 00D8-00F6 00F8-0193 0195 0197-01B0
-    01B2-0239 023B-023D 023F-0240 0243-025D 025F-0260 0262 0264-0268 026A-026F 0271-0276
-    0279-0289 028B-0296 0299 029B-02A8 1E9E 2090-209C 2C62 2C64 2C6D-2C70 2C7E-2C7F A78D
-    A7AA-A7AB A7AD-A7AE A7B0-A7B2
+    0041-005A 0061-007A 00C0-00D6 00D8-00F6 00F8-0183 0186-0192 0195 0198-019B 019E 01A0-01A5
+    01AA-01AD 01AF-01B0 01B3-01B6 01B8-01BB 01BF-01C4 01C6-01C7 01C9-01CA 01CC-01F1 01F3-0239
+    023B-023D 023F-0240 0243 0246-025D 1E9E 2090-209C 2C6D 2C6F-2C70 2C7E-2C7F A7AB
 """,
+}
+# Of the letters the Hindi voices spell out, those their English says by name: one on its own
+# is read rightly, as "µ" is "micro" and "ʃ" is "esh" (and a Greek "β" "beta", see
+# unreadable_runs). It reads the others out by code ("akshar 1E5B"), on their own too.
+_NAMED_ALSO = {
+    "hi": _ranges("""
+    00AA 00B5 00BA 0184-0185 0193 0197 019C-019D 019F 01A6-01A9 01AE 01B2 01B7 01BC-01BE 01C5
+    01C8 01CB 01F2 0244-0245 025F-0260 0262 0264-0268 026A-026F 0271-0276 0279-0289 028B-0296
+    0299 029B-02A8 2C62 2C64 2C6E A78D A7AA A7AD-A7AE A7B0-A7B2
+"""),
 }
 # The languages whose Kokoro voices read through eSpeak.
 _ESPEAK_LANGUAGES = frozenset({"en", "es", "fr", "it", "pt", "hi"})
@@ -264,6 +276,45 @@ _SAID = {
     language: _ranges(f"{_SAID_LETTERS} {_SAID_LETTERS_ALSO.get(language, '')}")
     for language in _ESPEAK_LANGUAGES
 }
+
+# The same goes for combining marks: these are the ones eSpeak reads in a word of each of
+# those scripts, after any letter of it on _SAID_LETTERS (code point ranges, hex): the vowel
+# signs, virama, anusvara and visarga, and the usual accents (U+0300-036F), which it passes
+# over. Measured like the letters, in every voice, after each letter at the start, in the
+# middle and at the end of a word, written as text prep leaves it (NFC): the word had to keep
+# one switch of language and back. Any other mark makes eSpeak spell the whole word out, letter
+# by letter ("अ॒ग्निमी॑ळे" was "Hindi a, Hindi anudatta, Hindi ga, Hindi halant..."): the Vedic
+# accents (U+0951-0954) and the other rare signs of each script (Bengali's sandhi mark,
+# Gurmukhi's udaat and yakash, Malayalam's vocalic l, Sinhala's candrabindu...). So does a mark
+# of another script, or of Unicode's extended combining blocks (the Vedic Extensions, U+1AB0,
+# U+1DC0, U+20D0, U+FE20): the English, Spanish and Italian voices read some of those, and the
+# French, Portuguese and Hindi voices spell the word out. A list of the marks read, so a mark
+# newer than the measurement counts as spelled out too. tests/test_language.py measures it
+# again, every mark after every letter (-m integration).
+_ACCENTS = "0300-033F 0342 0345-036F"  # U+0340, 0341, 0343 and 0344 aren't NFC
+_SAID_MARKS = {
+    script: _ranges(table)
+    for script, table in {
+        "Hangul": _ACCENTS,
+        "Devanagari": f"{_ACCENTS} 0901-0903 093E-094D 0962-0963",
+        "Bengali": f"{_ACCENTS} 0981-0983 09BC 09BE-09C4 09C7-09C8 09CB-09CD 09E2-09E3",
+        "Gujarati": f"{_ACCENTS} 0A81-0A83 0ABC 0ABE-0AC5 0AC7-0AC9 0ACB-0ACD 0AE2-0AE3",
+        "Gurmukhi": f"{_ACCENTS} 0A02-0A03 0A3C 0A3E-0A42 0A47-0A48 0A4B-0A4D 0A70-0A71",
+        "Kannada": f"{_ACCENTS} 0C82-0C83 0CBE-0CC4 0CC6-0CC8 0CCA-0CCD 0CD5-0CD6",
+        "Malayalam": f"{_ACCENTS} 0D02-0D03 0D3E-0D44 0D46-0D48 0D4A-0D4D 0D57",
+        "Sinhala": f"{_ACCENTS} 0D82-0D83 0DCA 0DCF-0DD4 0DD6 0DD8-0DDF 0DF2-0DF3",
+        "Tamil": f"{_ACCENTS} 0B82 0BBE-0BC2 0BC6-0BC8 0BCA-0BCD 0BD7",
+        # Not U+0345 (the Greek ypogegrammeni), which it reads after only some letters.
+        "Georgian": "0300-033F 0342 0346-036F",
+        # For the Hindi voices: the English their eSpeak switches to reads a word with the
+        # usual accents after a letter it reads, but not U+0345 after a capital.
+        LATIN: "0300-033F 0342 0346-036F",
+    }.items()
+}
+# And the nuktas, which it reads only right after the letters that take them, with no other
+# mark between: "क़ ख़ ग़ ज़ ड़ ढ़ फ़" (but not "य़", spelled out) and Kannada's "ಜ಼ ಫ಼". (After "न",
+# "र" and "ळ", NFC makes it a letter of its own.)
+_SAID_AFTER = {"\u093c": _ranges("0915-0917 091C 0921-0922 092B"), "\u0cbc": _ranges("0C9C 0CAB")}
 
 # Scripts in which one character is a word (or a syllable), so one on its own counts.
 _WORD_SCRIPTS = frozenset({HAN, RARE_HAN, "Hiragana", "Katakana", "Hangul"})
@@ -436,8 +487,10 @@ def unreadable_runs(text: str, language: str, *, espeak: bool = False) -> list[S
     character that is a word on its own (Chinese, Japanese kana, Korean).
 
     A word eSpeak would read in its own language, but with a letter it spells out or drops
-    (:func:`spelled_out`), is spelled out as a whole: every letter of it the voice doesn't
-    read is garbled ("Kṛṣṇa" or "Ṛgveda" with a Hindi voice), and it counts even alone."""
+    (:func:`spelled_out`), or a combining mark it doesn't read there (the Vedic accents of
+    "अ॒ग्निमी॑ळे", a mark before the word's first letter), is spelled out as a whole: every
+    letter of it the voice doesn't read is garbled ("Kṛṣṇa" or "Ṛgveda" with a Hindi voice),
+    and it counts even alone."""
     runs: list[ScriptRun] = []
     start = end = -1
     scripts: Counter[str] = Counter()
@@ -497,23 +550,102 @@ _JOINERS = frozenset("\u200c\u200d")
 
 
 def _spelled_words(text: str, language: str, espeak: bool) -> list[tuple[int, int]]:
-    """The words of ``text`` (as ``(start, end)``, in order) with a letter that eSpeak spells
-    out or drops although it reads its script as words: eSpeak spells the whole word out."""
+    """The words of ``text`` (as ``(start, end)``, in order) that eSpeak spells out although it
+    reads their script as words: those with a letter it spells out or drops
+    (:func:`spelled_out`), or with a combining mark it doesn't read there (:func:`_mark_said`)."""
     if not (espeak and language in _ESPEAK_LANGUAGES):
         return []
-    spelled = sorted(c for c in set(text) if spelled_out(language, c))
-    if not spelled:  # the usual case, found without going through the text letter by letter
+    present = set(text)
+    spelled = sorted(c for c in present if spelled_out(language, c))
+    places = (
+        [m.start() for m in re.finditer(f"[{re.escape(''.join(spelled))}]", text)]
+        if spelled
+        else []
+    )
+    places += _spelled_marks(text, language, present)
+    if not places:  # the usual case, found without going through the text letter by letter
         return []
+    named = _NAMED_ALSO.get(language, [])
     found: list[tuple[int, int]] = []
-    for letter in re.finditer(f"[{re.escape(''.join(spelled))}]", text):
-        if found and letter.start() < found[-1][1]:
+    for place in sorted(places):
+        if found and place < found[-1][1]:
             continue  # in the word just found
-        start, end = letter.start(), letter.end()
+        start, end = place, place + 1
         while start > 0 and _in_word(text[start - 1]):
             start -= 1
         while end < len(text) and _in_word(text[end]):
             end += 1
+        alone = sum(c.isalpha() for c in text[start:end]) == 1
+        if alone and text[place].isalpha() and _within(named, ord(text[place])):
+            continue  # a letter on its own, said by its name
         found.append((start, end))
+    return found
+
+
+def _said_as_words(language: str, character: str) -> str | None:
+    """The script of ``character`` if it's a letter that an eSpeak voice for ``language``
+    reads in a word of its own language (not one the voice reads itself), else ``None``."""
+    script = script_of(character)
+    if script is None or reads(language, script) or garbles(language, script, espeak=True):
+        return None
+    return script
+
+
+def _mark_said(script: str, letter: str, mark: str, *, right_after: bool) -> bool:
+    """Whether eSpeak reads the combining ``mark`` in a word of ``script`` it reads in its own
+    language, after ``letter`` (the word's last letter before the mark); ``right_after`` says
+    whether there's no other mark between them."""
+    if mark in _SAID_AFTER:
+        return right_after and _within(_SAID_AFTER[mark], ord(letter))
+    return script in _SAID_MARKS and _within(_SAID_MARKS[script], ord(mark))
+
+
+def _spelled_marks(text: str, language: str, present: set[str]) -> list[int]:
+    """Where ``text`` has a combining mark that makes eSpeak spell its word out: one after a
+    letter of a script the voice reads as words that it isn't measured to read there
+    (:data:`_SAID_MARKS`), or one with no letter before it in a word with such a letter."""
+    marks = "".join(sorted(c for c in present if unicodedata.category(c).startswith("M")))
+    if not marks:
+        return []
+    letters = {c for c in present if _said_as_words(language, c) is not None}
+    if not letters:
+        return []
+    joiners = "".join(sorted(_JOINERS))
+    in_cluster = re.escape(marks + joiners)
+    found: list[int] = []
+    # The marks after a letter of those scripts: each must be read after it. Only the clusters
+    # with a mark that isn't always read after the script's letters are looked at one by one.
+    by_script: dict[str, list[str]] = {}
+    for letter in sorted(letters):
+        by_script.setdefault(_said_as_words(language, letter) or "", []).append(letter)
+    for script, its_letters in by_script.items():
+        doubtful = [m for m in marks if not _within(_SAID_MARKS.get(script, []), ord(m))]
+        if not doubtful:
+            continue
+        clusters = re.compile(
+            f"[{re.escape(''.join(its_letters))}]"
+            f"(?=[{in_cluster}]*[{re.escape(''.join(doubtful))}])[{in_cluster}]+"
+        )
+        for cluster in clusters.finditer(text):
+            letter, right_after = cluster.group()[0], True
+            for offset, mark in enumerate(cluster.group()[1:], cluster.start() + 1):
+                if mark in _JOINERS:
+                    right_after = False
+                    continue
+                if not _mark_said(script, letter, mark, right_after=right_after):
+                    found.append(offset)
+                    break
+                right_after = False
+    # A mark with no letter before it (a vowel sign at the start of a word, as a broken PDF
+    # leaves it): eSpeak reads most of them, but not all, so it counts as spelled out in a word
+    # with a letter of those scripts.
+    alone = re.compile(f"(?<![^\\W\\d_])(?<![{in_cluster}])[{re.escape(marks)}]")
+    for first in alone.finditer(text):
+        end = first.end()
+        while end < len(text) and _in_word(text[end]):
+            end += 1
+        if not letters.isdisjoint(text[first.start() : end]):
+            found.append(first.start())
     return found
 
 

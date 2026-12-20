@@ -280,7 +280,8 @@ def check_voice(
     the voice's eSpeak reads in their own language (a Korean word in an English book, an
     English one in a Hindi book) isn't one of them (:func:`tomecast.language.garbles`), but a
     word with one of its letters that eSpeak spells out still is ("Kṛṣṇa" in a Hindi book,
-    :func:`tomecast.language.spelled_out`).
+    :func:`tomecast.language.spelled_out`), and so is one with a mark it spells out (the Vedic
+    accents of "अ॒ग्निमी॑ळे" in an English book).
     """
     reading = language.voice_language(voice) if voice is not None else None
     for chunks in plan:

@@ -1287,6 +1287,34 @@ def test_a_book_mostly_in_words_espeak_spells_out_is_still_refused() -> None:
         plan_chunks(book, 200, voice="af_heart")
 
 
+_RIGVEDA = "अ॒ग्निमी॑ळे पु॒रोहि॑तं य॒ज्ञस्य॑ दे॒वमृ॒त्विज॑म् । होता॑रं रत्न॒धात॑मम् ॥"
+
+
+@pytest.mark.parametrize("voice", ["af_heart", "ff_siwis"])
+def test_a_word_with_a_vedic_accent_still_gets_a_warning(voice: str) -> None:
+    """eSpeak spells out a word with the Vedic accents (udatta, anudatta) letter by letter,
+    "Hindi a, Hindi anudatta, Hindi ga...", though it reads the same word without them."""
+    paragraphs = ("The Rigveda opens with अ॒ग्निमी॑ळे पु॒रोहि॑तं, praise of Agni, the priest.",)
+    warnings: list[str] = []
+
+    (chunks,) = plan_chunks(_one_chapter("en", *paragraphs), 200, voice=voice, warn=warnings.append)
+
+    verify_coverage(["Chapter One", *paragraphs], chunks)
+    assert warnings == [
+        f"“Chapter One” has Devanagari text that the voice {voice} can't read, so it will come "
+        "out as letter names or noise: “अ॒ग्निमी॑ळे पु॒रोहि॑तं”."
+    ]
+
+
+@pytest.mark.parametrize("voice", ["af_heart", "ff_siwis"])
+def test_a_book_of_accented_vedic_verse_is_still_refused(voice: str) -> None:
+    with pytest.raises(UnreadableTextError, match="mostly Devanagari text"):
+        plan_chunks(_one_chapter("sa", _RIGVEDA), 200, voice=voice)
+    # Without the accents, eSpeak reads the words as Hindi.
+    plain = "".join(c for c in _RIGVEDA if c not in "\u0951\u0952")
+    plan_chunks(_one_chapter("sa", plain), 200, voice=voice)
+
+
 def test_without_the_engine_builds_tag_fix_the_old_warnings_come_back(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
