@@ -1172,6 +1172,20 @@ def _holds_text(chapter: Chapter, titles: Container[str]) -> bool:
     return False
 
 
+def _holds_own_paragraph(chapter: Chapter) -> bool:
+    """Whether a section holds a paragraph of the book's own: FRONT_MATTER_WORDS words or more,
+    with no copyright notice in it and not an e-book producer's. A preface a "Copyright"
+    heading swallowed has them. A copyright page's long paragraphs are its notices ("All rights
+    reserved. No part of…"), and the long paragraphs of Standard Ebooks' "Uncopyright" are
+    about the ebook."""
+    return any(
+        len(paragraph.split()) >= FRONT_MATTER_WORDS
+        and not _COPYRIGHT_NOTICE.search(paragraph)
+        and not _PRODUCER_NOTE.search(paragraph)
+        for paragraph in chapter.paragraphs
+    )
+
+
 def _looks_like(
     kind: Matter, chapter: Chapter, book_words: int, titles: Container[str] = frozenset()
 ) -> bool:
@@ -1182,7 +1196,8 @@ def _looks_like(
     heading level down, the "CONTENTS" section holds every story after the list. So a
     contents list must be short, or mostly lines of a list and not a large share of the
     book, and it must end with its list, not a poem or a scene (see _ends_with_its_list). A
-    copyright page must be short. A huge section of prose is never either, and a long section
+    copyright page must be short, and hold no paragraph of the book's own (see
+    :func:`_holds_own_paragraph`). A huge section of prose is never either, and a long section
     is never a title page or a dedication. (An index comes last, so all it can swallow is
     more back matter.)
     """
@@ -1190,7 +1205,7 @@ def _looks_like(
     if kind is Matter.FRONT:
         return words < SHORT_SECTION_WORDS
     if kind is Matter.COPYRIGHT:
-        if words >= COPYRIGHT_PAGE_WORDS:
+        if words >= COPYRIGHT_PAGE_WORDS or _holds_own_paragraph(chapter):
             return False
         # A longer one's text must say so too (see _says_copyright), and its title is as good
         # a sign as being at the front: one sign is enough without a paragraph of prose.

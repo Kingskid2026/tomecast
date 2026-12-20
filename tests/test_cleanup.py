@@ -879,12 +879,33 @@ def test_back_matter_after_the_last_numbered_chapter() -> None:
     assert find_matter(book) == (None, None, None, Matter.ALSO_BY, Matter.INDEX, Matter.INDEX)
 
 
+# The longest paragraph of Standard Ebooks' Uncopyright (CC0), 161 words.
+SE_UNCOPYRIGHT = (
+    "Non-authorship activities performed on items that are in the public domain\u2014so-called "
+    "\u201csweat of the brow\u201d work\u2014don\u2019t create a new copyright. That means that "
+    "nobody can claim a new copyright on an item that is in the public domain for, among other "
+    "things, work like digitization, markup, or typography. Regardless, the contributors to "
+    "this ebook release their contributions under the terms in the CC0 1.0 Universal Public "
+    "Domain Dedication, thus dedicating to the worldwide public domain all of the work "
+    "they\u2019ve done on this ebook, including but not limited to metadata, the titlepage, "
+    "imprint, colophon, this Uncopyright, and any changes or enhancements to, or markup on, the "
+    "original text and artwork. This dedication doesn\u2019t change the copyright status of the "
+    "source text or artwork. We make this dedication in the interest of enriching our global "
+    "cultural heritage, to promote free and libre culture around the world, and to give back "
+    "to the unrestricted culture that has given all of us so much."
+)
+
+
 def test_an_uncopyright_is_a_copyright_page() -> None:
     """Standard Ebooks call their public-domain dedication "Uncopyright". Theirs is 345
-    words, with no copyright notice to find it by its text."""
+    words, with no copyright notice to find it by its text. Its long paragraphs are an e-book
+    producer's, not the book's own."""
     book = _book(
         ("Chapter 1", (WORDS_200,)),
-        ("Uncopyright", (WORDS_200, " ".join(["word"] * 144) + " end.")),
+        (
+            "Uncopyright",
+            (" ".join(["word"] * 91) + " end.", " ".join(["word"] * 91) + " end.", SE_UNCOPYRIGHT),
+        ),
     )
 
     assert find_matter(book) == (None, Matter.COPYRIGHT)
@@ -2135,6 +2156,80 @@ def test_a_half_title_or_title_page_is_still_front_matter(
         ),
     )
     assert find_matter(book) == (Matter.FRONT, None, None)
+
+
+# The Scarlet Letter's preface (Hawthorne, 1850), cut into three paragraphs of over 100 words.
+HAWTHORNE = (
+    "It is a little remarkable, that though disinclined to talk overmuch of myself and my "
+    "affairs at the fireside, and to my personal friends, an autobiographical impulse should "
+    "twice in my life have taken possession of me in addressing the public. The first time was "
+    "three or four years since, when I favoured the reader, inexcusably, and for no earthly "
+    "reason that either the indulgent reader or the intrusive author could imagine, with a "
+    "description of my way of life in the deep quietude of an Old Manse. And now, because, "
+    "beyond my deserts, I was happy enough to find a listener or two on the former occasion, "
+    "I again seize the public by the button, and talk of my three years\u2019 experience in a "
+    "Custom-House.",
+    "The example of the famous \u201cP. P., Clerk of this Parish,\u201d was never more "
+    "faithfully followed. The truth seems to be, however, that when he casts his leaves forth "
+    "upon the wind, the author addresses, not the many who will fling aside his volume, or "
+    "never take it up, but the few who will understand him better than most of his schoolmates "
+    "or lifemates. Some authors, indeed, do far more than this, and indulge themselves in such "
+    "confidential depths of revelation as could fittingly be addressed only and exclusively to "
+    "the one heart and mind of perfect sympathy; as if the printed book, thrown at large on the "
+    "wide world, were certain to find out the divided segment of the writer\u2019s own nature.",
+    "It is scarcely decorous, however, to speak all, even where we speak impersonally. But, as "
+    "thoughts are frozen and utterance benumbed unless the speaker stand in some true relation "
+    "with his audience, it may be pardonable to imagine that a friend, a kind and apprehensive, "
+    "though not the closest friend, is listening to our talk; and then, a native reserve being "
+    "thawed by this genial consciousness, we may prate of the circumstances that lie around "
+    "us, and even of ourself, but still keep the inmost Me behind its veil. To this extent, "
+    "and within these limits, an author, methinks, may be autobiographical, without violating "
+    "either the reader\u2019s rights or his own.",
+)
+
+
+@pytest.mark.parametrize(
+    "notice",
+    [(), ("Entered according to Act of Congress, in the year 1850, by Nathaniel Hawthorne.",)],
+)
+def test_a_preface_under_a_copyright_heading_is_read(notice: tuple[str, ...]) -> None:
+    """A section titled "Copyright" under 400 words was a copyright page whatever it held, so
+    a preface the heading swallowed (as an EPUB of The Scarlet Letter can file it) was
+    skipped. A paragraph of 100 words or more with no notice in it is the book's own. (A
+    section with a notice such as "All rights reserved" is judged by its text too: see
+    cleanup's _says_copyright.)"""
+    sections = (
+        ("Copyright", (*notice, *HAWTHORNE)),
+        ("Chapter I. The Prison-Door", _prose("Hester", 2)),
+        ("Chapter II. The Market-Place", _prose("Pearl", 2)),
+    )
+    assert all(len(paragraph.split()) >= FRONT_MATTER_WORDS for paragraph in HAWTHORNE)
+
+    result = clean(_book(*sections, title="The Scarlet Letter"))
+
+    assert result.matter == (None, None, None)
+    _assert_planned(result, *HAWTHORNE)
+
+
+def test_a_copyright_page_with_long_notices_is_still_skipped() -> None:
+    notices = (
+        "Copyright \u00a9 1998 by A. Writer. All rights reserved. No part of this book may be "
+        "reproduced or transmitted in any form or by any means, electronic or mechanical, "
+        "including photocopying, recording, or by any information storage and retrieval system, "
+        "without permission in writing from the publisher, except by a reviewer who may quote "
+        "brief passages in a review to be printed in a magazine or newspaper, and except for the "
+        "uses permitted by the copyright law of the country where this book was printed and "
+        "bought, which the reader should check before copying any part of it for any reason.",
+        "ISBN 0-00-000000-0",
+        "Printed in the United States of America",
+    )
+    book = _book(
+        ("Copyright", notices),
+        ("Chapter 1", _prose("Ada", 2)),
+        ("Chapter 2", _prose("Bea", 2)),
+    )
+    assert len(notices[0].split()) >= FRONT_MATTER_WORDS
+    assert find_matter(book) == (Matter.COPYRIGHT, None, None)
 
 
 def test_a_title_page_with_the_preface_on_it_is_read() -> None:
