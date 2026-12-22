@@ -391,9 +391,9 @@ _RUNS_ON = _CAPTION_GOES_ON | frozenset(
 )  # fmt: skip
 # A word broken over a line: a hyphen (or a soft one) right after a letter or digit, so not a
 # dash set apart ("The Rabbit -") or typed as two hyphens ("The Rabbit--").
-# A page number in a running head: digits, or a lowercase roman numeral.
-_HEAD_NUMBER = re.compile(rf"\d{{1,5}}|(?-i:{ROMAN_PATTERN.lower()})")
 _BROKEN_WORD = re.compile(r"[^\W_][-\u00ad\u2010]$")
+# A page number in a running head: digits, or a lowercase roman numeral.
+_HEAD_NUMBER = re.compile(rf"\d{{1,5}}|{ROMAN_PATTERN.lower()}")
 _MARKER_SPAN = re.compile(f"{MARKER_START}[^{MARKER_END}]*{MARKER_END}")
 # A note's marker in a title: any but a letter with more of its word after it ("McCoy").
 _TITLE_MARKER = re.compile(
@@ -2162,7 +2162,8 @@ def _use_layout(
     """Lay the pages out again with the AI pass (``layout``), but the pages read by OCR and
     those it leaves to the rules. A page read turned (a pdflscape landscape page) is the
     rules' too: the pass gives its boxes as the page is drawn, and the rules' characters are
-    turned with it."""
+    turned with it. The pass sees a page at a time, so it takes a big running head for a
+    heading: one found in the whole document (see :func:`_running_heads`) stays one."""
     left_out = _left_out(document, pages, body)
     for page in pages:
         if page.scanned or page.rotation or not page.read:
@@ -2182,6 +2183,12 @@ def _use_layout(
         finally:
             drawn.close()
         if blocks is not None:
+            for block in blocks:
+                chars = [char for ln in block.lines for seg in ln.segments for char in seg.chars]
+                heads = [left_out[page.index].get(id(char)) for char in chars]
+                head = heads[0] if heads else None
+                if head is not None and head.running and all(other is head for other in heads):
+                    block.band, block.role, block.running = head.band, Role.BODY, True
             page.blocks, page.labelled, page.rules, page.lined = blocks, True, (), {}
 
 
