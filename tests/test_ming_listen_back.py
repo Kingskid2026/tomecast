@@ -519,3 +519,11 @@ def test_only_kokoros_own_pieces_say_it_took_over(tmp_path: Path) -> None:
     (premium / "chunks" / "broken.wav").write_bytes(b"RIFF")  # left for convert to judge
     assert not ming.kokoro_took_over(premium)
     assert ming.kokoro_took_over(_chunks(tmp_path / "b", 44_100, 24_000))
+
+
+def test_only_kokoros_pieces_say_it_started_the_book(tmp_path: Path) -> None:
+    kokoro = _chunks(tmp_path / "a", 24_000, 24_000)
+    assert ming.kokoro_started(kokoro) and not ming.kokoro_took_over(kokoro)
+    assert not ming.kokoro_started(tmp_path / "nothing yet")
+    assert not ming.kokoro_started(_chunks(tmp_path / "b", 44_100, 24_000))
+    assert not ming.kokoro_started(_chunks(tmp_path / "c", 44_100))

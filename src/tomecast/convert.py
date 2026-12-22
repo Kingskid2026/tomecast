@@ -470,6 +470,11 @@ def convert_book(
     total = sum(len(chunks) for chunks in plan)
     chunk_dir = workdir / "chunks"
     chunk_dir.mkdir(parents=True, exist_ok=True)
+    # Pieces Kokoro made before the premium voice had voiced any (see _is_reusable), which the
+    # premium voice reads again. They're deleted once it has voiced a piece, so a later run
+    # doesn't take them for a takeover, and not before: if the card fails again, Kokoro picks
+    # them up.
+    starting_over = bool(_pieces_below(chunk_dir, engine.sample_rate))
 
     queue = [chunk for chunks in plan for chunk in chunks]
     chapter_count = len(selected)
@@ -521,6 +526,10 @@ def convert_book(
                         if cancelled():
                             raise ConversionCancelled from error
                         raise
+                    if starting_over:  # none is below it if Kokoro has just taken over again
+                        for old in _pieces_below(chunk_dir, engine.sample_rate):
+                            old.unlink(missing_ok=True)
+                        starting_over = False
                 else:
                     partial = wav.with_name(wav.name + ".partial")
                     write_silence(partial, SCENE_BREAK_SECONDS, engine.sample_rate)
@@ -565,12 +574,29 @@ def _is_reusable(wav: Path, chunk: Chunk, speed: float, sample_rate: int) -> boo
     """True if a previous run already made good audio for exactly this chunk. It gets the
     same checks as new audio (a scene break's silence is checked to be whole), because a
     power cut or a system crash can leave a file with its name on disk but not all its data:
-    anything that fails them is made again rather than reused."""
+    anything that fails them is made again rather than reused.
+
+    Speech at a lower rate than the engine's isn't its own: Kokoro made it when the premium
+    voice's card failed before anything was voiced. The premium voice reads it again, so the
+    book doesn't change voice partway. The other way round, a higher rate (the premium voice's
+    pieces, once Kokoro has taken over), is reused."""
     if not wav.is_file():
         return False
     if not chunk.speakable:
         return _is_whole_silence(wav, sample_rate)
-    return not audio_problem(wav, chunk.text, speed)
+    if audio_problem(wav, chunk.text, speed):
+        return False
+    return wav_info(wav).sample_rate >= sample_rate
+
+
+def _pieces_below(chunk_dir: Path, sample_rate: int) -> list[Path]:
+    """The pieces in ``chunk_dir`` at a lower sample rate than ``sample_rate``."""
+    found = []
+    for wav in chunk_dir.glob("*.wav"):
+        with contextlib.suppress(wave.Error, EOFError, OSError, ValueError):
+            if wav_info(wav).sample_rate < sample_rate:
+                found.append(wav)
+    return found
 
 
 def _is_whole_silence(wav: Path, sample_rate: int) -> bool:
@@ -605,7 +631,10 @@ def _voice_chunk(
     """Voice ``chunk`` into ``wav`` (through the listen-back check ``checked``, if given). The
     file only appears once its audio, all of it, passed the checks, so a resumed run never
     picks up half a chunk. Once ``cancelled`` says so, a failed try isn't tried again: the
-    engine was stopped on purpose, and :class:`ConversionCancelled` is raised."""
+    engine was stopped on purpose, and :class:`ConversionCancelled` is raised. Nor is one whose
+    error says it isn't ``worth_retrying``: the engine gave the piece its second try itself,
+    and each can take many minutes
+    (:class:`~tomecast.engines.audiocpp.EngineTooSlow`)."""
     partial = wav.with_name(wav.name + ".partial")
     problem = ""
     failure: RuntimeError | None = None  # the engine's own error, kept as the cause
@@ -623,6 +652,8 @@ def _voice_chunk(
             raise  # the listen-back check's verdict, after its whole retry plan
         except RuntimeError as error:
             problem, failure = str(error), error
+            if not getattr(error, "worth_retrying", True):
+                break
             continue
         except BaseException:  # stopped (Cancel, Ctrl-C): no half-made file is left behind
             partial.unlink(missing_ok=True)

@@ -50,9 +50,10 @@ default):
 
 None of these counts against the engine build: no rollback, no "keeps crashing". An error
 the engine *answers* with (an HTTP error about the text), and the listen-back check failing,
-aren't the card failing: they fail the piece as before. A book that Kokoro took over
+aren't the card failing: they fail the piece as before. A book that Kokoro took over partway
 finishes in Kokoro when it's started again (:func:`kokoro_took_over`), so its voice changes
-once at most.
+once at most. If the card failed before the premium voice had voiced anything, the premium
+voice is tried again, and reads Kokoro's pieces again too (:func:`kokoro_started`).
 
 It reads only English for now (:data:`CHECKED_LANGUAGES`): the languages its piece size has
 been measured for, and that the listen-back check's recogniser hears. A piece cut short in
@@ -61,6 +62,7 @@ another language would go unnoticed.
 
 from __future__ import annotations
 
+import contextlib
 import wave
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -76,6 +78,7 @@ from tomecast.engines.audiocpp import (
     AutoKokoro,
     EngineCrashed,
     EngineError,
+    EngineTooSlow,
     GpuUnavailable,
     KokoroServer,
     engine_asset,
@@ -189,19 +192,37 @@ def resumed_note(premium: str) -> str:
     )
 
 
+def started_over_note(premium: str) -> str:
+    """The sentence for a book Kokoro read from its first piece on the last run (the card
+    failed before the premium voice had voiced anything), now that the premium voice works."""
+    return (
+        f"The graphics card didn't work the last time, so {kokoro_name(premium)} had started "
+        "this book. The premium voice reads all of it this time, from the beginning."
+    )
+
+
 def kokoro_took_over(workdir: Path) -> bool:
-    """True if Kokoro took over a premium-voice book in ``workdir`` (its work folder) on an
-    earlier run: a piece there is at Kokoro's sample rate. The premium voice's pieces are at
-    44.1 kHz, and so are those Kokoro read for the listen-back check (they're resampled to
-    match); only a takeover leaves Kokoro's own 24 kHz. Unreadable files are left for the
-    conversion to judge."""
+    """True if Kokoro took over a premium-voice book partway in ``workdir`` (its work folder)
+    on an earlier run: some pieces there are at Kokoro's sample rate, and others aren't. The
+    premium voice's pieces are at 44.1 kHz, and so are those Kokoro read for the listen-back
+    check (they're resampled to match); only a takeover leaves Kokoro's own 24 kHz. Unreadable
+    files are left for the conversion to judge."""
+    rates = _sample_rates(workdir)
+    return audiocpp.SAMPLE_RATE in rates and len(rates) > 1
+
+
+def kokoro_started(workdir: Path) -> bool:
+    """True if every piece in ``workdir`` is Kokoro's own: the card failed on an earlier run
+    before the premium voice had voiced anything, so there's no voice to keep to."""
+    return _sample_rates(workdir) == {audiocpp.SAMPLE_RATE}
+
+
+def _sample_rates(workdir: Path) -> set[int]:
+    rates = set()
     for wav in (workdir / "chunks").glob("*.wav"):
-        try:
-            if wav_info(wav).sample_rate == audiocpp.SAMPLE_RATE:
-                return True
-        except (wave.Error, EOFError, OSError, ValueError):
-            continue
-    return False
+        with contextlib.suppress(wave.Error, EOFError, OSError, ValueError):
+            rates.add(wav_info(wav).sample_rate)
+    return rates
 
 
 class CardStopped(Exception):
@@ -477,6 +498,7 @@ class AutoMing(MingServer, AutoKokoro):
         self.if_card_fails: CardPolicy = if_card_fails
         self.where: Callable[[], tuple[int, bool]] | None = None
         self._takeover_failed: EngineError | None = None
+        self._starting_over = False  # Kokoro had started this book (resume_from)
 
     def __enter__(self) -> AutoMing:
         self.start()
@@ -489,13 +511,22 @@ class AutoMing(MingServer, AutoKokoro):
             self._start_kokoro()  # a later start of the same book's engine: still Kokoro
             return
         super().start()
+        if self._starting_over and self.switched_to is None:  # the premium voice is up
+            again = started_over_note(self.premium_voice)
+            self.warning = f"{self.warning} {again}" if self.warning else again
 
     def resume_from(self, workdir: Path) -> None:
-        """Before :meth:`start`: if Kokoro took over this book on an earlier run (the pieces
-        in ``workdir``, its work folder, say so: :func:`kokoro_took_over`), Kokoro reads the
-        rest of it too, so the book changes voice once at most. :attr:`warning` says why.
-        Otherwise the premium voice carries on."""
-        if self.switched_to is not None or not kokoro_took_over(workdir):
+        """Before :meth:`start`: if Kokoro took over this book partway on an earlier run (the
+        pieces in ``workdir``, its work folder, say so: :func:`kokoro_took_over`), Kokoro reads
+        the rest of it too, so the book changes voice once at most. :attr:`warning` says why.
+        Otherwise the premium voice carries on. If Kokoro had read the book from its first
+        piece (:func:`kokoro_started`), the premium voice reads those pieces again
+        (:func:`~tomecast.convert.convert_book` replaces them), and :attr:`warning` says so
+        once it has started; if the card fails again first, Kokoro keeps them."""
+        if self.switched_to is not None:
+            return
+        self._starting_over = kokoro_started(workdir)
+        if not kokoro_took_over(workdir):
             return
         self._become_kokoro()
         self.warning = resumed_note(self.premium_voice)
@@ -520,6 +551,8 @@ class AutoMing(MingServer, AutoKokoro):
         except _CardFailed as failure:  # out of memory, or back off the card (_carry_on_on_cpu)
             reason = str(failure)
         except (GpuUnavailable, EngineCrashed) as error:  # the engine died or hung on the card
+            if isinstance(error, EngineTooSlow) and not error.on_card:
+                raise  # already moved to the CPU ("cpu"), and too slow there twice as well
             reason = str(error)
         self._stop_if_asked()  # stopped on purpose (Cancel): not the card failing
         self._card_failed(reason, at_start=False)
@@ -542,7 +575,10 @@ class AutoMing(MingServer, AutoKokoro):
         """Partway, the card ran out of memory or a crash restart came back off the card
         (AutoKokoro would carry on on the CPU)."""
         if self.switched_to is not None:
-            super()._carry_on_on_cpu(note)  # Kokoro, as AutoKokoro does
+            # Kokoro, as AutoKokoro does. The takeover's note stays: it may have come a moment
+            # ago (a card that hangs for both voices), and says who reads the book.
+            said = f"{self.warning} {note}" if self.warning else note
+            super()._carry_on_on_cpu(said)
             return
         if self.if_card_fails == "cpu":
             # The premium voice on the CPU is much slower than "slower": say so, whatever the

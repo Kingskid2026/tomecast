@@ -5150,7 +5150,7 @@ def test_when_the_card_fails_kokoro_finishes_the_book_and_the_window_says_so(
 def test_a_book_kokoro_took_over_before_finishes_in_kokoro_in_the_window(
     qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Started again after Kokoro took over (a piece at Kokoro's 24 kHz in its work folder):
+    """Started again after Kokoro took over (pieces of both voices in its work folder):
     the real AutoMing starts as Kokoro, so the book changes voice once, and the window says
     why."""
     monkeypatch.setenv("FAKE_LOG", str(tmp_path / "fake.log"))
@@ -5168,7 +5168,8 @@ def test_a_book_kokoro_took_over_before_finishes_in_kokoro_in_the_window(
     backend.setVoice("UK_George")
     workdir = work_folder(tmp_path / "data", book, "UK_George", 1.0, use_gpu=True, builds={})
     (workdir / "chunks").mkdir(parents=True)
-    write_silence(workdir / "chunks" / "c000-p0000-s00.wav", 0.5, 24_000)
+    write_silence(workdir / "chunks" / "c000-p0000-s00.wav", 0.5, 44_100)
+    write_silence(workdir / "chunks" / "c000-p0001-s00.wav", 0.5, 24_000)
     _convert(qtbot, backend)
 
     assert backend.screen == "done"
@@ -5176,6 +5177,36 @@ def test_a_book_kokoro_took_over_before_finishes_in_kokoro_in_the_window(
     events = [json.loads(line) for line in (tmp_path / "fake.log").read_text().splitlines()]
     assert {e["model"] for e in events if e["event"] == "voiced"} == {"kokoro"}
     assert not any(e["event"] == "transcribed" for e in events)  # Kokoro isn't listened to
+
+
+def test_a_book_kokoro_started_goes_back_to_the_premium_voice_in_the_window(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every piece in the work folder is Kokoro's: the premium voice reads the book, and the
+    done screen says so."""
+    monkeypatch.setenv("FAKE_LOG", str(tmp_path / "fake.log"))
+    monkeypatch.setenv("FAKE_DEVICES", _ONE_CARD)
+    monkeypatch.setenv("FAKE_HEARD_LAST", "1")
+    server = write_fake_server(tmp_path / "audiocpp_server")
+
+    def engines(root: Path, voice: str, speed: float, use_gpu: bool) -> ming.AutoMing:
+        return ming.AutoMing(
+            root, voice=voice, speed=speed, use_gpu=use_gpu, executable=server, startup_timeout=20
+        )
+
+    book = _short_book(tmp_path)
+    backend = make_backend(engines, gpu=True)
+    _open(qtbot, backend, book)
+    backend.setVoice("UK_George")
+    workdir = work_folder(tmp_path / "data", book, "UK_George", 1.0, use_gpu=True, builds={})
+    (workdir / "chunks").mkdir(parents=True)
+    write_silence(workdir / "chunks" / "c000-p0000-s00.wav", 0.5, 24_000)
+    _convert(qtbot, backend)
+
+    assert backend.screen == "done"
+    assert ming.started_over_note("UK_George") in backend.warnings
+    events = [json.loads(line) for line in (tmp_path / "fake.log").read_text().splitlines()]
+    assert {e["model"] for e in events if e["event"] == "voiced"} == {"ming"}
 
 
 @pytest.mark.usefixtures("listening")

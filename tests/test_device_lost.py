@@ -35,6 +35,8 @@ from tomecast.engines.audiocpp import (
     out_of_graphics_memory,
 )
 from tomecast.manifest import AUDIOCPP_VULKAN, ESPEAK_NG
+from tomecast.speed import engine_speed
+from tomecast.voices import lost_card_on
 
 _DEVICES = json.dumps(
     {
@@ -433,3 +435,49 @@ def test_a_self_check_that_loses_the_card_is_a_failure_not_no_verdict(
     result = check_build(tmp_path / "data", fake_server.parent, None, backend="vulkan", device=0)
     assert isinstance(result, str) and "ErrorDeviceLost" in result
     assert not isinstance(result, Inconclusive)
+
+
+# --- The card hanging: a piece that runs out of time there twice --------------------------------
+
+
+def test_a_card_that_hangs_mid_book_moves_the_book_to_the_cpu(
+    tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # It stopped the book, although the card lost or out of memory carried on on the CPU.
+    paragraphs = ("Alice sat by the river.", "A rabbit ran past.", "She ran after it.", "The end.")
+    book = Book("Alice", ("Lewis Carroll",), "en", (Chapter("One", paragraphs),))
+    monkeypatch.setenv("FAKE_HANG_CARD_AFTER", "2")  # the title and the first paragraph
+    engine = _auto(tmp_path, fake_server, request_timeout=2)
+    with engine:
+        result = convert_book(book, engine, tmp_path / "alice.m4b", workdir=tmp_path / "work")
+
+    assert result.output.is_file()
+    texts = ["One", *paragraphs]
+    assert (
+        _voiced(tmp_path)
+        == [  # each once, in order: nothing skipped, nothing twice
+            *((text, "vulkan") for text in texts[:2]),
+            *((text, "cpu") for text in texts[2:]),
+        ]
+    )
+    assert len(_events(tmp_path, "hang")) == 2  # two tries on the card, on a fresh engine
+    # And the card isn't started a third time just to be replaced.
+    assert _backends_started(tmp_path) == ["vulkan", "vulkan", "cpu"]
+    assert engine.warning == DEVICE_LOST_NOTE  # the user is told
+    # Counted as the card lost: a just-switched build that does this on 3 books is rolled back.
+    assert engine.fell_back and engine.device_lost and not engine.out_of_memory
+    builds = {AUDIOCPP_VULKAN.slot: tmp_path / "engine", ESPEAK_NG.slot: tmp_path / "espeak"}
+    assert set(lost_card_on(engine, builds)) == {AUDIOCPP_VULKAN.slot}
+
+
+def test_a_speed_test_too_slow_on_the_card_leaves_the_book_on_the_card(
+    tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The speed test gives a sentence one try, so that isn't the card hanging twice.
+    monkeypatch.setenv("FAKE_SLOW_FIRST", "30")
+    monkeypatch.setenv("FAKE_SLOW_STARTS", "1")
+    with _auto(tmp_path, fake_server, request_timeout=5) as engine:
+        assert engine_speed(tmp_path / "data", engine) is None
+        engine.synthesize("Hello there.", tmp_path / "out.wav")
+        assert engine.backend == "vulkan" and not engine.fell_back and engine.warning is None
+    assert _voiced(tmp_path) == [("Hello there.", "vulkan")]

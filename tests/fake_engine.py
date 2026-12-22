@@ -24,6 +24,9 @@ with it) change how it behaves:
 ``FAKE_HANG_AT``          this server's Nth request (voicing or transcribing) logs a ``hang``
                           event and then hangs for ``FAKE_HANG`` seconds (600 by default): a
                           request stuck on a slow CPU, which only stopping the engine ends
+``FAKE_HANG_CARD_AFTER``  on the Vulkan backend, once this many requests have been voiced on it
+                          (counted across restarts), every request logs a ``hang`` event and
+                          hangs as above, on a fresh server too: a card that stopped responding
 ``FAKE_SLOW_FIRST``       seconds the first request to each of the first ``FAKE_SLOW_STARTS``
                           starts (every start, by default) takes; while it runs, every other
                           request gets HTTP 503 "model ... is busy", as audio.cpp's busy guard
@@ -275,6 +278,15 @@ FAKE_SERVER = textwrap.dedent(
                 log.write(json.dumps({"event": "hang", "model": MODEL}) + "\\n")
                 log.flush()
                 time.sleep(float(os.environ.get("FAKE_HANG", "600")))
+            hang_after = os.environ.get("FAKE_HANG_CARD_AFTER")
+            if TARGETED and hang_after is not None and config["backend"] == "vulkan":
+                with open(os.environ["FAKE_LOG"]) as events:
+                    on_card = [e for e in map(json.loads, events)
+                               if e["event"] == "voiced" and e["backend"] == "vulkan"]
+                if len(on_card) >= int(hang_after):
+                    log.write(json.dumps({"event": "hang", "model": MODEL}) + "\\n")
+                    log.flush()
+                    time.sleep(600)
             if os.environ.get("FAKE_BUSY"):
                 open(os.environ["FAKE_BUSY"], "a").close()
             time.sleep(float(os.environ.get("FAKE_DELAY", "0")))

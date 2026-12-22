@@ -171,7 +171,8 @@ class RecogniserServer(KokoroServer):
     def _too_slow(self) -> EngineTooSlow:
         """A piece of audio ran out of time on a fresh recogniser too, or it couldn't start
         again in time after one did: the computer is too busy, which says nothing about the
-        build (:func:`~tomecast.engines.audiocpp.too_slow_on_the_cpu`)."""
+        build (:func:`~tomecast.engines.audiocpp.too_slow_on_the_cpu`). It's worth another try
+        by the book: its time limit is 2 minutes, not a slow voice's 25 or 55."""
         limit = self._time_limit("")
         return EngineTooSlow(
             f"the speech recogniser took more than {_duration(limit)} over one piece of audio, "
@@ -179,6 +180,7 @@ class RecogniserServer(KokoroServer):
             "again when the computer is less busy.",
             limit=limit,
             on_card=False,
+            worth_retrying=True,
         )
 
     def _transcribe_once(self, wav: Path) -> str:
