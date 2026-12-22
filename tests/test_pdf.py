@@ -2781,6 +2781,59 @@ def test_a_unit_power_over_a_line_break_is_kept(tmp_path: Path, unit: str) -> No
 
 
 @pytest.mark.parametrize(
+    ("end", "start", "indent", "said"),
+    [
+        ("14", "in^2^", 0.0, "fourteen inches squared across"),
+        ("14", "in^2^", 18.0, "fourteen inches squared across"),  # it looks like a new paragraph
+        ("a 14-", "in^2^", 0.0, "a fourteen-in squared across"),
+        ("14 in.^2^", "or so", 0.0, "fourteen inches squared or so across"),
+    ],
+)
+def test_a_unit_power_over_a_page_break_is_kept(
+    tmp_path: Path, end: str, start: str, indent: float, said: str
+) -> None:
+    """A page may break between a number and its unit ("about 14", then "in² across"), or
+    after the power ("14 in.²", then "or so"), with notes and page numbers between the two.
+    The power was taken for a note's marker and removed, so "squared" wasn't spoken."""
+    first, second = PageBuilder(), PageBuilder()
+    first.paragraph(["The field, as Della paced it out that morning, ran to", f"about {end}"])
+    first.footnotes(["^1^ A note on the first page."]).footer("3")
+    second.paragraph(
+        [f"{start} across, and she believed in^2^ the Magi, which she thought", "a great deal."],
+        indent=indent,
+    )
+    second.footnotes(["^2^ Or 13."]).footer("4")
+    result = clean(read_pdf(build_pdf(tmp_path / "break.pdf", [first.page, second.page])))
+
+    assert rules_for("en").body(_spoken_text(result)) == (
+        f"The field, as Della paced it out that morning, ran to about {said}, and she believed "
+        "in the Magi, which she thought a great deal."
+    )
+    # The marker after "believed" is still one, and only it is removed.
+    assert [r.text for r in result.removed if r.rule == "footnote-markers"] == ["2"]
+
+
+@pytest.mark.parametrize(
+    ("end", "start"),
+    [
+        ("what she believed", "in^2^ the Magi"),  # the word "in", after a word
+        ("300 ft.^2^", "It was the Magi"),  # a new sentence: the 2 is the last one's marker
+        ("the year 1905", "in^2^ London"),  # the word "in", before a name
+    ],
+)
+def test_a_marker_at_a_page_break_is_still_a_marker(tmp_path: Path, end: str, start: str) -> None:
+    first, second = PageBuilder(), PageBuilder()
+    first.paragraph(["The field, as Della paced it out that morning, ran to", f"about {end}"])
+    second.paragraph([f"{start}, which she thought", "a great deal."], indent=0)
+    for page in (first, second):
+        page.footnotes(["^2^ Or 13."]).footer("3")
+    result = clean(read_pdf(build_pdf(tmp_path / "marker.pdf", [first.page, second.page])))
+
+    assert [r.text for r in result.removed if r.rule == "footnote-markers"] == ["2"]
+    assert "^" not in _spoken_text(result)
+
+
+@pytest.mark.parametrize(
     ("before", "power"),
     [
         ("12 cm", True), ("(12 cm", True), ("12\u201315 cm", True), ("12-15 cm", True),

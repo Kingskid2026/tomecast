@@ -1688,9 +1688,39 @@ def _powers_over_line_ends(page: _Page) -> None:
             _power_over_line_end(above, line)
 
 
-def _power_over_line_end(above: _Line, line: _Line) -> None:
+def _powers_over_block_ends(blocks: Sequence[_PageBlock]) -> None:
+    """The same as :func:`_powers_over_line_ends`, where a page, a column or a block of its own
+    breaks the paragraph there: "about 14" ends one block and "in² of paper" starts the next.
+    Blocks read apart from the text (headers, footers, notes, sidenotes, captions, tables) are
+    passed over, as cleanup passes over them when it joins the paragraph. Only for a block that
+    starts in lowercase, the page after at most, and not after a number alone in its block,
+    which may be a page number. A power at a block's end ("3 m.²", then "more") also needs the
+    next block to carry the paragraph on, as a marker often ends one."""
+    previous: _PageBlock | None = None
+    for block in blocks:
+        if block.role is Role.HEADING:
+            previous = None
+        if (
+            block.band is not None
+            or block.role is not Role.BODY
+            or block.sidenote
+            or block.out_of_place
+        ):
+            continue
+        if (
+            previous is not None
+            and block.page <= previous.page + 1
+            and block.lines[0].text[:1].islower()
+            and len(previous.text.split()) > 1
+        ):
+            _power_over_line_end(previous.lines[-1], block.lines[0], ends=block.continues)
+        previous = block
+
+
+def _power_over_line_end(above: _Line, line: _Line, *, ends: bool = True) -> None:
     """Settle a unit's power broken between two lines, ``line`` read right after ``above``
-    (see :func:`_powers_over_line_ends`)."""
+    (see :func:`_powers_over_line_ends`). ``ends`` is whether to look at a power at the end of
+    ``above`` too."""
     above_words = above.text.split()
     if not above_words or not line.text:
         return
@@ -1705,7 +1735,7 @@ def _power_over_line_end(above: _Line, line: _Line) -> None:
         if _is_unit_power(joined, line.text[match.end() :].lstrip()[:1]):
             run = match.group(2) or match.group(3)
             line.text = f"{match.group(1)}^{run}{line.text[match.end() :]}"
-    end = _RAISED_AT_END.search(above.text)
+    end = _RAISED_AT_END.search(above.text) if ends else None
     if end is not None and _is_unit_power(above.text[: end.start()], line.text[:1]):
         run = end.group(1) or end.group(2)
         above.text = f"{above.text[: end.start()]}^{run}"
@@ -3849,6 +3879,7 @@ def _classify(pages: Sequence[_Page], body: float, moving: Set[int]) -> list[_Pa
             _powers_over_line_ends(page)  # again: the lines moved are by other lines now
         _settle_raised(page)
         result.extend(page.blocks)
+    _powers_over_block_ends(result)
     return result
 
 
