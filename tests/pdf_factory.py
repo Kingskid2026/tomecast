@@ -55,12 +55,14 @@ _TEX_SYMBOL_CODES = {"\u25e6": 0xF0, "\u2218": 0xF1, "\u2032": 0xF2}
 # ToUnicode map gives private-use code points. All other text in these fonts must be
 # printable ASCII. "typeset-icons" is "typeset-private" under an icon font's name (Font
 # Awesome's, as a web page printed to PDF has it: see _TYPESET_NAMES), so its ﬁ and ﬂ are
-# U+F001 and U+F002, which are icons in Font Awesome.
+# U+F001 and U+F002, which are icons in Font Awesome. "typeset-unmapped" has no ToUnicode map,
+# as old TeX books' bitmap fonts have none, so PDFium reads each glyph as its code.
 TYPESET_FONTS = {
     "typeset": "letters",
     "typeset-forms": "forms",
     "typeset-private": "private",
     "typeset-icons": "private",
+    "typeset-unmapped": "",
 }
 _TYPESET_NAMES = {"typeset-icons": "FontAwesome5Free-Solid"}  # their /BaseFont, if any
 _TYPESET_LETTER = 500  # a printable ASCII glyph's width, in thousandths of an em
@@ -176,7 +178,9 @@ class PdfPage:
     pdflscape makes landscape pages, so text that is upright here reads upright on screen (see
     :meth:`turned_in_viewer` for a page turned with its text left as drawn). ``damaged``
     replaces the page's content stream with Flate data that can't be decoded, as in a broken
-    download.
+    download. ``media`` and ``crop`` are its boxes as drawn, whatever /Rotate says (left,
+    bottom, right, top): by default its media box is its size, from (0, 0), and it has no crop
+    box.
     """
 
     lines: list[Line] = field(default_factory=list)
@@ -186,6 +190,8 @@ class PdfPage:
     height: float = PAGE_HEIGHT
     rotate: int = 0
     damaged: bool = False
+    media: tuple[float, float, float, float] | None = None
+    crop: tuple[float, float, float, float] | None = None
 
     def drawn(self, x: float, y: float) -> tuple[float, float]:
         """Where a point on the page as shown is drawn, before the page is turned."""
@@ -580,7 +586,7 @@ def _typeset_font(objects: _Objects, ligatures: str, name: str | None = None) ->
         f"/FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << {char_procs} >> "
         f"/Encoding << /Type /Encoding /Differences [{differences}] >> "
         f"/FirstChar {first} /LastChar {last} /Widths [{width_list}] /Resources << >> "
-        f"/ToUnicode {cmap} 0 R >>".encode()
+        f"{f'/ToUnicode {cmap} 0 R ' if ligatures else ''}>>".encode()
     )
 
 
@@ -718,12 +724,14 @@ def build_pdf(
     for page in pages:
         content = objects.stream(_content(page), damaged=page.damaged)
         images = " ".join(f"/Im{n} {grey} 0 R" for n in range(1, len(page.pictures) + 1))
-        width, height = page.media_box
+        media = " ".join(f"{value:.0f}" for value in page.media or (0, 0, *page.media_box))
         rotate = f" /Rotate {page.rotate}" if page.rotate else ""
+        if page.crop is not None:
+            rotate += " /CropBox [" + " ".join(f"{value:.0f}" for value in page.crop) + "]"
         page_numbers.append(
             objects.add(
-                f"<< /Type /Page /Parent {page_tree} 0 R /MediaBox [0 0 {width:.0f} "
-                f"{height:.0f}]{rotate} /Resources << /Font << {font_resources} >> "
+                f"<< /Type /Page /Parent {page_tree} 0 R /MediaBox [{media}]"
+                f"{rotate} /Resources << /Font << {font_resources} >> "
                 f"/XObject << {images} >> >> /Contents {content} 0 R >>".encode()
             )
         )

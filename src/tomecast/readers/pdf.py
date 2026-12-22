@@ -73,8 +73,15 @@ a stamp up every page's margin, or a figure's labels) are named in ``Book.warnin
 So is a page that lost its text (nothing on it, with a paragraph running on across it),
 which is what a damaged content stream looks like.
 
+A page is what its crop box shows (see :func:`_read_page`): positions are measured from the
+box's corner, and lines wholly outside it are left out, and named in ``Book.warnings`` unless
+another page shows them, as the other half of a sheet split in two does. A crop box that
+can't be right (it's off the page, or no text is left in it) is ignored. Pages whose font has
+no Unicode map, so PDFium can only guess its letters, are named too.
+
 Encrypted and damaged PDFs raise :class:`InvalidEbookError`, and so do PDFs whose pages are
-mostly set sideways. Scans (pages that are pictures with no text layer) raise
+mostly set sideways, or whose text is mostly gibberish for want of a Unicode map. Scans (pages
+that are pictures with no text layer) raise
 :class:`~tomecast.readers.errors.ScannedPdfError`, unless their pages come already read by the
 OCR add-on (``read_pdf(path, scanned=...)``, see :mod:`tomecast.readers.scanned`).
 """
@@ -155,6 +162,11 @@ NEEDS_OCR = "may need OCR."  # how the warnings about picture pages end
 SCAN_SHARE = 0.5  # a PDF is a scan if more than this share of its pages are text-less pictures
 SIDEWAYS_SHARE = 0.5  # refuse a PDF if more of its pages with text are mostly sideways
 SIDEWAYS_NOTE_SHARE = 0.1  # name a page's own sideways text if it's this much of its letters
+UNMAPPED_SHARE = 0.5  # refuse a PDF if more of its characters than this have no Unicode map,
+LOWERCASE_SHARE = 0.6  # unless its letters look like a language's: at least this much lowercase,
+VOWEL_SHARE = 0.3  # with this many vowels ("$OLFH ZDV EHJLQQLQJ" has neither)
+UNMAPPED_RUN = 5  # characters in a row with no Unicode map that are a word, not a symbol,
+UNMAPPED_KINDS = 4  # if this many are different (a tall root or brace repeats its pieces)
 OUTLINE_LEVELS = 2  # bookmark levels used as chapters (chapters, and sections in them)
 DEST_SLACK_EMS = 0.3  # a bookmark may point this far below the top of its heading's line
 PROSE_LINES = 3  # a body-size paragraph this long, after a table of contents, isn't part of it
@@ -465,8 +477,8 @@ def read_pdf(
             ``scanned``, if any page that is a picture with no text (but a picture cover) isn't
             in it (a stopped OCR job's pages, say): such a page is never skipped silently.
         InvalidEbookError: if the file isn't a PDF or is damaged, needs a password, has no
-            readable text, or has more pages or text than Tomecast reads (``MAX_PAGES``,
-            ``MAX_CHARS``).
+            readable text (or only gibberish, see :func:`_is_gibberish`), or has more pages or
+            text than Tomecast reads (``MAX_PAGES``, ``MAX_CHARS``).
         OSError: if the file itself can't be opened.
         Cancelled: (:class:`~tomecast.downloads.Cancelled`) if ``cancelled`` said so.
     """
@@ -510,19 +522,17 @@ def _read_document(
     for index in range(count):
         if cancelled is not None and cancelled():
             raise Cancelled  # nothing read so far is kept
-        try:
-            page = document[index]
-        except pdfium.PdfiumError as error:
-            raise InvalidEbookError(f"page {index + 1} of {path.name} can't be read") from error
+        page = _open_page(document, index, path)
         try:
             pages.append(_read_page(page, index, scanned))
         finally:
             page.close()
-        read += pages[-1].chars + pages[-1].sideways
+        read += pages[-1].chars + pages[-1].sideways + len(pages[-1].cropped)
         if read > MAX_CHARS:
             raise InvalidEbookError(
                 f"{path.name} has more text than Tomecast can read (up to {MAX_CHARS:,} characters)"
             )
+    cropped = _settle_crops(document, path, pages)
 
     chars = sum(page.chars for page in pages)
     sideways = sum(page.sideways for page in pages)
@@ -552,6 +562,12 @@ def _read_document(
             "Reading scanned PDFs (OCR) comes with an add-on",
             pictures_only,
             len(pages),
+        )
+    if _is_gibberish(pages):
+        raise InvalidEbookError(
+            f"{path.name} can't be read: its font doesn't say which letters it holds, so its "
+            "text comes out as gibberish. Another copy of the book, or a scan of it read with "
+            "OCR, may work"
         )
     # One sideways page (a table turned to fit) is left out and named; only a PDF that is
     # mostly sideways is refused.
@@ -596,6 +612,17 @@ def _read_document(
             f"Text set sideways on {_page_list(sideways_pages)} is left out: Tomecast can't "
             "read sideways text yet."
         )
+    if cropped:
+        warnings.append(
+            f"Text cropped off {_some_pages(cropped)} is left out: it's outside the part of the "
+            f"{'page' if len(cropped) == 1 else 'pages'} that's shown."
+        )
+    unmapped = [page.index for page in pages if page.unmapped_words]
+    if unmapped:
+        warnings.append(
+            f"A font on {_some_pages(unmapped)} doesn't say which letters it holds, so some of "
+            "the text there may be missing or read as gibberish."
+        )
     if lost:
         warnings.append(
             f"{_page_list(lost).capitalize()} of the PDF can't be read (the file seems to be "
@@ -617,6 +644,13 @@ def _read_document(
     if not as_found:
         raise InvalidEbookError(f"{path.name} has no readable text")
     return replace(book, chapters=as_found, raw=raw)
+
+
+def _open_page(document: Any, index: int, path: Path) -> Any:
+    try:
+        return document[index]
+    except pdfium.PdfiumError as error:
+        raise InvalidEbookError(f"page {index + 1} of {path.name} can't be read") from error
 
 
 def picture_pages_warning(indices: Sequence[int], *, stamped: bool = False) -> str:
@@ -686,6 +720,34 @@ def _sideways_pages(pages: Sequence[_Page]) -> list[int]:
         if own and own >= SIDEWAYS_NOTE_SHARE * (sum(map(len, page_words)) + page.letters):
             named.append(page.index)
     return named
+
+
+def _is_gibberish(pages: Sequence[_Page]) -> bool:
+    """Whether the PDF's text is gibberish, since its font has no Unicode map: most of its
+    characters are unmapped (see :func:`_unmapped`), and the letters read from them aren't
+    a language's.
+
+    PDFium gives a character with no Unicode its code in the font. In a font embedded by
+    glyph number that's a letter of another word ("$OLFH ZDV" for "Alice was") or none, but
+    an old TeX book's bitmap fonts have no map either, and their codes are the right letters.
+    So a PDF is refused only if its letters are mostly not lowercase, or have few vowels.
+    """
+    unmapped = sum(page.unmapped for page in pages)
+    if not unmapped or unmapped <= UNMAPPED_SHARE * sum(page.mappable for page in pages):
+        return False
+    letters = [
+        unicodedata.normalize("NFD", letter)[0]
+        for page in pages
+        if page.unmapped > UNMAPPED_SHARE * page.mappable
+        for char in page.read
+        for letter in char.text
+        if letter.isalpha()
+    ]
+    lowercase = sum(letter.islower() for letter in letters)
+    vowels = sum(letter in "aeiouAEIOU" for letter in letters)
+    return not letters or (
+        lowercase < LOWERCASE_SHARE * len(letters) or vowels < VOWEL_SHARE * len(letters)
+    )
 
 
 def _page_list(indices: Sequence[int]) -> str:
@@ -1074,7 +1136,7 @@ def _upright(angle: float) -> bool:
     return not 0.05 < angle < 2 * math.pi - 0.05
 
 
-def _reading_turn(textpage: Any, rotation: int) -> int:
+def _reading_turn(textpage: Any, rotation: int, box: _Box) -> int:
     """How far to turn a page to read it (clockwise, in degrees), given its /Rotate.
 
     Pages are read as they're shown, turned by /Rotate, when that's how their text stands
@@ -1082,21 +1144,32 @@ def _reading_turn(textpage: Any, rotation: int) -> int:
     turned back. But a page turned in a viewer and saved keeps its text drawn upright, as it
     was before, and only its /Rotate changed: its text stands upright as drawn, so it's read
     that way (0). Whichever way more of its characters stand upright wins, so only text that
-    is sideways both ways, or set in more than one direction, is left out.
+    is sideways both ways, or set in more than one direction, is left out. Text outside the
+    page's ``box`` has no say, if there's any in it.
     """
     if not rotation:
         return 0
+    _, as_drawn, as_shown = _standing(textpage, rotation, box)
+    if not as_drawn and not as_shown:
+        _, as_drawn, as_shown = _standing(textpage, rotation, None)
+    return 0 if as_drawn > as_shown else rotation
+
+
+def _standing(textpage: Any, rotation: int, box: _Box | None) -> tuple[int, int, int]:
+    """How many characters a page has in ``box`` (anywhere, if it's None), and how many of
+    them stand upright as the page is drawn, and turned ``rotation`` degrees clockwise."""
     turn = math.radians(rotation)
     blank = {0xA0, *_HYPHEN_CODES, *_SKIPPED_CODES}  # and everything up to a space
-    as_drawn = as_shown = 0
+    count = as_drawn = as_shown = 0
     for index in range(textpage.count_chars()):
         code = int(pdfium_c.FPDFText_GetUnicode(textpage, index))
-        if code <= 0x20 or code in blank:
+        if code <= 0x20 or code in blank or (box and not _starts_in(textpage, index, box)):
             continue
         angle = float(pdfium_c.FPDFText_GetCharAngle(textpage, index))
+        count += 1
         as_drawn += _upright(angle)
         as_shown += _upright(angle + turn)
-    return 0 if as_drawn > as_shown else rotation
+    return count, as_drawn, as_shown
 
 
 def _shown(
@@ -1111,6 +1184,158 @@ def _shown(
     if rotation == 270:
         return lambda x, y: (height - y, x)
     return lambda x, y: (x, y)
+
+
+# A page's box in the PDF's own space, as drawn: left, bottom, right, top.
+type _Box = tuple[float, float, float, float]
+
+
+def _page_box(page: Any) -> _Box:
+    """The part of the page that's shown: its crop box, as far as its media box goes. If that
+    leaves nothing (the crop box is off the page), the crop box is dropped."""
+    left, bottom, right, top = (float(value) for value in page.get_bbox())
+    if right <= left or top <= bottom:
+        left, bottom, right, top = _drop_crop(page)
+    return left, bottom, right, top
+
+
+def _media_box(page: Any) -> _Box:
+    """The page's media box. PDFium's own call misses one the page has from the page tree, but
+    the box it shows is right, so it's what's shown when the crop box takes in everything."""
+    shown = page.get_bbox()
+    media = _drop_crop(page)
+    page.set_cropbox(*shown)
+    return media
+
+
+def _drop_crop(page: Any) -> _Box:
+    """Show the whole page, whatever its crop box says (in the open document only, so all that
+    reads the page after this agrees). Returns its media box."""
+    page.set_cropbox(-1e6, -1e6, 1e6, 1e6)
+    left, bottom, right, top = (float(value) for value in page.get_bbox())
+    return left, bottom, right, top
+
+
+def _starts_in(textpage: Any, index: int, box: _Box) -> bool:
+    """Whether a character starts inside ``box``."""
+    x, y = ctypes.c_double(), ctypes.c_double()
+    pdfium_c.FPDFText_GetCharOrigin(textpage, index, x, y)
+    return box[0] <= x.value <= box[2] and box[1] <= y.value <= box[3]
+
+
+def _cropped(chars: Sequence[_Char], width: float, height: float) -> list[_Char]:
+    """The characters outside the part of the page that's shown, ``width`` by ``height`` from
+    (0, 0): those of the lines wholly outside it. A line that reaches into it, even by part of
+    a letter, is kept whole, so a tight crop never cuts a word or a sentence."""
+
+    def outside(char: _Char) -> bool:  # tall letters and tails count
+        return (
+            char.x1 <= 0
+            or char.x0 >= width
+            or char.baseline + 0.75 * char.size <= 0
+            or char.baseline - 0.25 * char.size >= height
+        )
+
+    if not any(outside(char) for char in chars):
+        return []
+    return [
+        char
+        for segment in _segments(chars)
+        if all(outside(char) for char in segment.chars)
+        for char in segment.chars
+    ]
+
+
+def _move(chars: Iterable[_Char], dx: float, dy: float) -> None:
+    for char in chars:
+        char.x0 += dx
+        char.x1 += dx
+        char.baseline += dy
+        if char.pen_x0 is not None:
+            char.pen_x0 += dx
+        if char.pen_x1 is not None:
+            char.pen_x1 += dx
+
+
+def _unmapped(textpage: Any, box: _Box | None) -> tuple[int, int, bool]:
+    """How many of the page's characters (in ``box``, if it's given) have no Unicode, how many
+    it has in all, spaces aside (0 if none are unmapped), and whether some of them make a word:
+    UNMAPPED_RUN in a row, UNMAPPED_KINDS of them different.
+
+    PDFium gives such a character its code in the font instead, which may be any letter, or
+    none (see :func:`_is_gibberish`). TeX's symbol fonts often have no map, but their primes,
+    roots and braces come one by one, or as a few pieces over and over.
+    """
+    count = textpage.count_chars()
+    flagged = [
+        index
+        for index in range(count)
+        if pdfium_c.FPDFText_HasUnicodeMapError(textpage, index) == 1
+        and (box is None or _starts_in(textpage, index, box))
+    ]
+    if not flagged:
+        return 0, 0, False
+    codes = {index: int(pdfium_c.FPDFText_GetUnicode(textpage, index)) for index in flagged}
+    mapped = sum(
+        int(pdfium_c.FPDFText_GetUnicode(textpage, index)) not in (0x0A, 0x0D, 0x20, 0xA0)
+        for index in range(count)
+        if index not in codes and (box is None or _starts_in(textpage, index, box))
+    )
+    words = False
+    run: list[int] = []
+    for index in flagged:
+        run = [*run, codes[index]][-UNMAPPED_RUN:] if index - 1 in codes else [codes[index]]
+        words = words or (len(run) == UNMAPPED_RUN and len(set(run)) >= UNMAPPED_KINDS)
+    return len(flagged), len(flagged) + mapped, words
+
+
+def _settle_crops(document: Any, path: Path, pages: list[_Page]) -> list[int]:
+    """Decide on the text found outside the pages' boxes (``_Page.cropped``), once every page
+    is read. Returns the pages (0-based) whose cropped text is left out and is nowhere else, for
+    a warning.
+
+    - Text another page shows is left out: a sheet of two pages split by cropping is listed
+      twice, and each half holds the whole sheet's text. It's the same sheet if the text drawn
+      on it is the same, all of it.
+    - Other text outside a crop box (a printer's line) is left out, and the page is named.
+    - But if nothing would be left of the page's text, or the page has no crop box (the text is
+      off its media box), the box can't be trusted: the page is read again, with all its text.
+    """
+    if not any(page.cropped for page in pages):
+        return []
+
+    def drawn(page: _Page) -> str:
+        return "\0".join(char.text for char in page.sheet or page.read)
+
+    shown: dict[str, list[int]] = {drawn(page): [] for page in pages if page.cropped}
+    for page in pages:  # how many pages show each character of the sheet
+        sheet = shown.get(drawn(page))
+        if sheet is None or page.scanned:
+            continue
+        cropped = {id(char) for char in page.cropped}
+        chars = page.sheet or page.read
+        sheet.extend([0] * (len(chars) - len(sheet)))
+        for number, char in enumerate(chars):
+            sheet[number] += id(char) not in cropped
+
+    named: list[int] = []
+    for number, page in enumerate(pages):
+        if not page.cropped:
+            continue
+        cropped = {id(char) for char in page.cropped}
+        counts = zip(page.sheet, shown[drawn(page)], strict=True)
+        if all(count for char, count in counts if id(char) in cropped):
+            continue
+        if page.has_crop and page.read:
+            named.append(page.index)
+            continue
+        again = _open_page(document, page.index, path)
+        try:
+            _drop_crop(again)
+            pages[number] = _read_page(again, page.index, whole=True)
+        finally:
+            again.close()
+    return named
 
 
 def _font_name(textpage: Any, index: int) -> str:
@@ -2045,12 +2270,20 @@ class _Page:
     # page's blocks have their roles (see _read_lined).
     lined: _Lined = field(default_factory=dict)
     read: list[_Char] = field(default_factory=list)  # its characters, for the AI pass
+    left: float = 0.0  # where the part that's shown starts, as drawn (see _page_box)
+    bottom: float = 0.0
+    cropped: list[_Char] = field(default_factory=list)  # left out: outside that part
+    sheet: list[_Char] = field(default_factory=list)  # with those, all its characters, as drawn
+    has_crop: bool = False  # with ``cropped``: its crop box shows less than its media box
+    unmapped: int = 0  # characters with no Unicode (see _unmapped)...
+    mappable: int = 0  # ...of this many
+    unmapped_words: bool = False  # and some of them make a word
 
     def shown(self, x: float, y: float) -> tuple[float, float]:
         """Where a point on the page as drawn is on the page as it's read (see :func:`_shown`)."""
         across = self.rotation in (90, 270)
         drawn = (self.height, self.width) if across else (self.width, self.height)
-        return _shown(self.rotation, *drawn)(x, y)
+        return _shown(self.rotation, *drawn)(x - self.left, y - self.bottom)
 
 
 @dataclass(frozen=True, slots=True)
@@ -2062,7 +2295,14 @@ class _Rule:
     y: float
 
 
-def _read_page(page: Any, index: int, scanned: ScannedPages | None = None) -> _Page:
+def _read_page(
+    page: Any, index: int, scanned: ScannedPages | None = None, *, whole: bool = False
+) -> _Page:
+    """Read one page. It's what its box shows (:func:`_page_box`), so positions are measured
+    from the box's corner, and lines wholly outside it are left out (``_Page.cropped``) until
+    :func:`_settle_crops` has seen the other pages. ``whole`` keeps them."""
+    box = _page_box(page)
+    left, bottom, _, _ = box
     width, height = (float(value) for value in page.get_size())  # as shown: turned
     rotation = int(page.get_rotation()) % 360
     drawn = (height, width) if rotation in (90, 270) else (width, height)
@@ -2085,15 +2325,30 @@ def _read_page(page: Any, index: int, scanned: ScannedPages | None = None) -> _P
             rotation=rotation,
             letters=sum(c.isalpha() for block in ocr for line in block.lines for c in line.text),
             scanned=True,
+            mappable=sum(len(line.text) for block in ocr for line in block.lines),
         )
     textpage = page.get_textpage()
     private: list[str] = []
     turned: list[str] = []
     try:
-        rotation = _reading_turn(textpage, rotation)
+        rotation = _reading_turn(textpage, rotation, box)
         if not rotation:  # read as drawn
             width, height = drawn
         chars, sideways = _page_chars(textpage, rotation, *drawn, private=private, turned=turned)
+        turn = _shown(rotation, *drawn)
+        if left or bottom:  # measure from the box's corner, turned as the characters are
+            (x0, y0), (x1, y1) = turn(0, 0), turn(-left, -bottom)
+            _move(chars, x1 - x0, y1 - y0)
+        sheet = chars
+        cropped = [] if whole else _cropped(chars, width, height)
+        if cropped:
+            outside = {id(char) for char in cropped}
+            chars = [char for char in chars if id(char) not in outside]
+        has_crop = not whole and bool(cropped or sideways) and _media_box(page) != box
+        if has_crop and sideways:  # only what's shown makes a page a sideways one
+            count, as_drawn, as_shown = _standing(textpage, rotation, box)
+            sideways = min(sideways, count - (as_shown if rotation else as_drawn))
+        unmapped, mappable, unmapped_words = _unmapped(textpage, box if cropped else None)
     finally:
         textpage.close()
     sizes: Counter[float] = Counter(round(char.size, 1) for char in chars)
@@ -2107,7 +2362,7 @@ def _read_page(page: Any, index: int, scanned: ScannedPages | None = None) -> _P
         blocks=blocks,
         chars=len(chars),
         sideways=sideways,
-        rules=_rules(page, _shown(rotation, *drawn)) if chars else (),
+        rules=_rules(page, lambda x, y: turn(x - left, y - bottom)) if chars else (),
         # Pictures' bounds are given as the page is drawn, before it's turned.
         picture_share=_picture_share(page, *drawn) if len(chars) < 200 else 0.0,
         sizes=sizes,
@@ -2118,6 +2373,14 @@ def _read_page(page: Any, index: int, scanned: ScannedPages | None = None) -> _P
         sideways_text="".join(turned),
         lined=lined,
         read=chars,
+        left=left,
+        bottom=bottom,
+        cropped=cropped,
+        sheet=sheet if cropped else [],
+        has_crop=has_crop,
+        unmapped=unmapped,
+        mappable=mappable or len(chars),
+        unmapped_words=unmapped_words,
     )
 
 
@@ -2138,26 +2401,30 @@ def _use_layout(
     """Lay the pages out again with the AI pass (``layout``), but the pages read by OCR and
     those it leaves to the rules. A page read turned (a pdflscape landscape page) is the
     rules' too: the pass gives its boxes as the page is drawn, and the rules' characters are
-    turned with it."""
+    turned with it. On a page whose box starts away from (0, 0), the characters are put back
+    where they're drawn while the pass reads it, to line up with its boxes."""
     left_out = _left_out(document, pages, body)
     for page in pages:
         if page.scanned or page.rotation or not page.read:
             continue
         if cancelled is not None and cancelled():
             raise Cancelled
-        try:
-            drawn = document[page.index]
-        except pdfium.PdfiumError as error:
-            raise InvalidEbookError(
-                f"page {page.index + 1} of {path.name} can't be read"
-            ) from error
+        drawn = _open_page(document, page.index, path)
+        _move(page.read, page.left, page.bottom)
         try:
             blocks = layout.page_blocks(
                 drawn, page.index, page.read, page.width, page.height, left_out[page.index]
             )
         finally:
             drawn.close()
+            _move(page.read, -page.left, -page.bottom)
         if blocks is not None:
+            for line in (line for block in blocks for line in block.lines):
+                parts: list[_Line | _Segment] = [line, *line.segments]
+                for part in parts:
+                    part.x0 -= page.left
+                    part.x1 -= page.left
+                    part.baseline -= page.bottom
             page.blocks, page.labelled, page.rules, page.lined = blocks, True, (), {}
 
 
@@ -2228,12 +2495,14 @@ def _rules(page: Any, shown: Callable[[float, float], tuple[float, float]]) -> t
 
 
 def _picture_share(page: Any, width: float, height: float) -> float:
-    """How much of the page pictures cover (0 to 1, overlaps counted twice)."""
+    """How much of the page pictures cover (0 to 1, overlaps counted twice), counting only the
+    part of it that's shown."""
+    x, y, _, _ = (float(value) for value in page.get_bbox())
     area = 0.0
     for picture in page.get_objects(filter=(pdfium_c.FPDF_PAGEOBJ_IMAGE,), max_depth=3):
         left, bottom, right, top = picture.get_bounds()
-        left, right = max(0.0, float(left)), min(width, float(right))
-        bottom, top = max(0.0, float(bottom)), min(height, float(top))
+        left, right = max(0.0, float(left) - x), min(width, float(right) - x)
+        bottom, top = max(0.0, float(bottom) - y), min(height, float(top) - y)
         area += max(0.0, right - left) * max(0.0, top - bottom)
     return min(1.0, area / (width * height)) if width > 0 and height > 0 else 0.0
 
