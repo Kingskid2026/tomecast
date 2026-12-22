@@ -68,7 +68,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Literal
 
-from tomecast.audio import wav_info
+from tomecast.audio import is_silence, wav_info
 from tomecast.chunking import Chunk
 from tomecast.downloads import Asset, CheckResult, IsCancelled, VoiceCheck, local_path
 from tomecast.engines import audiocpp, recogniser
@@ -205,23 +205,29 @@ def kokoro_took_over(workdir: Path) -> bool:
     """True if Kokoro took over a premium-voice book partway in ``workdir`` (its work folder)
     on an earlier run: some pieces there are at Kokoro's sample rate, and others aren't. The
     premium voice's pieces are at 44.1 kHz, and so are those Kokoro read for the listen-back
-    check (they're resampled to match); only a takeover leaves Kokoro's own 24 kHz. Unreadable
-    files are left for the conversion to judge."""
-    rates = _sample_rates(workdir)
+    check (they're resampled to match); only a takeover leaves Kokoro's own 24 kHz. A scene
+    break's silence is no voice's, so it doesn't count. Unreadable files are left for the
+    conversion to judge."""
+    rates = _speech_rates(workdir)
     return audiocpp.SAMPLE_RATE in rates and len(rates) > 1
 
 
 def kokoro_started(workdir: Path) -> bool:
-    """True if every piece in ``workdir`` is Kokoro's own: the card failed on an earlier run
-    before the premium voice had voiced anything, so there's no voice to keep to."""
-    return _sample_rates(workdir) == {audiocpp.SAMPLE_RATE}
+    """True if every spoken piece in ``workdir`` is Kokoro's own: the card failed on an earlier
+    run before the premium voice had voiced anything, so there's no voice to keep to."""
+    return _speech_rates(workdir) == {audiocpp.SAMPLE_RATE}
 
 
-def _sample_rates(workdir: Path) -> set[int]:
-    rates = set()
+def _speech_rates(workdir: Path) -> set[int]:
+    """The sample rates of the pieces a voice read. A scene break's silence is left out: it's
+    written at the rate of whichever engine is running, before that has read anything if the
+    book opens with one."""
+    rates: set[int] = set()
     for wav in (workdir / "chunks").glob("*.wav"):
         with contextlib.suppress(wave.Error, EOFError, OSError, ValueError):
-            rates.add(wav_info(wav).sample_rate)
+            rate = wav_info(wav).sample_rate
+            if rate not in rates and not is_silence(wav):
+                rates.add(rate)
     return rates
 
 
@@ -262,14 +268,18 @@ class BookPosition:
     them: those with something to say, in order."""
 
     def __init__(self, chunks: Sequence[Chunk]) -> None:
-        self._chapter_of: list[int] = []  # each piece's chapter, as the audiobook counts them
-        self._first: set[int] = set()  # the pieces that start a chapter
+        self._chapters = 0
+        # For each piece: its chapter, as the audiobook counts them, and whether any of that
+        # chapter is read before it (a scene break's silence isn't: no voice reads it).
+        self._pieces: list[tuple[int, bool]] = []
         previous: int | None = None
-        for index, chunk in enumerate(chunks):
+        partway = False
+        for chunk in chunks:
             if chunk.chapter != previous:
-                self._first.add(index)
-                previous = chunk.chapter
-            self._chapter_of.append(len(self._first) - 1)
+                self._chapters += 1
+                previous, partway = chunk.chapter, False
+            self._pieces.append((self._chapters - 1, partway))
+            partway = partway or chunk.speakable
         self.done = 0
 
     def update(self, chunks_done: int) -> None:
@@ -278,9 +288,9 @@ class BookPosition:
     def where(self) -> tuple[int, bool]:
         """(chapters finished before the piece being voiced now, whether that piece is
         partway into its chapter)."""
-        if self.done >= len(self._chapter_of):
-            return len(self._first), False
-        return self._chapter_of[self.done], self.done not in self._first
+        if self.done >= len(self._pieces):
+            return self._chapters, False
+        return self._pieces[self.done]
 
 
 def is_ming_voice(voice: str) -> bool:

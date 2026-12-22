@@ -325,7 +325,9 @@ class EngineTooSlow(EngineCrashed):
 
     ``worth_retrying`` is for the conversion loop, which otherwise tries a failed piece once
     more: a voice's own two tries already took up to 50 minutes (110 for the premium voice)
-    on the CPU, so a book stops there instead of waiting as long again."""
+    on the CPU, so a book stops there instead of waiting as long again. It's True for a text
+    that was never sent, because the engine didn't start in time
+    (:meth:`KokoroServer.synthesize`)."""
 
     def __init__(
         self, message: str, *, limit: float, on_card: bool, worth_retrying: bool = False
@@ -496,10 +498,11 @@ class KokoroServer:
         self._request_timeout = request_timeout
         # What a request that runs out of time does (see WhenSlow, and tomecast.speed).
         self.when_slow: WhenSlow = "again"
-        # A restart on the CPU didn't come up (see _restart): start it before the next text.
+        # It was stopped after giving up on a text (_give_up), or a restart on the CPU didn't
+        # come up (_restart): start it before the next text.
         self._start_again = False
-        # The text and error a restart that didn't come up was after, when a request went
-        # unanswered (see _restart_after): a start that runs out of time again says the same.
+        # The request that went unanswered before that, if one did (its text and error): if the
+        # next start runs out of time, it says the same (_start_once_more).
         self._unanswered: tuple[str, _ConnectionLost] | None = None
         self.backend = backend
         self.device = device
@@ -652,7 +655,13 @@ class KokoroServer:
             if not self._start_again:
                 raise EngineError("the voice engine isn't running")
             self._start_again = False
-            self._start_once_more()  # it gave up on a piece, then didn't start again
+            try:
+                self._start_once_more()  # it gave up on an earlier piece, and was stopped
+            except EngineTooSlow as error:
+                # The computer was too busy to start in time, and this text was never sent
+                # (the speed test ran out of time, say): the book may try it once more.
+                error.worth_retrying = True
+                raise
         if self.voice.startswith("z"):
             text = digit_by_digit(text)  # or a Chinese voice refuses the whole piece
         try:
@@ -691,9 +700,10 @@ class KokoroServer:
         later request "busy" until it ends, so the engine is stopped and started again on the
         same backend and device, and the same text is sent again: nothing is skipped. That
         restart is counted like a crash's. If the fresh engine runs out of time too, it is
-        started once more, so it's idle for whatever comes next, and :class:`EngineTooSlow`
-        says the computer is too busy or too slow. Nothing sends the text a third time after
-        that, so an engine that first crashed on it still gets both tries.
+        stopped, and :class:`EngineTooSlow` says the computer is too busy or too slow. (It's
+        started again only if there is another text: a book stops there.) Nothing sends the
+        text a third time after that, so an engine that first crashed on it still gets both
+        tries.
         """
         try:
             data = self._request(text)
@@ -761,10 +771,18 @@ class KokoroServer:
     def _give_up(self, text: str, error: _ConnectionLost) -> NoReturn:
         """A running engine didn't answer ``text`` (``error``), and it isn't sent again: never
         leave it busy with it. Stop it, and (if :meth:`_idle_after_giving_up`) start it again
-        so it's idle for what comes next, then raise :meth:`_gave_up`'s error."""
+        so it's idle for what comes next, then raise :meth:`_gave_up`'s error.
+
+        A text that ran out of time on both its tries (:class:`EngineTooSlow`) isn't tried
+        again by the book, which stops, or moves off the card (:class:`AutoKokoro`). So the
+        engine is then started only if another text comes (:meth:`synthesize`)."""
         failure = self._gave_up(text, error)
         if not self._idle_after_giving_up():
             self._stop_process()  # its owner closes or replaces it straight after
+            raise failure from error
+        if isinstance(failure, EngineTooSlow) and self.when_slow == "again":
+            self._stop_process()
+            self._start_again, self._unanswered = True, (text, error)
             raise failure from error
         self._restart_after(text, error)
         raise failure from error
@@ -787,8 +805,8 @@ class KokoroServer:
             raise self._gave_up(text, error) from start_error
 
     def _start_once_more(self) -> None:
-        """Start the engine that a restart left stopped (:attr:`_start_again`), before the
-        next text. If that restart was after a request that went unanswered and this start runs
+        """Start the engine that was left stopped (:attr:`_start_again`), before the
+        next text. If that was after a request that went unanswered and this start runs
         out of time as well, the computer is still too busy: raise :meth:`_gave_up`'s plain
         error again (:class:`EngineTooSlow` on the CPU, never blamed on the build), not the
         start-up's, and leave it to be started before the next text once more."""
@@ -1463,13 +1481,6 @@ class AutoKokoro(KokoroServer):
             self._carry_on_on_cpu(CPU_FALLBACK_NOTE)
             super().synthesize(text, output)
 
-    def _idle_after_giving_up(self) -> bool:
-        # A piece the card hung on twice moves the book to the CPU (synthesize), so starting
-        # the engine on that card once more would be thrown away.
-        if self.backend == "vulkan" and self.when_slow == "again":
-            return False
-        return super()._idle_after_giving_up()
-
     def _carry_on_on_cpu(self, note: str) -> None:
         """The card ran out of memory partway, was lost or hung, or a crash restart came back on
         another backend or wouldn't start on the card: start the same build again on its CPU
@@ -1479,6 +1490,7 @@ class AutoKokoro(KokoroServer):
         self.warning, self.fell_back = note, True
         self.device_label, self.gpu_description = "CPU", ""
         self._stop_process()
+        self._start_again, self._unanswered = False, None  # what it gave up on was the card's
         self.backend, self.device = "cpu", None
         self._consecutive_restarts = 0
         self._launch()

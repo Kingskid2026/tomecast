@@ -38,7 +38,7 @@ from tomecast.ai import cleanup_pass, llama
 from tomecast.ai.cleanup_pass import ServerFactory
 from tomecast.ai.judge import EditCheckError, JudgedBook, Message, Reply
 from tomecast.ai.llama import LlamaError
-from tomecast.audio import wav_info, write_silence
+from tomecast.audio import wav_info
 from tomecast.book import Book, Chapter
 from tomecast.cleanup import CleanupOptions, CleanupResult, Matter, clean, is_numbered_chapter
 from tomecast.convert import plan_chunks
@@ -5168,8 +5168,8 @@ def test_a_book_kokoro_took_over_before_finishes_in_kokoro_in_the_window(
     backend.setVoice("UK_George")
     workdir = work_folder(tmp_path / "data", book, "UK_George", 1.0, use_gpu=True, builds={})
     (workdir / "chunks").mkdir(parents=True)
-    write_silence(workdir / "chunks" / "c000-p0000-s00.wav", 0.5, 44_100)
-    write_silence(workdir / "chunks" / "c000-p0001-s00.wav", 0.5, 24_000)
+    write_speech(workdir / "chunks" / "c000-p0000-s00.wav", "Hello.", 44_100)
+    write_speech(workdir / "chunks" / "c000-p0001-s00.wav", "Hello.", 24_000)
     _convert(qtbot, backend)
 
     assert backend.screen == "done"
@@ -5200,7 +5200,7 @@ def test_a_book_kokoro_started_goes_back_to_the_premium_voice_in_the_window(
     backend.setVoice("UK_George")
     workdir = work_folder(tmp_path / "data", book, "UK_George", 1.0, use_gpu=True, builds={})
     (workdir / "chunks").mkdir(parents=True)
-    write_silence(workdir / "chunks" / "c000-p0000-s00.wav", 0.5, 24_000)
+    write_speech(workdir / "chunks" / "c000-p0000-s00.wav", "Hello.", 24_000)
     _convert(qtbot, backend)
 
     assert backend.screen == "done"

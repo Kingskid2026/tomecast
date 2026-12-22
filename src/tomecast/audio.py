@@ -75,6 +75,16 @@ def peak_level(path: Path) -> float:
     return read_wav(path).peak
 
 
+def is_silence(path: Path) -> bool:
+    """True if every sample of a WAV is zero, as :func:`write_silence` writes. It stops at the
+    first one that isn't, so it's quick for speech. Raises as :func:`read_wav` does."""
+    with wave.open(str(path), "rb") as wav:
+        while frames := wav.readframes(_FRAMES_PER_READ):
+            if any(frames):
+                return False
+    return True
+
+
 def write_silence(path: Path, seconds: float, sample_rate: int) -> None:
     """Write a mono 16-bit WAV of silence (used by tests and as a placeholder)."""
     with wave.open(str(path), "wb") as wav:

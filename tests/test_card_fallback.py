@@ -567,6 +567,37 @@ def test_a_book_that_opens_with_a_scene_break_starts_over_too(
     assert _rates(workdir) == [44_100] * len(paragraphs)
 
 
+def test_a_silent_scene_break_never_keeps_a_book_in_kokoro(
+    tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A book that opens with a scene break: its silence is written at the premium voice's rate
+    before that has read a word. If the card then fails on the first spoken piece, the silence
+    was taken for the premium voice's, so Kokoro read the whole book on every later run."""
+    paragraphs = ("* * *", "Alice sat by the river.", "A rabbit ran past.", "The end.")
+    book = Book("Alice", (), "en", (Chapter("", paragraphs),))
+    workdir, output = tmp_path / "work", tmp_path / "alice.m4b"
+    monkeypatch.setenv("FAKE_ONLY_MODEL", "ming")
+    monkeypatch.setenv("FAKE_OOM_VULKAN_AFTER", "0")
+    first = _engine(tmp_path, fake_server)
+    _convert(book, first, output, workdir)
+    assert _rates(workdir) == [44_100, 24_000, 24_000, 24_000]
+    # No voice read the silence, so the note doesn't say the premium voice read the start.
+    assert first.warning == switch_note("UK_George")
+    assert ming.kokoro_started(workdir) and not ming.kokoro_took_over(workdir)
+
+    # Started again, and the card fails on the same piece: still nothing to keep to.
+    _convert(book, _engine(tmp_path, fake_server), output, workdir)
+    assert ming.kokoro_started(workdir)
+
+    monkeypatch.delenv("FAKE_OOM_VULKAN_AFTER")
+    third = _engine(tmp_path, fake_server)
+    _convert(book, third, output, workdir)
+    assert [t for m, _, t in _voiced(tmp_path) if m == "ming"] == list(paragraphs[1:])
+    assert _rates(workdir) == [44_100] * len(paragraphs)
+    assert third.switched_to is None
+    assert third.warning == ming.started_over_note("UK_George")
+
+
 # --- A card, or a CPU, too slow for a piece -----------------------------------------------------
 
 
@@ -601,7 +632,7 @@ def test_with_cpu_a_piece_too_slow_there_as_well_gets_two_tries_not_four(
         engine.synthesize("Hello.", tmp_path / "out.wav")
     assert not raised.value.on_card and "too busy or too slow" in str(raised.value)
     backends = [e["config"]["backend"] for e in _events(tmp_path, "start")]  # type: ignore[index]
-    assert backends == ["vulkan", "vulkan", "cpu", "cpu", "cpu"]  # the last is left idle
+    assert backends == ["vulkan", "vulkan", "cpu", "cpu"]  # and none started only to be closed
 
 
 def test_a_book_kokoro_never_took_over_carries_on_in_the_premium_voice(
@@ -653,3 +684,13 @@ def test_the_position_counts_chapters_as_the_audiobook_has_them(book: Book) -> N
     assert position.where() == (1, True)
     position.update(len(chunks))
     assert position.where() == (3, False)
+
+
+def test_a_scene_break_before_anything_is_read_isnt_partway() -> None:
+    paragraphs = ("* * *", "Alice sat by the river.", "A rabbit ran past.")
+    position = BookPosition(_pieces_all(Book("Alice", (), "en", (Chapter("", paragraphs),))))
+    where = []
+    for done in range(4):
+        position.update(done)
+        where.append(position.where())
+    assert where == [(0, False), (0, False), (0, True), (1, False)]

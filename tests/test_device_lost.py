@@ -470,6 +470,25 @@ def test_a_card_that_hangs_mid_book_moves_the_book_to_the_cpu(
     assert set(lost_card_on(engine, builds)) == {AUDIOCPP_VULKAN.slot}
 
 
+def test_a_connection_dropped_twice_on_the_card_still_gets_the_books_second_try(
+    tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The engine drops the connection but doesn't exit (stuck letting go of the card, say),
+    # twice. That isn't running out of time, so nothing moves to the CPU: the engine must be
+    # started again for the book's second try, or it ends with "the voice engine isn't running".
+    paragraphs = ("Alice sat by the river.", "A rabbit ran past.", "The end.")
+    book = Book("Alice", ("Lewis Carroll",), "en", (Chapter("One", paragraphs),))
+    monkeypatch.setenv("FAKE_DIE_AFTER", "0")
+    monkeypatch.setenv("FAKE_DIE_STARTS", "2")
+    monkeypatch.setenv("FAKE_SLOW_EXIT", "30")
+    with _auto(tmp_path, fake_server) as engine:
+        convert_book(book, engine, tmp_path / "alice.m4b", workdir=tmp_path / "work")
+        assert engine.backend == "vulkan" and not engine.fell_back and engine.warning is None
+
+    assert _voiced(tmp_path) == [(text, "vulkan") for text in ("One", *paragraphs)]
+    assert _backends_started(tmp_path) == ["vulkan"] * 3
+
+
 def test_a_speed_test_too_slow_on_the_card_leaves_the_book_on_the_card(
     tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
