@@ -24,6 +24,9 @@ from tomecast.textprep import (
 )
 from tomecast.textprep_en import (
     _LENGTH_UNITS,
+    _STREETS,
+    _SUFFIXES,
+    _TITLES,
     NOT_SENTENCE_ENDS,
     EnglishRules,
     cardinal,
@@ -1429,6 +1432,10 @@ def test_every_word_around_a_date_is_said_once() -> None:
         "> Quoted: " + "had > 5 men (< 3 mg) <1, 2, > a x<y " * 5_000,
         "Open brackets: " + "x <a b" * 15_000 + "aged<1 2 " * 5_000,
         "Raised functions: " + "cosh\u00b2 mx sinh\u00b2 x " * 5_000 + "cosh\u00b2 ab " * 5_000,
+        "Signs that aren't comparisons: " + "View > Zoom > 5 < a b Love <3 <3 << a. > The " * 5_000,
+        "Misread and typed ones: " + "an<l >.< go to Mail > <<a b> ver> much C:\\a>b " * 5_000,
+        ">" * 20_000 + " 5 " + ("< " + "a" * 400 + "1 > ") * 100 + "< and so on 1 > " * 1_000,
+        "Stars, titles and a long number: " + "Mr.Smith met Mme. *** " * 5_000 + "7" * 50_000,
     ],
     ids=[
         "commas",
@@ -1465,6 +1472,10 @@ def test_every_word_around_a_date_is_said_once() -> None:
         "quoted signs",
         "open angle brackets",
         "raised hyperbolic functions",
+        "signs that compare nothing",
+        "misread letters, faces and prompts",
+        "long words in brackets",
+        "stars, titles and a long number",
     ],
 )
 def test_a_long_paragraph_is_prepared_in_time_that_grows_with_its_length(paragraph: str) -> None:
@@ -2758,6 +2769,37 @@ _TITLES_MATHS_AND_UNITS = [
     ("MME DE STAEL, MLLE LEE", "MADAME DE STAEL, MADEMOISELLE LEE"),
     ("Mme\u2019s hat and Mlle's glove", "Madame\u2019s hat and Mademoiselle's glove"),
     ("He bowed to the Mme. Then he left.", "He bowed to the Madame. Then he left."),
+    ("MME. DE LA TOUR and MMES. ROLAND", "MADAME DE LA TOUR and MESDAMES ROLAND"),
+    # A name that stars hide goes as on main, now after the title said in full.
+    ("Mme. *** was there.", "Madame was there."),
+    ("Mlle. *** said to Mr. ***, who", "Mademoiselle said to Mister, who"),
+    # A function with a number, a fraction, a power or a bracket joined to its front.
+    ("sinh 3x = 3sinh x + 4sinh\u00b3 x", "hyperbolic sine three x = three hyperbolic sine x + "
+     "four hyperbolic sine cubed x"),
+    ("sinh 2x = 2sinh x cosh x", "hyperbolic sine two x = two hyperbolic sine x hyperbolic "
+     "cosine x"),
+    ("2sinh(x) and 2cosh x", "two hyperbolic sine (x) and two hyperbolic cosine x"),
+    ("\u00bdsinh 2x and x\u00b2sinh x", "one half hyperbolic sine two x and x squared hyperbolic "
+     "sine x"),
+    ("2cosh\u00b2 (x + 1) and (a + b)tanh x", "two hyperbolic cosine squared (x + one) and (a + b) "
+     "hyperbolic tangent x"),
+    # Beside another of the functions "cosh" and "sech" are never the club or "such".
+    ("(Use tables of cos, sin, cosh, sinh.)", "(Use tables of cos, sin, hyperbolic cosine, "
+     "hyperbolic sine.)"),
+    ("tanh\u00b2 + sech\u00b2 = 1", "hyperbolic tangent squared + hyperbolic secant squared = one"),
+    # A root after "the" or "a" has no second "the". After "that" it does: "so that √(x)" is.
+    ("take the \u221a(x + 1) or a \u221a(y)", "take the square root of (x + one) or a square root "
+     "of (y)"),
+    ("so that \u221a(x) is odd", "so that the square root of (x) is odd"),
+    # A number under a root and one after a slash are no date.
+    ("sin x = \u221a2/2, cos x = \u221a3/2", "sin x = \u221atwo slash two, cos x = \u221athree "
+     "slash two"),
+    ("2\u221a3/3 or \u221a 5/5", "two\u221athree slash three or \u221a five slash five"),
+    # "sqft" and the like in one word.
+    ("a 1,200 sqft flat, or 100 sqm", "a one thousand two hundred square foot flat, or one hundred "
+     "square metres"),
+    ("$5 per sqft and 100 sqin of tin", "five dollars per square foot and one hundred square "
+     "inches of tin"),
 ]  # fmt: skip
 
 # The same symbols and words where they are something else: left as they are, but for their
@@ -2765,7 +2807,7 @@ _TITLES_MATHS_AND_UNITS = [
 _NOT_TITLES_MATHS_OR_UNITS = [
     ("> quoted line", "> quoted line"),
     ("a <- b and a -> b", "a <- b and a -> b"),
-    ("a => b and a << b and x <> y", "a => b and a << b and x <> y"),
+    ("a => b, a <=> b and x <> y", "a => b, a <=> b and x <> y"),
     ("I <3 you", "I <three you"),  # a heart, its spaces unlike a comparison's
     ("I<3 you", "I<three you"),
     ("<b>bold</b> and <i>x</i>", "<b>bold</b> and <i>x</i>"),
@@ -2800,9 +2842,6 @@ _NOT_TITLES_MATHS_OR_UNITS = [
     ("I never see sech o' them", "I never see sech o' them"),
     ("a cosh o\u2019 lead", "a cosh o\u2019 lead"),
     ("Nth Wales and Nth Yorkshire", "Nth Wales and Nth Yorkshire"),
-    # A heart, and an arrow with no space.
-    ("I <3 you (<3)", "I <three you (<three)"),
-    ("x<-2", "x<minus two"),
     ("\u221a2 and \u221a\u22122", "\u221atwo and \u221aminus two"),  # eSpeak says "square root"
     ("the sq. of it", "the sq. of it"),
     # A menu path with capitals, a spaced heart, and a stamp glued to a word.
@@ -2846,13 +2885,19 @@ _NOT_TITLES_MATHS_OR_UNITS = [
     ("Home > 2024 > March", "Home > two thousand twenty-four > March"),
     ("Settings > 3D view", "Settings > three D view"),
     ("you<3 and Love you! < 3", "you<three and Love you! < three"),
-    # A quoted line that starts with a number, unlike a cell that is only an amount.
-    ("> 5 men were aboard", "> five men were aboard"),
-    ("the signs x > and <", "the signs x > and <"),
     ("The Magi | < The Four Million | Home", "The Magi | < The Four Million | Home"),
     # A club and a note's mark, and an acronym.
     ("struck with a cosh\u00b2 and", "struck with a cosh\u00b2 and"),
     ("50 MME DAILY and the MME IN use", "fifty MME DAILY and the MME IN use"),
+    # The acronym (a dose in morphine milligram equivalents) at the end of a sentence.
+    ("The dose was 50 MME.", "The dose was fifty MME."),
+    ("not over 90 MME. Patients at risk", "not over ninety MME. Patients at risk"),
+    ("the average daily MME. We found", "the average daily MME. We found"),
+    ("OVER 90 MME. PATIENTS AT RISK", "OVER ninety MME. PATIENTS AT RISK"),
+    # Words that only hold a function's name.
+    ("they disinherit 3 of them", "they disinherit three of them"),
+    ("arcsinh x", "arcsinh x"),
+    ("5 sqmiles", "five sqmiles"),
 ]
 
 
@@ -2870,13 +2915,211 @@ def test_the_same_symbols_and_words_elsewhere_are_left_as_written(
     assert _prepared_and_kept(written) == spoken
 
 
+# Comparison signs in the places where a rule that listed what a sign may stand between kept one
+# silent: the listener heard "children aged three years" for "aged <3 years". Now every sign is
+# said, unless it is one of the few other things below.
+_SIGNS_SAID = [
+    # "<3" is a heart only where no limit can stand.
+    ("Children aged <3 years stayed with those aged <4 years.", "Children aged less than three "
+     "years stayed with those aged less than four years."),
+    ("x <3 and y <4", "x less than three and y less than four"),
+    ("with <3 or >5 cases", "with less than three or greater than five cases"),
+    ("(<3 days), for <3 months, a wait of <3 minutes", "(less than three days), for less than "
+     "three months, a wait of less than three minutes"),
+    ("pH <3, <3\u00b0C and <3 miles", "pH less than three, less than three\u00b0C and less than "
+     "three miles"),
+    ("<3 weeks, <3 mL and <3%", "less than three weeks, less than three mL and less than three "
+     "percent"),
+    ("if x <3 then n <3", "if x less than three then n less than three"),
+    ("I <3 you (<3)", "I <three you (less than three)"),
+    # Nor is ">3" one.
+    ("patients who had >3 drinks a day (>3 years)", "patients who had greater than three drinks "
+     "a day (greater than three years)"),
+    ("ages >3 and <5, x >3, BMI >3", "ages greater than three and less than five, x greater than "
+     "three, BMI greater than three"),
+    (">3 people came", "greater than three people came"),
+    (">3/4 of them", "greater than three quarters of them"),
+    # Fractions, a minus, a quotation mark, units with a full stop, primes and a factorial.
+    ("a gap of <\u00bd inch (> \u00bd in.)", "a gap of less than one half inch (greater than one "
+     "half inch.)"),
+    ("at >-20 \u00b0C and <-20 \u00b0C", "at greater than minus twenty \u00b0C and less than minus "
+     "twenty \u00b0C"),
+    ("x<-2", "x less than minus two"),
+    (">\u00bd in. and (<\u00bc)", "greater than one half inch and (less than one quarter)"),
+    ("the \u201c<5 mg\u201d dose", "the \u201cless than five milligrams\u201d dose"),
+    ("5 ft. > 4 ft.", "five feet greater than four feet."),
+    ("5\" > 4\" and 5'<6'", "five\" greater than four\" and five' less than six'"),
+    ("n! > 2^n", "n! greater than two^n"),
+    # Words on both sides, and a comparison in one part of a paragraph never hides another.
+    ("Patients with BMI > 30 and systolic pressure > normal were excluded.", "Patients with BMI "
+     "greater than thirty and systolic pressure greater than normal were excluded."),
+    ("If price > cost then profit > 0; if price < cost then profit < 0.", "If price greater than "
+     "cost then profit greater than zero; if price less than cost then profit less than zero."),
+    ("Adults > age 65 with BMI > 30 and BMI < 40.", "Adults greater than age sixty-five with BMI "
+     "greater than thirty and BMI less than forty."),
+    ("for >two weeks or <one year", "for greater than two weeks or less than one year"),
+    ("T<Tc, E>Eg and pH>pKa", "T less than Tc, E greater than Eg and pH greater than pKa"),
+    ("China > India, and Group 1 > Group 2", "China greater than India, and Group one greater than "
+     "Group two"),
+    ("we used the contrast Faces > Houses", "we used the contrast Faces greater than Houses"),
+    ("an acceleration > 3G", "an acceleration greater than three G"),
+    ("BMI > *30* or > *normal*", "BMI greater than thirty or greater than normal"),
+    # Joined to a word on either side or on both.
+    ("values >normal, <normal or <LOD", "values greater than normal, less than normal or less "
+     "than LOD"),
+    ("if price<cost or supply>demand", "if price less than cost or supply greater than demand"),
+    ("if x<infinity, 0<temperature<100", "if x less than infinity, zero less than temperature "
+     "less than one hundred"),
+    ("x> the mean, aged<eighteen", "x greater than the mean, aged less than eighteen"),
+    ("if income> costs or risks> rewards", "if income greater than costs or risks greater than "
+     "rewards"),
+    ("GDP> debt, and Paris> London", "GDP greater than debt, and Paris greater than London"),
+    ("the price <limit, cost<level", "the price less than limit, cost less than level"),
+    ("<LOD", "less than LOD"),  # a table's cells
+    ("< the limit", "less than the limit"),
+    ("a price <\u00a35 or <$.50", "a price less than five pounds or less than fifty cents"),
+    # Something on one side only: a bracket or a comma before it, or a formula whose other part
+    # is on another line of the page.
+    ("high enzymes (>ULN) or (> normal)", "high enzymes (greater than ULN) or (greater than "
+     "normal)"),
+    ("none, >half and <half", "none, greater than half and less than half"),
+    ("Limit: <LOD, ALT: >ULN", "Limit: less than LOD, ALT: greater than ULN"),
+    ("f(x) > , x \u2212 1", "f(x) greater than , x \u2212 one"),
+    ("if k < .", "if k less than ."),
+    ("< x + y", "less than x + y"),
+    ("hence sinh > > tanh.", "hence hyperbolic sine greater than greater than hyperbolic "
+     "tangent."),
+    ("> 5 men were aboard", "greater than five men were aboard"),
+    ("> men with a BMI > 30", "> men with a BMI greater than thirty"),  # a quoted line
+    ("> two weeks, or age > 30", "greater than two weeks, or age greater than thirty"),
+    ("Criteria: > Normal weight, age > 30", "Criteria: greater than Normal weight, age greater "
+     "than thirty"),
+    # The signs themselves.
+    ("the signs <, > and =", "the signs less than, greater than and ="),
+    ("Comparing numbers with < and >", "Comparing numbers with less than and greater than"),
+    ("the '<' key", "the 'less than' key"),
+    # The other comparison signs: eSpeak drops "or equal to" after a bracket, and says nothing
+    # for most of them.
+    ("(\u22645 mg) and (\u226530)", "(less than or equal to five milligrams) and (greater than or "
+     "equal to thirty)"),
+    ("x =< 5, x \u2a7d y and y \u2267 z", "x less than or equal to five, x less than or equal to "
+     "y and y greater than or equal to z"),
+    ("cosh u \u226e 1, sech u \u226f 1", "hyperbolic cosine u not less than one, hyperbolic secant "
+     "u not greater than one"),
+    ("x \u2272 5 and y \u2273 6", "x less than or about five and y greater than or about six"),
+    ("n >> 1, x << L", "n much greater than one, x much less than L"),
+    ("SNR >> 1, if 1 << n and m >> 1", "SNR much greater than one, if one much less than n and m "
+     "much greater than one"),
+    ("v \u226a c and size \u226b wavelength", "v much less than c and size much greater than "
+     "wavelength"),
+    ("p\uff1c0.05", "p less than zero point zero five"),
+]  # fmt: skip
+
+# The other things "<" and ">" are, which stay as written but for their numbers.
+_SIGNS_THAT_COMPARE_NOTHING = [
+    # Quote marks. The TXT reader takes a quoted block's marks off; another reader may not.
+    (">quoted line", ">quoted line"),
+    ("> > Dear Anna, > > I am well.", "> > Dear Anna, > > I am well."),
+    ("He wrote: > Dear Anna, > I am well.", "He wrote: > Dear Anna, > I am well."),
+    ("> the ship had > 5 men aboard", "> the ship had > five men aboard"),
+    # Steps on a menu or of a web page's path.
+    ("Settings > Wi-Fi > 5", "Settings > Wi-Fi > five"),
+    ("View > Zoom > 200%", "View > Zoom > two hundred percent"),
+    ("Settings > [your name] > iCloud", "Settings > [your name] > iCloud"),
+    ("Choose Image > Adjust, then Layer > Fill", "Choose Image > Adjust, then Layer > Fill"),
+    ("On the Insert tab > Table", "On the Insert tab > Table"),
+    ("In the main menu, Mail > Add", "In the main menu, Mail > Add"),
+    ("Chapter 1 > Section 2", "Chapter one > Section two"),
+    # Hearts.
+    ("We <3 London", "We <three London"),
+    ("Love you <3 <3", "Love you <three <three"),
+    ("Stop it >.< and he left >:(", "Stop it >.< and he left >:("),
+    # The arrow of a link.
+    ("Next >", "Next >"),
+    ("Chapter 5 >", "Chapter five >"),
+    ("| < Back | Next > | Home", "| < Back | Next > | Home"),
+    # Angle brackets, whole and half, and a computer's prompt.
+    ("Dear <your name>, see <http://x.org/a?b=c>.", "Dear <your name>, see <http://x.org/a?b=c>."),
+    ("press < Enter > now", "press < Enter > now"),
+    ("< see below >", "< see below >"),
+    ("see <http://x.org for more", "see <http://x.org for more"),
+    ("write to <anna@x.org or", "write to <anna@x.org or"),
+    ("on page <12> 5 men", "on page <twelve> five men"),
+    ("it was so >From the start", "it was so >From the start"),  # a mail program's
+    ("mysql> SELECT 5; idle-test> help", "mysql> SELECT five; idle-test> help"),
+    ("SQL> SELECT 5", "SQL> SELECT five"),
+    ("type C:\\>dir or C:\\DOS>dir", "type C:\\>dir or C:\\DOS>dir"),
+    # Letters that a scanner misread: "day", "and", "under", "&" and "very".
+    ("the next <lay an<l un<ler it", "the next <lay an<l un<ler it"),
+    ("Harper <fc Brothers, Smith <\u00a3 Co.", "Harper <fc Brothers, Smith <\u00a3 Co."),
+    ("it was ver> much so", "it was ver> much so"),
+    # Longer signs, arrows and guillemets.
+    ("x <- 5 and x <<< 5", "x <- five and x <<< five"),
+    ("the value <\u2014 see here", "the value <\u2014 see here"),
+    ("Home >> News", "Home >> News"),
+    ("<<Bonjour>> and \u226aBonjour\u226b", "<<Bonjour>> and \u226aBonjour\u226b"),
+    ("le <<14 juillet>> 1789", "le <<fourteen juillet>> one thousand seven hundred eighty-nine"),
+    ("cout << 5", "cout << five"),
+]
+
+
+@pytest.mark.parametrize(("written", "spoken"), _SIGNS_SAID)
+def test_a_comparison_sign_is_said_wherever_it_stands(written: str, spoken: str) -> None:
+    assert _prepared_and_kept(written) == spoken
+
+
+@pytest.mark.parametrize(("written", "spoken"), _SIGNS_THAT_COMPARE_NOTHING)
+def test_a_sign_that_compares_nothing_stays_as_written(written: str, spoken: str) -> None:
+    assert _prepared_and_kept(written) == spoken
+
+
+_SAID_AS = {
+    "<": "less than", ">": "greater than", "<=": "less than or equal to",
+    ">=": "greater than or equal to", "\u2264": "less than or equal to",
+    "\u2265": "greater than or equal to", "\uff1c": "less than",
+}  # fmt: skip
+_BEFORE_A_SIGN = [
+    "", "(", "[", "\u201c", "aged ", "aged", "x ", "x", "BMI ", "pH ", "of ", "I ", "5 ", "5% ",
+    "5\" ", "(a + b) ", "x\u00b2 ", "n! ", "|x| ", "\u2206 ", "none, ", "mild; ", "Age: ",
+    "fell \u2014 ", "The dose was high. ", "men > women and x ", "File > Open and x ",
+]  # fmt: skip
+_AFTER_A_SIGN = [
+    "3", "3 years", "3 mL", "3%", "3\u00b0C", "3, or more", "3 and", "30", "0.05", ".05", "-2",
+    "\u22122 \u00b0C", "$5", "\u00a35", "\u00bd inch", "3/4 of it", "10,000 men", "\u221a2",
+    "(5 + x)", "~5", "x", "normal", "ULN",
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("sign", _SAID_AS)
+def test_no_sign_before_a_number_a_letter_or_a_limits_name_is_ever_silent(sign: str) -> None:
+    """Every way of writing a limit, after everything that may stand before one: the sign is said
+    once, and its number read as it is after any other sign."""
+    for before in _BEFORE_A_SIGN:
+        for after in _AFTER_A_SIGN:
+            for space in ("", " "):
+                written = f"{before}{sign}{space}{after}"
+                if before == "I " and after.startswith("3") and sign == "<":
+                    continue  # it may be a heart
+                if sign == ">" and after in ("normal", "ULN") and not before:
+                    continue  # a quoted line's mark, "> normal"
+                spoken = _prepared_and_kept(written)
+                said = spoken.casefold().removeprefix(say(before.strip()).casefold())
+                assert said.count(_SAID_AS[sign]) == 1, (written, spoken)
+                if "3" in after:  # nothing is special about a three
+                    other = _prepared_and_kept(written.replace("3", "4"))
+                    three = re.sub("three|third|thirty", "#", spoken, flags=re.IGNORECASE)
+                    four = re.sub("four|quarter|forty", "#", other, flags=re.IGNORECASE)
+                    assert "3/4" in after or three == four, (written, spoken, other)
+
+
 @pytest.mark.parametrize("mark", ["> ", ">"])
 @pytest.mark.parametrize("before", ["", "He wrote this to her:\n"])
 def test_a_quoted_blocks_marks_are_not_said_as_greater_than(
     tmp_path: Path, before: str, mark: str
 ) -> None:
-    """The reader joins a quoted block's lines, so their ">" marks stand after words, numbers
-    and brackets, before numbers and "a" too. (Written for this test.)"""
+    """Once a quoted block's lines are joined, their ">" marks stand after words, numbers and
+    brackets, before numbers and "a" too. The TXT reader takes them off (tests/test_txt.py), and
+    text prep knows such a paragraph from a reader that doesn't. (Written for this test.)"""
     lines = [
         "I have thought about it and there are only two things that I would say, and",
         "a few that I would not. The first is that the ship had",
@@ -2898,6 +3141,9 @@ def test_a_quoted_blocks_marks_are_not_said_as_greater_than(
     spoken = " ".join(said.replace(">", " ").split())
     assert "say, and a few that I would not. The first is that the ship had five men" in spoken
     assert "saw a light on the shore that evening." in spoken
+    joined = _prepared_and_kept(f"{before}{quoted}".replace("\n", " "))
+    assert "greater than" not in joined
+    assert joined.count(">") == len(lines)
 
 
 @pytest.mark.parametrize(
@@ -2916,6 +3162,10 @@ def test_a_quoted_blocks_marks_are_not_said_as_greater_than(
             ["He left.", "The square root of (x) is odd."],
         ),
         ("He left. \u221c16 is two.", ["He left.", "The fourth root of sixteen is two."]),
+        ("He left. \u22655 men came.", ["He left.", "Greater than or equal to five men came."]),
+        ("It fell. >\u00bd of it went.", ["It fell.", "Greater than one half of it went."]),
+        # A factorial, which ends no sentence.
+        ("Here n! > 2^n always.", ["Here n! greater than two^n always."]),
         # As written, so its letter keeps its case.
         ("He left. \u221ax is odd.", ["He left.", "\u221ax is odd."]),
     ],
@@ -2924,6 +3174,92 @@ def test_a_sentence_that_starts_with_a_maths_sign_is_still_its_own(
     written: str, sentences: list[str]
 ) -> None:
     assert split_sentences(TextPrep.for_language("en").body(written)) == sentences
+
+
+@pytest.mark.parametrize("function", ["sinh", "cosh", "tanh", "sech", "csch", "cosech", "coth"])
+def test_a_hyperbolic_function_is_said_after_whatever_is_joined_to_it(function: str) -> None:
+    """In "3sinh x" the function was once left to eSpeak, which says "sin"."""
+    name = say(f"{function} x").removesuffix(" x")
+    assert name.startswith("hyperbolic ")
+    for before in ("3", "2.5", "\u00bd", "x\u00b2", "(a + b)", "[2]", "3 ", "= ", "x = 3"):
+        for after in (" x", "(x)", " 2x", "\u00b2 x", "^2 x", " (2x + 1)"):
+            spoken = _prepared_and_kept(f"{before}{function}{after}")
+            assert function not in spoken, (before, after, spoken)
+            assert f" {name} " in f" {spoken}", (before, after, spoken)
+
+
+@pytest.mark.parametrize(
+    "abbreviation",
+    [*_TITLES, "MR", "DR", *_STREETS, "St", *_SUFFIXES, "e.g", "i.e", "etc", "cf", "approx"],
+)
+def test_an_abbreviation_joined_to_the_next_word_keeps_its_sentence_prepared(
+    abbreviation: str,
+) -> None:
+    """ "Mr.Smith" was once said as one word, "MisterSmith". The safety net took "Smith" for
+    lost, so the sentence's numbers and money were left as written too."""
+    for word in ("Bovary", "and", "50"):
+        spoken = _prepared_and_kept(f"In 1905 the {abbreviation}.{word} paid $5.")
+        assert spoken.startswith("In nineteen oh five the "), spoken
+        assert spoken.endswith(" paid five dollars."), spoken
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        ("50%of", "fifty percent of"),
+        ("3.5 %of", "three point five percent of"),
+        (".5%of", "point five percent of"),
+        ("10 a.m.of", "ten eh em of"),
+        ("9.30 p.m.of", "nine thirty pee em of"),
+    ],
+)
+def test_a_percent_sign_or_a_time_joined_to_the_next_word_keeps_its_sentence_prepared(
+    written: str, spoken: str
+) -> None:
+    prepared = _prepared_and_kept(f"In 1905 the {written} it cost $5.")
+    assert prepared == f"In nineteen oh five the {spoken} it cost five dollars."
+
+
+@pytest.mark.parametrize("unit", _LENGTH_UNITS)
+def test_a_square_unit_in_one_word_keeps_its_sentence_prepared(unit: str) -> None:
+    one, many = _LENGTH_UNITS[unit]
+    for written, spoken in (
+        (f"In 1905 it cost $5 for 1,200 sq{unit} here.", f"one thousand two hundred square {many}"),
+        (f"In 1905 it was $5 per sq{unit} there.", f"five dollars per square {one} there."),
+        (f"In 1905 it was 1 sq{unit}.", f"it was one square {one}."),
+    ):
+        prepared = _prepared_and_kept(written)
+        assert prepared.startswith("In nineteen oh five it ")
+        assert spoken in prepared
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        "Pi is {}.",
+        "Pi is 3.{} and so on.",
+        "{} men came.",
+        "[{}]",
+        "It cost ${} in all, and 5{}% of it.",
+        "In {} A.D. it was {} ft. long.",
+        "No. {}, x{}y and the {}th",
+    ],
+)
+def test_a_number_of_thousands_of_digits_is_said_digit_by_digit(written: str) -> None:
+    """Python makes no number of more than 4,300 digits, which stopped the whole book."""
+    digits = "3141592653" * 500
+    times = written.count("{}")
+    for number in (digits, f"{int(digits[:3000]):,}" + digits[:2000]):
+        prepared = _prepared_and_kept(written.replace("{}", number))
+        assert digit_words(digits) in prepared
+        assert prepared.count("nine") >= 500 * times
+        assert not any(character.isdigit() for character in prepared)
+    prep = TextPrep.for_language("en")
+    for by_number in (False, True):
+        chapters = _titled(digits, f"{digits}.", "3")
+        assert titled_by_number(chapters) is False or by_number
+        title = prep.chapter(chapters[0], by_number=by_number)[0]
+        assert title.casefold() == digit_words(digits)
 
 
 @pytest.mark.parametrize("written", [case[0] for case in _TITLES_MATHS_AND_UNITS])

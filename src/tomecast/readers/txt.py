@@ -44,6 +44,7 @@ Plain text has no structure, so this reader finds it:
 - **Paragraphs:** blank lines separate paragraphs, and lines wrapped inside a paragraph are
   joined. A word hyphenated at a line end ("pen-" + "nies") is rejoined only if the book spells
   it whole somewhere else, since most hyphens left at line ends are real ("sea-" + "nymphs").
+  The ">" marks that start each line of a quoted block go first (:func:`_without_quote_marks`).
   An "[Illustration:" whose caption runs over blank lines is one paragraph, so cleanup leaves
   the whole caption out. A file with no chapter lines, and no titles a contents list names, is
   one chapter, titled by the book's title.
@@ -133,6 +134,14 @@ _ITALIC_MARK = re.compile(
     r"(?<!\w)_(?=[^\s_])|(?<=[^\s_])_(?!\w)|(?<=\d)_(?=[^\W\d_][^_]*(?<=[^\s_])_(?!\w))"
 )
 _RAISED_LETTERS = re.compile(r"(?<![^\W_])([^\W_]+)\^\{([^\W\d_](?:[^\W\d_]|[.'\u2019]){0,5})\}")
+# The marks a quoted line starts with (">", or "> >" and ">>" for a quote in a quote), and one
+# mark with the space around it. After them, a line of a letter goes on with a word, or with a
+# list's number and a word ("> 1. The ship").
+_QUOTE_MARKS = re.compile(r"(?P<marks>[ \t]*>(?:[ \t]?>)*)(?P<text>.*)")
+_QUOTE_MARK = re.compile(r"[ \t]*>[ \t]?")
+_STARTS_WITH_A_WORD = re.compile(
+    r"[\s\"'(\[*_\u201c\u2018\u00ab-]*(?:(?:\d{1,3}|[a-z])[.)]\s+)?(?:[^\W\d_]{2}|[AIOa]\s)"
+)
 # What raised letters after a number say, when they're part of it ("1^{st}", "2^{d}").
 _ORDINAL_ENDINGS = frozenset({"st", "nd", "rd", "th", "d"})
 # A letter on its own that raised letters shorten a word with ("y^{e}" is "the"), where
@@ -417,7 +426,8 @@ def _layout(
     paragraph: list[str] = []
 
     def end_paragraph() -> None:
-        joined = normalize_whitespace(_without_markup(_join_wrapped(paragraph, words)))
+        lines_read = _without_quote_marks(paragraph)
+        joined = normalize_whitespace(_without_markup(_join_wrapped(lines_read, words)))
         paragraph.clear()
         if joined:
             events.append(Block(joined))
@@ -536,6 +546,40 @@ class _Words:
         if self._words is None:
             self._words = frozenset(_WORD.findall(self._text.casefold()))
         return word.casefold() in self._words
+
+
+def _without_quote_marks(lines: Sequence[str]) -> list[str]:
+    """A paragraph's lines without the ">" that starts each line of a quoted block, as plain-text
+    letters and postings mark one ("> Dear Anna," / "> I am well."). Only here are the marks
+    plain to see: once the lines are joined, "> the ship had > 5 men aboard" may as well be
+    "more than five men", and text prep says a ">" before a number as "greater than".
+
+    A mark goes only where the line above or below has it too, so a comparison wrapped to the
+    start of a line stays. It goes only from a block that starts with a word, or most of whose
+    lines go on with one: in a list of limits ("> 65 years" / "> 75 years") each ">" means
+    something. Nothing but marks goes, so no word can be lost.
+    """
+    marks = [_QUOTE_MARKS.match(line) for line in lines]
+    depths = [0 if found is None else found["marks"].count(">") for found in marks]
+    unmarked = list(lines)
+    start = 0
+    while start < len(lines):
+        end = start
+        while end < len(lines) and depths[end]:
+            end += 1
+        block = range(start, end)
+        texts = [found["text"] for found in marks[start:end] if found is not None]
+        words = [_goes_on_with_a_word(text) for text in texts if text.strip()]
+        if len(block) > 1 and (words[:1] == [True] or 2 * sum(words) > len(words)):
+            for i in block:
+                shared = max(depths[j] for j in (i - 1, i + 1) if j in block)
+                unmarked[i] = _QUOTE_MARK.sub("", lines[i], count=min(depths[i], shared))
+        start = max(end, start + 1)
+    return unmarked
+
+
+def _goes_on_with_a_word(text: str) -> bool:
+    return _STARTS_WITH_A_WORD.match(text) is not None
 
 
 def _join_wrapped(lines: Sequence[str], words: _Words) -> str:

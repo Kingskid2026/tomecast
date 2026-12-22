@@ -59,6 +59,7 @@ from tomecast.language import normalize_language
 from tomecast.marks import folded, hyphens_spaced, normalised, speakable
 from tomecast.pronunciations import Pronunciations
 from tomecast.textprep_en import (
+    COMPARISON_SIGNS,
     CONSUMED_WORDS,
     NOT_SENTENCE_ENDS,
     NUMBERED_I_BEFORE,
@@ -132,7 +133,7 @@ _JOINED_LETTER = re.compile(r"(?<![^\W\d_'\u2019])[^\W\d_](?=[-\u2010\u2011][^\W
 # A title that is one letter, as a dictionary's sections are: "C", "Q.".
 _LETTER_TITLE = re.compile(r"\s*([^\W\d_])\.?\s*")
 # A title that is only a number, as a hymnal's or a book of poems' sections are: "998", "12.".
-_NUMBER_TITLE = re.compile(r"\s*(\d+)\.?\s*")
+_NUMBER_TITLE = re.compile(r"\s*(\d{1,15})\.?\s*")
 
 
 def _words(text: str) -> list[str]:
@@ -456,12 +457,15 @@ _SENTENCE_GAP = re.compile(
 # What may come between a sentence end and the number or word it starts with: opening quotes
 # and brackets, and signs the rules say as words ("-5", "$5", "~5", "#5", "'70s").
 _LEADING = _OPENERS + "-\u2212+~\u00b1\u2248$\u00a3\u20ac\u00a5#\u00a7\u2019"
-# "<" and ">" before a number, and a root sign the rules say as words: each starts a sentence as
-# a number does. Not a root sign before a letter ("\u221ax"), which stays as written.
+# A comparison sign before a number, and a root sign the rules say as words: each starts a
+# sentence as a number does. Not a root sign before a letter ("\u221ax"), which stays as written.
 _SIGN_THEN_ITS_NUMBER = re.compile(
-    r"[<>]=? ?[-\u2212$\u00a3\u20ac\u00a5]?\.?(?=\d)"
+    rf"(?P<comparison>(?:[<>]=?|=<|[{COMPARISON_SIGNS}]) ?"
+    r"[-+\u2212~\u00b1\u2248$\u00a3\u20ac\u00a5]*\.?(?=[\d\u00bc-\u00be\u2150-\u215e]))"
     r"|(?P<root>[\u221a\u221b] ?[(\[{]|\u221c ?[(\[{]?)"
 )
+# A letter's factorial, which a comparison after it goes on from: "n! > 2^n" is one sentence.
+_FACTORIAL = re.compile(r"(?<![^\W\d_])[^\W\d_]!$")
 _MARKED = re.compile(rf"{_SENTENCE_START}( *[^\w\s]*)([a-z]?)")
 # Three or more lowercase letters with a vowel ("y" counts after the first letter): "left",
 # "fly". Not "vv", "lbs" or "hrs".
@@ -516,6 +520,9 @@ def _mark_sentence_starts(text: str) -> str:
         sign = _SIGN_THEN_ITS_NUMBER.match(text, index)
         if sign is not None:
             index = sign.end()  # ">90% of them left", "\u221a(x) is odd"
+            before = text[max(0, match.start() - 2) : match.end("marks")]
+            if sign["comparison"] and _FACTORIAL.search(before) is not None:
+                continue
         first = text[index : index + 1]
         if not first.isalnum() or (first.islower() and (sign is None or not sign["root"])):
             continue

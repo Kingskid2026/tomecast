@@ -64,6 +64,14 @@ def phonemes() -> Callable[[str], str]:
         ("mild (< 10 mg)", "mild (less than ten milligrams)"),
         ("> 65", "greater than sixty-five"),
         ("MME BOVARY", "MADAME BOVARY"),
+        ("Mme. *** was there", "Madame was there"),
+        ("Children aged <3 years", "Children aged less than three years"),
+        ("a dose (\u22645 mg)", "a dose (less than or equal to five milligrams)"),
+        ("cosh u \u226f 1", "hyperbolic cosine u not greater than one"),
+        ("if price<cost then", "if price less than cost then"),
+        ("China > India", "China greater than India"),
+        ("y = 4sinh\u00b3 x", "y equals four hyperbolic sine cubed x"),
+        ("1,200 sqft of land", "one thousand two hundred square feet of land"),
     ],
 )
 def test_espeak_says_the_words_text_prep_means(
@@ -83,6 +91,9 @@ def test_espeak_says_the_words_text_prep_means(
         ("the nth time", "ˌɛntˌiːˈeɪtʃ"),  # "N T H"
         ("5 cm\u00b3 of water", "sˌiːˈɛm"),  # "C M"
         ("3 sq. ft.", "ˌɛskjˈuː"),  # "S Q"
+        ("a dose (\u22645 mg)", "lˈɛs fˈaɪv"),  # "less five": "or equal to" goes after a bracket
+        ("x \u226f 1", "ˈɛks wˈʌn"),  # "x one"
+        ("Mme. *** was there", "ˈæstɚɹˌɪsk"),  # "asterisk asterisk asterisk"
     ],
 )
 def test_espeak_garbles_these_as_written(

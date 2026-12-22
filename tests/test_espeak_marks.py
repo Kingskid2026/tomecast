@@ -438,7 +438,7 @@ def test_a_raised_number_in_prose_is_never_said_as_a_power_it_is_not(
             "fˈɔːɹtiːn wˈʌn mˈaɪnəs nˈaɪn twˈɛntifˈɔːɹ mˈaɪnəs twˈɛntiθɹˈiː fˈɪftiːn mˈaɪnəs "
             "wˈʌn sˈɪks mˈaɪnəs sˈɪks fˈaɪv zˈiəɹoʊ mˈaɪnəs θɹˈiː ˈeɪtiːn mˈaɪnəs ˈeɪtiːn θɹˈiː",
         ),
-        ("if \\(\\rho \\geqq P\\)", "ɡɹˈeɪɾɚɹ ɔːɹ ˈiːkwəl tə pˈiː"),
+        ("if \\(\\rho \\geqq P\\)", "ɡɹˈeɪɾɚ ðɐn ɔːɹ ˈiːkwəl tə pˈiː"),
         ("The optimum \\(x^{*}\\) is", "ˈɛks ˈæstɚɹˌɪsk ɪz"),
         ("the value x\\(^{-1}\\) here", "ˈɛks mˈaɪnəs wˈʌn hˈɪɹ"),
     ],

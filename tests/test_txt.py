@@ -1,5 +1,6 @@
 """Tests for the plain-text reader. Every file is built here from public-domain text."""
 
+import time
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -2926,6 +2927,106 @@ def test_a_file_too_large_to_read_safely_is_refused(
 
     with pytest.raises(InvalidEbookError, match="too large"):
         read_txt(_write(tmp_path, "word " * 1_000))
+
+
+# A quoted block, as plain-text letters write one (written for these tests). Its lines go on with
+# numbers, brackets and "a" too, and hold a comparison of their own.
+QUOTED_LINES = [
+    "I have thought about it, and there are only two things that I would say. The ship had",
+    "5 men aboard when she sailed in 1859, but the dose was > 5 mg for",
+    "3 days (as I wrote to you), and nobody saw",
+    "a light on the shore. If x > 2 or price > cost,",
+    "",
+    "write to me. She was lost at",
+    "10 o'clock.",
+]
+
+
+def _read_and_said(tmp_path: Path, paragraph: str) -> tuple[tuple[str, ...], str]:
+    """The paragraphs of a book that holds ``paragraph``, and all that is said of it."""
+    text = (
+        f"The Quoted Test\n\nCHAPTER I.\n\nIt was a cold night.\n\n{paragraph}\n\nThe end came.\n"
+    )
+    book = clean(read_txt(_write(tmp_path, text))).book
+    said = [chunk.text for chapter in plan_chunks(book, 400) for chunk in chapter]
+    return tuple(p for chapter in book.chapters for p in chapter.paragraphs), " ".join(said)
+
+
+@pytest.mark.parametrize("intro", ["", "He wrote this to her:\n", "He wrote this to her\n"])
+@pytest.mark.parametrize("mark", ["> ", ">", " > ", "> > ", ">> ", ">>"])
+def test_a_quoted_block_is_read_like_the_same_lines_without_their_marks(
+    tmp_path: Path, mark: str, intro: str
+) -> None:
+    quoted = "\n".join(mark + line for line in QUOTED_LINES)
+    plain = "\n".join(line for line in QUOTED_LINES if line)
+    paragraphs, said = _read_and_said(tmp_path, intro + quoted)
+    assert (paragraphs, said) == _read_and_said(tmp_path, intro + plain)
+    # Every word is there, and only the comparisons are said as one.
+    assert " ".join(plain.split()) in " ".join(paragraphs)
+    assert said.count("greater than") == 3
+    assert "The ship had five men aboard when she sailed in eighteen fifty-nine" in said
+    assert "the dose was greater than five milligrams for three days (as I wrote" in said
+
+
+def test_a_quote_in_a_quote_loses_each_lines_own_marks(tmp_path: Path) -> None:
+    paragraphs, _ = _read_and_said(
+        tmp_path, "> > Are you well?\n> > I am not.\n> Nor am I.\n> Write soon.\nHe did not."
+    )
+    assert "Are you well? I am not. Nor am I. Write soon. He did not." in paragraphs
+
+
+def test_a_quoted_list_loses_its_marks(tmp_path: Path) -> None:
+    paragraphs, said = _read_and_said(
+        tmp_path, "> 1. The ship sailed.\n> 2. She was lost.\n> (a) At sea.\n> 14 men died."
+    )
+    assert "1. The ship sailed. 2. She was lost. (a) At sea. 14 men died." in paragraphs
+    assert "greater than" not in said
+
+
+@pytest.mark.parametrize(
+    ("lines", "read", "spoken"),
+    [
+        # A list of limits: each sign means something.
+        (
+            "> 65 years\n> 75 years\n> 85 years",
+            "> 65 years > 75 years > 85 years",
+            "Greater than sixty-five years greater than seventy-five years greater than "
+            "eighty-five years",
+        ),
+        # A comparison that the line's end cut in two, once and twice.
+        (
+            "The valve opens when it is\n> 5 atm, as before.",
+            "The valve opens when it is > 5 atm, as before.",
+            "The valve opens when it is greater than five atm, as before.",
+        ),
+        (
+            "patients with a BMI of\n> 30 and a pressure\n> normal were not",
+            "patients with a BMI of > 30 and a pressure > normal were not",
+            "patients with a BMI of greater than thirty and a pressure greater than normal were "
+            "not",
+        ),
+        # One quoted line, whose mark text prep leaves silent.
+        ("> Dear Anna, I am well.", "> Dear Anna, I am well.", "> Dear Anna, I am well."),
+        # Not marks: an arrow, a tag and a line that only ends with one.
+        ("->one\n->two", "->one ->two", "->one ->two"),
+        ("<b>one</b>\n<i>two</i>", "<b>one</b> <i>two</i>", "<b>one</b> <i>two</i>"),
+    ],
+)
+def test_a_sign_that_is_no_quote_mark_stays(
+    tmp_path: Path, lines: str, read: str, spoken: str
+) -> None:
+    paragraphs, said = _read_and_said(tmp_path, lines)
+    assert read in paragraphs
+    assert spoken.casefold() in said.casefold()
+
+
+def test_a_long_quoted_block_is_read_in_time_that_grows_with_its_length(tmp_path: Path) -> None:
+    line = "> and the ship went on to the north with all her men\n"
+    started = time.perf_counter()
+    paragraphs, _ = _read_and_said(tmp_path, line * 20_000)
+    assert time.perf_counter() - started < 20
+    assert max(map(len, paragraphs)) == 20_000 * (len(line) - 2) - 1
+    assert not any(">" in paragraph for paragraph in paragraphs)
 
 
 def test_a_paragraph_of_tens_of_thousands_of_lines_is_joined(tmp_path: Path) -> None:
