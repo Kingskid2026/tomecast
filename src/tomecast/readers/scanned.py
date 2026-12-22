@@ -58,7 +58,10 @@ A scanned PDF's pages are pictures. Tomecast reads them like this:
    marker is (raised, or in marker brackets), or is set right under such a note
    (:func:`_page_notes`); the layout model calls the opening line of a paragraph at a page's
    foot a footnote now and then. Any other is the text's, read where it was printed: no box
-   is ever moved. Every word the model returns ends up in the book (tested).
+   is ever moved. A raised part the model wrote with nothing in its formula to raise
+   ("asserted\\(^{1}\\)") is then written as the number or the word it is ("asserted 1 that",
+   :func:`~tomecast.ocr_latex.raised_as_text`), never a power and never removed. Every word
+   the model returns ends up in the book (tested).
 """
 
 from __future__ import annotations
@@ -82,6 +85,7 @@ import pypdfium2.raw as pdfium_c
 
 from tomecast.book import MARKER_END, MARKER_START, Band, Role
 from tomecast.cleanup import carries_on
+from tomecast.ocr_latex import plain_text, raised_as_text
 from tomecast.readers.errors import InvalidEbookError
 from tomecast.readers.pdf import (
     _SECTION_NUMBER,
@@ -215,7 +219,8 @@ class OcrUnavailable(RuntimeError):
 
 class OcrProblem(InvalidEbookError):
     """Some pages couldn't be read cleanly (the model kept repeating itself on them, or
-    stopped before the end of a box, or a layout box cut its lines short)."""
+    stopped before the end of a box, or a layout box cut its lines short, or it wrote formula
+    markup that couldn't be turned into words)."""
 
     def __init__(self, message: str, pages: Sequence[int]) -> None:
         super().__init__(message)
@@ -626,6 +631,15 @@ class ReadResult:
     stopped: str | None = None  # why it was cut short (a loop, the token limit), if it was
     prompt_tokens: int = 0
     generated_tokens: int = 0
+    # Why the text may be garbled though the read ran to its end (formula markup the reader
+    # couldn't turn into words). Reading again wouldn't settle it, and could come back worse
+    # with nothing to show it, so the text is kept and its page named.
+    problem: str | None = None
+    # How many characters the model wrote, if the reader changed its text (it turned formula
+    # markup into plain text), else 0. A read is measured against its box's least on what the
+    # model wrote (:func:`short_reason`): markup that became fewer words isn't a read that
+    # stopped early, which would be read again and could be replaced with nothing to show it.
+    written: int = 0
 
 
 class BlockReader(Protocol):
@@ -679,9 +693,11 @@ def fewest_chars(region: Region, lines: int, line_height: float, full: float) ->
     return math.ceil(share * span)
 
 
-def short_reason(text: str, least: int) -> str | None:
-    """Why ``text`` is too short for a box that should hold ``least`` characters, or ``None``."""
-    written = len(text.strip())
+def short_reason(text: str, least: int, written: int = 0) -> str | None:
+    """Why ``text`` is too short for a box that should hold ``least`` characters, or ``None``.
+    ``written`` is how many characters the model wrote, if the reader changed its text
+    (:attr:`ReadResult.written`): that's what's measured, unless no text is left."""
+    written = max(len(text.strip()), written) if text.strip() else 0
     if written >= least:
         return None
     if not written:
@@ -755,7 +771,7 @@ class BlockText:
     line_height: float = 0.0
     seconds: float = 0.0
     attempts: int = 1
-    problem: str | None = None  # why the text may be incomplete
+    problem: str | None = None  # why the text may be incomplete or garbled
 
 
 def read_block(
@@ -783,7 +799,11 @@ def read_block(
     split. Where :func:`_split` has to cut through the ink (a skewed, noisy or faint
     paragraph, or a few lines with no gap near the middle), ``problem`` names it even if the
     halves read cleanly. If every stage fails, the most text read (a loop cut back to one
-    copy, the halves joined in reading order) is kept and ``problem`` says why.
+    copy, the halves joined in reading order) is kept and ``problem`` says why. A read that
+    ran to its end with a doubt its reader names (:attr:`ReadResult.problem`: formula markup
+    it couldn't turn into words) isn't a failed read: it's kept, never read again (a second
+    read can lose a sign or put numbers out of order with nothing to show it), and
+    ``problem`` names the doubt.
     """
     seconds = 0.0
     attempts = 0
@@ -802,24 +822,27 @@ def read_block(
 
     failed: list[tuple[str, str]] = []  # (text, problem) of each failed read
 
-    def accept(text: str, stopped: str | None) -> bool:
-        if stopped is not None:
-            failed.append((trim_loop(text), stopped))
+    def accept(result: ReadResult) -> bool:
+        if result.stopped is not None:
+            failed.append((trim_loop(result.text), result.stopped))
             return False
-        if (short := short_reason(text, least)) is not None:
-            failed.append((text.strip(), short))
+        if (short := short_reason(result.text, least, result.written)) is not None:
+            failed.append((result.text.strip(), short))
             return False
         return True
 
     for temperature in (0.0, RETRY_TEMPERATURE):
         result = attempt(pixels, temperature, limit)
-        if accept(result.text, result.stopped):
-            return result.text.strip(), seconds, attempts, None
+        if accept(result):
+            # A read that ran to its end is kept, even with a doubt the reader names
+            # (``problem``): that's flagged, not read again.
+            return result.text.strip(), seconds, attempts, result.problem
     split = _split(image, pixels)
     if split is not None:
         parts = _read_halves(lambda box: attempt(box, 0.0, limit), image, split, least, splits=1)
         if parts.loop is None and parts.short is None:
-            return parts.text, seconds, attempts, parts.cut  # read in full, unless cut
+            # Read in full, unless cut or a half has a doubt.
+            return parts.text, seconds, attempts, parts.cut or parts.doubt
         failed.append((parts.text, parts.loop or parts.short or ""))
     text, problem = max(failed, key=lambda item: len(item[0]))
     return text, seconds, attempts, problem
@@ -844,6 +867,8 @@ class _Parts(NamedTuple):
     loop: str | None  # the first loop, in reading order
     short: str | None  # a part (or the whole) has fewer characters than its share
     cut: str | None  # a part was cut through printed lines (:data:`CUT_THROUGH_LINES`)
+    doubt: str | None = None  # a part read in full has a doubt (:attr:`ReadResult.problem`)
+    written: int = 0  # characters the model wrote in the parts (:attr:`ReadResult.written`)
 
 
 def _read_halves(
@@ -867,12 +892,18 @@ def _read_halves(
     loops: list[str] = []
     shorts: list[str] = []
     cut = CUT_THROUGH_LINES if split.through else None
+    doubt: str | None = None
+    written: list[int] = []  # each part's characters as the model wrote them
     for half, share in zip(split.halves, _shares(image, split.halves), strict=True):
         part_least = math.ceil(least * share)
         result = read(half)
+        measure = 0
         if result.stopped is None:
             text = result.text.strip()
-            shorts += [reason] if (reason := short_reason(text, part_least)) else []
+            reason = short_reason(text, part_least, result.written)
+            shorts += [reason] if reason else []
+            doubt = doubt or result.problem
+            measure = result.written
         else:
             text = trim_loop(result.text)
             loops.append(result.stopped)
@@ -885,10 +916,15 @@ def _read_halves(
                     loops += [parts.loop] if parts.loop is not None else []
                     shorts += [parts.short] if parts.short is not None else []
                     cut = cut or parts.cut
+                    doubt = doubt or parts.doubt
+                    measure = parts.written
         texts.append(text)
+        if text:
+            written.append(max(len(text), measure))
     joined = "\n".join(text for text in texts if text)
-    short = short_reason(joined, least) or (shorts[0] if shorts else None)
-    return _Parts(joined, loops[0] if loops else None, short, cut)
+    measured = sum(written) + len(written) - 1 if written else 0
+    short = short_reason(joined, least, measured) or (shorts[0] if shorts else None)
+    return _Parts(joined, loops[0] if loops else None, short, cut, doubt, measured)
 
 
 def _shares(image: PageImage, boxes: Sequence[tuple[int, int, int, int]]) -> list[float]:
@@ -922,8 +958,8 @@ def read_together(
     )
     text = without_no_text_mark(result.text)
     lines = [line.strip() for line in text.splitlines() if line.strip()]
-    if result.stopped is not None or len(lines) != len(boxes):
-        return None
+    if result.stopped is not None or result.problem is not None or len(lines) != len(boxes):
+        return None  # a doubt goes on the box it's in: each is read on its own
     if any(len(line) < fewest for line, fewest in zip(lines, least, strict=False)):
         return None
     return lines, result.seconds
@@ -1712,6 +1748,14 @@ class OcrCache:
 
     ``key`` names what the pages were read with (the PDF, the models, the settings). A folder
     holding pages read some other way is emptied first.
+
+    A page saved by this build is marked as plain text already and loaded as saved: a second
+    pass could read the "$" pair an escaped "\\$x\\$" left as math, or find markup the first
+    pass's output only looks like. A page saved without the mark, by a build that left the
+    model's LaTeX in, goes through :func:`~tomecast.ocr_latex.plain_text` as it's loaded, so
+    it's spoken without it, even if that build had the same pipeline version (two changes
+    merged with the same number). A block with markup that can't be turned into words keeps
+    the rest as plain text and is flagged, as a fresh read of it would be.
     """
 
     def __init__(self, folder: Path, key: str) -> None:
@@ -1736,10 +1780,34 @@ class OcrCache:
             result = ScannedPage.from_json(data)
         except (OSError, ValueError):
             return None
-        return result if result.page == page else None
+        if result.page != page:
+            return None
+        if isinstance(data, dict) and data.get(_PLAIN_TEXT) is True:
+            return result
+        return _without_markup(result)
 
     def put(self, result: ScannedPage) -> None:
-        _write_atomic(self._path(result.page), json.dumps(result.to_json(), ensure_ascii=False))
+        """Save ``result``, whose text the reader already turned into plain text."""
+        data = {**result.to_json(), _PLAIN_TEXT: True}
+        _write_atomic(self._path(result.page), json.dumps(data, ensure_ascii=False))
+
+
+# In a cached page saved by a build that turns LaTeX into plain text as it reads.
+_PLAIN_TEXT = "plain_text"
+
+
+def _without_markup(page: ScannedPage) -> ScannedPage:
+    """``page`` with any LaTeX left in its text turned into plain text. A block with markup
+    that couldn't be turned into words keeps the rest as plain text and is flagged
+    (:attr:`~tomecast.ocr_latex.PlainText.problem`), as the reader flags such a read now:
+    reading it again could come back worse, with nothing to show it."""
+    blocks = []
+    for block in page.blocks:
+        plain = plain_text(block.text)
+        if plain.text != block.text or plain.unresolved:
+            block = replace(block, text=plain.text, problem=block.problem or plain.problem)
+        blocks.append(block)
+    return replace(page, blocks=tuple(blocks))
 
 
 def cache_key(pdf: Path, settings: Iterable[str]) -> str:
@@ -1886,8 +1954,9 @@ class ScannedText:
             raise OcrProblem(
                 f"Some pages couldn't be read cleanly ({which}): the OCR model kept repeating "
                 "itself or stopped early, or couldn't read printed lines the layout model left "
-                "out, or read part of the lines its box cut short apart from the rest, so text may "
-                "be missing or out of order there",
+                "out, or read part of the lines its box cut short apart from the rest, or wrote "
+                "formula markup that couldn't be turned into words, so text may be missing, out "
+                "of order or garbled there",
                 flagged,
             )
 
@@ -1942,7 +2011,7 @@ class Furniture:
         seen: dict[str, set[int]] = {}
         for page in pages:
             for block in page.blocks:
-                text = without_no_text_mark(block.text).strip()
+                text = raised_as_text(without_no_text_mark(block.text)).strip()
                 if not text or "\n" in text:
                     continue
                 key, number = head_key(text)
@@ -2122,6 +2191,15 @@ def page_blocks(
         or [0.0]
     )
     labelled, rests = _page_notes(page)
+    # A raised part the OCR LaTeX reader left in marker brackets for the note finder
+    # ("asserted\\(^{1}\\)") is plain text from here: spoken as the number it is, never removed.
+    page = replace(
+        page,
+        blocks=tuple(
+            replace(block, text=raised_as_text(block.text)) if MARKER_START in block.text else block
+            for block in page.blocks
+        ),
+    )
     blocks: list[_PageBlock] = []
     numerals: list[_PageBlock] = []  # lone capital numerals in header and footer boxes
     column_starts: set[int] = set()  # id() of the first block of each column
@@ -2200,13 +2278,15 @@ _RAISED = rf"\^\s*\{{?\s*(\d{{1,3}}|[a-z]|{_ANY_SYMBOL})\s*\}}?"
 # it's put in marker brackets, so cleanup knows it for a label (see _mark_run_in_label).
 _RUN_IN_LABEL = re.compile(r"^\s*(\d{1,3})(?=[\"'\u2018\u201c]?[A-Z\u00c0-\u00d6\u00d8-\u00de])")
 # A note's label at the start of a box's text, before the note's words: raised in LaTeX
-# ("\(^{1}\) See", "$^{a}$ See", "^{2} See"), a raised number ("¹ See"), a number ("1 See",
+# ("\(^{1}\) See", "$^{a}$ See", "^{2} See") or in marker brackets (as the OCR LaTeX reader
+# writes "\(^{1}\)"), a raised number ("¹ See"), a number ("1 See",
 # "12. See", "3) See", "[2] See", "(2) See", or run into a capital, "1See", as a text layer
 # writes a raised one and the OCR LaTeX reader a raised one that starts a line), or one or
 # two symbols ("* See", "†See", "[*] See", "** See"). The group is the label. Symbols
 # spaced out or three in a row ("* * *", "***") are a break between sections, not a label.
 _LABELS = (
     re.compile(rf"^\s*(?:\\\(|\$)\s*(?:\{{\s*\}})?\s*{_RAISED}\s*(?:\\\)|\$)\s*(?=\S)"),
+    re.compile(rf"^\s*{MARKER_START}\s*(\d{{1,3}}|[a-z]|{_ANY_SYMBOL})\s*{MARKER_END}\s*(?=\S)"),
     re.compile(rf"^\s*{_RAISED}\s*(?=\S)"),
     re.compile(rf"^\s*([{_SUPERSCRIPTS}]+)\s*(?=\S)"),
     re.compile(r"^\s*(\d{1,3})[.)]?\s+(?=\S)"),

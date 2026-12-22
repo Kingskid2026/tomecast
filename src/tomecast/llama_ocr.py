@@ -10,6 +10,11 @@ the text as it grows and can stop a model that has started repeating itself: clo
 connection makes llama-server stop generating. Without streaming, a loop would run on to the
 token limit, which on a CPU can take minutes.
 
+:func:`~tomecast.ocr_latex.plain_text` turns the LaTeX the model sometimes writes for
+fractions, accents and formulas ("9.30\\(\\frac{1}{2}\\)") into plain text ("9.30½") before a
+reply is returned, so the voice never reads markup out. Markup it can't turn into words is
+the read's ``problem``: the text is kept as read, and its page flagged.
+
 :func:`minicpm_ocr` gives the pinned model files (:mod:`tomecast.manifest`), and refuses
 cleanly if they or the server program aren't installed.
 """
@@ -23,6 +28,7 @@ from typing import Any
 
 from tomecast import downloads, manifest
 from tomecast.engines.llamacpp import LlamaServer, LlamaServerError, ServerConfig
+from tomecast.ocr_latex import plain_text
 from tomecast.readers.scanned import Crop, OcrUnavailable, ReadResult
 
 PROMPT = "Text Recognition:"  # MiniCPM-OCR's prompt for a block of text
@@ -124,10 +130,17 @@ class LlamaOcrReader:
         stopped = reply.stopped
         if stopped is None and reply.finish == "length":
             stopped = "it reached the token limit"
+        plain = plain_text(reply.text)
         return ReadResult(
-            text=reply.text,
+            text=plain.text,
             seconds=reply.seconds,
             stopped=stopped,
+            # Markup it couldn't turn into words: the read is kept and its page named, not
+            # read again. A warmer read or the box's halves can lose a sign or put numbers out
+            # of order, and nothing would show it.
+            problem=plain.problem,
+            # A read is measured on what the model wrote, as before its markup was plain text.
+            written=len(reply.text.strip()) if plain.text != reply.text else 0,
             prompt_tokens=reply.prompt_tokens,
             generated_tokens=reply.generated_tokens,
         )

@@ -461,6 +461,12 @@ _DOTTED_RUN = re.compile(
     rf"|(?:,?\s+(?:and|or)\s+|,\s*)\d+\.\d+{_NUMBER_END})*"
 )
 _RUN_NUMBER = re.compile(r"\d+(?:\.(?P<m>\d+))?")
+# A dotted time with half a minute or so printed after it: "at 9.30½" (O. Henry). It's a time
+# only where a plain "9.30" would be one (_is_dotted_time).
+_DOTTED_TIME_AND_FRACTION = re.compile(
+    rf"(?<![\w:.,]){_NOT_MONEY_OR_NEGATIVE}(?P<h>\d{{1,2}})\.(?P<m>[0-5]\d)"
+    r"(?P<v>[\u00bc-\u00be\u2150-\u215e])(?!\w|[.,]\d)"  # the vulgar fractions
+)
 _DASH_JOIN = re.compile(r"\s*[-\u2013\u2014]\s*")
 _HOUR_AND_MINUTES = re.compile(r"(?:1\d|2[0-3]|[1-9])\.[0-5]\d")
 _MERIDIEM_AFTER = re.compile(r"\s?[ap]\.?\s?m\b", re.I)
@@ -596,6 +602,15 @@ def _times(text: str) -> str:
                 spoken.append(clock(hour, minute))
         return "".join(spoken)
 
+    def with_fraction(match: re.Match[str]) -> str:
+        hour, minute = int(match["h"]), int(match["m"])
+        if not _could_be_a_time(f"{hour}.{match['m']}"):
+            return match.group(0)
+        if not _is_dotted_time(match.string, match.start(), match.end()):
+            return match.group(0)
+        return f"{clock(hour, minute)} and {_and_a_fraction(*_vulgar_value(match['v']))}"
+
+    text = _DOTTED_TIME_AND_FRACTION.sub(with_fraction, text)
     # Dotted times first, so that "8.45 to 9.30 p.m." is read as one range; the "9.30 p.m."
     # at its end is then left for the step after.
     text = _DOTTED_RUN.sub(dotted, text)

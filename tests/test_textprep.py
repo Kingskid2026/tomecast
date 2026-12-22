@@ -1620,6 +1620,26 @@ def test_dotted_ranges_and_lists_are_read_one_way(written: str, spoken: str) -> 
 @pytest.mark.parametrize(
     ("written", "spoken"),
     [
+        # O. Henry's "at the Reverend's at 9.30½" (The Four Million, 1906), once a scan's OCR
+        # gives it plainly: it was "nine point three zero one half".
+        ("under the wire at the Reverend's at 9.30½. She's up",
+         "under the wire at the Reverend's at nine thirty and a half. She's up"),
+        ("at 8.45¼ he left", "at eight forty-five and a quarter he left"),
+        ("9.30½ in the morning", "nine thirty and a half in the morning"),
+        # Only where a plain "9.30" would be a time.
+        ("It was 9.30½ inches.", "It was nine point three zero one half inches."),
+        ("look at 3.14½ and", "look at three point one four one half and"),
+    ],
+)  # fmt: skip
+def test_a_dotted_time_with_a_fraction_after_it(written: str, spoken: str) -> None:
+    prepared = prep_text(written)
+    assert prepared == spoken
+    assert words_lost(written, prepared, english.consumed_words) == []
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
         # Money is never a time, whatever comes after it: the times step ran first and left
         # "$eight o'clock", which the money step couldn't read.
         ("He earned $8.00 in the morning and $5.00 at night.",

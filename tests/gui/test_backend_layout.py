@@ -928,10 +928,10 @@ def test_a_scan_read_with_ocr_is_read_again_with_the_pages_ocr_read(
     before = _chapter_words(backend)
     words = " ".join(before)  # what the model read of page 3 is kept, between the others
     assert words.startswith(f"{title} {SCANNED[0]}") and words.endswith(SCANNED[2])
-    unread = "Scanned page 3 couldn't be read in full."
+    unread = "Scanned page 3 couldn't be read cleanly."
     assert backend._raw_book is not None and unread in backend._raw_book.warnings
     banner = backend.errorMessage
-    assert banner.startswith("Tomecast couldn't read all of the text on 1 of the 4 pages")
+    assert banner.startswith("Tomecast couldn't read all of the text cleanly on 1 of the 4 pages")
 
     backend.setAiLayout(True)
     assert backend.aiLayout is True

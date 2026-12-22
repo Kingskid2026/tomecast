@@ -4151,7 +4151,7 @@ def test_a_page_read_only_in_part_is_named_and_its_text_kept(
 
     out = capsys.readouterr().out
     # Named before the voice starts, and again in the notes at the end.
-    note = "Note: Scanned page 2 couldn't be read in full.\n"
+    note = "Note: Scanned page 2 couldn't be read cleanly.\n"
     assert out.count(note) == 2
     assert out.index(note) < out.index("Converting “A Scan”")
     spoken = " ".join(FakeKokoro.texts)

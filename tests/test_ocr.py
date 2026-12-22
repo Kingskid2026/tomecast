@@ -400,7 +400,7 @@ def test_a_page_read_only_in_part_keeps_its_text_and_is_named(tmp_path: Path) ->
     )
     assert result.unread == (1,) and seen[-1].unread == (1,)
     assert result.book is not None
-    assert result.book.warnings[-1] == "Scanned page 2 couldn't be read in full."
+    assert result.book.warnings[-1] == "Scanned page 2 couldn't be read cleanly."
     spoken = _spoken(result.book)
     assert "pennies" in spoken and "howl" in spoken and "and the" in spoken
     # Without accepting it, the library still refuses a page read only in part.
@@ -456,7 +456,7 @@ def test_a_page_of_text_the_layout_model_took_for_a_picture_is_read(
         assert _words(_spoken(result.book)) == _words(f"{PAGES[0]} {_TWELVE} {PAGES[2]}")
     else:
         assert result.unread == (1,) and seen[-1].unread == (1,)
-        assert result.book.warnings == ("Scanned page 2 couldn't be read in full.",)
+        assert result.book.warnings == ("Scanned page 2 couldn't be read cleanly.",)
         assert _words(_spoken(result.book)) == _words(f"{PAGES[0]} {PAGES[2]}")
 
     (tmp_path / "blank").mkdir()
@@ -508,13 +508,13 @@ def test_without_the_layout_model_ocr_is_refused_clearly(tmp_path: Path) -> None
 
 
 def test_pages_read_in_part_are_named_for_people() -> None:
-    assert ocr.unread_warning([11]) == "Scanned page 12 couldn't be read in full."
+    assert ocr.unread_warning([11]) == "Scanned page 12 couldn't be read cleanly."
     assert ocr.unread_warning([11, 95, 96]) == (
-        "3 scanned pages couldn't be read in full: 12, 96 and 97."
+        "3 scanned pages couldn't be read cleanly: 12, 96 and 97."
     )
     assert ocr.unread_banner([11, 95, 96], 192) == (
-        "Tomecast couldn't read all of the text on 3 of the 192 pages (12, 96 and 97), so some "
-        "of it may be missing. Every other page is here."
+        "Tomecast couldn't read all of the text cleanly on 3 of the 192 pages (12, 96 and 97), "
+        "so some of it may be missing or garbled. Every other page is here."
     )
     assert "on 1 of the 10 pages (page 4)" in ocr.unread_banner([3], 10)
     assert ocr.layout_failed_warning([11, 95, 96]) == (

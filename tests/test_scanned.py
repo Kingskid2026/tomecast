@@ -33,6 +33,7 @@ from pdf_factory import (
 
 from tomecast.book import MARKER_END, MARKER_START, Band, Role
 from tomecast.cleanup import CleanupOptions, clean
+from tomecast.ocr_latex import plain_text, raised_as_text
 from tomecast.readers.errors import InvalidEbookError, ScannedPdfError
 from tomecast.readers.pdf import read_pdf
 from tomecast.readers.pdf_layout import Label, Region, label_role
@@ -162,6 +163,24 @@ class FakeReader:
         self.calls.append((crop, max_tokens, temperature))
         text = self.replies.pop(0)
         return ReadResult(text, 2.0, stopped=guard(text))
+
+
+class LatexReader(FakeReader):
+    """A :class:`FakeReader` whose replies go through plain_text, as LlamaOcrReader's do:
+    markup it can't turn into words is the read's ``problem``."""
+
+    def read(
+        self,
+        crop: Crop,
+        *,
+        max_tokens: int,
+        temperature: float,
+        guard: Callable[[str], str | None],
+    ) -> ReadResult:
+        result = super().read(crop, max_tokens=max_tokens, temperature=temperature, guard=guard)
+        plain = plain_text(result.text)
+        written = len(result.text.strip()) if plain.text != result.text else 0
+        return replace(result, text=plain.text, problem=plain.problem, written=written)
 
 
 class FakeDetector:
@@ -730,6 +749,92 @@ def test_a_block_that_keeps_looping_keeps_its_text_and_flags_a_problem() -> None
         2,
         "it kept repeating 'and the'",
     )
+
+
+# The eighth review of #160: a greedy read with markup left over was read again, warmer and
+# then in halves, and the halves' text kept with no flag, though it was worse: Dickson's
+# synthetic division came back with minus nine as "-9", said "to nine", the divisor and the label
+# moved, and a rule read as a fraction bar. A read with a doubt is kept and named instead.
+_GREEDY_TABLE = (
+    "(14) \\(\\begin{array}{ccccc}1 & -9 & 24 \\\\ \\Wobbly 0 & -3 & 18\\end{array}\\) "
+    "\\(\\begin{array}{c}3 \\\\ (\\text{divisor})\\end{array}\\)"
+)
+_HALVES_TABLE = ["1 -9 24 3", "(14) (\u22121 6)/(0 \u22123 18) (divisor)"]
+
+
+def test_a_read_with_markup_left_is_kept_and_flagged_not_read_again() -> None:
+    image = _lines_image(4, height=6, gap=4)
+    box = (0, 0, image.width, image.height)
+    reader = LatexReader([_GREEDY_TABLE, _GREEDY_TABLE, *_HALVES_TABLE])
+    text, seconds, attempts, problem = read_block(reader, image, box, 500)
+    assert (seconds, attempts) == (2.0, 1) and len(reader.replies) == 3  # read once
+    assert text == plain_text(_GREEDY_TABLE).text
+    numbers = re.findall(r"[\u2212-]?\d+", text)
+    assert numbers == ["14", "1", "\u22129", "24", "0", "\u22123", "18", "3"]  # signs and order
+    assert problem == "it wrote formula markup that couldn't be turned into words (\\Wobbly)"
+    # On a page, the page is flagged: loud, not silent.
+    page = ScannedPage(0, (_block(text, problem=problem),))
+    with pytest.raises(OcrProblem, match="formula markup"):
+        ScannedText({0: page})
+
+
+def test_a_doubt_after_a_loop_or_in_a_half_is_named() -> None:
+    image = _lines_image(4, height=6, gap=4)
+    box = (0, 0, image.width, image.height)
+    # The greedy read loops; the warmer one runs to its end with markup left: kept, named.
+    reader = LatexReader([LOOP, "So \\(\\Wobble\\) Della did it."])
+    text, _, attempts, problem = read_block(reader, image, box, 500)
+    assert (text, attempts) == ("So Wobble Della did it.", 2)
+    assert problem is not None and "\\Wobble" in problem
+    # Both whole reads loop; a half with markup left is kept, and the box named.
+    reader = LatexReader([LOOP, LOOP, "One dollar \\(\\Wobble\\) and", "eighty-seven cents."])
+    text, _, attempts, problem = read_block(reader, image, box, 500)
+    assert (text, attempts) == ("One dollar Wobble and\neighty-seven cents.", 4)
+    assert problem is not None and "\\Wobble" in problem
+
+
+def test_header_and_footer_lines_with_markup_left_are_read_on_their_own() -> None:
+    image = _lines_image(3)
+    boxes = [(0, 3, 30, 10), (0, 21, 30, 28)]
+    assert read_together(LatexReader(["THE \\(\\Wobble\\) MAGI\n[16]"]), image, boxes) is None
+    assert read_together(LatexReader(["THE \\(\\gamma\\) MAGI\n[16]"]), image, boxes) == (
+        ["THE γ MAGI", "[16]"],
+        2.0,
+    )
+
+
+# The ninth review of #160: a read was measured against its box's least on its plain text, not
+# on what the model wrote, as main measured it. A box whose markup became fewer words counted
+# as "stopped early" and was read again, warmer and then in halves, and a clean second read
+# replaced the first with no flag: the eighth review's silent replacement, another way.
+_ACCENTS = "\\(\\hat{a}\\) \\(\\hat{e}\\) \\(\\hat{i}\\) \\(\\hat{o}\\) \\(\\hat{u}\\)"
+
+
+def test_a_read_is_measured_on_what_the_model_wrote() -> None:
+    image = _lines_image(4, height=6, gap=4)
+    box = (0, 0, image.width, image.height)
+    plain = plain_text(_ACCENTS).text
+    assert len(plain) < 30 <= len(_ACCENTS)  # short as plain text, not as the model wrote it
+    reader = LatexReader([_ACCENTS, "something else", "read", "again"])
+    text, _, attempts, problem = read_block(reader, image, box, 500, least=30)
+    assert (text, attempts, problem) == (plain, 1, None)  # read once, kept
+    # Too short as written too: read again, as on main.
+    reader = LatexReader([_ACCENTS, _ACCENTS, _ACCENTS, _ACCENTS])
+    *_, attempts, problem = read_block(reader, image, box, 500, least=3 * len(_ACCENTS))
+    assert attempts == 4 and problem is not None and "stopped early" in problem
+    # Markup that became no text at all is still a read of nothing.
+    reader = LatexReader(["\\(\\quad\\)", "So Della did it, and that was all she could do."])
+    text, _, attempts, problem = read_block(reader, image, box, 500, least=5)
+    assert (text, attempts, problem) == ("So Della did it, and that was all she could do.", 2, None)
+
+
+def test_halves_are_measured_on_what_the_model_wrote() -> None:
+    image = _lines_image(4, height=6, gap=4)
+    box = (0, 0, image.width, image.height)
+    reader = LatexReader([LOOP, LOOP, _ACCENTS, _ACCENTS])
+    text, _, attempts, problem = read_block(reader, image, box, 500, least=2 * len(_ACCENTS))
+    assert attempts == 4 and problem is None
+    assert text == f"{plain_text(_ACCENTS).text}\n{plain_text(_ACCENTS).text}"
 
 
 TWINKLE = "Twinkle, twinkle, " * 30  # a refrain the book really repeats: the model loops on it
@@ -2165,6 +2270,113 @@ def test_the_cache_is_emptied_when_the_settings_change(tmp_path: Path) -> None:
     assert broken.get(4) is None
 
 
+def test_a_cached_page_with_latex_in_it_is_spoken_without_it(tmp_path: Path) -> None:
+    """A page saved by a build that left MiniCPM-OCR's LaTeX in (an older one, or another
+    change merged with the same pipeline version) is turned into plain text as it's loaded,
+    and flagged (not read again) if some markup can't be turned into words."""
+    cache = OcrCache(tmp_path / "cache", "key")
+    reply = "under the wire at the Reverend's at 9.30\\(\\frac{1}{2}\\). She's up"
+    _put_as_an_older_build(
+        tmp_path / "cache", ScannedPage(4, (_block(reply), _block("So Della did it.")), seconds=3.0)
+    )
+    loaded = OcrCache(tmp_path / "cache", "key").get(4)
+    assert loaded is not None
+    assert [block.text for block in loaded.blocks] == [
+        "under the wire at the Reverend's at 9.30½. She's up",
+        "So Della did it.",
+    ]
+    assert loaded.seconds == 3.0
+    # Markup that can't be turned into words: the rest is plain text, and the block flagged,
+    # as a fresh read is (not read again, which could come back worse).
+    _put_as_an_older_build(tmp_path / "cache", ScannedPage(5, (_block("by \\(\\Wobble\\) here"),)))
+    flagged = cache.get(5)
+    assert flagged is not None and [block.text for block in flagged.blocks] == ["by Wobble here"]
+    assert (
+        flagged.problem == "it wrote formula markup that couldn't be turned into words (\\Wobble)"
+    )
+    # A formula that never closes: what follows can't be told for math or prose. Flagged.
+    unclosed = "We have \\(x + 1 and then it's the well-known case of O'Brien's men."
+    _put_as_an_older_build(tmp_path / "cache", ScannedPage(6, (_block(unclosed),)))
+    loaded = cache.get(6)
+    assert loaded is not None and loaded.problem is not None and "(\\()" in loaded.problem
+    assert loaded.blocks[0].text == unclosed.replace("\\(", "")
+    # A problem the block had already is kept.
+    looped = ScannedPage(7, (_block("by \\(\\Wobble\\) here", problem="it kept repeating"),))
+    _put_as_an_older_build(tmp_path / "cache", looped)
+    again = cache.get(7)
+    assert again is not None and again.problem == "it kept repeating"
+
+
+def _put_as_an_older_build(folder: Path, page: ScannedPage) -> None:
+    """Save ``page`` as a build that didn't turn LaTeX into plain text did: unmarked."""
+    (folder / f"page-{page.page + 1:05d}.json").write_text(
+        json.dumps(page.to_json(), ensure_ascii=False), "utf-8"
+    )
+
+
+def test_a_page_this_build_cached_is_loaded_as_it_was_saved(tmp_path: Path) -> None:
+    """Its text is plain already. A second pass could change it: the "$" pair an escaped
+    "\\$x\\$" left would be read as math, and the dollars lost."""
+    cache = OcrCache(tmp_path / "cache", "key")
+    read = plain_text("it cost \\$x\\$ and \\$y\\$ then, \\frac\\){\\sqrt#")
+    assert read.text == "it cost $x$ and $y$ then, \\frac{\\sqrt#" and not read.unresolved
+    page = ScannedPage(4, (_block(read.text),), seconds=2.0)
+    cache.put(page)
+    assert OcrCache(tmp_path / "cache", "key").get(4) == page
+
+
+def test_a_raised_number_ending_a_reply_is_spoken_as_the_number(tmp_path: Path) -> None:
+    """The math ends the reply, so nothing follows it: the number, a word of its own, neither
+    a power that would be spoken "axiom dot one" nor a marker that's taken out."""
+    path = build_pdf(tmp_path / "scan.pdf", [_scan()])
+    read = "John Stuart Mill asserted that every definition contains an axiom.\\(^{1}\\)"
+    pages = {0: ScannedPage(0, (_block(plain_text(read).text, (54, 400, 378, 594)),))}
+    for options in (None, CleanupOptions.keep_everything()):
+        spoken = _spoken(path, ScannedText(pages), options)
+        assert "Mill asserted that every definition contains an axiom. 1" in spoken
+        assert "^" not in spoken and MARKER_START not in spoken
+
+
+@pytest.mark.parametrize(
+    ("read", "said"),
+    [
+        # A footnote marker the model raised with nothing to raise can't be told from a power:
+        # it's the number, never removed and never run into the word before it.
+        (
+            "John Stuart Mill asserted\\(^{1}\\) that every definition contains an axiom.",
+            "John Stuart Mill asserted 1 that every definition contains an axiom.",
+        ),
+        # The sixth and seventh reviews: these were said as powers ("lived in to the power of
+        # one", "et al squared"), taken out as markers ("120 cm"), or lost digits ("diary
+        # two"). Each is the number the model raised.
+        (
+            "The house he lived in\\(^{1}\\) is still there.",
+            "The house he lived in 1 is still there.",
+        ),
+        (
+            "John Stuart Mill asserted \\( ^{1} \\) that every definition contains an axiom.",
+            "John Stuart Mill asserted 1 that every definition contains an axiom.",
+        ),
+        ("There were 300 men\\(^{1}\\) in the army.", "There were 300 men 1 in the army."),
+        (
+            "As Smith et al\\(^{2}\\) showed, a plate of 6 in\\(^{2}\\) holds 10\\(^{6}\\) grains.",
+            "As Smith et al 2 showed, a plate of 6 in 2 holds 10 6 grains.",
+        ),
+        (
+            "It is 120 cm\\(^{4}\\), as he wrote (in his diary)\\(^{12}\\) in 1859\\(^{1}\\).",
+            "It is 120 cm 4, as he wrote (in his diary) 12 in 1859 1.",
+        ),
+    ],
+)
+def test_a_raised_number_the_model_wrote_alone_is_spoken_as_the_number(
+    tmp_path: Path, read: str, said: str
+) -> None:
+    path = build_pdf(tmp_path / "scan.pdf", [_scan()])
+    pages = {0: ScannedPage(0, (_block(plain_text(read).text, (54, 400, 378, 594)),))}
+    for options in (None, CleanupOptions(footnotes="end"), CleanupOptions.keep_everything()):
+        assert said in _spoken(path, ScannedText(pages), options)
+
+
 def test_the_cache_key_names_the_pdf_the_pipeline_and_the_settings(tmp_path: Path) -> None:
     path = _three_scans(tmp_path)
     key = cache_key(path, ["model=abc", "scale=2.0"])
@@ -2771,7 +2983,8 @@ def test_a_marker_in_marker_brackets_keeps_a_note_out_of_a_word_split_over_the_p
     word, hyphenated over the page: it's left out by default and read at the chapter's end
     on request, and the word is joined whole. (On Science and Hypothesis, page 16, with the
     marker missed, "re-" / "1 Logic, c. viii.…" / "flections" was spoken "re-one Logic…
-    flections".)"""
+    flections".) The marker itself is then spoken as the number it is ("asserted 1 that"):
+    nothing tells it from a power the model raised with nothing to raise."""
     above = (
         f"John Stuart Mill asserted{MARKER_START}1{MARKER_END} that every definition "
         "contains an axiom. Other definitions may give rise to no less important re-"
@@ -2783,7 +2996,7 @@ def test_a_marker_in_marker_brackets_keeps_a_note_out_of_a_word_split_over_the_p
     assert page_blocks(pages[0], PAGE_HEIGHT)[-1].role is Role.FOOTNOTE
     path = build_pdf(tmp_path / "bracketed.pdf", [_scan(), _scan()])
     text = (
-        "John Stuart Mill asserted that every definition contains an axiom. Other definitions "
+        "John Stuart Mill asserted 1 that every definition contains an axiom. Other definitions "
         "may give rise to no less important reflections, such as, for example, that of the "
         "equality of two figures."
     )
@@ -2793,6 +3006,98 @@ def test_a_marker_in_marker_brackets_keeps_a_note_out_of_a_word_split_over_the_p
     paragraphs = [p for c in book.chapters for p in c.paragraphs]
     assert paragraphs[0] == text  # the note read after it, without its label
     assert _words(paragraphs[1]) == _words(note.removeprefix("1 "))
+
+
+_LOGIC = "Logic, c. viii., cf. Definitions."
+
+
+@pytest.mark.parametrize(
+    ("marker", "note", "at_the_end"),
+    [
+        ("\\(^{1}\\)", f"\\(^{{1}}\\) {_LOGIC}", _LOGIC),
+        ("\\( ^{1} \\)", f"\\(^{{1}}\\){_LOGIC}", _LOGIC),
+        ("\\(^{a}\\)", f"\\( ^{{a}} \\) {_LOGIC}", f"a {_LOGIC}"),
+        ("\\(^{\\dagger}\\)", "\\( ^{\\dagger} \\) See Appendix, p. 136.", "See Appendix, p. 136."),
+        ("\\(^{1}\\)", "\\(^{1}\\)\u201cLogic,\u201d c. viii.", "\u201cLogic,\u201d c. viii."),
+    ],
+)
+def test_a_note_the_model_raised_is_found_as_in_its_reply_and_its_marker_is_spoken(
+    tmp_path: Path, marker: str, note: str, at_the_end: str
+) -> None:
+    """A formula of nothing but a raised label, as plain_text leaves it (in marker brackets),
+    proves the note as the reply's own markup did, for a letter or a mark too, and so does
+    the note's raised label. The note is left out by default; the marker is then spoken as
+    the number or the mark it is. With notes at the chapter's end, the note is read there
+    and its label taken off, as cleanup takes off any note's (a letter is no label to it).
+    A label written right before a quote ("1\u201cLogic") is a proven note's run-in label,
+    which the reader puts in marker brackets for cleanup."""
+    text = f"John Stuart Mill asserted{marker} that every definition contains an axiom."
+    for read in (lambda reply: reply, lambda reply: plain_text(reply).text):
+        page = _noted_page(0, (read(text), *_TEXT), (read(note), *_NOTE))
+        assert page_blocks(page, PAGE_HEIGHT)[-1].role is Role.FOOTNOTE
+    path = build_pdf(tmp_path / "noted.pdf", [_scan()])
+    raised = raised_as_text(plain_text(marker).text)
+    said = f"John Stuart Mill asserted{' ' if raised[0].isalnum() else ''}{raised} that every"
+    for options in (None, CleanupOptions.keep_everything()):
+        spoken = _spoken(path, ScannedText({0: page}), options)
+        assert said in spoken and MARKER_START not in spoken
+        assert ("Logic" in spoken or "Appendix" in spoken) == (options is not None)
+    spoken = _spoken(path, ScannedText({0: page}), CleanupOptions(footnotes="end"))
+    assert said in spoken and spoken.split("\n")[-1] == at_the_end
+
+
+@pytest.mark.parametrize(
+    ("body", "foot"),
+    [
+        (
+            "The optimum \\(x^{*}\\) is where the curve turns, and the firm stops there.",
+            "* Every firm in the market sets its price the same way.",
+        ),
+        (
+            "The price \\(p^*\\) is where the curve turns, and the firm stops there.",
+            "\u2217 Every firm in the market sets its price the same way.",
+        ),
+        (
+            "The product \\(x \\star y\\) and the word\\(\\star\\) are both here.",
+            "* Every firm in the market sets its price the same way.",
+        ),
+        (  # the ninth review: a star after a "\\text" word
+            "The value \\(\\text{see}^{*}\\) is where the curve turns, and the firm stops there.",
+            "* Every firm in the market sets its price the same way.",
+        ),
+    ],
+)
+def test_a_starred_variable_proves_no_note(tmp_path: Path, body: str, foot: str) -> None:
+    """A star a formula writes is kept a space apart from the letter before it, so the note
+    finder doesn't take it for a note's marker run into a word, as it didn't take the
+    raw "\\(x^{*}\\)" for one. The box at the page's foot is read as text, as before
+    (the eighth review of #160: it was left out with no warning)."""
+    for read in (lambda reply: reply, lambda reply: plain_text(reply).text):
+        page = _noted_page(0, (read(body), *_TEXT), (read(foot), *_NOTE))
+        assert page_blocks(page, PAGE_HEIGHT)[-1].role is Role.BODY
+    path = build_pdf(tmp_path / "starred.pdf", [_scan()])
+    spoken = _spoken(path, ScannedText({0: page}))
+    assert "Every firm in the market sets its price the same way." in spoken
+    assert "the firm stops there." in spoken or "are both here." in spoken
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "the isotope \\(^{3}\\mathrm{He}\\) decays",
+        "so that \\(a = ^{3}\\) here",
+        "as \\(\\text{Smith}^{3}\\) said",
+    ],
+)
+def test_a_raised_part_in_a_longer_formula_proves_no_note(text: str) -> None:
+    """Only a formula of nothing but a raised label is a note's marker to the note finder, as
+    in the model's reply before plain_text: one that starts a longer formula, or follows a
+    sign or a "\\text" word in one, never was, so plain_text writes it as plain text. The
+    numbered line at the page's foot is read."""
+    body, note = f"It was {text}, and so on.", "\\(^{3}\\) See the table of the elements."
+    for read in (lambda reply: reply, lambda reply: plain_text(reply).text):
+        page = _noted_page(0, (read(body), *_TEXT), (read(note), *_NOTE))
+        assert page_blocks(page, PAGE_HEIGHT)[-1].role is Role.BODY
 
 
 @pytest.mark.parametrize(
