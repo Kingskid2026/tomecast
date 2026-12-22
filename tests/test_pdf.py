@@ -3162,6 +3162,259 @@ def test_two_columns_under_a_heading_centred_over_the_gutter(tmp_path: Path) -> 
     assert result.removed == ()
 
 
+def _set_column(page: PageBuilder, lines: Sequence[str], x: float, top: float) -> None:
+    """Set ``lines`` in 9.5-point type, 12 points apart, from the baseline ``top`` down."""
+    for row, text in enumerate(lines):
+        page.line(text, x=x, y=top - 12 * row, size=9.5)
+
+
+def _lines_read(path: Path) -> list[str]:
+    """Every line of the PDF as it was read, in reading order."""
+    book = read_pdf(path)
+    return [line for chapter in book.raw for block in chapter.blocks for line in block.lines]
+
+
+COLUMN_ROWS = 45  # the lines of a full column on these pages
+SHORT_COLUMNS = (1, 2, 3, 5, 8, 10, 14)
+WHOLE_STORY = " ".join(
+    plain(paragraph) for _, paragraphs in SAMPLE_CHAPTERS for paragraph in paragraphs
+)
+
+
+@pytest.mark.parametrize("rows", SHORT_COLUMNS)
+@pytest.mark.parametrize("place", ["last-page", "under-a-figure", "left-under-a-figure"])
+def test_a_short_column_is_read_down_not_across(tmp_path: Path, rows: int, place: str) -> None:
+    """The last page of an article has a full column and a few lines of the next, and a
+    figure can fill most of a column. Each column is still read top to bottom, every line
+    once, however short one is: read straight across, the lines of both were mixed."""
+    lines = wrap(WHOLE_STORY, 34)[: COLUMN_ROWS + rows]
+    first = rows if place == "left-under-a-figure" else COLUMN_ROWS
+    page = PageBuilder()
+    for x, column in ((40, lines[:first]), (226, lines[first:])):
+        top = 590.0
+        if len(column) == rows and place != "last-page":
+            room = 12.0 * (COLUMN_ROWS - rows)
+            page.picture(x, top - room + 14, 166, room - 16)
+            top -= room
+        _set_column(page, column, x, top)
+    path = build_pdf(tmp_path / "short.pdf", [page.page])
+
+    assert _lines_read(path) == lines
+
+
+@pytest.mark.parametrize("rows", SHORT_COLUMNS)
+@pytest.mark.parametrize("columns", [(45, 45, 0), (45, 0), (45, 0, 45)], ids=str)
+def test_a_short_column_of_three_is_read_down_not_across(
+    tmp_path: Path, rows: int, columns: tuple[int, ...]
+) -> None:
+    """The same on a page of three columns: the last one short, the second short with the
+    third empty, and the middle one short, under a figure (a zero is the short column)."""
+    lines = wrap(WHOLE_STORY, 22)
+    page = PageBuilder()
+    start = 0
+    for number, count in enumerate(count or rows for count in columns):
+        under = 12.0 * (COLUMN_ROWS - count) if columns == (45, 0, 45) else 0.0
+        _set_column(page, lines[start : start + count], 30 + 128 * number, 590 - under)
+        start += count
+    path = build_pdf(tmp_path / "three.pdf", [page.page])
+
+    assert _lines_read(path) == lines[:start]
+
+
+def test_a_last_word_or_two_in_the_next_column_are_read_after_the_first(tmp_path: Path) -> None:
+    """A chapter whose last page has only the end of a sentence in its second column. With
+    so little there the first column seems as wide as the page, but the sentence that stops
+    in the middle at its foot goes on in lowercase at the top of the next."""
+    lines = [*wrap(WHOLE_STORY, 34)[:COLUMN_ROWS], "and wise."]
+    assert not lines[-2].endswith((".", "!", "?", "\u201d"))
+    page = PageBuilder()
+    _set_column(page, lines[:-1], 40, 590)
+    _set_column(page, lines[-1:], 226, 590)
+    path = build_pdf(tmp_path / "last-words.pdf", [page.page])
+
+    assert _lines_read(path) == lines
+
+
+@pytest.mark.parametrize("rows", [(3, 3), (4, 3), (7, 6), (12, 12)], ids=str)
+@pytest.mark.parametrize("heading", [False, True])
+def test_a_short_section_in_columns_between_full_width_text(
+    tmp_path: Path, rows: tuple[int, int], heading: bool
+) -> None:
+    """Two columns between paragraphs set across the page, as in a fact sheet: most of the
+    page's text is wide, but the section is read a column at a time, and a heading under it
+    after both columns."""
+    wide, narrow = wrap(WHOLE_STORY, 72), wrap(WHOLE_STORY, 34)[20:]
+    page = PageBuilder()
+    _set_column(page, wide[:8], 40, 590)
+    left, right = narrow[: rows[0]], narrow[rows[0] : sum(rows)]
+    _set_column(page, left, 40, 484)
+    _set_column(page, right, 226, 484)
+    foot = 484 - 12.0 * rows[0] - 10
+    after = wide[8:18]
+    if heading:
+        page.line("The Watch and the Combs", x=40, y=foot - 6, size=9.5, font="bold")
+        foot -= 26
+    _set_column(page, after, 40, foot)
+    path = build_pdf(tmp_path / "section.pdf", [page.page])
+
+    read = _lines_read(path)
+    assert read == [
+        *wide[:8], *left, *right, *(["The Watch and the Combs"] if heading else []), *after
+    ]  # fmt: skip
+
+
+def test_the_last_line_of_the_paragraph_over_a_section_in_columns_stays_with_it(
+    tmp_path: Path,
+) -> None:
+    """The short last line of the paragraph set across the page over two columns, right
+    above the first of them, is that paragraph's, not the column's."""
+    wide = [*wrap(STORY[0], 72)[:3], "and sixty cents of it."]
+    narrow, after = wrap(WHOLE_STORY, 34)[20:36], wrap(STORY[1], 72)[:6]
+    page = PageBuilder()
+    _set_column(page, wide, 40, 590)
+    _set_column(page, narrow[:8], 40, 536)
+    _set_column(page, narrow[8:], 226, 536)
+    _set_column(page, after, 40, 430)
+    path = build_pdf(tmp_path / "last-line.pdf", [page.page])
+
+    assert _lines_read(path) == [*wide, *narrow, *after]
+    first = read_pdf(path).raw[0].blocks[0]
+    assert list(first.lines) == wide
+
+
+def test_a_line_under_a_column_is_not_a_short_column_beside_it(tmp_path: Path) -> None:
+    """Text set narrow at the right, beside a figure, and the paragraph's last line under
+    both, back at the left margin: that line is read last, where it stands."""
+    lines = wrap(WHOLE_STORY, 34)[:14]
+    page = PageBuilder()
+    page.picture(40, 440, 166, 160)
+    _set_column(page, lines[:13], 226, 590)
+    _set_column(page, lines[13:], 40, 590 - 12 * 13 - 10)
+    path = build_pdf(tmp_path / "under.pdf", [page.page])
+
+    assert _lines_read(path) == lines
+
+
+@pytest.mark.parametrize("caption_on_right", [False, True])
+def test_a_caption_two_columns_wide_doesnt_cut_the_column_beside_it(
+    tmp_path: Path, caption_on_right: bool
+) -> None:
+    """A figure two columns wide, with its caption, beside a column of text that runs on past
+    it: the caption is read whole, and so is the column. They were read line about."""
+    lines = wrap(WHOLE_STORY, 22)
+    caption = [
+        "Figure 1. The flat at eight dollars per week, with a",
+        "button from which no mortal finger could coax a ring,",
+        "and the letter-box below.",
+    ]
+    beside, wide = (30, 158) if caption_on_right else (286, 30)
+    other = 286 if caption_on_right else 158
+    page = PageBuilder()
+    _set_column(page, lines[:40], beside, 590)
+    page.picture(wide, 400, 230, 196)
+    _set_column(page, caption, wide, 386)
+    _set_column(page, lines[40:62], wide, 340)
+    _set_column(page, lines[62:84], other, 340)
+    path = build_pdf(tmp_path / "caption.pdf", [page.page])
+
+    text = lines[40:84]
+    expected = (
+        [*lines[:40], *caption, *text] if caption_on_right else [*caption, *text, *lines[:40]]
+    )
+    assert _lines_read(path) == expected
+
+
+GLOSSARY = (
+    ("Gifts of the magi", "Gold, frankincense and myrrh, brought to the Babe in the manger by "
+     "the wise men, who invented the art of giving presents."),
+    ("A pier-glass", "A tall mirror between two windows, as in a flat at eight dollars a week, "
+     "in which only the slender and quick can see themselves."),
+    ("A watch fob", "A short chain of platinum, simple and chaste in design, that tells its "
+     "value by its substance alone."),
+    ("Tortoise shell combs", "A set for the side and the back, with jewelled rims, that "
+     "lay in a window on Broadway for a long time."),
+)  # fmt: skip
+
+
+@pytest.mark.parametrize("between", [False, True])
+def test_terms_beside_their_meanings_are_still_read_with_them(
+    tmp_path: Path, between: bool
+) -> None:
+    """Terms of a few words, each on the first line of its meaning, on a page of their own or
+    between paragraphs, aren't a short column: each is read before its meaning."""
+    page = PageBuilder()
+    wide = wrap(WHOLE_STORY, 72)
+    if between:
+        page.paragraph(wide[:5], size=9.5)
+        page.gap(8)
+    expected: list[str] = []
+    for term, meaning in GLOSSARY:
+        for number, text in enumerate(wrap(meaning, 34)):
+            y = page.y
+            if number == 0:
+                page.line(term, x=40, y=y, size=9.5)
+            page.line(text, x=226, size=9.5)
+        expected += [term, meaning]
+    if between:
+        page.gap(8)
+        page.paragraph(wide[5:12], size=9.5)
+    path = build_pdf(tmp_path / "glossary.pdf", [page.page])
+
+    assert " ".join(expected) in " ".join(_lines_read(path))
+
+
+def test_formulas_with_their_conditions_between_paragraphs_are_read_across(
+    tmp_path: Path,
+) -> None:
+    """Formulas lined up under each other between two paragraphs, each with its condition to
+    the right, look like a short section in columns, but symbols aren't prose."""
+    page = PageBuilder()
+    wide = wrap(WHOLE_STORY, 72)
+    rows = [("x = a + b", "when x is positive,"), ("y = 2px", "for all of n,"),
+            ("sin x = 1", "when a is less than b,"), ("x = 2ab", "for the rest.")]  # fmt: skip
+    _set_column(page, wide[:5], 40, 590)
+    for number, (formula, condition) in enumerate(rows):
+        page.line(formula, x=90, y=520 - 14 * number, size=9.5)
+        page.line(condition, x=240, y=520 - 14 * number, size=9.5)
+    _set_column(page, wide[5:12], 40, 455)
+    path = build_pdf(tmp_path / "formulas.pdf", [page.page])
+
+    assert " ".join(" ".join(row) for row in rows) in " ".join(_lines_read(path))
+
+
+def test_wide_spaces_that_line_up_in_ocr_text_are_not_a_gutter(tmp_path: Path) -> None:
+    """The text OCR put behind a scan of a one-column book has a size of its own for every
+    few words and wide spaces between them, which line up over three lines here. It's read
+    across, as it's printed. (From a scan of O. Henry's "The Four Million", 1906.)"""
+    page = PageBuilder()
+    rows = (
+        *(((21, 7.0 + n % 3 / 2, line),) for n, line in enumerate(wrap(WHOLE_STORY, 72)[:9])),
+        ((21, 8.3, "Hattie Chalmers that was"), (150, 7.4, "once the belle of Clover-")),
+        ((21, 7.0, "dale. Pale-blue is the bride's,"), (168, 6.7, "if she will; and this")),
+        ((22, 7.9, "colour she had honoured."), (150, 8.0, "Willingly had the moss")),
+        ((21, 7.8, "rosebud loaned to her cheeks of its pink and as for the violet!"),),
+    )
+    for number, row in enumerate(rows):
+        for x, size, text in row:
+            page.line(text, x=x, y=400 - 14 * number, size=size)
+    path = build_pdf(tmp_path / "ocr.pdf", [page.page])
+
+    assert _lines_read(path) == [" ".join(text for _, _, text in row) for row in rows]
+
+
+def test_an_index_with_a_short_last_column_loses_nothing(tmp_path: Path) -> None:
+    """An index's entries aren't prose, so its short last column proves nothing: it's read
+    as it was, every entry once."""
+    entries = [f"{name}, {number}" for number, (name, _) in enumerate(ROLL_CALL * 5, start=1)]
+    page = PageBuilder()
+    _set_column(page, entries[:36], 40, 590)
+    _set_column(page, entries[36:], 226, 590)
+    path = build_pdf(tmp_path / "index.pdf", [page.page])
+
+    read = " ".join(_lines_read(path))
+    assert sorted(read.split()) == sorted(" ".join(entries).split())
+
+
 def test_a_line_reaching_across_the_gutter_is_read_with_its_column(tmp_path: Path) -> None:
     """A line of one column that reaches right across the gutter (a wide label, a long
     formula) doesn't hide the gutter: it's read with the column that holds most of it, and

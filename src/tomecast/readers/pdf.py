@@ -175,6 +175,10 @@ LINE_NUMBER_STEP = 5  # line numbers not on every line come every fifth line (5,
 EVERY_LINE_RUN = 3  # line numbers on every line come at least this many in a row
 YEAR_LIKE = 1000  # a number this big may be a year, so it's held to more (see _counting_up)
 FULL_LINE = 0.8  # a line that reaches this share of the text's width across is a full line
+PROSE_COLUMN_LINES = 6  # a column that shows it's one by reading as prose has this many lines
+PROSE_RUNS_ON = 0.4  # in a column of prose, this share of the lines carry on the one above
+MOST_GAPS = 12  # with more gaps down a page than this, it isn't looked at for short columns
+COLUMN_LOOKS = 60  # lines looked at above a caption, and below it, for a column beside it
 MARGIN_OPEN_RUNS = 64  # a margin with more lines than this within reach of each other at once
 # is a table or a page made to be slow, not notes: it's read with the text (see _margin_runs)
 
@@ -3083,18 +3087,34 @@ def _segment_text(segment: _Segment) -> str:
 def _reading_units(segments: list[_Segment]) -> list[list[_Segment]]:
     """Split the page body into units read one after another: one column at a time.
 
-    Segments that cross a gutter (see :func:`_spans_gutter`) cut the page into bands, read
-    top to bottom; inside a band of columns the columns are read left to right.
+    A page that has no columns as a whole may still have some between two lines set across
+    it (see :func:`_stretches`).
     """
     if not segments:
         return []
     gutters = _gutters(segments)
-    if not gutters:
-        return [segments]
+    if gutters:
+        return _units_between(segments, gutters)
+    units: list[list[_Segment]] = []
+    for stretch, between in _stretches(segments):
+        units.extend(_units_between(stretch, between) if between else [stretch])
+    return units
+
+
+def _units_between(segments: Sequence[_Segment], gutters: Sequence[float]) -> list[list[_Segment]]:
+    """The units of a page, or a stretch of one, with columns between ``gutters``.
+
+    Segments that cross a gutter (see :func:`_spans_gutter`) cut the page into bands, read
+    top to bottom; inside a band of columns the columns are read left to right. A figure's
+    caption that crosses one beside a column that runs on past it doesn't cut that column
+    (see :func:`_beside_a_column`): it's read in the column it starts in.
+    """
     width = max(s.x1 for s in segments) - min(s.x0 for s in segments)
     units: list[list[_Segment]] = []
     region: list[_Segment] = []
     region_is_columns = True
+    lines = _group_lines(segments)
+    beside = _beside_a_column(lines, gutters, width)
 
     def flush() -> None:
         if not region:
@@ -3104,12 +3124,15 @@ def _reading_units(segments: list[_Segment]) -> list[list[_Segment]]:
             return
         columns: list[list[_Segment]] = [[] for _ in range(len(gutters) + 1)]
         for segment in region:
-            columns[bisect.bisect(gutters, (segment.x0 + segment.x1) / 2)].append(segment)
-        units.extend(column for column in columns if column)
+            place = beside.get(id(segment), (segment.x0 + segment.x1) / 2)
+            columns[bisect.bisect(gutters, place)].append(segment)
+        for column in columns:
+            parts = itertools.groupby(column, key=lambda s: id(s) in beside)
+            units.extend(list(part) for _, part in parts)
 
     above: _Line | None = None  # the line just above, if it was read across the page
-    for line in _group_lines(segments):
-        across = _read_across(line.segments, gutters, width)
+    for line in lines:
+        across = _read_across([s for s in line.segments if id(s) not in beside], gutters, width)
         last = [s for s in line.segments if above is not None and _ends_paragraph(above, s)]
         read_across = {id(segment) for segment in (*across, *last)}
         for segment in line.segments:
@@ -3122,6 +3145,193 @@ def _reading_units(segments: list[_Segment]) -> list[list[_Segment]]:
         above = _make_line(across) if across else None
     flush()
     return units
+
+
+def _stretches(segments: list[_Segment]) -> list[tuple[list[_Segment], list[float]]]:
+    """A page that has no columns as a whole, cut into stretches from the top down, each with
+    the gutters of its columns, if it has any: a short section in columns between two
+    paragraphs set across the page (60% of its text's width or more), which would hide its
+    gutter or outweigh it.
+
+    With so few lines to go by, columns are found only where every one of them reads as prose
+    (see :func:`_set_as_prose`), in six lines or more. In the text that OCR put behind a
+    scan, the wide spaces between words can line up over three or four lines and look like a
+    gutter. Such text is never set exactly, so three lines are enough where it is (see
+    :func:`_set_exactly`). The rest of the page is read as it would be without them, and if
+    there are none, that's the whole page.
+    """
+    left = min(s.x0 for s in segments)
+    right = max(s.x1 for s in segments)
+    wide = 0.6 * (right - left)
+    stretches: list[tuple[list[_Segment], list[float]]] = []
+    rest: list[_Segment] = []  # what's read across the page since the last columns
+    lines = _group_lines(segments)
+    above: _Line | None = None  # the line over the stretch
+    for across, run in itertools.groupby(
+        lines, key=lambda line: any(s.x1 - s.x0 >= wide for s in line.segments)
+    ):
+        stretch = list(run)
+        if above is not None and not across and _carries_on(above, stretch[0]):
+            rest.extend(stretch.pop(0).segments)
+        above = stretch[-1] if stretch else None
+        part = [segment for line in stretch for segment in line.segments]
+        gutters = [] if across else _stretch_gutters(part, left, right)
+        if not gutters:
+            rest.extend(part)
+            continue
+        if rest:
+            stretches.append((rest, []))
+        rest = _under_columns(part, gutters)
+        under = {id(segment) for segment in rest}
+        stretches.append(([s for s in part if id(s) not in under], gutters))
+    if not stretches:
+        return [(segments, [])]
+    if rest:
+        stretches.append((rest, []))
+    return stretches
+
+
+def _carries_on(above: _Line, line: _Line) -> bool:
+    """Whether ``line``, alone on its baseline, is the short last line of the paragraph set
+    across the page that ``above`` leaves unfinished, set flush under it."""
+    size = above.size
+    return (
+        len(line.segments) == 1
+        and _SENTENCE_END.search(above.text) is None
+        and abs(line.x0 - above.x0) < size
+        and abs(line.size - size) <= 0.1 * size
+        and above.baseline - line.baseline <= 1.6 * size
+    )
+
+
+def _stretch_gutters(segments: Sequence[_Segment], left: float, right: float) -> list[float]:
+    """The gutters of a stretch of a page whose text runs from ``left`` to ``right``."""
+    if len(segments) < 6:
+        return []
+    crossing = max(1, len(segments) // 25)
+    gaps = _gaps(segments, crossing, statistics.median(s.size for s in segments))
+    gutters = _fair_columns(gaps, segments, left, right)
+    columns = _columns_between(segments, gutters, right - left)
+    least = 3 if all(_set_exactly(column) for column in columns) else PROSE_COLUMN_LINES
+    return gutters if all(_set_as_prose(column, least) for column in columns) else []
+
+
+def _set_exactly(column: Sequence[_Segment]) -> bool:
+    """Whether a column's segments are all in one size (to 2%) and three in five or more
+    start at its very edge (to a tenth of an em), as a typesetter sets them."""
+    sizes = [segment.size for segment in column]
+    left = min(segment.x0 for segment in column)
+    level = sum(1 for segment in column if segment.x0 - left <= 0.1 * segment.size)
+    return max(sizes) <= 1.02 * min(sizes) and level >= 0.6 * len(column)
+
+
+def _under_columns(segments: Sequence[_Segment], gutters: Sequence[float]) -> list[_Segment]:
+    """What's at the foot of a stretch of columns but under them all, and so read after them:
+    a heading, or a short paragraph, over the text across the page that comes next. It's
+    set at the left, so it's in the first column by its place, but it stands apart from that
+    column's last line, and lower than the end of every other column."""
+    lines = _group_lines([s for s in segments if s.x0 < gutters[0]])
+    others = [s.baseline for s in segments if s.x0 >= gutters[0]]
+    pitch = statistics.median(a.baseline - b.baseline for a, b in itertools.pairwise(lines))
+    for at in range(len(lines) - 1, max(0, len(lines) - 3), -1):
+        gap = lines[at - 1].baseline - lines[at].baseline
+        if gap > 1.4 * pitch and min(others) - lines[at].baseline > 1.4 * pitch:
+            return [s for line in lines[at:] for s in line.segments]
+    return []
+
+
+def _beside_a_column(
+    lines: Sequence[_Line], gutters: Sequence[float], width: float
+) -> dict[int, float]:
+    """The segments that span a gutter beside a column that runs on past them: a caption
+    under a figure two columns wide, with the text of a third column beside it. Such a
+    caption doesn't cut the page into bands, or every line of it would cut that column too.
+    Each is given by its id, with where the caption starts: it's read in the column that
+    starts there, with its label ("Figure 2.") and its short last line. So are the words in
+    the figure over it, if there's nothing but small type there, or they'd be read with the
+    column beside it.
+    """
+    spanning = [
+        (number, segment)
+        for number, line in enumerate(lines)
+        for segment in line.segments
+        if _spans_gutter(segment, gutters, width)
+    ]
+    found: dict[int, float] = {}
+    group: list[_Segment] = []
+    first = 0  # the line the group starts on
+    for at, (number, segment) in enumerate(spanning):
+        first = first if group else number
+        group.append(segment)
+        following = spanning[at + 1][1] if at + 1 < len(spanning) else None
+        if (
+            following is not None
+            and segment.baseline - following.baseline <= 1.6 * segment.size
+            and _overlap(segment, following) > 0
+        ):
+            continue
+        clear = 0.6 * max(s.size for s in group)
+        x0, x1 = min(s.x0 for s in group), max(s.x1 for s in group)
+        column = _column_past(lines, first, number, x1 + clear, math.inf) or _column_past(
+            lines, first, number, -math.inf, x0 - clear
+        )
+        if column:
+            caption = [
+                s for line in lines[first : number + 1]
+                for s in _read_across(line.segments, gutters, width)
+            ]  # fmt: skip
+            if number + 1 < len(lines):
+                above = _make_line([segment])
+                caption += [s for s in lines[number + 1].segments if _ends_paragraph(above, s)]
+            top = max(s.baseline for s in column) + 1
+            figure = [
+                s for line in reversed(lines[max(0, first - COLUMN_LOOKS) : first])
+                if line.baseline <= top
+                for s in line.segments
+                if s.x0 < x1 and s.x1 > x0
+            ]  # fmt: skip
+            if all(s.size < 0.95 * column[0].size for s in figure):
+                caption += figure
+            beside = {id(s) for s in column}
+            found.update((id(s), x0) for s in caption if id(s) not in beside)
+        group = []
+    return found
+
+
+def _column_past(
+    lines: Sequence[_Line], first: int, last: int, start: float, end: float
+) -> list[_Segment]:
+    """The column that lies between ``start`` and ``end`` across the page, beside the lines
+    from ``first`` to ``last``, and runs on past them, above or below; empty if there's none.
+    It's six lines or more of running text, in one size, with no wide space between them. At
+    most COLUMN_LOOKS lines are looked at each way."""
+
+    def inside(segment: _Segment) -> bool:
+        return segment.x0 >= start and segment.x1 <= end
+
+    column = [s for line in lines[first : last + 1] for s in line.segments if inside(s)]
+    if not column:
+        return []
+    size = statistics.median(s.size for s in column)
+    left, right = min(s.x0 for s in column), max(s.x1 for s in column)
+    beside = len(column)
+    for near, others in (
+        (lines[first], reversed(lines[max(0, first - COLUMN_LOOKS) : first])),
+        (lines[last], lines[last + 1 : last + 1 + COLUMN_LOOKS]),
+    ):
+        previous = near.baseline
+        for line in others:
+            if abs(line.baseline - previous) > 2.2 * size:
+                break
+            over = [s for s in line.segments if s.x0 < right and s.x1 > left]
+            if any(not inside(s) or abs(s.size - size) > 0.1 * size for s in over):
+                break
+            if over:
+                column.extend(over)
+                previous = line.baseline
+    if len(column) == beside or len(_group_lines(column)) < PROSE_COLUMN_LINES:
+        return []
+    return column if _is_running_text([_segment_text(s) for s in column]) else []
 
 
 def _read_across(
@@ -3181,11 +3391,11 @@ def _gutters(segments: Sequence[_Segment]) -> list[float]:
     """The x of each gap between columns, left to right; none for a one-column page.
 
     Only "narrow" segments (less than 60% of the text width) vote, so a title across the
-    columns doesn't hide a gap. Sweeping across the page, a gap is a stretch at least 0.6 em
-    wide, with text on both sides, that hardly any narrow segment covers: a few may cross it
+    columns doesn't hide a gap. A gap (see :func:`_gaps`) may have a few of them across it
     (a short heading centred over the gutter, a figure label), so one of them can't hide it
     either. Most of the page's text must be narrow, and each column must be a real column of
-    text (see :func:`_fair_columns`).
+    text (see :func:`_fair_columns`), or a short one that shows it's one (see
+    :func:`_with_short_columns`).
     """
     left = min(s.x0 for s in segments)
     right = max(s.x1 for s in segments)
@@ -3196,26 +3406,44 @@ def _gutters(segments: Sequence[_Segment]) -> list[float]:
     total = sum(len(s.chars) for s in segments)
     narrow_chars = sum(len(s.chars) for s in narrow)
     if len(narrow) < 6 or narrow_chars < 0.5 * total:
-        return []
-    size = statistics.median(s.size for s in narrow)
+        return _last_line_gutter(segments)
     crossing = max(1, len(narrow) // 25)  # the most narrow segments that may cross a gap
-    events = sorted([(s.x0, 1) for s in narrow] + [(s.x1, -1) for s in narrow])
-    gutters: list[float] = []
-    covered = 0  # how many narrow segments cover the stretch from ``position`` on
-    position = left
+    gaps = _gaps(narrow, crossing, statistics.median(s.size for s in narrow))
+    return _with_short_columns(_fair_columns(gaps, narrow, left, right), gaps, narrow, width)
+
+
+def _gaps(segments: Sequence[_Segment], crossing: int, size: float) -> list[float]:
+    """The middle of each stretch across the page, at least 0.6 em wide (``size`` points to
+    the em) and with text on both sides, that at most ``crossing`` segments cover."""
+    events = sorted([(s.x0, 1) for s in segments] + [(s.x1, -1) for s in segments])
+    gaps: list[float] = []
+    covered = 0  # how many segments cover the stretch from ``position`` on
+    position = events[0][0]
     start: float | None = None  # where the stretch that few cover began
     seen_text = False
     for x, step in events:
         if x > position:
             if covered > crossing:
                 if start is not None and position - start >= 0.6 * size:
-                    gutters.append((start + position) / 2)
+                    gaps.append((start + position) / 2)
                 start, seen_text = None, True
             elif start is None and seen_text:
                 start = position
             position = x
         covered += step
-    return _fair_columns(gutters, narrow, left, right)
+    return gaps
+
+
+def _columns_between(
+    segments: Sequence[_Segment], gutters: Sequence[float], width: float
+) -> list[list[_Segment]]:
+    """The segments in each column between ``gutters``, left to right, but not those that
+    span a gutter (see :func:`_spans_gutter`), which are read across it."""
+    columns: list[list[_Segment]] = [[] for _ in range(len(gutters) + 1)]
+    for segment in segments:
+        if not _spans_gutter(segment, gutters, width):
+            columns[bisect.bisect(gutters, (segment.x0 + segment.x1) / 2)].append(segment)
+    return columns
 
 
 def _fair_columns(
@@ -3227,7 +3455,8 @@ def _fair_columns(
       is in the middle half of the text;
     * hold at least 40% of an even share of the narrow segments' characters. Segments that
       span a gutter are read across it (see :func:`_spans_gutter`), not in a column, so they
-      don't count;
+      don't count. A column with less may still be a short one (see
+      :func:`_with_short_columns`);
     * read as lines of text (see :func:`_holds_lines`), not as the symbols, fractions and
       conditions scattered about display formulas.
 
@@ -3235,13 +3464,11 @@ def _fair_columns(
     baseline of a line in the column after it (speakers' names before their speeches, terms
     before their definitions), is read line by line with that column, not on its own.
     """
+    gutters = list(gutters)
     width = right - left
     worded = {id(segment) for segment in narrow if _WORD.search(_segment_text(segment))}
     while gutters:
-        columns: list[list[_Segment]] = [[] for _ in range(len(gutters) + 1)]
-        for segment in narrow:
-            if not _spans_gutter(segment, gutters, width):
-                columns[bisect.bisect(gutters, (segment.x0 + segment.x1) / 2)].append(segment)
+        columns = _columns_between(narrow, gutters, width)
         edges = [left, *gutters, right]
         chars = [sum(len(segment.chars) for segment in column) for column in columns]
         share = 0.4 / len(columns) * sum(chars)
@@ -3265,6 +3492,152 @@ def _fair_columns(
             break
         del gutters[labels[0]]
     return gutters
+
+
+def _with_short_columns(
+    gutters: list[float], gaps: Sequence[float], narrow: Sequence[_Segment], width: float
+) -> list[float]:
+    """``gutters``, those of ``gaps`` that :func:`_fair_columns` kept, with one more for
+    each short column it found too little text in: the last page of an article or a chapter,
+    or a column that a figure fills most of. Read straight across, such a page mixes the
+    lines of its columns.
+
+    Little text says nothing for a column, so its lines must: a gutter is added only where
+    nothing crosses the gap (but a heading centred over it: see :func:`_spans_gutter`),
+    between a column that reads as prose and one whose lines are set as that column's are
+    (see :func:`_is_short_column`). Any other page is left as it was, and so is one with
+    more gaps than a page has columns: that's a table, or scattered words.
+    """
+    size = statistics.median(s.size for s in narrow)
+    inside = [s for s in narrow if not _spans_gutter(s, gutters, width)]
+    # A column of a line or two is no more text than may cross a gap, so ``gaps`` hasn't it.
+    clear = _gaps(narrow, 0, size)
+    gaps = [*gaps, *(_gaps(inside, 0, size) if inside else ())]
+    if len(gaps) + len(clear) > MOST_GAPS:
+        return gutters
+
+    def short(gutters: Sequence[float], gap: float) -> bool:
+        """Whether ``gap``, one of ``gutters``, is clear with a short column on one side."""
+        columns = _columns_between(narrow, gutters, width)
+        at = gutters.index(gap)
+        before, after = columns[at], columns[at + 1]
+        return (
+            bool(before and after)
+            and not _labels(before, after)
+            and max(s.x1 for s in before) < gap < min(s.x0 for s in after)
+            and (_is_short_column(after, before) or _is_short_column(before, after))
+        )
+
+    # Such a column between two others is all in one gap: it has a gutter on each side.
+    for gutter in [gutter for gutter in gutters if gutter not in clear]:
+        before = max((gap for gap in clear if gap < gutter), default=None)
+        after = min((gap for gap in clear if gap > gutter), default=None)
+        if before is not None and after is not None:
+            tried = sorted({*gutters, before, after} - {gutter})
+            if short(tried, before) and short(tried, after):
+                gutters = tried
+    for gap in gaps:
+        if gap not in gutters:
+            tried = sorted((*gutters, gap))
+            if short(tried, gap):
+                gutters = tried
+    return gutters
+
+
+def _last_line_gutter(segments: Sequence[_Segment]) -> list[float]:
+    """The gutter of a page whose second column is one short line ("feet high."): the last of
+    a paragraph that starts in the first. With so little beside it, the first column seems
+    as wide as the page. None if anything crosses the gap or there's more than one."""
+    gaps = _gaps(segments, 0, statistics.median(s.size for s in segments))
+    if len(gaps) != 1:
+        return []
+    first = [s for s in segments if s.x1 < gaps[0]]
+    second = [s for s in segments if s.x0 > gaps[0]]
+    return gaps if _ends_last_paragraph(_group_lines(second), _group_lines(first)) else []
+
+
+def _set_as_prose(column: Sequence[_Segment], least: int = PROSE_COLUMN_LINES) -> bool:
+    """Whether a column's segments read as paragraphs set in a column: ``least`` lines or
+    more of running text (see :func:`_is_running_text`), of 2.5 words or more on average
+    (symbols, numbers and variables aren't words, so formulas aren't prose), a line apart.
+    Two in five or more start in lowercase, carrying on the line above, two in five or more
+    start at the column's edge (the rest may be indented), and half or more reach across
+    seven tenths of it. A table's cells, a list, or verse don't."""
+    lines = _group_lines(column)
+    if len(lines) < least:
+        return False
+    texts = [line.text for line in lines]
+    size = statistics.median(line.size for line in lines)
+    pitch = statistics.median(a.baseline - b.baseline for a, b in itertools.pairwise(lines))
+    left = min(line.x0 for line in lines)
+    ends = sorted(line.x1 - left for line in lines)
+    full = ends[9 * len(ends) // 10]  # not the widest: one long word can stick out of a column
+    return (
+        _is_running_text(texts)
+        and sum(len(_WORD.findall(text)) for text in texts) >= TABLE_WORDS * len(texts)
+        and 0.9 * size <= pitch <= 2 * size
+        and sum(map(_first_letter_is_lowercase, texts)) >= PROSE_RUNS_ON * len(texts)
+        and sum(line.x0 - left <= 0.5 * line.size for line in lines) >= 0.4 * len(lines)
+        and 2 * sum(end >= 0.7 * full for end in ends) >= len(ends)
+    )
+
+
+def _is_short_column(short: Sequence[_Segment], full: Sequence[_Segment]) -> bool:
+    """Whether ``short`` is a column with little text beside ``full``, a column of prose
+    (six lines or more: see :func:`_set_as_prose`).
+
+    Its lines in the type of ``full`` are set as that column's are: one of them is about as
+    wide as most of those, they start level (but for a paragraph's indent), they lie beside
+    that column, not over or under it, and they follow each other a line apart, with one
+    break at most in every three lines (a figure, a heading). Labels and terms beside a text
+    are narrower, or stand apart. A last line or two that are all short need more: see
+    :func:`_ends_last_paragraph`.
+    """
+    if not _set_as_prose(full):
+        return False
+    column = _group_lines(full)
+    size = statistics.median(line.size for line in column)
+    lines = [line for line in _group_lines(short) if abs(line.size - size) <= 0.1 * size]
+    worded = sum(1 for line in lines if _WORD.search(line.text))
+    if not lines or 2 * worded < len(lines):
+        return False
+    left = min(line.x0 for line in lines)
+    if any(line.x0 > left + INDENT_EMS * size for line in lines):
+        return False
+    pitch = statistics.median(a.baseline - b.baseline for a, b in itertools.pairwise(column))
+    breaks = sum(a.baseline - b.baseline > 1.6 * pitch for a, b in itertools.pairwise(lines))
+    if 3 * breaks > len(lines):
+        return False
+    # A line under the column, or over it, may be set across the page.
+    near = 1.5 * pitch
+    if (
+        lines[0].baseline > column[0].baseline + near
+        or lines[-1].baseline < column[-1].baseline - near
+    ):
+        return False
+    widths = [line.x1 - line.x0 for line in column]
+    wide = max(0.85 * statistics.median(widths), 0.55 * max(widths))
+    if max(line.x1 - line.x0 for line in lines) >= wide:
+        return True
+    return _ends_last_paragraph(lines, column)
+
+
+def _ends_last_paragraph(lines: Sequence[_Line], column: Sequence[_Line]) -> bool:
+    """Whether ``lines``, one or two, at the top of the column after ``column``, end the
+    paragraph that column stops in the middle of: it ends without the end of a sentence,
+    and they start in lowercase and end one."""
+    if not 1 <= len(lines) <= 2 or len(column) < PROSE_COLUMN_LINES:
+        return False
+    first, last, size = lines[0], column[-1], column[0].size
+    return (
+        first.x0 > last.x1
+        and abs(first.size - size) <= 0.1 * size
+        and abs(first.baseline - column[0].baseline) <= 0.5 * size
+        and _set_as_prose([s for line in column for s in line.segments])
+        and _SENTENCE_END.search(last.text) is None
+        and _first_letter_is_lowercase(first.text)
+        and _SENTENCE_END.search(lines[-1].text) is not None
+    )
 
 
 def _holds_lines(column: Sequence[_Segment], worded: set[int]) -> bool:
