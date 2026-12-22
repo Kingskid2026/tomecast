@@ -15,7 +15,9 @@ the book from where the characters are:
 2. **Bands:** a short line on its own at the very top or bottom of a page (a running header,
    a footer, a page number) is kept apart, so cleanup can decide whether it's page furniture.
    A line in pieces with a wide gap between them ("12 ... THE GIFT OF THE MAGI") counts as
-   short. A bare roman numeral at the top of a page that has its number in the footer, and
+   short. Once every page is read, a line there whose words come back page after page in the
+   same place is one too, whatever its size or width, and so is a big page number. A bare
+   roman numeral at the top of a page that has its number in the footer, and
    that carries on the count of the numerals on lines of their own before it in its chapter
    ("III" after "II"), is a section number, so it's a heading in the chapter instead (or,
    right over a chapter's title, the chapter's number: see 7).
@@ -54,7 +56,8 @@ the book from where the characters are:
    that isn't mostly entries. Otherwise a heading line starts a chapter: one in a noticeably
    larger font than the body, or one that reads "Chapter N" on its own, except an entry on a
    contents page (many of its lines end in a page number, and so does the line after its own
-   title, or the dotted entry under it). A bare numeral right over a chapter's heading opens
+   title, or the dotted entry under it). A title that wraps is joined into one, and a note's
+   number on a title isn't part of it. A bare numeral right over a chapter's heading opens
    its title ("II. The Comb"). Short pages before the first chapter (title page, copyright
    page, contents) become sections of their own, so cleanup can spot them.
 8. **Project Gutenberg:** the header and license outside the ``*** START`` and ``*** END``
@@ -135,6 +138,11 @@ SEGMENT_GAP_EMS = 1.0  # a wider gap between two characters on a line starts a n
 BAND_SHARE = 0.2  # headers and footers sit in the top or bottom fifth of the page...
 BAND_GAP_EMS = 1.8  # ...with at least this much space between them and the text
 BAND_PIECE_GAP_EMS = 2.0  # a line with a gap this wide between two pieces isn't running text
+HEAD_PAGES = 3  # words at the edge of this many pages near each other are a running head...
+HEAD_PAGE_REACH = 4  # ...each at most this many pages after the one before
+HEAD_PLACE_EMS = 1.5  # and each this close to where the others are on their pages
+HEAD_NUMBER_GAP_EMS = 1.0  # a page number this far from a running head's words is set apart
+HEAD_CARRIED_SHARE = 0.25  # pages under a head that go on with a sentence from the page before
 HEADING_RATIO = 1.15  # text this much larger than the body is a heading
 CHAPTER_RATIO = 1.25  # and this much larger starts a chapter
 FOOTNOTE_RATIO = 0.9  # footnotes are set smaller than the body
@@ -383,8 +391,17 @@ _RUNS_ON = _CAPTION_GOES_ON | frozenset(
 )  # fmt: skip
 # A word broken over a line: a hyphen (or a soft one) right after a letter or digit, so not a
 # dash set apart ("The Rabbit -") or typed as two hyphens ("The Rabbit--").
+# A page number in a running head: digits, or a lowercase roman numeral.
+_HEAD_NUMBER = re.compile(rf"\d{{1,5}}|(?-i:{ROMAN_PATTERN.lower()})")
 _BROKEN_WORD = re.compile(r"[^\W_][-\u00ad\u2010]$")
 _MARKER_SPAN = re.compile(f"{MARKER_START}[^{MARKER_END}]*{MARKER_END}")
+# A note's marker in a title: any but a letter with more of its word after it ("McCoy").
+_TITLE_MARKER = re.compile(
+    rf"{MARKER_START}(?![a-z]{MARKER_END}[^\W\d_])[^{MARKER_END}]*{MARKER_END}"
+)
+# A line that only numbers what's under it: "CHAPTER I.", "II", "Letter 4", "Act I, Scene 2".
+_NUMBER_LINE = re.compile(rf"^\W*(?:(?:[^\W\d_]+\.?\s+)?{NUMBER_PATTERN}\b\W*){{1,2}}$", re.I)
+_BYLINE = re.compile(r"^\W*(?:By|BY)\s")
 _LINE_NUMBER = re.compile(r"^[1-9][0-9]{0,3}$")
 _WORD = re.compile(r"[^\W\d_]{2,}")  # a word, not a symbol, a number or a variable
 _TITLE_WORD = re.compile(r"[^\W\d_]{3,}")  # a centred title has a word of three letters
@@ -563,6 +580,8 @@ def _read_document(
         raise InvalidEbookError(f"{path.name} has no readable text")
 
     body_size = _body_size(pages)
+    title, authors = _metadata(document, path)
+    _mark_running_heads(pages, body_size, title)
     if layout is not None:
         _use_layout(document, path, pages, body_size, layout, cancelled)
     for page in pages:
@@ -570,7 +589,6 @@ def _read_document(
             for block in page.blocks:
                 for line in block.lines:
                     line.size *= body_size
-    title, authors = _metadata(document, path)
     raw, lost = _find_chapters(document, pages, body_size, title, authors)
     warnings: list[str] = []
     # Picture pages that aren't a scan are left out, but never silently: they're named,
@@ -2000,6 +2018,7 @@ class _PageBlock:
     continues: bool = False
     role: Role = Role.BODY
     furniture: bool = False  # a layout model marked it as a page header or footer
+    running: bool = False  # a running head or page number, whatever its size (see _running_heads)
     document_index: bool = False  # a layout model marked it as a contents list or index
     section: bool = False  # a bare numeral that numbers a section (see _number_sections)
     centred: bool = False  # a short centred title over flush text (see _unit_blocks)
@@ -2045,6 +2064,8 @@ class _Page:
     # page's blocks have their roles (see _read_lined).
     lined: _Lined = field(default_factory=dict)
     read: list[_Char] = field(default_factory=list)  # its characters, for the AI pass
+    # Its lines straight across, top to bottom, before the columns are told apart.
+    lines: list[_Line] = field(default_factory=list)
 
     def shown(self, x: float, y: float) -> tuple[float, float]:
         """Where a point on the page as drawn is on the page as it's read (see :func:`_shown`)."""
@@ -2098,7 +2119,9 @@ def _read_page(page: Any, index: int, scanned: ScannedPages | None = None) -> _P
         textpage.close()
     sizes: Counter[float] = Counter(round(char.size, 1) for char in chars)
     lined: _Lined = {}
-    blocks = _page_blocks(_segments(chars), index, width, height, lined)
+    segments = _place_drop_caps(_segments(chars))
+    lines = _group_lines(segments)
+    blocks = _page_blocks(segments, lines, index, width, height, lined)
     readable = sum(len(char.text) for char in chars)
     return _Page(
         index=index,
@@ -2118,6 +2141,7 @@ def _read_page(page: Any, index: int, scanned: ScannedPages | None = None) -> _P
         sideways_text="".join(turned),
         lined=lined,
         read=chars,
+        lines=lines,
     )
 
 
@@ -2240,21 +2264,24 @@ def _picture_share(page: Any, width: float, height: float) -> float:
 
 def _page_blocks(
     segments: list[_Segment],
+    page_lines: list[_Line],
     page: int,
     width: float,
     height: float,
-    lined: _Lined | None = None,
+    lined: _Lined,
+    running: Set[Band] = frozenset(),
 ) -> list[_PageBlock]:
-    """Turn a page's segments into blocks in reading order: header, columns (with the
-    sidenotes after the paragraphs they're beside), line numbers, footer. A table's cells
-    that are lines of a paragraph go in ``lined``, and stay in their table here (see
-    :func:`_read_lined`)."""
+    """Turn a page's segments (and its lines straight across) into blocks in reading order:
+    header, columns (with the sidenotes after the paragraphs they're beside), line numbers,
+    footer. A table's cells that are lines of a paragraph go in ``lined``, and stay in their
+    table here (see :func:`_read_lined`). The first and the last line are the header and the
+    footer if ``running`` says so, whatever :func:`_bands` makes of them."""
     if not segments:
         return []
-    segments = _place_drop_caps(segments)
-    page_lines = _group_lines(segments)
     band_size = statistics.median(line.size for line in page_lines)
     top, bottom = _bands(page_lines, band_size, height)
+    top = page_lines[0] if Band.TOP in running else top
+    bottom = page_lines[-1] if Band.BOTTOM in running else bottom
     banded = {id(s) for line in (top, bottom) if line is not None for s in line.segments}
     margin, rest = _margin([segment for segment in segments if id(segment) not in banded])
 
@@ -2262,7 +2289,6 @@ def _page_blocks(
     # aren't taken for columns of text. Tables inside a column are found with the column. A
     # paragraph's line that's one of a table's cells stays in the table until the page's
     # blocks have their roles, then moves into its paragraph (see _read_lined).
-    lined = lined if lined is not None else {}
     table_rows = _table_rows(_group_lines(rest), lined)
     tabled = {id(s) for row in table_rows for s in row}
     rest = [segment for segment in rest if id(segment) not in tabled]
@@ -2348,6 +2374,323 @@ def _is_section_number(line: _Line, after: _Line | None, footer: _Line | None, s
         and after is not footer
         and not _first_letter_is_lowercase(after.text)
     )
+
+
+# --- Running heads ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class _HeadNumber:
+    """A number at one end of a line that may be the page's number: the line's other words
+    (none, if it's only a number), and what's left when the page's index is taken from it,
+    which is the same on every page if it counts the pages."""
+
+    words: str
+    offset: int
+    first: bool  # it opens the line ("12 THE GIFT"), or ends it ("THE GIFT 13")
+    apart: bool  # it's set apart from the words, not a word space from them
+
+
+@dataclass(frozen=True, slots=True)
+class _EdgeLine:
+    """The first or the last line of a page, clear of the text: a running head, if its words
+    repeat (see :func:`_running_heads`)."""
+
+    page: int
+    band: Band  # at the top or the bottom
+    line: _Line
+    place: float  # how far its baseline is from that edge of the page
+    clear: bool  # it's clear of the text, not only of another size and a line's space from it
+    heading: bool  # it's a heading if it's not a running head: big, or "CHAPTER I."
+    words: str  # its words, to compare
+    numbers: tuple[_HeadNumber, ...]
+
+
+def _mark_running_heads(pages: Sequence[_Page], body: float, title: str) -> None:
+    """Make the running heads and page numbers found in the whole document (see
+    :func:`_running_heads`) their pages' headers and footers. A page whose head was taken for
+    a line of its text (:func:`_bands` sees one page at a time) is laid out again without it."""
+    for index, bands in _running_heads(pages, body, title).items():
+        page = pages[index]
+        if not bands <= {block.band for block in page.blocks}:
+            segments = _place_drop_caps(_segments(page.read))
+            page.lined, page.lines = {}, _group_lines(segments)
+            page.blocks = _page_blocks(
+                segments, page.lines, index, page.width, page.height, page.lined, bands
+            )
+        for block in page.blocks:
+            block.running = block.band in bands
+
+
+def _running_heads(pages: Sequence[_Page], body: float, title: str) -> dict[int, set[Band]]:
+    """The pages with a running head, a running foot or a page number at the top or the
+    bottom, whatever its size or width, by the page's index.
+
+    One page can't tell: a big line at the top may be a chapter's title, and a wide one may be
+    text. So the line has to be clear of the text (see :func:`_edge_lines`) and come back: the
+    same words, in the same place and size, on HEAD_PAGES pages or more near each other. A
+    page number at one end of it is no part of its words if it counts up with the pages. A
+    number alone is a page number if it counts up with them. Anything else is left to
+    :func:`_bands` and :func:`_classify`, which go by the page.
+
+    Where it could still be the book's own text, it's kept:
+
+    * "Day 12" on one page and "Day 13" on the next, or a big "12" and "13" at the tops of
+      pages, may number a book's parts, one to a page. So a number a word space from its words,
+      or alone at the top, counts only if sentences run on from page to page under it (see
+      :func:`_carries_over`), as they never do under a heading.
+    * Words set where other pages' text starts are the text's first line.
+    * If a big head's words are nowhere else in the book, on a line or lines of their own,
+      then the first one is the only title there is, so it stays a heading, unless it cuts a
+      sentence. ``title`` is the document's title: a head that gives it is known, but on the
+      book's first page.
+    """
+    edges = [edge for page in pages for edge in _edge_lines(page, body)]
+    bare = {(edge.page, edge.band) for edge in edges if is_page_number(edge.line.text)}
+    other = {Band.TOP: Band.BOTTOM, Band.BOTTOM: Band.TOP}
+    numbered: dict[tuple[Band, str, int], list[_EdgeLine]] = {}
+    worded: dict[tuple[Band, str], list[_EdgeLine]] = {}
+    for edge in edges:
+        elsewhere = (edge.page, other[edge.band]) in bare  # the page has its number there
+        for number in edge.numbers:
+            if not elsewhere or (edge.band is Band.BOTTOM and not number.words):
+                key = (edge.band, number.words, number.offset)
+                numbered.setdefault(key, []).append(edge)
+        if edge.words and (edge.page, edge.band) not in bare:
+            worded.setdefault((edge.band, edge.words), []).append(edge)
+
+    found: dict[int, set[Band]] = {}
+    heads: list[tuple[str, list[_EdgeLine]]] = []
+    for (band, words, offset), group in numbered.items():
+        group = _nearby(group)
+        if group and (
+            (band is Band.BOTTOM and not words)
+            or _set_apart(group, words, offset)
+            or _carry_over(group, pages)
+        ):
+            heads.append((words, group))
+    used = {(edge.page, edge.band) for _, group in heads for edge in group}
+    for (_, words), group in worded.items():
+        group = _nearby([edge for edge in group if (edge.page, edge.band) not in used])
+        if group:
+            heads.append((words, group))
+    starts = _text_edges(pages, edges, body)
+    heads = [(words, group) for words, group in heads if not words or not _in_text(group, starts)]
+
+    titles = {words: group[0].page for words, group in heads if words and group[0].heading}
+    known = _words_elsewhere(pages, titles, heads, body)
+    first_page = next((page.index for page in pages if page.chars), 0)
+    for words, group in heads:
+        first = group[0]
+        if (
+            first.heading
+            and words
+            and first.band is Band.TOP
+            and words not in known
+            and not (words == _head_words(title) and first.page != first_page)
+            and not _carries_over(pages, first.page)
+        ):
+            group = group[1:]
+        for edge in group:
+            found.setdefault(edge.page, set()).add(edge.band)
+    return found
+
+
+def _edge_lines(page: _Page, body: float) -> Iterator[_EdgeLine]:
+    """The page's first and last lines that are in the top or bottom fifth of it and clear of
+    the text: as far from it as a header has to be (BAND_GAP_EMS), and further than the page's
+    paragraphs are from each other. Big type is clear of body type a line's space away, as a
+    page number is. Over more big type it isn't: "The Adventure of the" is the first line of a
+    title that wraps. Such a line is given too, marked as not ``clear``: it's a running head
+    only among others that are."""
+    lines = page.lines
+    if page.scanned or len(lines) < 2:
+        return
+    size = statistics.median(line.size for line in lines)
+    gaps = [above.baseline - below.baseline for above, below in itertools.pairwise(lines)]
+    for band, line, beside, gap, others in (
+        (Band.TOP, lines[0], lines[1], gaps[0], gaps[1:]),
+        (Band.BOTTOM, lines[-1], lines[-2], gaps[-1], gaps[:-1]),
+    ):
+        place = page.height - line.baseline if band is Band.TOP else line.baseline
+        if place > BAND_SHARE * page.height or line.text.startswith(MARKER_START):
+            continue
+        largest = max(line.size, beside.size)
+        big = line.size > HEADING_RATIO * body
+        if is_page_number(line.text) or (big and beside.size <= HEADING_RATIO * body):
+            clear = gap > 1.2 * size
+        elif big and min(line.size, beside.size) >= 0.95 * largest:
+            clear = gap >= 2.5 * largest
+        else:
+            clear = gap >= BAND_GAP_EMS * max(size, largest)
+            clear = clear and (big or sum(other >= 0.9 * gap for other in others) < 3)
+        if clear or (big and gap > 1.2 * size):
+            yield _EdgeLine(
+                page.index,
+                band,
+                line,
+                place,
+                clear=clear,
+                heading=big or is_chapter_heading(line.text),
+                words=_head_words(line.text),
+                numbers=tuple(_head_numbers(line, page.index)),
+            )
+
+
+def _head_words(text: str) -> str:
+    """A line's words, to compare it with others: with no case, punctuation or note numbers,
+    but with every other number."""
+    return " ".join(re.findall(r"[^\W_]+", _MARKER_SPAN.sub("", text))).casefold()
+
+
+def _head_numbers(line: _Line, page: int) -> Iterator[_HeadNumber]:
+    """The numbers at the ends of a line that may be the page's: digits, or a lowercase roman
+    numeral. "12." isn't one: a stop or a bracket after it numbers an entry."""
+    if is_page_number(line.text):
+        number = _HEAD_NUMBER.search(line.text)
+        if number is not None:
+            yield _HeadNumber("", _head_value(number.group(0)) - page, first=True, apart=True)
+        return
+    words = line.text.split()
+    chars = [char for segment in line.segments for char in segment.chars]
+    for first in (False, True):
+        word = words[0 if first else -1]
+        rest = _head_words(" ".join(words[1:] if first else words[:-1]))
+        if _HEAD_NUMBER.fullmatch(word) is None or not rest:
+            continue
+        before = chars[len(word) - 1 : len(word) + 1] if first else chars[-len(word) - 1 :][:2]
+        gap = before[1].x0 - before[0].x1 if len(before) == 2 else 0.0
+        apart = gap >= HEAD_NUMBER_GAP_EMS * line.size
+        yield _HeadNumber(rest, _head_value(word) - page, first, apart)
+
+
+def _head_value(number: str) -> int:
+    return int(number) if number.isdecimal() else roman_value(number.upper())
+
+
+def _nearby(group: Sequence[_EdgeLine]) -> list[_EdgeLine]:
+    """The lines of ``group`` (in page order) that are in the same place and size on their
+    pages, in runs near each other with HEAD_PAGES or more that are clear of the text. So the
+    title page, with the book's title in its own size and place, isn't one, nor is
+    "Exercises" at the top of one page in each chapter."""
+    if len(group) < HEAD_PAGES:
+        return []
+    size = statistics.median(edge.line.size for edge in group)
+    place = statistics.median(edge.place for edge in group)
+    runs: list[list[_EdgeLine]] = []
+    for edge in group:
+        if (
+            abs(edge.line.size - size) > 0.1 * size
+            or abs(edge.place - place) > HEAD_PLACE_EMS * size
+        ):
+            continue
+        if runs and edge.page - runs[-1][-1].page <= HEAD_PAGE_REACH:
+            runs[-1].append(edge)
+        else:
+            runs.append([edge])
+    return [edge for run in runs if sum(edge.clear for edge in run) >= HEAD_PAGES for edge in run]
+
+
+def _set_apart(group: Sequence[_EdgeLine], words: str, offset: int) -> bool:
+    """Whether the number in a head with ``words`` is plainly the page's: set apart from the
+    words on most pages, or at the left on some and at the right on others."""
+    numbers = [
+        number
+        for edge in group
+        for number in edge.numbers
+        if (number.words, number.offset) == (words, offset)
+    ]
+    return bool(words) and (
+        2 * sum(number.apart for number in numbers) > len(numbers)
+        or len({number.first for number in numbers}) == 2
+    )
+
+
+def _carry_over(group: Sequence[_EdgeLine], pages: Sequence[_Page]) -> bool:
+    """Whether enough pages of ``group`` go on with a sentence from the page before."""
+    carried = sum(_carries_over(pages, edge.page) for edge in group)
+    return carried >= max(1, HEAD_CARRIED_SHARE * len(group))
+
+
+def _carries_over(pages: Sequence[_Page], index: int) -> bool:
+    """Whether the text under the first line of a page goes on with a sentence from the page
+    before: that one's last full line of text breaks off, and this one starts in lowercase."""
+    if not index or len(pages[index].lines) < 2 or len(pages[index - 1].lines) < 2:
+        return False
+    before = pages[index - 1].lines
+    size = statistics.median(line.size for line in before)
+    apart = before[-2].baseline - before[-1].baseline
+    foot = is_page_number(before[-1].text) or apart >= BAND_GAP_EMS * size
+    last = before[-2] if foot else before[-1]
+    left, right = min(line.x0 for line in before), max(line.x1 for line in before)
+    return (
+        last.x1 >= left + FULL_LINE * (right - left)
+        and _SENTENCE_END.search(_MARKER_SPAN.sub("", last.text)) is None
+        and _first_letter_is_lowercase(pages[index].lines[1].text)
+    )
+
+
+def _text_edges(
+    pages: Sequence[_Page], edges: Sequence[_EdgeLine], body: float
+) -> dict[Band, list[float | None]]:
+    """How far from the top and the bottom of each page its text in body type starts and ends,
+    or None where a line clear of the text (one of ``edges``) or other type does."""
+    clear = {(edge.page, edge.band) for edge in edges}
+    result: dict[Band, list[float | None]] = {Band.TOP: [], Band.BOTTOM: []}
+    for page in pages:
+        for band, places in result.items():
+            line = page.lines[0 if band is Band.TOP else -1] if page.lines else None
+            if line is None or (page.index, band) in clear or abs(line.size - body) > 0.1 * body:
+                places.append(None)
+            else:
+                places.append(page.height - line.baseline if band is Band.TOP else line.baseline)
+    return result
+
+
+def _in_text(group: Sequence[_EdgeLine], starts: Mapping[Band, Sequence[float | None]]) -> bool:
+    """Whether the lines of ``group`` are where the text of other pages starts (or, at the
+    bottom, ends), on more than a tenth of the document's pages (see :func:`_text_edges`)."""
+    places = starts[group[0].band]
+    place = statistics.median(edge.place for edge in group)
+    size = group[0].line.size
+    there = sum(other is not None and abs(other - place) <= 0.5 * size for other in places)
+    return 10 * there > len(places)
+
+
+def _words_elsewhere(
+    pages: Sequence[_Page],
+    titles: Mapping[str, int],
+    heads: Sequence[tuple[str, Sequence[_EdgeLine]]],
+    body: float,
+) -> set[str]:
+    """Which ``titles`` (big running heads, by their words, with the page each is first on) are
+    read somewhere else in the document, on up to four lines one under the other: in big type,
+    as on the title page, or near that page, as a chapter's title is. In body type anywhere
+    else they may be on a contents page, which cleanup leaves out. The pages' headers and
+    footers, ``heads`` and others, don't count either."""
+    known: set[str] = set()
+    if not titles:
+        return known
+    apart = {(edge.page, edge.band) for _, group in heads for edge in group}
+    for page in pages:
+        apart.update(
+            (page.index, block.band)
+            for block in page.blocks
+            if block.band is not None and block.size <= HEADING_RATIO * body
+        )
+        lines = page.lines[(page.index, Band.TOP) in apart :]
+        if (page.index, Band.BOTTOM) in apart:
+            lines = lines[:-1]
+        texts = [_head_words(line.text) for line in lines]
+        for start, line in enumerate(lines):
+            words = ""
+            for text in texts[start : start + 4]:
+                words = f"{words} {text}".strip()
+                if words in titles and (
+                    line.size > HEADING_RATIO * body or 0 <= titles[words] - page.index <= 2
+                ):
+                    known.add(words)
+    return known
 
 
 # --- Margins ---------------------------------------------------------------------------------
@@ -4161,11 +4504,14 @@ def _classify(pages: Sequence[_Page], body: float, moving: Set[int]) -> list[_Pa
             unfinished_note = False
         else:
             for block in page.blocks:
-                if block.band is not None and block.size > HEADING_RATIO * body:
+                big = block.size > HEADING_RATIO * body
+                if block.band is not None and big and not block.running:
                     block.band = None  # big text at the top of a page is a heading
             unfinished_note = _mark_footnotes(page, body, unfinished_note)
         for block in page.blocks:
-            if block.role is Role.BODY and not block.sidenote and _is_heading(block, body):
+            if block.sidenote or block.running:
+                continue
+            if block.role is Role.BODY and _is_heading(block, body):
                 block.role = Role.HEADING
         if page.index in moving:
             page.blocks = _read_lined(page.blocks, page.lined)
@@ -4532,6 +4878,7 @@ class _Start:
     title: str
     title_blocks: int = 0  # how many blocks from ``block`` on make up the title
     from_outline: bool = False
+    marked: str = ""  # the title with its notes' markers, if it has any
 
 
 def _bookmark_starts(
@@ -4698,8 +5045,9 @@ def _heading_starts(
     that is an entry on a contents page ("CHAPTER I." over "The Gift . . . 3") isn't a start.
     A section number ("II") after a title is no part of one: it's read in the chapter. But a
     bare numeral right over the title is the chapter's number, so the chapter starts there
-    and the numeral opens the title: "II. The Comb". See :func:`_starts_chapter` for
-    ``contents`` and ``pages``."""
+    and the numeral opens the title: "II. The Comb". A title that wraps is one part, not one
+    for each line (see :func:`_title_goes_on`). See :func:`_starts_chapter` for ``contents``
+    and ``pages``."""
     starts: list[_Start] = []
     index = 0
     end = 0  # where the last chapter's title ends
@@ -4711,20 +5059,56 @@ def _heading_starts(
         first = index
         if index > end and _numbers_title(blocks[index - 1], block, body):
             first = index - 1
-        parts = [b.text for b in blocks[first : index + 1]]
+        parts = [[b] for b in blocks[first : index + 1]]
         end = index + 1
         while (
             end < len(blocks)
             and blocks[end].role is Role.HEADING
             and not blocks[end].section
             and end - index < 3
-            and sum(map(len, parts)) < 150
+            and sum(len(b.text) for b in blocks[first:end]) < 150
         ):
-            parts.append(blocks[end].text)
+            if _title_goes_on(parts[-1], blocks[end]):
+                parts[-1].append(blocks[end])
+            else:
+                parts.append([blocks[end]])
             end += 1
-        starts.append(_Start(first, _join_title(parts), title_blocks=end - first))
+        texts = [join_lines(ln.text for b in part for ln in b.lines) for part in parts]
+        title, marked = _join_title(texts), _join_title(texts, marked=True)
+        starts.append(_Start(first, title, title_blocks=end - first, marked=marked))
         index = end
     return starts
+
+
+def _title_goes_on(part: Sequence[_PageBlock], block: _PageBlock) -> bool:
+    """Whether the heading ``block`` is the next line of the title in ``part``, which wraps
+    ("The Adventure of the" over "Speckled Band"): right under it on the page, a line's space
+    away, in the same size, and centred on it or level with its left edge. Unless the line
+    above can't end there ("the", "Rabbit-"), the next is no more than a little wider, and in
+    capitals only if that one is: "PRAYER" over a line of text is a title of its own. So are
+    a chapter's number on its line ("CHAPTER I", "II", "Letter 4"), a chapter's heading under
+    another heading, and a byline."""
+    above, below = part[-1].lines[-1], block.lines[0]
+    size = max(above.size, below.size)
+    centres = abs((above.x0 + above.x1) - (below.x0 + below.x1)) / 2
+    alike = (
+        below.x1 - below.x0 <= 1.25 * (above.x1 - above.x0)
+        and above.text.isupper() == below.text.isupper()
+    )
+    return (
+        part[-1].page == block.page
+        and part[-1].unit == block.unit
+        and part[-1].band is None
+        and block.band is None
+        and abs(above.size - below.size) <= 0.05 * size
+        and 0 < above.baseline - below.baseline <= 1.5 * size
+        and min(centres, abs(above.x0 - below.x0)) <= size
+        and (alike or _runs_on(above.text))
+        and _NUMBER_LINE.match(join_lines(ln.text for b in part for ln in b.lines)) is None
+        and _NUMBER_LINE.match(block.text) is None
+        and not is_chapter_heading(block.text)
+        and _BYLINE.match(block.text) is None
+    )
 
 
 def _numbers_title(numeral: _PageBlock, title: _PageBlock, body: float) -> bool:
@@ -4740,13 +5124,20 @@ def _over_title(numeral: _PageBlock, title: _PageBlock, body: float) -> bool:
     return numeral.page == title.page and numeral.size >= FOOTNOTE_RATIO * body
 
 
-def _join_title(parts: Sequence[str]) -> str:
+def _join_title(parts: Sequence[str], *, marked: bool = False) -> str:
+    """One title from its parts, with a stop between them. A note's marker on a part goes with
+    its number ("The War of 1812¹" isn't "18121"), unless it's all there is, and unless it's
+    a letter in a word (the raised "c" of "McCoy"). The markers all stay if it's ``marked``."""
     title = ""
     for part in parts:
-        part = " ".join(part.replace(MARKER_START, "").replace(MARKER_END, "").split())
+        unmarked = _TITLE_MARKER.sub("", part)
+        if not marked:
+            part = unmarked if unmarked.strip() else part
+            part = part.replace(MARKER_START, "").replace(MARKER_END, "")
+        part = " ".join(part.split())
         if not title:
             title = part
-        elif _SENTENCE_END.search(title):
+        elif _SENTENCE_END.search(_MARKER_SPAN.sub("", title)):
             title = f"{title} {part}"
         else:
             title = f"{title}. {part}"
@@ -4860,7 +5251,11 @@ def _assemble(
         end = starts[number + 1].block if number + 1 < len(starts) else len(blocks)
         body = list(blocks[start.block + start.title_blocks : end])
         if not start.from_outline:
-            chapters.append(RawChapter(start.title, tuple(_block(b) for b in body)))
+            # Over nothing but the note on it, a title keeps the note's marker, for cleanup to
+            # take out: without it, it would be the title of a section of notes, left out.
+            notes = bool(body) and all(block.role is Role.FOOTNOTE for block in body)
+            title = start.marked if notes else start.title
+            chapters.append(RawChapter(title, tuple(_block(b) for b in body)))
             continue
         body, title = _drop_repeated_headings(body, start.title)
         for part_title, section in _split_at_contents(title, body, body_size):
