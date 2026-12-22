@@ -5140,6 +5140,68 @@ def test_a_hyphen_after_a_character_espeak_doesnt_join_gets_a_space(before: str)
     assert marks.hyphens_spaced(f"word{before}-नमस्ते") == f"word{before}- नमस्ते"
 
 
+# --- a dash typed as two hyphens ------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        # "minus" was said for the second hyphen.
+        ("half-pennies--421 pennies", "half-pennies\u2014four hundred twenty-one pennies"),
+        ("INGREDIENTS.--4 mackerel", "INGREDIENTS.\u2014four mackerel"),
+        ("Sufficient,--2 for a dish.", "Sufficient,\u2014two for a dish."),
+        (
+            "the following:--75.52 per cent.",
+            "the following:\u2014seventy-five point five two per cent.",
+        ),
+        ("(See above.)--2 men", "(See above.)\u2014two men"),
+        ('"No"--5 men', '"No"\u2014five men'),
+        ("_Time_--50 minutes", "_Time_\u2014fifty minutes"),
+        ("plan B--5 men", "plan B\u2014five men"),
+        ("60--70 degrees", "sixty\u2014seventy degrees"),
+        # The number after it is read as it would be after any other dash.
+        (
+            "Dec. 6, 1864--8.30 P.M.",
+            "December sixth, eighteen sixty-four\u2014eight thirty pee em.",
+        ),
+        ("Time.--1-1/2 to 2 hours.", "Time.\u2014one and a half to two hours."),
+    ],
+)
+def test_a_dash_typed_as_two_hyphens_before_a_number_is_no_minus(written: str, spoken: str) -> None:
+    assert prep_text(written) == spoken
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        # A number below zero.
+        "It fell to -5 degrees.", "(-5)", "\u22125", "cold\u2014-5 degrees",
+        # Two hyphens that may be a dash and a minus, or two minuses: read as they were.
+        "at --5 degrees", "(--5)", "--5", '"--5', "cold---5",
+        "x = 3--5", "3--5 = 8", "x--5", "(x + 1)--5 = 3",
+        "from -20--5", "from 20--5 \u00b0C", "from 20 \u00b0C--5 \u00b0C",
+    ],
+)  # fmt: skip
+def test_a_hyphen_that_may_be_a_minus_is_still_said(written: str) -> None:
+    assert "minus five" in prep_text(written)
+
+
+def test_a_book_with_typed_dashes_before_numbers_is_spoken_whole() -> None:
+    """Through plan_chunks: every word is in a chunk, in order, and none is added."""
+    paragraph = (
+        "Every pocket was stuffed with pennies and half-pennies--421 pennies and 270 "
+        "half-pennies. Time.--50 minutes. Sufficient,--6 potatoes for 3 persons. It was -5."
+    )
+    book = Book("Pennies", (), "en", (Chapter("One", (paragraph,)),))
+    texts = [chunk.text for chapter in plan_chunks(book, 80) for chunk in chapter]
+    said = (
+        "One Every pocket was stuffed with pennies and half-pennies four hundred twenty-one "
+        "pennies and two hundred seventy half-pennies Time fifty minutes Sufficient six "
+        "potatoes for three persons It was minus five"
+    )
+    assert " ".join(re.findall(r"[\w-]+", " ".join(texts))) == said
+
+
 def test_a_book_with_text_espeak_crashes_on_is_planned_without_it() -> None:
     """Through plan_chunks, as a conversion does: every chunk is crash-free and every letter of
     the book is in a chunk (plan_chunks checks that too)."""

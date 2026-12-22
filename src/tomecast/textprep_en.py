@@ -3853,8 +3853,56 @@ def _huge_numbers(text: str) -> str:
     return _HUGE_NUMBER.sub(digits, text)
 
 
+# A dash typed as two hyphens, as plain-text books type one, right before a number and stuck to
+# the word, number or closing mark before it: "half-pennies--421 pennies", "Time.--50 minutes",
+# "May 5, 1864--8 P.M.". The number step (_MINUS) took its second hyphen for a minus sign.
+# Everywhere else a hyphen before a number may be its sign, so it reads as before: after a space
+# or an opening bracket ("at --5", "(--5)"), and in a longer run ("---5").
+_TYPED_DASH = re.compile(r"(?<=[\w.,;:!?\u2026)\]}\"'\u2019\u201d\u00bb])--(?=\d)")
+_SIGN_IN_A_SUM = r"[=+<>*^\u00d7\u00f7\u2264\u2265\u2248]"
+# Before the hyphens, what makes the second one a minus: something in a sum ("x = 3--5"), a
+# lone small letter ("x--5"), a quote that opens ('"--5'), or a number below zero or in degrees
+# Celsius or Fahrenheit, which may start a range of temperatures ("-20--5", "20 \u00b0C--5").
+_MINUS_AFTER = re.compile(
+    rf"(?:{_SIGN_IN_A_SUM}\s?(?:{A_LETTER}|\d[\d.,]*)|(?<![\w'\u2019.])[b-z]"
+    r"|(?:^|[\s(\[{])[\"']|(?<![\w)\].,-])[-\u2212]\d[\d.,]*|\u00b0\s?[CF])$"
+)
+# After the number, the rest of a sum ("3--5 = 8"), or its degrees. After a bigger number, those
+# may be a fall below zero ("20--5 \u00b0C"); after a smaller one they're a range ("60--70\u00b0").
+_NUMBER_AT_END = re.compile(r"(?<![\d.,])\d[\d,]*(?:\.\d+)?$")
+_SUM_AFTER = re.compile(rf"\d[\d.,]*\s?{_SIGN_IN_A_SUM}")
+_DEGREES_AFTER = re.compile(r"(?P<n>\d[\d,]*(?:\.\d+)?)\s?(?:[\u00b0\u2103\u2109]|deg(?:rees?)?\b)")
+
+
+def _value(number: str) -> float:
+    return float(number.replace(",", ""))
+
+
+def _typed_dashes(text: str) -> str:
+    """Write a dash typed as two hyphens before a number as a dash, so no rule takes its second
+    hyphen for a minus sign: "half-pennies--421 pennies" -> "half-pennies\u2014421 pennies"."""
+
+    def replace(match: re.Match[str]) -> str:
+        before = match.string[max(0, match.start() - 24) : match.start()]
+        first = _NUMBER_AT_END.search(before)
+        degrees = _DEGREES_AFTER.match(match.string, match.end())
+        may_be_a_minus = (
+            _MINUS_AFTER.search(before) is not None
+            or _SUM_AFTER.match(match.string, match.end()) is not None
+            or (
+                first is not None
+                and degrees is not None
+                and _value(first[0]) >= _value(degrees["n"])
+            )
+        )
+        return match.group(0) if may_be_a_minus else "\u2014"
+
+    return _TYPED_DASH.sub(replace, text)
+
+
 _STEPS: tuple[Callable[[str], str], ...] = (
     _huge_numbers,
+    _typed_dashes,  # before any rule reads a number or its sign
     _comparisons,  # early, while each side of the sign is as written: "x\u00b2 < 4", "p < 5%"
     _hyperbolic_functions,  # before the numbers, while what they take is: "sinh 1\u20442 u"
     _powers,  # before the rest, so none reads an exponent's number as something else
