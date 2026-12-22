@@ -43,7 +43,7 @@ from pdf_factory import (
     wrap,
 )
 
-from tomecast.book import MARKER_END, MARKER_START, Band, Book, Role
+from tomecast.book import MARKER_END, MARKER_START, Band, Block, Book, RawChapter, Role
 from tomecast.chunking import split_sentences
 from tomecast.cleanup import CleanupOptions, CleanupResult, Matter, clean, join_lines
 from tomecast.downloads import Cancelled
@@ -52,11 +52,13 @@ from tomecast.readers import pdf as pdf_reader
 from tomecast.readers.pdf import (
     DROP_CAP_LOOKS,
     MARGIN_OPEN_RUNS,
+    _chapters_worse_off,
     _Char,
     _character,
     _combine_accents,
     _first_letter_is_lowercase,
     _gap,
+    _group_lines,
     _join_drop_caps,
     _Line,
     _lined_up,
@@ -67,6 +69,7 @@ from tomecast.readers.pdf import (
     _page_list,
     _PageBlock,
     _Segment,
+    _table_rows,
     _without_gutenberg_boilerplate,
     read_pdf,
 )
@@ -533,6 +536,32 @@ def _assert_all_spoken(result: CleanupResult, paragraphs: Sequence[str]) -> None
             position = found + len(sentence)
 
 
+def _spoken_words(book: Book) -> list[str]:
+    """The words the default cleanup speaks, chapter titles too: with a roll call's small
+    type the page's main size, a line of prose can be taken for a heading (a question for
+    PDFs that aren't books, not these tests')."""
+    result = clean(book)
+    chapters = [result.book.chapters[index] for index in result.kept]
+    return " ".join(part for c in chapters for part in (c.title, *c.paragraphs) if part).split()
+
+
+def _found_words(book: Book) -> list[str]:
+    """Every word found, chapter titles too: what's read with every cleanup switch off."""
+    return " ".join(
+        part for c in book.chapters for part in (c.title, *c.paragraphs) if part
+    ).split()
+
+
+def _read_without_paragraph_lines(path: Path, monkeypatch: pytest.MonkeyPatch) -> Book:
+    """``path`` read with no table's cell taken for a line of a paragraph beside the table
+    (see :func:`tomecast.readers.pdf._paragraph_cells`), as the reader read it before it
+    looked for them. Nothing else changes, so any difference from :func:`read_pdf` is that
+    rule's doing."""
+    with monkeypatch.context() as patch:
+        patch.setattr(pdf_reader, "_paragraph_cells", lambda run, page, tabled, texts: {})
+        return read_pdf(path)
+
+
 def test_a_contents_heading_inside_a_bookmarked_section_starts_a_section_of_its_own(
     tmp_path: Path,
 ) -> None:
@@ -555,6 +584,69 @@ def test_a_contents_heading_inside_a_bookmarked_section_starts_a_section_of_its_
         ("Chapter I", chapter_text),
     ]
     _assert_all_spoken(result, [*preface_text, *chapter_text])
+
+
+def _leader_contents_page(entries: Sequence[str], *, numerals: bool) -> PdfPage:
+    """A contents page whose dot leaders are set apart, one dot every 14 points on a grid
+    down the page (as in "A Short Account of the History of Mathematics"), each entry's
+    page number set flush right, and a Roman numeral before each title if ``numerals``."""
+    page = PageBuilder()
+    page.heading("CONTENTS.", size=16)
+    title_x = MARGIN + (28 if numerals else 0)
+    right = PAGE_WIDTH - MARGIN
+    for number, entry in enumerate(entries):
+        y = page.y
+        if numerals:
+            page.line(f"{_roman(number + 1)}.", y=y)
+        page.line(entry, y=y, x=title_x)
+        end = title_x + typeset_width(entry)
+        pages = str(1 + 7 * number)
+        width = typeset_width(pages)
+        dot = title_x + 14
+        while dot < right - width - 8:
+            if dot > end + 6:
+                page.line(".", y=y, x=dot)
+            dot += 14
+        page.line(pages, x=right - width)
+    return page.page
+
+
+def _roman(number: int) -> str:
+    numerals = (("X", 10), ("IX", 9), ("V", 5), ("IV", 4), ("I", 1))
+    text = ""
+    for letters, value in numerals:
+        while number >= value:
+            text, number = text + letters, number - value
+    return text
+
+
+@pytest.mark.parametrize("numerals", [False, True], ids=["titles", "numbered-titles"])
+def test_a_contents_page_with_its_dot_leaders_set_apart_is_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, numerals: bool
+) -> None:
+    """A contents page whose dot leaders are set apart lines up like a table: a title, dots
+    every 14 points and a page number, maybe after a numeral. No title runs on into a line
+    off the rows, so none is taken for a paragraph's line: the contents are found and
+    skipped, and nothing of the preface or the chapter is lost, just as without the rule for
+    a paragraph's lines on a table's rows."""
+    preface_text = SAMPLE_CHAPTERS[0][1]
+    chapter_text = SAMPLE_CHAPTERS[2][1]
+    preface = _story_page("PREFACE.", [wrap(plain(p)) for p in preface_text])
+    contents = _leader_contents_page(FOUR_MILLION[:14], numerals=numerals)
+    chapter = _story_page("CHAPTER I.", [wrap(p) for p in chapter_text])
+    outline = [Bookmark("Preface", 0), Bookmark("Chapter I", 2)]
+    path = build_pdf(tmp_path / "front-matter.pdf", [preface, contents, chapter], outline=outline)
+
+    book = read_pdf(path)
+    result = clean(book)
+
+    assert [c.title for c in result.book.chapters] == ["Preface", "CONTENTS.", "Chapter I"]
+    assert result.matter == (None, Matter.CONTENTS, None)
+    assert spoken(result) == [
+        ("Preface", tuple(plain(p) for p in preface_text)),
+        ("Chapter I", chapter_text),
+    ]
+    assert book == _read_without_paragraph_lines(path, monkeypatch)
 
 
 ERRATA_NOTE = (
@@ -3072,6 +3164,1077 @@ def test_a_table_beside_running_text_is_a_table_and_the_text_isnt(tmp_path: Path
     assert kept.book.chapters[0].paragraphs == (
         STORY[0], *(" ".join(cells) for cells in rows),
     )  # fmt: skip
+
+
+# A House journal's opening, of our own, beside a roll call of the First Congress (1789).
+ROLL_CALL_PROSE = (
+    "The House met at noon and was",
+    "called to order by the Speaker.",
+    "The Clerk read the names of the",
+    "Members, and the following",
+    "answered to their names:",
+)
+ROLL_CALL_NAMES = (
+    "Ames", "Benson", "Boudinot", "Burke", "Carroll", "Clymer", "Coles", "Contee", "Floyd",
+    "Foster", "Gale", "Gerry", "Gilman", "Goodhue", "Griffin", "Hartley", "Heister", "Lee",
+    "Lawrance", "Leonard", "Madison", "Mathews", "Moore", "Page",
+)  # fmt: skip
+# The same, with short lines that don't read as prose on their own ("Prayer was offered.",
+# "Amen."), some of them on the baselines of the roll call's rows.
+ROLL_CALL_PRAYER = (
+    "The House met at noon and was",
+    "called to order by the Speaker.",
+    "Prayer was offered.",
+    "The Clerk read the names of the",
+    "Members, and the following",
+    "answered to their names:",
+)
+ROLL_CALL_AMEN = (
+    "The House met at noon and was",
+    "called to order by the Speaker.",
+    "Prayer was offered.",
+    "Amen.",
+    "The Clerk read the names of the",
+    "Members, and the following",
+    "answered to their names:",
+)
+# Headings and short lines only, a sentence's end among them.
+ROLL_CALL_HEADINGS = (
+    "PRAYER",
+    "The Chaplain prayed, and Mr.",
+    "Ames led the Pledge.",
+    "THE JOURNAL",
+    "The Speaker approved the",
+    "Journal of the last day.",
+)
+
+
+@pytest.mark.parametrize(
+    ("prose", "same_type"),
+    [
+        pytest.param(ROLL_CALL_PROSE, True, id="prose"),
+        pytest.param(ROLL_CALL_PRAYER, True, id="prayer"),
+        pytest.param(ROLL_CALL_AMEN, True, id="amen"),
+        pytest.param(ROLL_CALL_HEADINGS, True, id="headings"),
+        pytest.param(ROLL_CALL_AMEN, False, id="amen-in-body-type"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("left", "right"),
+    [(0, 3), (0, 2), (2, 2), (1, 2), (3, 0)],
+    ids=["three-right", "two-right", "two-each-side", "one-left-two-right", "three-left"],
+)
+def test_prose_beside_a_roll_call_is_read_whole_and_the_names_are_a_table(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    left: int,
+    right: int,
+    prose: tuple[str, ...],
+    same_type: bool,
+) -> None:
+    """A prose column beside a roll call, or between its columns of names, shares baselines
+    with some of its rows: every line of it, in the names' own type and leading (9 point, a
+    line every 11 points), or some of them, in body type beside names set small (7 point, a
+    row every 9.5 points), short lines among them ("Prayer was offered.", "Amen."). As a
+    column of the table it reads as running text, so it's never the table's: it's read
+    whole and in order, and nothing in it is taken for a paragraph's line and moved (the
+    book is read just as it is without that rule). With three or four columns of names, the
+    names are still a table, and the default cleanup leaves out the names and nothing else.
+    With two, a row is too short to be a table's without the prose, so the names are read
+    too."""
+    # The prose's size and leading, the names', and a column of names and the space after it.
+    size, leading, name_size, pitch, step = (9, 11, 9, 11, 44) if same_type else (
+        BODY_SIZE, LEADING, 7, 9.5, 36
+    )  # fmt: skip
+    prose_x = MARGIN + left * step + (8 if left else 0)
+    prose_width = max(typeset_width(text, size) for text in prose)
+    xs = [MARGIN + column * step for column in range(left)]
+    xs += [prose_x + prose_width + 12 + column * step for column in range(right)]
+    widest = max(typeset_width(name, name_size) for name in ROLL_CALL_NAMES)
+    assert xs[-1] + widest < PAGE_WIDTH - MARGIN
+    page = PageBuilder()
+    top = page.y
+    for number, text in enumerate(prose):
+        page.line(text, size=size, y=top - number * leading, x=prose_x)
+    columns = left + right
+    names = ROLL_CALL_NAMES[: 6 * columns]
+    rows = [names[at : at + columns] for at in range(0, len(names), columns)]
+    for number, row in enumerate(rows):
+        for x, name in zip(xs, row, strict=True):
+            page.line(name, size=name_size, y=top - number * pitch, x=x)
+    path = build_pdf(tmp_path / "roll-call.pdf", [page.page])
+
+    book = read_pdf(path)
+    result = clean(book)
+
+    spoken = " ".join(_spoken_words(book))
+    found = " ".join(part for c in book.chapters for part in (c.title, *c.paragraphs))
+    words = " ".join(prose).split()
+    if columns >= 3:
+        _assert_every_sentence(found, prose)
+        assert spoken.split() == words
+        assert [(r.rule, r.text) for r in result.removed] == [
+            ("tables", " / ".join(" ".join(row) for row in rows))
+        ]
+    elif prose[0] == "PRAYER":
+        # A heading on the first row's baseline starts the page's first line, with the names
+        # beside it, and the rest of the prose comes after them: out of order, but every word
+        # is read.
+        assert result.removed == ()
+        assert sorted(spoken.split()) == sorted([*words, *names])
+    else:
+        _assert_every_sentence(found, prose)
+        assert result.removed == ()
+        assert spoken.split()[: len(words)] == words  # then the names, row by row or not
+        assert sorted(spoken.split()[len(words) :]) == sorted(names)
+    assert book == _read_without_paragraph_lines(path, monkeypatch)
+
+
+# More Members of the First Congress (1789), for a longer roll call.
+MORE_NAMES = (
+    "Scott", "Seney", "Smith", "Stone", "Sumter", "Tucker", "Vining", "White", "Bland",
+    "Brown", "Grout", "Hathorn", "Huger", "Parker", "Sherman", "Sturges",
+)  # fmt: skip
+# A House journal's opening, of our own, set in 8 point type on 10.5 point leading beside a
+# roll call in 6 point type, a row every 7 points: every other line of it is on a row's
+# baseline.
+SESSION = (
+    "The House met at 6:30 p.m. and was",
+    "called to order by the Speaker.",
+    "The Clerk called the roll and the",
+    "following Members answered to",
+    "their names:",
+)
+# A paragraph of our own over the roll call, in the prose's type: with it, that type is the
+# page's main one, as on a page of the Record (or a book) that is mostly prose.
+JOURNAL_NOTE = (
+    "The Journal of the House is printed here as the Clerk keeps it, day by day, with the",
+    "names of the Members who answer when the roll is called, and the business of the day.",
+)
+
+
+@pytest.mark.parametrize("lines_above", [0, 2], ids=["starts-on-it", "runs-into-it"])
+@pytest.mark.parametrize("prose_side", ["left", "right"])
+@pytest.mark.parametrize("main_type", ["the-prose-s", "the-names-"])
+def test_a_sentence_on_a_roll_call_s_first_row_is_read_in_its_place(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    prose_side: str,
+    lines_above: int,
+    main_type: str,
+) -> None:
+    """A sentence beside a three-column roll call runs onto the baseline of its first row
+    ("The House met at 6:30 p.m. and was" beside the first three names, as in the
+    Congressional Record of 9 January 2024). Starting there, the prose has three lines on
+    the rows ("…and was", "…roll and the", "their names:"), and as a column of the table
+    they don't read as running text, so they were left out with the names. But two of them
+    run on into the line under them, off the rows ("called to order by the Speaker."):
+    they're a paragraph's lines, not the table's cells.
+
+    With the prose in the page's main type, each of the two is read with its paragraph,
+    right before the line it runs on into, and the names are still a table, which the
+    default cleanup leaves out. The last line, "their names:", only carries on the line
+    over it: it stays in the table, as it did (see
+    :func:`test_a_paragraph_s_last_line_on_a_roll_call_s_first_row_stays_in_it`). Where the
+    names are most of the page's text (as on that page of the Record), the prose is in
+    larger type, and its lines off the rows are read as headings, whose lines are never
+    changed (see :func:`tomecast.readers.pdf._read_lined`). Then only the first line is
+    read, as a paragraph of its own right before the heading it runs on into, and the rest
+    read as they did: the headings are the same, and the found words are the same words.
+    Every word of the sentence is read, in order, but across a paragraph break: the voice
+    pauses after "and was", as at a paragraph's end, before "called to order".
+    Starting two lines higher, its lines on the rows read as running text, and were always
+    read: nothing is moved."""
+    names = (*ROLL_CALL_NAMES, *MORE_NAMES)[:27]
+    prose_width = max(typeset_width(text, 8) for text in SESSION)
+    step = max(typeset_width(name, 6) for name in names) + 10
+    prose_x = MARGIN if prose_side == "left" else MARGIN + 3 * step
+    first = MARGIN + prose_width + 9 if prose_side == "left" else MARGIN
+    xs = [first + column * step for column in range(3)]
+    assert max(xs[-1] + step, prose_x + prose_width) < PAGE_WIDTH - MARGIN
+    page = PageBuilder()
+    top = page.y - 20 - (60 if main_type == "the-prose-s" else 0)
+    over: list[str] = []  # the paragraph over the roll call's words
+    if main_type == "the-prose-s":
+        for number, text in enumerate(JOURNAL_NOTE):
+            page.line(text, size=8, y=top + 60 - number * 10.5, x=MARGIN)
+        over = " ".join(JOURNAL_NOTE).split()
+    for number, text in enumerate(SESSION):
+        page.line(text, size=8, y=top + (lines_above - number) * 10.5, x=prose_x)
+    rows = [names[at : at + 3] for at in range(0, len(names), 3)]
+    for number, row in enumerate(rows):
+        for x, name in zip(xs, row, strict=True):
+            page.line(name, size=6, y=top - number * 7, x=x)
+    path = build_pdf(tmp_path / "roll-call.pdf", [page.page])
+
+    book = read_pdf(path)
+    result = clean(book)
+
+    without = _read_without_paragraph_lines(path, monkeypatch)
+    if lines_above:
+        assert book == without
+        assert _spoken_words(book) == [*over, *" ".join(SESSION).split()]
+        assert [(r.rule, r.text) for r in result.removed] == [
+            ("tables", " / ".join(" ".join(row) for row in rows))
+        ]
+    if main_type == "the-prose-s" and not lines_above:
+        assert _spoken_words(book) == [*over, *" ".join(SESSION[:-1]).split()]
+        last = rows[6]  # "their names:" is on the seventh row, beside its names
+        rows[6] = (SESSION[-1], *last) if prose_side == "left" else (*last, SESSION[-1])
+        assert [(r.rule, r.text) for r in result.removed] == [
+            ("tables", " / ".join(" ".join(row) for row in rows))
+        ]
+    if not lines_above:
+        off_the_rows = (SESSION[1], SESSION[3])
+        assert _spoken_words(without) == [*over, *" ".join(off_the_rows).split()]
+    if main_type == "the-names-" and not lines_above:
+        assert _spoken_words(book) == [*SESSION[0].split(), *_spoken_words(without)]
+        assert [c.title for c in book.chapters] == [c.title for c in without.chapters]
+        assert sorted(_found_words(book)) == sorted(_found_words(without))
+
+
+# A paragraph of our own, in a roll call's type (6 point) on 9 point leading beside it, a row
+# every 6 points: every other line from the second on is on a row's baseline.
+PRAYED = (
+    "The House met at noon and the",
+    "Chaplain of the House was",
+    "called on for the prayer. The",
+    "Journal of Monday last was",
+    "read and approved as written.",
+)
+
+
+@pytest.mark.parametrize("prose_side", ["left", "right"])
+def test_a_paragraph_s_lines_on_a_roll_call_s_rows_are_read_in_their_places(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prose_side: str
+) -> None:
+    """A paragraph beside a roll call in its type, with its second and fourth lines on the
+    roll call's rows ("Chaplain of the House was", "Journal of Monday last was"). As a
+    column of the table they don't read as running text, so they were left out with the
+    names, and the paragraph was read without them: "The House met at noon and the called
+    on for the prayer." But each runs on into the line under it, off the rows, which
+    starts in lowercase: they're the paragraph's lines. Each is read in its place, between
+    the paragraph's lines over and under it, and the names are still a table, left out
+    whole."""
+    names = ROLL_CALL_NAMES[:24]
+    rows = [names[at : at + 3] for at in range(0, len(names), 3)]
+    prose_width = max(typeset_width(text, 6) for text in PRAYED)
+    step = max(typeset_width(name, 6) for name in names) + 10
+    prose_x = MARGIN if prose_side == "left" else MARGIN + 3 * step
+    first = MARGIN + prose_width + 12 if prose_side == "left" else MARGIN
+    xs = [first + column * step for column in range(3)]
+    assert max(xs[-1] + step, prose_x + prose_width) < PAGE_WIDTH - MARGIN
+    page = PageBuilder()
+    top = page.y - 60
+    for number, text in enumerate(PRAYED):
+        page.line(text, size=6, y=top + (1 - number) * 9, x=prose_x)
+    for number, row in enumerate(rows):
+        for x, name in zip(xs, row, strict=True):
+            page.line(name, size=6, y=top - number * 6, x=x)
+    path = build_pdf(tmp_path / "roll-call.pdf", [page.page])
+
+    book = read_pdf(path)
+    result = clean(book)
+
+    assert _spoken_words(book) == " ".join(PRAYED).split()
+    assert [(r.rule, r.text) for r in result.removed] == [
+        ("tables", " / ".join(" ".join(row) for row in rows))
+    ]
+    without = _read_without_paragraph_lines(path, monkeypatch)
+    assert _spoken_words(without) == " ".join(PRAYED[0::2]).split()
+    assert [c.title for c in book.chapters] == [c.title for c in without.chapters]
+
+
+# Lines that end a paragraph of our own beside a roll call, set as PRAYED is.
+PRAYED_ON = (
+    "called on for the prayer. The",
+    "Journal of Monday last was",
+    "read and approved. Then the",
+    "Members of the House were",
+    "asked to rise for the flag.",
+)
+
+
+@pytest.mark.parametrize(
+    ("lines", "on_first_row"),
+    [
+        (("The House met in a hall of 12", "in^2^ in all, a small one, and the", *PRAYED_ON), 1),
+        (
+            (
+                "The House met at noon and the",
+                "Chaplain of the House had a 12-",
+                "in^2^ sheet for the prayer. The",
+                *PRAYED_ON[1:],
+            ),
+            1,
+        ),
+        (("Chaplain of the House had a 12-", "in^2^ sheet for the prayer. The", *PRAYED_ON[1:]), 0),
+    ],
+    ids=["power-on-the-row", "number-on-the-row", "number-on-the-row-opens-the-paragraph"],
+)
+def test_a_unit_power_broken_over_a_line_moved_from_a_table_is_kept(
+    tmp_path: Path, lines: tuple[str, ...], on_first_row: int
+) -> None:
+    """A unit's power whose number is on the line over it ("12⏎in²", "12-⏎in²") is known by
+    the two lines together. When one of them fell on a roll call's row, they're together only
+    once it's moved back to its paragraph. The power is kept then, not taken for the marker of
+    the page's note 2, and every word and power is spoken in order."""
+    names = ROLL_CALL_NAMES[:24]
+    rows = [names[at : at + 3] for at in range(0, len(names), 3)]
+    prose_width = max(typeset_width(text, 6) for text in lines)
+    step = max(typeset_width(name, 6) for name in names) + 10
+    page = PageBuilder()
+    top = page.y - 60
+    for number, text in enumerate(lines):
+        page.line(text, size=6, y=top + (on_first_row - number) * 9, x=MARGIN)
+    for number, row in enumerate(rows):
+        for column, name in enumerate(row):
+            page.line(name, size=6, y=top - number * 6, x=MARGIN + prose_width + 12 + column * step)
+    page.footnotes(["^2^ Or 13.", "^3^ Or 14."], size=5).footer("3")
+    result = clean(read_pdf(build_pdf(tmp_path / "roll-call.pdf", [page.page])))
+
+    written = " ".join(lines).replace("^2^", "^2").replace("12- in", "12-in")
+    assert _spoken_text(result) == written
+    assert ("tables", " / ".join(" ".join(row) for row in rows)) in [
+        (r.rule, r.text) for r in result.removed
+    ]
+    assert not any(r.rule == "footnote-markers" for r in result.removed)
+
+
+# A paragraph of our own whose last line falls on a roll call's first row.
+ANSWERED = ("The Clerk called the roll, and the", "following Members answered to their", "names:")
+
+
+@pytest.mark.parametrize("prose_side", ["left", "right"])
+def test_a_paragraph_s_last_line_on_a_roll_call_s_first_row_stays_in_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prose_side: str
+) -> None:
+    """A paragraph over a three-column roll call and beside it, in the names' type and on
+    their pitch (8 point type, a row every 10 points), with only its last line on the first
+    row ("names:"). That line alone doesn't read as running text, and is left out with the
+    names. It starts in lowercase and carries on the line right over it ("…answered to
+    their"), but nothing runs on into it, and a line is only taken out of a table when it
+    runs on into the line under it. Put at the end of the paragraph, it would change the
+    line the paragraph ends with, and so which block cleanup joins to it, and which text it
+    reads after it. And no book has been seen to need it. So the page reads just as without
+    the rule for a paragraph's lines on a table's rows: "names:" is left out with the
+    names, as it always was."""
+    names = ROLL_CALL_NAMES[:18]
+    rows = [names[at : at + 3] for at in range(0, len(names), 3)]
+    prose_width = max(typeset_width(text, 8) for text in ANSWERED)
+    step = max(typeset_width(name, 8) for name in names) + 10
+    prose_x = MARGIN if prose_side == "left" else MARGIN + 3 * step
+    first = MARGIN + prose_width + 12 if prose_side == "left" else MARGIN
+    xs = [first + column * step for column in range(3)]
+    assert max(xs[-1] + step, prose_x + prose_width) < PAGE_WIDTH - MARGIN
+    page = PageBuilder()
+    top = page.y - 60
+    for number, text in enumerate(ANSWERED):
+        page.line(text, size=8, y=top + (len(ANSWERED) - 1 - number) * 10, x=prose_x)
+    for number, row in enumerate(rows):
+        for x, name in zip(xs, row, strict=True):
+            page.line(name, size=8, y=top - number * 10, x=x)
+    path = build_pdf(tmp_path / "roll-call.pdf", [page.page])
+
+    book = read_pdf(path)
+    result = clean(book)
+
+    assert book == _read_without_paragraph_lines(path, monkeypatch)
+    assert _spoken_words(book) == " ".join(ANSWERED[:-1]).split()
+    top_row = (ANSWERED[-1], *rows[0]) if prose_side == "left" else (*rows[0], ANSWERED[-1])
+    assert [(r.rule, r.text) for r in result.removed] == [
+        ("tables", " / ".join(" ".join(row) for row in [top_row, *rows[1:]]))
+    ]
+
+
+# The start of a sentence of "Alice's Adventures in Wonderland" (Lewis Carroll, 1865), in
+# lines as narrow as a column beside a roll call.
+CONSIDERING = ("So she was", "considering in her", "own mind, as well as")
+
+
+def _beside_names(
+    page: PageBuilder, prose: Sequence[str], at_row: int, row: int, after: str
+) -> None:
+    """``prose`` in 9 point type on 12.76 point leading beside a roll call of eight rows in 6
+    point type, a row every 7 points (the names are most of the page's text, so the prose
+    is read as headings), with one column of names on the prose's left and two on its
+    right. The prose's line ``at_row`` falls on the baseline of the roll call's row ``row``,
+    and the rest is over the names or under them. ``after`` is what else the page has: a
+    heading over it all, a note under the names, a bare numeral there, a header over them,
+    or nothing."""
+    step = max(typeset_width(name, 6) for name in ROLL_CALL_NAMES) + 10
+    prose_x = MARGIN + step + 8
+    right = prose_x + max(typeset_width(text, 9) for text in prose) + 12
+    xs = [MARGIN, right, right + step]
+    top = page.y - 60
+    if after == "heading-over":
+        page.line("House of Representatives", size=14, y=top + 50, x=MARGIN)
+    if after == "header":
+        page.line("Name", size=6, y=top + 7, x=xs[0])
+        page.line("State", size=6, y=top + 7, x=xs[1])
+    for number in range(8):
+        for x, name in zip(xs, ROLL_CALL_NAMES[number * 3 : number * 3 + 3], strict=True):
+            page.line(name, size=6, y=top - number * 7, x=x)
+    if after == "note":
+        page.line("* Not voting.", size=6, y=top - 8 * 7, x=xs[0])
+    if after == "numeral":
+        page.line("II", size=6, y=top - 8 * 7, x=xs[0])
+    for number, text in enumerate(prose):
+        page.line(text, size=9, y=top - row * 7 - (number - at_row) * 12.76, x=prose_x)
+
+
+@pytest.mark.parametrize("after", ["note", "header", "nothing"])
+def test_a_sentence_s_first_line_on_a_row_is_read_before_the_heading_it_runs_on_into(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, after: str
+) -> None:
+    """A sentence beside a roll call in smaller type, with its first line on the last row
+    ("So she was") and the rest under it, off the rows, read as a heading. Without the rule
+    for a paragraph's lines on a table's rows, the first line is left out with the names,
+    and the heading, which starts in lowercase, is read as text carried on from a line
+    before. Put first in the heading, the line would give it a capital, and a heading with
+    nothing under it at the start of a book is taken for a title page's and left out whole:
+    eight words lost for three found. So the line is read as a paragraph of its own, right
+    before the heading, which reads as it did. Every word is read, in order, and the
+    headings are as they were."""
+    page = PageBuilder()
+    _beside_names(page, CONSIDERING, 0, 7, after)
+    path = build_pdf(tmp_path / "roll-call.pdf", [page.page])
+
+    book = read_pdf(path)
+
+    without = _read_without_paragraph_lines(path, monkeypatch)
+    lead = {"note": ["*", "Not", "voting."], "header": ["Name", "State"], "nothing": []}[after]
+    rest = " ".join(CONSIDERING[1:]).split()
+    assert _spoken_words(without) == [*lead, *rest]
+    assert _spoken_words(book) == [*lead, *CONSIDERING[0].split(), *rest]
+    assert [c.title for c in book.chapters] == [c.title for c in without.chapters]
+    assert sorted(_found_words(book)) == sorted(_found_words(without))
+
+
+@pytest.mark.parametrize(
+    ("after", "title"),
+    [
+        ("heading-over", "House of Representatives. considering in her own mind, as well as"),
+        ("numeral", "II. considering in her own mind, as well as"),
+    ],
+    ids=["a-heading-over-it", "a-numeral-over-it"],
+)
+def test_a_line_on_a_row_by_a_heading_s_title_or_number_stays_in_the_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, after: str, title: str
+) -> None:
+    """The same sentence beside a roll call, read as a heading, with a heading right before
+    it that makes one title with it ("House of Representatives"), or a bare numeral right
+    before it that is its number ("II"). Read as a paragraph of its own, right before the
+    heading, the first line ("So she was") would come between them: it would split the
+    title in two, or leave the number out of it. So it stays in the table, and the page
+    reads just as without the rule for a paragraph's lines on a table's rows."""
+    page = PageBuilder()
+    _beside_names(page, CONSIDERING, 0, 7, after)
+    path = build_pdf(tmp_path / "roll-call.pdf", [page.page])
+
+    book = read_pdf(path)
+
+    assert book == _read_without_paragraph_lines(path, monkeypatch)
+    assert book.chapters[-1].title == title
+
+
+# A paragraph of our own about a table of numbers, in lines as narrow as a column beside it.
+RETURNS_SENT = (
+    "Most of the towns had",
+    "sent their returns by",
+    "the first of the month,",
+    "but the returns from",
+    "the north were late.",
+)
+
+
+def _returns_page(
+    heading: str | None, *, numbers: bool, prose: Sequence[str] = RETURNS_SENT
+) -> PdfPage:
+    """A page with a table of six rows (under ``heading``, if it has one), a name and either
+    four numbers or two more names a row, and the paragraph ``prose`` on its right. The
+    paragraph's first line is on the table's last row, and the rest of it is under the
+    table."""
+    page = PageBuilder()
+    if heading is not None:
+        page.heading(heading)
+    top = page.y
+    for row in range(6):
+        cells = [ROLL_CALL_NAMES[row]]
+        if numbers:
+            cells += [str(10 + (7 * row + 31 * column) % 300) for column in range(1, 5)]
+        else:
+            cells += [ROLL_CALL_NAMES[row + 5], ROLL_CALL_NAMES[row + 10]]
+        for column, cell in enumerate(cells):
+            page.line(cell, size=8, y=top - row * 10, x=MARGIN + column * 50)
+    for number, text in enumerate(prose):
+        page.line(text, size=10, y=top - 50 - number * 15, x=MARGIN + 260)
+    return page.page
+
+
+def _story_chapters() -> list[PdfPage]:
+    return [
+        _story_page(heading, [wrap(plain(p)) for p in SAMPLE_CHAPTERS[2][1]])
+        for heading in ("The Hall", "The Clerk")
+    ]
+
+
+def test_a_line_moved_from_a_closing_table_of_numbers_never_gets_its_section_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A book's last section is a table of numbers with a paragraph beside it, whose first
+    line is on its last row ("Clymer 76 107 138 169 Most of the towns had"). Without
+    that line, every row ends in a number, as an index's lines do, and cleanup took the
+    section for an index and skipped it: the rest of the paragraph, spoken before, was lost.
+    So the line stays in the table, and the book reads just as without the rule for a
+    paragraph's lines on a table's rows."""
+    pages = [*_story_chapters(), _returns_page("The Returns", numbers=True)]
+    path = build_pdf(tmp_path / "returns.pdf", pages)
+
+    with monkeypatch.context() as patch:  # the line is moved, and the section skipped
+        patch.setattr(pdf_reader, "_chapters_worse_off", lambda before, after: [])
+        assert clean(read_pdf(path)).matter == (None, None, Matter.INDEX)
+    book = read_pdf(path)
+
+    assert clean(book).matter == (None, None, None)
+    assert book == _read_without_paragraph_lines(path, monkeypatch)
+    rest = " ".join(RETURNS_SENT[1:]).split()
+    assert _spoken_words(book)[-len(rest) - 2 :] == ["The", "Returns", *rest]
+
+
+def test_a_line_moved_into_a_short_opening_full_of_numbers_never_gets_it_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A book opens with a table of names and a short piece beside it, full of numbers and
+    ending in one, whose first line is on the table's last row. With that line, cleanup took
+    the piece for a contents list and skipped it, words it spoke before too. So the line stays
+    in the table, and the book reads just as without the rule for a paragraph's lines on a
+    table's rows."""
+    prose = ("The hall was 12 feet high and", "the Clerk had 14 desks in it for", "a House of 65")
+    pages = [_returns_page(None, numbers=False, prose=prose), *_story_chapters()]
+    path = build_pdf(tmp_path / "opening.pdf", pages)
+
+    with monkeypatch.context() as patch:  # the line is moved, and the piece skipped
+        patch.setattr(pdf_reader, "_chapters_worse_off", lambda before, after: [])
+        assert clean(read_pdf(path)).matter == (Matter.CONTENTS, None, None)
+    book = read_pdf(path)
+
+    assert clean(book).matter == (None, None, None)
+    assert book == _read_without_paragraph_lines(path, monkeypatch)
+    rest = " ".join(prose[1:]).split()
+    assert _spoken_words(book)[: len(rest)] == rest
+
+
+def test_a_line_that_stays_in_one_table_leaves_the_others_lines_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same closing section, after a chapter with a table of names set the same way. The
+    paragraph's first line beside the names costs nothing, so it's read in its place. Only
+    the closing section's stays in its table."""
+    pages = [
+        *_story_chapters(),
+        _returns_page("The Vote", numbers=False),
+        _returns_page("The Returns", numbers=True),
+    ]
+    path = build_pdf(tmp_path / "returns.pdf", pages)
+
+    result = clean(read_pdf(path))
+
+    without = clean(_read_without_paragraph_lines(path, monkeypatch))
+    assert result.matter == without.matter == (None,) * 4
+    whole, rest = " ".join(RETURNS_SENT), " ".join(RETURNS_SENT[1:])
+    assert [c.paragraphs for c in without.book.chapters[2:]] == [(rest,), (rest,)]
+    assert [c.paragraphs for c in result.book.chapters[2:]] == [(whole,), (rest,)]
+    assert result.book.chapters[:2] == without.book.chapters[:2]
+
+
+def test_a_chapter_is_worse_off_when_moved_lines_cost_it_any_text() -> None:
+    """The check behind that: a chapter is worse off if any letter or number spoken before
+    isn't spoken after, or not in its order. More text, or a word joined over its hyphen, is
+    fine. Books whose chapters differ can't be compared."""
+    story = RawChapter("One", (Block(("And the next day would be Christmas.",)),))
+
+    def book(*lines: str, title: str = "Two") -> Book:
+        blocks = tuple(Block((line,)) for line in lines)
+        return Book("The Hall", (), None, (), raw=(story, RawChapter(title, blocks)))
+
+    before = book("The roll was called.", "tinued until 6 at night.")
+
+    def worse(after: Book) -> list[int] | None:
+        return _chapters_worse_off(before, after)
+
+    assert worse(before) == []
+    assert worse(book("The roll was called.", "It con-tinued until 6 at night.")) == []
+    assert worse(book("The roll was called.", "It continued until at night.")) == [1]
+    assert worse(book("tinued until 6 at night.", "The roll was called.")) == [1]
+    assert worse(book("The roll was called.", "tinued until 6 at night.", title="II")) is None
+
+
+def test_a_line_over_a_roll_call_and_a_note_under_it_leave_it_a_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A roll call in 8 point type, a row every 10 points, under a paragraph whose short last
+    line ("their names:") lies over its first column alone, and over a note in its type
+    ("* Not voting.") that lies under that column alone, each a row's pitch from the names.
+    No name runs on into either of them: the names are still a table, left out whole, and
+    the paragraph and the note are read, just as without the rule for a paragraph's lines
+    on a table's rows."""
+    names = ROLL_CALL_NAMES[:18]
+    rows = [names[at : at + 3] for at in range(0, len(names), 3)]
+    step = 60  # wider than the names, the paragraph's last line and the note
+    prose = ("The Clerk called the roll, and these Members answered to", "their names:")
+    note = "* Not voting."
+    widest = max(typeset_width(text, 8) for text in (*names, prose[-1], note))
+    assert widest < step - 6 and MARGIN + 3 * step < PAGE_WIDTH - MARGIN
+    page = PageBuilder()
+    top = page.y - 60
+    for number, text in enumerate(prose):
+        page.line(text, size=8, y=top + (len(prose) - number) * 10, x=MARGIN)
+    for number, row in enumerate(rows):
+        for column, name in enumerate(row):
+            page.line(name, size=8, y=top - number * 10, x=MARGIN + column * step)
+    page.line(note, size=8, y=top - len(rows) * 10, x=MARGIN)
+    path = build_pdf(tmp_path / "roll-call.pdf", [page.page])
+
+    book = read_pdf(path)
+    result = clean(book)
+
+    assert _spoken_words(book) == " ".join((*prose, note)).split()
+    assert [(r.rule, r.text) for r in result.removed] == [
+        ("tables", " / ".join(" ".join(row) for row in rows))
+    ]
+    assert book == _read_without_paragraph_lines(path, monkeypatch)
+
+
+def test_a_table_s_remarks_on_a_row_or_two_stay_in_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A table of six rows whose fourth column has cells on two of them only ("resigned"):
+    a remark, as a table's column on a row or two often is. Nothing over or under it carries
+    it on, and it carries nothing on: it stays in the table, which is left out whole."""
+    rows = [
+        ("Ames", "Massachusetts", "1"), ("Benson", "New York", "2"),
+        ("Boudinot", "New Jersey", "3"), ("Burke", "South Carolina", "4"),
+        ("Carroll", "Maryland", "5"), ("Clymer", "Pennsylvania", "6"),
+    ]  # fmt: skip
+    marked = {1, 4}
+    page = PageBuilder()
+    top = page.y - 60
+    for number, row in enumerate(rows):
+        y = top - number * 12
+        for x, cell in zip((MARGIN, MARGIN + 80, MARGIN + 190), row, strict=True):
+            page.line(cell, size=9, y=y, x=x)
+        if number in marked:
+            page.line("resigned", size=9, y=y, x=MARGIN + 230)
+    path = build_pdf(tmp_path / "table.pdf", [page.page])
+
+    book = read_pdf(path)
+    result = clean(book)
+
+    assert _spoken_words(book) == []
+    cells = [(*row, "resigned") if number in marked else row for number, row in enumerate(rows)]
+    assert [(r.rule, r.text) for r in result.removed] == [
+        ("tables", " / ".join(" ".join(row) for row in cells))
+    ]
+    assert book == _read_without_paragraph_lines(path, monkeypatch)
+
+
+# Lewis Carroll, "Alice's Adventures in Wonderland" (1865), beside a roll call, or cut by it.
+BESIDE_ROLL_CALL = (
+    "Alice was beginning to get very tired of sitting by her sister on the bank, and of having "
+    "nothing to do: once or twice she had peeped into the book her sister was reading, but it "
+    "had no pictures or conversations in it, and what is the use of a book, thought Alice, "
+    "without pictures or conversations?"
+)
+CUT_BY_ROLL_CALL = (
+    "Alice was beginning to get very tired of sitting by her sister on the bank, and of having "
+    "nothing to do: once or twice she had peeped into the book her sister was reading, but it "
+    "had no",
+    "pictures or conversations in it, and what is the use of a book, thought Alice, without "
+    "pictures or conversations? So she was considering in her own mind.",
+)
+# A table's remarks or marks, and the rows they're on: some start in lowercase, and some end
+# in a word a sentence can't stop at ("Paired for").
+REMARKS = [
+    pytest.param("resigned", {2}, id="resigned"),
+    pytest.param("*", {1, 3}, id="marks"),
+    pytest.param("Vacant", {0, 4}, id="vacant"),
+    pytest.param("(died)", {3}, id="died"),
+    pytest.param("seat vacant", {1, 4}, id="seat-vacant"),
+    pytest.param("seat vacant", {0, 2, 4}, id="seat-vacant-every-other-row"),
+    pytest.param("not voting", {1, 3, 5}, id="not-voting"),
+    pytest.param("Did not vote", {2}, id="did-not-vote"),
+    pytest.param("Paired for", {2}, id="paired-for"),
+    pytest.param("Paired for", {5}, id="paired-for-on-the-last-row"),
+]
+
+
+@pytest.mark.parametrize(("remark", "marked"), REMARKS)
+@pytest.mark.parametrize("remark_size", [8, 6], ids=["names-type", "small-type"])
+@pytest.mark.parametrize("layout", ["left", "right", "across"])
+def test_a_table_s_remarks_are_never_read_into_the_text_around_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    layout: str,
+    remark_size: float,
+    remark: str,
+    marked: set[int],
+) -> None:
+    """A roll call of three columns of names in 8 point type, a row every 10 points, with a
+    column of remarks or marks on one to three of its rows ("resigned", "*", "seat vacant",
+    "not voting", "Paired for"), in the names' type or smaller. Beside it, on its left or
+    right, is a column of prose on the same leading, a line on each row; or it cuts a
+    paragraph in two. No remark runs on into a line under it, off the rows, so none is
+    taken for a paragraph's line: they stay in the table, never read with the line on their
+    baseline ("nothing to resigned do") or in the middle of the paragraph ("it had no
+    resigned pictures"). The prose is read whole and in order, the
+    table is left out with its remarks, and the book is read just as it is without the rule
+    for a paragraph's lines on a table's rows."""
+    names = ROLL_CALL_NAMES[:18]
+    rows = [names[at : at + 3] for at in range(0, len(names), 3)]
+    page = PageBuilder()
+    top = page.y - 60
+    if layout == "across":
+        prose = " ".join(CUT_BY_ROLL_CALL)
+        y = top
+        for text in wrap(CUT_BY_ROLL_CALL[0], 62):
+            page.line(text, size=11, y=y, x=MARGIN)
+            y -= 14
+        top = y - 10
+        xs = [MARGIN + 20 + column * 80 for column in range(4)]
+        y = top - len(rows) * 10 - 10
+        for text in wrap(CUT_BY_ROLL_CALL[1], 62):
+            page.line(text, size=11, y=y, x=MARGIN)
+            y -= 14
+    else:
+        prose = BESIDE_ROLL_CALL
+        lines = wrap(BESIDE_ROLL_CALL, 34)
+        width = max(typeset_width(text, 8) for text in lines)
+        step = max(typeset_width(name, 8) for name in names) + 8
+        if layout == "left":
+            prose_x, first = MARGIN, MARGIN + width + 14
+        else:
+            prose_x, first = MARGIN + 3 * step + typeset_width(remark, 8) + 14, MARGIN
+        xs = [first + column * step for column in range(4)]
+        assert max(xs[-1] + typeset_width(remark, 8), prose_x + width) < PAGE_WIDTH - MARGIN
+        for number, text in enumerate(lines):
+            page.line(text, size=8, y=top - number * 10, x=prose_x)
+    for number, row in enumerate(rows):
+        for x, name in zip(xs, row, strict=False):
+            page.line(name, size=8, y=top - number * 10, x=x)
+        if number in marked:
+            page.line(remark, size=remark_size, y=top - number * 10, x=xs[3])
+    path = build_pdf(tmp_path / "roll-call.pdf", [page.page])
+
+    book = read_pdf(path)
+    result = clean(book)
+
+    assert _spoken_words(book) == prose.split()
+    cells = [(*row, remark) if number in marked else row for number, row in enumerate(rows)]
+    assert [(r.rule, r.text) for r in result.removed] == [
+        ("tables", " / ".join(" ".join(row) for row in cells))
+    ]
+    assert book == _read_without_paragraph_lines(path, monkeypatch)
+
+
+# A table's column headed in more than a word, and its cells: years, words or remarks.
+HEADED = [
+    pytest.param(
+        "Date of death", ("1790", "1791", "1793", "1795", "1797", "1799"), id="date-of-death"
+    ),
+    pytest.param(
+        "Reason for absence",
+        ("ill", "on leave", "ill", "travel", "ill", "on leave"),
+        id="reason-for-absence",
+    ),
+    pytest.param(
+        "Absent from the House",
+        ("on leave", "ill at home", "on leave", "ill", "excused", "ill"),
+        id="absent-from-the-house",
+    ),
+]
+
+
+@pytest.mark.parametrize(("heading", "entries"), HEADED)
+@pytest.mark.parametrize("prose_side", ["left", "right"])
+def test_a_table_s_headings_of_more_than_a_word_stay_in_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    prose_side: str,
+    heading: str,
+    entries: tuple[str, ...],
+) -> None:
+    """A table of Members, their States and a column headed in more than a word ("Date of
+    death", "Reason for absence", "Absent from the House") over a year, a word in lowercase
+    ("ill") or a remark on some rows, beside a column of prose: all in 9 point type, a line
+    every 10 points, a line of prose on each row. The heading's words read like a line of
+    text, but nothing runs on from them or into them off the rows, so the heading stays in
+    the table and is never read into the prose's line on its baseline ("Alice was beginning
+    to get very Date of death tired"). The prose is read whole and in order, the table is
+    left out, and the book is read just as it is without the rule for a paragraph's lines on
+    a table's rows."""
+    rows = [
+        ("Member", "State", heading),
+        *(
+            (name, state, entry)
+            for name, state, entry in zip(
+                ROLL_CALL_NAMES[:6],
+                ("Mass.", "N.Y.", "N.J.", "S.C.", "Md.", "Pa."),
+                entries,
+                strict=True,
+            )
+        ),
+    ]
+    lines = wrap(BESIDE_ROLL_CALL, 30)
+    prose_width = max(typeset_width(text, 9) for text in lines)
+    widths = [max(typeset_width(row[column], 9) for row in rows) for column in range(3)]
+    table_width = sum(widths) + 2 * 14
+    prose_x = MARGIN if prose_side == "left" else MARGIN + table_width + 16
+    first = MARGIN + prose_width + 16 if prose_side == "left" else MARGIN
+    xs = [first, first + widths[0] + 14, first + widths[0] + widths[1] + 28]
+    assert max(xs[2] + widths[2], prose_x + prose_width) < PAGE_WIDTH - MARGIN
+    page = PageBuilder()
+    top = page.y - 40
+    for number, text in enumerate(lines):
+        page.line(text, size=9, y=top - number * 10, x=prose_x)
+    for number, row in enumerate(rows):
+        for x, cell in zip(xs, row, strict=True):
+            if cell:
+                page.line(cell, size=9, y=top - number * 10, x=x)
+    path = build_pdf(tmp_path / "table.pdf", [page.page])
+
+    book = read_pdf(path)
+    result = clean(book)
+
+    assert _spoken_words(book) == BESIDE_ROLL_CALL.split()
+    assert [(r.rule, r.text) for r in result.removed] == [
+        ("tables", " / ".join(" ".join(cell for cell in row if cell) for row in rows))
+    ]
+    assert book == _read_without_paragraph_lines(path, monkeypatch)
+
+
+@pytest.mark.parametrize(("prose_side", "together"), [("left", 7), ("right", 0)])
+def test_names_run_together_leave_a_roll_call_beside_prose_a_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prose_side: str, together: int
+) -> None:
+    """A roll call of eight rows of three names beside a column of prose, both in 8 point
+    type, a line of prose on each row. On one row, two names are set so close they run
+    together into one cell ("Mathews Moore"), across two of the columns. The column of prose
+    is taken out as text, and the seven rows that still hold three names each are looked at
+    again, found to be a table and left out. The row whose names ran together holds two
+    cells, too few for a table's row: it's read on its line. Here that's the prose's last
+    line (with the names on its right) or its first (with them on its left), so the prose
+    is read whole and in order, just as without the rule for a paragraph's lines on a
+    table's rows."""
+    names = ROLL_CALL_NAMES[:24]
+    rows = [names[at : at + 3] for at in range(0, len(names), 3)]
+    lines = wrap(BESIDE_ROLL_CALL, 30)[: len(rows)]
+    assert len(lines) == len(rows)
+    prose_width = max(typeset_width(text, 8) for text in lines)
+    step = max(typeset_width(name, 8) for name in names) + 8
+    prose_x = MARGIN if prose_side == "left" else MARGIN + 3 * step + 12
+    first = MARGIN + prose_width + 14 if prose_side == "left" else MARGIN
+    xs = [first + column * step for column in range(3)]
+    assert max(xs[-1] + step, prose_x + prose_width) < PAGE_WIDTH - MARGIN
+    page = PageBuilder()
+    top = page.y - 60
+    for number, text in enumerate(lines):
+        page.line(text, size=8, y=top - number * 10, x=prose_x)
+    for number, row in enumerate(rows):
+        if number == together:
+            joined = f"{row[0]} {row[1]}"
+            assert typeset_width(joined, 8) > step  # so it reaches into the next column
+            page.line(joined, size=8, y=top - number * 10, x=xs[0])
+            page.line(row[2], size=8, y=top - number * 10, x=xs[2])
+            continue
+        for x, name in zip(xs, row, strict=True):
+            page.line(name, size=8, y=top - number * 10, x=x)
+    path = build_pdf(tmp_path / "roll-call.pdf", [page.page])
+
+    book = read_pdf(path)
+    result = clean(book)
+
+    words = " ".join(lines).split()
+    left = list(rows[together])  # the row whose names ran together, read on its line
+    assert _spoken_words(book) == ([*words, *left] if prose_side == "left" else [*left, *words])
+    assert [(r.rule, r.text) for r in result.removed] == [
+        ("tables", " / ".join(" ".join(row) for n, row in enumerate(rows) if n != together))
+    ]
+    assert book == _read_without_paragraph_lines(path, monkeypatch)
+
+
+def test_a_short_row_and_abbreviated_cells_leave_a_table_a_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A table whose first cells end in a full stop ("Tue.", "Inc.", "Mon."), with one row
+    of two cells (a name and a number set too close to be two): one word, abbreviated or
+    not, is no line of text, so the column of days is the table's, and the table is found
+    and left out. The short row is no row of the table, so it's read, and so is the text
+    around the table, just as without the rule for a paragraph's lines on a table's rows."""
+    firsts = ("Tue.", "Section 4", "Mon.", "No.", "Wed.", "St.", "Inc.", "Fri.", "Tue.", "Sat.")
+    names = ("Seney", "Sumter", "Lawrance", "Tucker", "Vining", "White", "Bland", "Brown",
+             "Grout", "Huger")  # fmt: skip
+    numbers = ("437", "537", "75.7", "12", "1,200", "3.1", "88", "906", "41", "7")
+    page = PageBuilder()
+    before, after = "Della counted what she had, and wrote it down.", "Then she went out."
+    page.paragraph([before]).gap(10)
+    top, short = page.y, 2
+    for number in range(10):
+        y = top - number * 14
+        page.line(firsts[number], y=y, x=MARGIN + 10)
+        if number == short:
+            page.line(f"{names[number]} {numbers[number]}", y=y, x=MARGIN + 120)
+        else:
+            page.line(names[number], y=y, x=MARGIN + 120)
+            page.line(numbers[number], y=y, x=MARGIN + 230)
+    page.y = top - 10 * 14 - 10
+    page.paragraph([after])
+    path = build_pdf(tmp_path / "table.pdf", [page.page])
+
+    book = read_pdf(path)
+    result = clean(book)
+
+    rows = [
+        " ".join(cells)
+        for number, cells in enumerate(zip(firsts, names, numbers, strict=True))
+        if number != short
+    ]
+    assert [(r.rule, r.text) for r in result.removed] == [("tables", " / ".join(rows))]
+    assert _spoken_text(result).split() == [
+        *before.split(),
+        firsts[short],
+        names[short],
+        numbers[short],
+        *after.split(),
+    ]
+    assert book == _read_without_paragraph_lines(path, monkeypatch)
+
+
+def test_finding_a_paragraph_s_lines_on_a_page_of_short_cells_is_quick() -> None:
+    """A page of 20,000 short cells in 140 columns, a third of them ending in a word a
+    sentence can't stop at ("of the"), and 284 of those with a line right under them, off
+    the rows, that starts in lowercase ("river runs on"): lines of a paragraph, by their
+    look. A cell looks at no more than PARAGRAPH_LOOKS lines down for the next line
+    in its column, and the table is looked at again once, without them: well under a
+    second. The table's rows are just as they are without looking for a paragraph's lines,
+    and the cells over those lines are found."""
+    size, columns, rows = 2.0, 140, 143
+    step, pitch = 8 * size, 1.2 * size
+    words = ("Ames", "4.2", "of the")
+    cells = [
+        _cell(words[(row + column) % 3], 10 + column * step, 5000 - row * pitch, size)
+        for row in range(rows)
+        for column in range(columns)
+    ]
+    under: list[_Segment] = []  # the cells with a line of a paragraph under them
+    lines: list[_Segment] = []
+    for row in range(rows - 1):
+        for column in ((2 - row) % 3 + 30, (2 - row) % 3 + 90):  # cells that read "of the"
+            cell = cells[row * columns + column]
+            under.append(cell)
+            lines.append(_cell("river runs on", cell.x0, cell.baseline - pitch / 2, size))
+
+    start = time.perf_counter()
+    lined: dict[int, tuple[_Segment, _Segment]] = {}
+    table = _table_rows(_group_lines([*cells, *lines]), lined)
+    elapsed = time.perf_counter() - start
+
+    assert elapsed < 5.0  # well under a second
+    assert table == _table_rows(_group_lines([*cells, *lines]))
+    assert len(table) == rows and sum(len(row) for row in table) == len(cells)
+    assert set(lined) == {id(cell) for cell in under}
+    assert all(lined[id(cell)][1] is line for cell, line in zip(under, lines, strict=True))
+
+
+def test_finding_a_paragraph_s_lines_on_a_page_of_many_short_tables_is_quick() -> None:
+    """A page of 60,000 rows of three short cells ("of the"), in runs of three rows, each
+    run set off from the next so they don't line up: 20,000 tables of three rows. The page's
+    lines are indexed once for all of them, not once for each, so finding a paragraph's
+    lines beside them takes about a second, not most of a minute. Every row is still a
+    table's row, and no cell is taken for a paragraph's line."""
+    size, pitch, rows = 2.0, 2.4, 60_000
+    cells = [
+        _cell("of the", 10 + (7 * size if row // 3 % 2 else 0) + column * 20 * size, y, size)
+        for row in range(rows)
+        for y in [200_000 - row * pitch]
+        for column in range(3)
+    ]
+    lines = _group_lines(cells)
+
+    start = time.perf_counter()
+    lined: dict[int, tuple[_Segment, _Segment]] = {}
+    table = _table_rows(lines, lined)
+    elapsed = time.perf_counter() - start
+
+    assert elapsed < 5.0  # about a second; 45 s when each table indexed the page anew
+    assert table == _table_rows(lines)
+    assert len(table) == rows and sum(len(row) for row in table) == len(cells)
+    assert lined == {}
+
+
+# A table's revision history, its changes and its levels, of our own: some of their cells
+# read as prose.
+REVISIONS = (
+    ("1 March 2019", "Initial release", "All"),
+    ("15 June 2020", "Added the rules for the use of keys", "4.2"),
+    ("10 January 2021", "Corrected a figure", "5.1"),
+    ("30 September 2022", "Removed the limit on the length of a name", "3.3"),
+)
+CHANGES = (
+    ("1 March 2019", "Wrote the first draft of the rules", "All"),
+    ("15 June 2020", "Added the rules for the use of keys", "4.2"),
+    ("10 January 2021", "Corrected the figure of the flow", "5.1"),
+    ("30 September 2022", "Removed the limit on the length of a name", "3.3"),
+)
+LEVELS = (
+    ("IAL1: With personal data", "Remote", "Optional"),
+    ("IAL2", "Remote or in person", "Required"),
+    ("IAL3", "In person", "Required"),
+)
+# The revision history with a column for its editor and one for its pages.
+EDITS = (
+    ("2019", "Initial release", "Ames", "All"),
+    ("2020", "Added the rules for keys", "Benson", "4.2"),
+    ("2021", "Corrected a figure", "Boudinot", "5.1"),
+    ("2022", "Removed the limit on a name", "Burke", "3.3"),
+)
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [REVISIONS, CHANGES, LEVELS, EDITS],
+    ids=["some-prose", "all-prose", "wide-cell", "four-columns"],
+)
+def test_a_table_with_a_column_of_prose_is_left_out_whole(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rows: tuple[tuple[str, ...], ...]
+) -> None:
+    """A table's own column can hold prose: a revision history's changes, between a date
+    and a section ("Added the rules for the use of keys" under "Initial release"), or a wide
+    first cell ("IAL1: With personal data" over "IAL2"). None of its cells runs on into a
+    line off the rows, so none is taken for a paragraph's line: the table is found and left
+    out whole, and the text around it is read, just as without the rule for a paragraph's
+    lines on a table's rows."""
+    page = PageBuilder()
+    page.paragraph(WELL[:4]).gap(LEADING)
+    columns = len(rows[0])
+    widths = [max(typeset_width(row[column], 9) for row in rows) for column in range(columns)]
+    xs = [MARGIN + sum(widths[:column]) + 14 * column for column in range(columns)]
+    assert xs[-1] + widths[-1] < PAGE_WIDTH - MARGIN
+    for row in rows:
+        for x, cell in zip(xs, row, strict=True):
+            page.line(cell, size=9, y=page.y, x=x, font="typeset")
+        page.y -= LEADING
+    page.gap(LEADING).paragraph(MARGIN_PROSE)
+    path = build_pdf(tmp_path / "table.pdf", [page.page])
+
+    book = read_pdf(path)
+    result = clean(book)
+
+    assert [(r.rule, r.text) for r in result.removed] == [
+        ("tables", " / ".join(" ".join(row) for row in rows))
+    ]
+    _assert_every_sentence(_spoken_text(result), [*WELL[:4], *MARGIN_PROSE])
+    assert book == _read_without_paragraph_lines(path, monkeypatch)
 
 
 TYGER_LINES = (
@@ -6346,6 +7509,113 @@ def test_a_flush_caption_keeps_only_the_lines_its_words_carry_it_onto(
     assert [(r.rule, r.text) for r in result.removed] == [("captions", join_lines(caption))]
     _assert_every_sentence(_spoken_text(result), [*WELL[:4], *after, *MARGIN_PROSE])
     _assert_nothing_lost(path, " ".join(WELL[:4]), join_lines(caption), *after, *MARGIN_PROSE)
+
+
+# Lewis Carroll, "Alice's Adventures in Wonderland" (1865).
+FELL = (
+    "Alice was not a bit hurt, and she jumped up on to her feet in a",
+    "moment: she looked up, but it was all dark overhead; before her was",
+    "another long passage, and the White Rabbit was still in sight.",
+)
+
+
+@pytest.mark.parametrize("size", [BODY_SIZE, 10, 9], ids=["body-type", "a-point-smaller", "small"])
+@pytest.mark.parametrize(
+    "after", [CROCODILE, FELL, FELL[1:]], ids=["verse", "prose", "prose-goes-on"]
+)
+@pytest.mark.parametrize("stop", [".", "", ","], ids=["full-stop", "no-stop", "comma"])
+def test_text_flush_under_a_full_width_caption_is_read(
+    tmp_path: Path, after: tuple[str, ...], stop: str, size: float
+) -> None:
+    """A caption set justified across the column, in body type or smaller, reaches the
+    column's edge like a line that wrapped. Text or verse set flush right under it in body
+    type, with no space between, is the page's own, whether or not the caption ends with a
+    full stop, and whether the text starts with a capital or in lowercase (a paragraph that
+    carries on under the figure: "moment: she looked up…"). Only the caption is left out,
+    and every line under it is read. (As found, the caption comes before those lines, or
+    after the paragraph the figure cut, where they carry that paragraph on.)"""
+    words = "in the kitchen" if size == BODY_SIZE else "in the kitchen at noon"  # to fill it
+    caption = f"Figure 2: The Duchess, the baby and the cook {words}{stop}"
+    page = PageBuilder()
+    page.paragraph(WELL[:4]).gap(LEADING)
+    page.page.lines.append(justified_line(MARGIN, page.y, caption, page.width, size=size))
+    page.y -= LEADING
+    for text in after:
+        page.line(text, font="typeset")
+    page.gap(LEADING).paragraph(MARGIN_PROSE)
+    path = build_pdf(tmp_path / "caption.pdf", [page.page])
+
+    result = clean(read_pdf(path))
+
+    assert [(r.rule, r.text) for r in result.removed] == [("captions", caption)]
+    _assert_every_sentence(_spoken_text(result), [*WELL[:4], *after, *MARGIN_PROSE])
+    _assert_nothing_lost(path, " ".join(WELL[:4]), *after, *MARGIN_PROSE)
+    _assert_nothing_lost(path, caption)
+
+
+@pytest.mark.parametrize("size", [10, 9], ids=["a-point-smaller", "small"])
+@pytest.mark.parametrize("after", [CROCODILE, FELL[1:]], ids=["verse", "prose-goes-on"])
+@pytest.mark.parametrize("stop", ["", ",", "."], ids=["no-stop", "comma", "full-stop"])
+def test_small_text_flush_under_a_full_width_caption_in_its_type_is_read(
+    tmp_path: Path, after: tuple[str, ...], stop: str, size: float
+) -> None:
+    """A caption set justified across the column in type smaller than the page's text, with
+    a passage in the same small type set flush right under it (an extract, a quotation or a
+    note that carries on under a figure, in lowercase or not). The caption's line looks like
+    one that wrapped, but nothing in its words shows it goes on, so the passage is the
+    page's own: only the caption is left out, and every line under it is read. (As found,
+    the caption comes before the passage, or after the paragraph the figure cut, where the
+    passage carries that paragraph on.)"""
+    caption = f"Figure 2: The Duchess, the baby and the cook in the kitchen at noon{stop}"
+    page = PageBuilder()
+    page.paragraph(WELL[:4]).gap(LEADING)
+    page.page.lines.append(justified_line(MARGIN, page.y, caption, page.width, size=size))
+    page.y -= LEADING * size / BODY_SIZE
+    for text in after:
+        page.line(text, size=size, font="typeset")
+    page.gap(LEADING).paragraph(MARGIN_PROSE)
+    path = build_pdf(tmp_path / "caption.pdf", [page.page])
+
+    result = clean(read_pdf(path))
+
+    assert [(r.rule, r.text) for r in result.removed] == [("captions", caption)]
+    _assert_every_sentence(_spoken_text(result), [*WELL[:4], *after, *MARGIN_PROSE])
+    _assert_nothing_lost(path, " ".join(WELL[:4]), *after, *MARGIN_PROSE)
+    _assert_nothing_lost(path, caption)
+
+
+@pytest.mark.parametrize(
+    "caption",
+    [
+        ("Figure 2: The Duchess and the cook in the kitchen (from a drawing by John",
+         "Tenniel, 1865)."),
+        ("Figure 3: The cliffs at the mouth of the river (photograph by N. Choi, U.S.",
+         "Geological Survey)."),
+    ],
+    ids=["name", "abbreviation"],
+)  # fmt: skip
+def test_a_flush_caption_with_a_bracket_open_has_its_next_line_read(
+    tmp_path: Path, caption: tuple[str, str]
+) -> None:
+    """A caption set flush that wraps with a bracket still open ("(from a drawing by John",
+    or "(photograph by N. Choi, U.S.") ends in a word that may end it, so the line under
+    it may be the page's own: it's read aloud, out of place, rather than left out with the
+    caption. Text set flush under it is read too."""
+    page = PageBuilder()
+    page.paragraph(WELL[:4]).gap(LEADING)
+    page.page.lines.append(justified_line(MARGIN, page.y, caption[0], page.width, size=9))
+    page.y -= LEADING
+    page.line(caption[1], size=9, font="typeset")
+    for text in FELL:
+        page.line(text, size=9, font="typeset")
+    page.gap(LEADING).paragraph(MARGIN_PROSE)
+    path = build_pdf(tmp_path / "caption.pdf", [page.page])
+
+    result = clean(read_pdf(path))
+
+    assert [(r.rule, r.text) for r in result.removed] == [("captions", caption[0])]
+    _assert_every_sentence(_spoken_text(result), [*WELL[:4], caption[1], *FELL, *MARGIN_PROSE])
+    _assert_nothing_lost(path, " ".join(WELL[:4]), join_lines(caption), *FELL, *MARGIN_PROSE)
 
 
 # John Milton, "Paradise Lost" (1667), Book I: pentameter, its lines about as long as each

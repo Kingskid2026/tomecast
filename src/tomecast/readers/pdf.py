@@ -93,7 +93,7 @@ import struct
 import unicodedata
 import zlib
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Sequence, Set
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol
@@ -120,6 +120,8 @@ from tomecast.cleanup import (
     is_chapter_heading,
     is_page_number,
     join_lines,
+    matter_by_chapter,
+    spoken_by_chapter,
 )
 from tomecast.downloads import Cancelled, IsCancelled
 from tomecast.names import common_words
@@ -163,6 +165,9 @@ DROP_CAP_REACH = 0.72  # how much of the lines' height a drop cap set clear of t
 MARGIN_GAP_EMS = 2.0  # a line number this far from its line's text is in the margin
 LABEL_BASELINE_EMS = 0.2  # a label in the margin is this close to a line's baseline
 TABLE_WORDS = 2.5  # cells of running text hold this many words or more, on average
+PARAGRAPH_LOOKS = 8  # lines under a table's cell that it looks at for the next in its column
+MOVE_TRIES = 3  # times the paragraphs' lines on tables' rows are tried in their paragraphs, on
+# fewer pages each time, before they all stay in their tables (see _find_chapters)
 INDENT_EMS = 5.0  # a paragraph's first line is indented less than this; text set further in
 # is set narrower (beside a figure), or a quote
 LINE_NUMBER_STEP = 5  # line numbers not on every line come every fifth line (5, 10, 15)
@@ -367,6 +372,14 @@ _SECTION_NUMBER = re.compile(rf"(?:{ROMAN_PATTERN})\.?")
 _CAPTION_GOES_ON = frozenset(
     {"the", "an", "of", "and", "or", "nor", "its", "their", "our", "your", "&"}
 )
+# Words a line of running text can't end on when the line under it starts in lowercase: those,
+# and words that need more after them ("to", "was", "which"). A paragraph's line on a table's
+# row that ends in one runs on off the rows (see _paragraph_cells). Not "in" or "a", which can
+# end a table's cell ("12 in", "Plate 4 a").
+_RUNS_ON = _CAPTION_GOES_ON | frozenset(
+    {"to", "at", "by", "for", "with", "from", "into", "upon", "on", "but", "that", "which",
+     "who", "whose", "was", "were", "is", "are", "be", "been", "has", "had", "have"}
+)  # fmt: skip
 # A word broken over a line: a hyphen (or a soft one) right after a letter or digit, so not a
 # dash set apart ("The Rabbit -") or typed as two hyphens ("The Rabbit--").
 _BROKEN_WORD = re.compile(r"[^\W_][-\u00ad\u2010]$")
@@ -542,11 +555,8 @@ def _read_document(
             for block in page.blocks:
                 for line in block.lines:
                     line.size *= body_size
-    blocks = _classify(pages, body_size)
-    bookmarked = _bookmark_starts(document, pages, blocks)
-    contents = _contents_pages(blocks, len(pages))
-    chapter_starts = {start.block for start in bookmarked}
-    _number_sections(blocks, body_size, chapter_starts, contents, len(pages))
+    title, authors = _metadata(document, path)
+    raw, lost = _find_chapters(document, pages, body_size, title, authors)
     warnings: list[str] = []
     # Picture pages that aren't a scan are left out, but never silently: they're named,
     # except the first page when it's the cover, and the OCR add-on can read them. Stamped
@@ -571,17 +581,11 @@ def _read_document(
             f"Text set sideways on {_page_list(sideways_pages)} is left out: Tomecast can't "
             "read sideways text yet."
         )
-    lost = _lost_pages(pages, blocks)
     if lost:
         warnings.append(
             f"{_page_list(lost).capitalize()} of the PDF can't be read (the file seems to be "
             f"damaged there), so {'its' if len(lost) == 1 else 'their'} text is missing."
         )
-    starts = _outline_starts(bookmarked, blocks, body_size)
-    starts = starts or _heading_starts(blocks, body_size, contents, len(pages))
-    blocks, starts = _without_gutenberg_boilerplate(blocks, starts)
-    raw = _assemble(blocks, starts, pages, body_size)
-    title, authors = _metadata(document, path)
     book = Book(
         title=title,
         authors=authors,
@@ -1681,24 +1685,30 @@ def _powers_over_line_ends(page: _Page) -> None:
     sentence goes on ("3 m.²⏎more") or ended with a footnote marker ("300 ft.²⏎It was")."""
     for block in page.blocks:
         for above, line in itertools.pairwise(block.lines):
-            above_words = above.text.split()
-            if not above_words or not line.text:
-                continue
-            match = _RAISED_AT_START.match(line.text)
-            if match is not None:
-                number = above_words[-1]
-                joined = (  # "12-⏎in²" is one word, "12⏎in²" two
-                    f"{number}{match.group(1)}"
-                    if number[-1] in "-\u2010\u2011\u2013"
-                    else f"{number} {match.group(1)}"
-                )
-                if _is_unit_power(joined, line.text[match.end() :].lstrip()[:1]):
-                    run = match.group(2) or match.group(3)
-                    line.text = f"{match.group(1)}^{run}{line.text[match.end() :]}"
-            end = _RAISED_AT_END.search(above.text)
-            if end is not None and _is_unit_power(above.text[: end.start()], line.text[:1]):
-                run = end.group(1) or end.group(2)
-                above.text = f"{above.text[: end.start()]}^{run}"
+            _power_over_line_end(above, line)
+
+
+def _power_over_line_end(above: _Line, line: _Line) -> None:
+    """Settle a unit's power broken between two lines, ``line`` read right after ``above``
+    (see :func:`_powers_over_line_ends`)."""
+    above_words = above.text.split()
+    if not above_words or not line.text:
+        return
+    match = _RAISED_AT_START.match(line.text)
+    if match is not None:
+        number = above_words[-1]
+        joined = (  # "12-⏎in²" is one word, "12⏎in²" two
+            f"{number}{match.group(1)}"
+            if number[-1] in "-\u2010\u2011\u2013"
+            else f"{number} {match.group(1)}"
+        )
+        if _is_unit_power(joined, line.text[match.end() :].lstrip()[:1]):
+            run = match.group(2) or match.group(3)
+            line.text = f"{match.group(1)}^{run}{line.text[match.end() :]}"
+    end = _RAISED_AT_END.search(above.text)
+    if end is not None and _is_unit_power(above.text[: end.start()], line.text[:1]):
+        run = end.group(1) or end.group(2)
+        above.text = f"{above.text[: end.start()]}^{run}"
 
 
 def _is_formula(token: str) -> bool:
@@ -1785,6 +1795,9 @@ class _Page:
     letters: int = 0  # the letters read
     sideways_text: str = ""  # the text set sideways, left out, with its words apart
     scanned: bool = False  # read by OCR (``ScannedPages``), not from a text layer
+    # Lines of a paragraph that are a table's cells, read with their paragraph once the
+    # page's blocks have their roles (see _read_lined).
+    lined: _Lined = field(default_factory=dict)
 
     def shown(self, x: float, y: float) -> tuple[float, float]:
         """Where a point on the page as drawn is on the page as it's read (see :func:`_shown`)."""
@@ -1845,8 +1858,9 @@ def _read_page(
     if layout and chars and not rotation:
         blocks = layout.page_blocks(page, index, chars, width, height)
     labelled = blocks is not None
+    lined: _Lined = {}
     if blocks is None:
-        blocks = _page_blocks(_segments(chars), index, width, height)
+        blocks = _page_blocks(_segments(chars), index, width, height, lined)
     readable = sum(len(char.text) for char in chars)
     return _Page(
         index=index,
@@ -1865,6 +1879,7 @@ def _read_page(
         rotation=rotation,
         letters=sum(letter.isalpha() for char in chars for letter in char.text),
         sideways_text="".join(turned),
+        lined=lined,
     )
 
 
@@ -1901,10 +1916,16 @@ def _picture_share(page: Any, width: float, height: float) -> float:
 
 
 def _page_blocks(
-    segments: list[_Segment], page: int, width: float, height: float
+    segments: list[_Segment],
+    page: int,
+    width: float,
+    height: float,
+    lined: _Lined | None = None,
 ) -> list[_PageBlock]:
     """Turn a page's segments into blocks in reading order: header, columns (with the
-    sidenotes after the paragraphs they're beside), line numbers, footer."""
+    sidenotes after the paragraphs they're beside), line numbers, footer. A table's cells
+    that are lines of a paragraph go in ``lined``, and stay in their table here (see
+    :func:`_read_lined`)."""
     if not segments:
         return []
     segments = _join_drop_caps(segments)
@@ -1915,8 +1936,11 @@ def _page_blocks(
     margin, rest = _margin([segment for segment in segments if id(segment) not in banded])
 
     # Tables across the page are found before the columns, so that a table's own columns
-    # aren't taken for columns of text. Tables inside a column are found with the column.
-    table_rows = _table_rows(_group_lines(rest))
+    # aren't taken for columns of text. Tables inside a column are found with the column. A
+    # paragraph's line that's one of a table's cells stays in the table until the page's
+    # blocks have their roles, then moves into its paragraph (see _read_lined).
+    lined = lined if lined is not None else {}
+    table_rows = _table_rows(_group_lines(rest), lined)
     tabled = {id(s) for row in table_rows for s in row}
     rest = [segment for segment in rest if id(segment) not in tabled]
 
@@ -1930,7 +1954,7 @@ def _page_blocks(
     for number, unit in enumerate(units, start=1):
         if number == table_unit:
             blocks.append(_table_block(table_rows, page, 0))
-        blocks.extend(_column_blocks(unit, page, number))
+        blocks.extend(_column_blocks(unit, page, number, lined))
     if table_rows and table_unit > len(units):
         blocks.append(_table_block(table_rows, page, 0))
     numbers, notes = _margin_blocks(margin, page, len(units) + 1)
@@ -2955,30 +2979,34 @@ def _labels(column: Sequence[_Segment], after: Sequence[_Segment]) -> bool:
 # --- Tables ----------------------------------------------------------------------------------
 
 
-def _table_rows(lines: Sequence[_Line]) -> list[list[_Segment]]:
+# A table's cells that are lines of a paragraph beside it (see _paragraph_cells), by id: each
+# with the line, off the table's rows, that it runs on into.
+type _Lined = dict[int, tuple[_Segment, _Segment]]
+
+
+def _table_rows(lines: Sequence[_Line], lined: _Lined | None = None) -> list[list[_Segment]]:
     """Rows of a table: three or more rows in a row, each with three or more cells that
     start where the cells of the other rows start.
 
     The lines of columns that share their baselines line up like that too, so the cells of
     a column of running text (see :func:`_is_running_text`) are never part of a table. The
     rest of the cells are a table if they still make one.
+
+    A line of a paragraph beside a table can fall on one of its rows too, and so be one of
+    its cells: one that runs on into the paragraph's next line, off the rows ("The House
+    met at 6:30 p.m. and was" beside a roll call's first names, over "called to order by
+    the Speaker.": see :func:`_paragraph_cells`). If ``lined`` is given, those cells are put
+    in it. They're left in the rows, so the page is laid out as it would be without them,
+    and are moved to their paragraphs once its blocks have their roles (see
+    :func:`_read_lined`).
     """
     rows = [line.segments for line in lines if len(line.segments) >= 3]
     if len(rows) < 3:
         return []
-
-    def aligned(a: list[_Segment], b: list[_Segment]) -> int:
-        size = max(s.size for s in (*a, *b))
-        return sum(1 for s in a if any(abs(s.x0 - t.x0) < 0.5 * size for t in b))
-
     runs: list[list[list[_Segment]]] = []
     run: list[list[_Segment]] = []
     for row in rows:
-        if (
-            run
-            and aligned(run[-1], row) >= 3
-            and run[-1][0].baseline - row[0].baseline < 3 * row[0].size
-        ):
+        if run and _lines_up(run[-1], row):
             run.append(row)
             continue
         if len(run) >= 3:
@@ -2986,10 +3014,22 @@ def _table_rows(lines: Sequence[_Line]) -> list[list[_Segment]]:
         run = [row]
     if len(run) >= 3:
         runs.append(run)
+    tabled = (
+        {id(cell) for run in runs for row in run for cell in row} if lined is not None else set()
+    )
+    page = _PageLines(lines) if lined is not None and runs else None  # built once for all runs
     table: list[list[_Segment]] = []
     for run in runs:
-        prose = _running_text_cells(run)
+        # each cell's text, read once for both looks at it when looking for a paragraph's lines
+        texts = (
+            {id(cell): _segment_text(cell) for row in run for cell in row}
+            if page is not None
+            else None
+        )
+        prose = _running_text_cells(run, texts)
         if not prose:
+            if lined is not None and page is not None and texts is not None:
+                lined.update(_paragraph_cells(run, page, tabled, texts))
             table.extend(run)
             continue
         cells = [cell for row in run for cell in row if id(cell) not in prose]
@@ -2998,9 +3038,34 @@ def _table_rows(lines: Sequence[_Line]) -> list[list[_Segment]]:
     return table
 
 
-def _running_text_cells(rows: Sequence[Sequence[_Segment]]) -> set[int]:
-    """The cells (their ids) in the columns of ``rows`` that read as running text. A column
-    is the cells whose spans across the page overlap."""
+def _lines_up(above: Sequence[_Segment], row: Sequence[_Segment]) -> bool:
+    """Whether ``row`` carries on a table's rows from the row ``above`` it: three cells of
+    ``above`` or more start where cells of ``row`` start, and ``row`` is less than three of
+    its ems under it."""
+    size = max(s.size for s in (*above, *row))
+    aligned = sum(1 for s in above if any(abs(s.x0 - t.x0) < 0.5 * size for t in row))
+    return aligned >= 3 and above[0].baseline - row[0].baseline < 3 * row[0].size
+
+
+def _same_without(run: Sequence[Sequence[_Segment]], cells: Set[int]) -> bool:
+    """Whether the run's rows without ``cells`` are still the same table, row for row (see
+    :func:`_table_rows`): each keeps three cells or more, each still lines up with the one
+    over it, and no column of them reads as running text."""
+    rows = [[cell for cell in row if id(cell) not in cells] for row in run]
+    return (
+        all(len(row) >= 3 for row in rows)
+        and all(
+            _lines_up(above, row)
+            for above, row, was_above, was in zip(rows, rows[1:], run, run[1:], strict=False)
+            if len(above) < len(was_above) or len(row) < len(was)
+        )
+        and not _running_text_cells(rows)
+    )
+
+
+def _table_columns(rows: Sequence[Sequence[_Segment]]) -> list[list[_Segment]]:
+    """The columns of ``rows``, left to right: the cells whose spans across the page overlap.
+    Two columns never overlap, so their starts and their ends both go up."""
     columns: list[list[_Segment]] = []
     reach = -math.inf
     for cell in sorted((cell for row in rows for cell in row), key=lambda s: s.x0):
@@ -3009,12 +3074,218 @@ def _running_text_cells(rows: Sequence[Sequence[_Segment]]) -> set[int]:
         else:
             columns.append([cell])
         reach = max(reach, cell.x1)
+    return columns
+
+
+def _running_text_cells(
+    rows: Sequence[Sequence[_Segment]], texts: Mapping[int, str] | None = None
+) -> set[int]:
+    """The cells (their ids) in the columns of ``rows`` (see :func:`_table_columns`) that
+    read as running text. ``texts`` may hold the cells' texts, by id, already read."""
     return {
         id(cell)
-        for column in columns
-        if _is_running_text([_segment_text(cell) for cell in column])
+        for column in _table_columns(rows)
+        if _is_running_text(
+            [texts[id(cell)] if texts is not None else _segment_text(cell) for cell in column]
+        )
         for cell in column
     }
+
+
+class _PageLines:
+    """A page's lines, top to bottom, indexed for :func:`_paragraph_cells` to find the
+    lines under a cell. Built once per page and shared by all its table's runs, so the cost
+    of a page grows with its lines, not with its runs times its lines."""
+
+    def __init__(self, lines: Sequence[_Line]) -> None:
+        self.lines = lines
+        self.heights = [-line.baseline for line in lines]  # going up, as lines go down the page
+        self._starts: dict[int, list[float]] = {}  # each line's segments' starts, once needed
+
+    def starts(self, at: int) -> list[float]:
+        """The starts of the segments of line ``at``, left to right."""
+        x0s = self._starts.get(at)
+        if x0s is None:
+            x0s = self._starts[at] = [segment.x0 for segment in self.lines[at].segments]
+        return x0s
+
+
+def _paragraph_cells(
+    run: Sequence[Sequence[_Segment]],
+    page: _PageLines,
+    tabled: Set[int],
+    texts: Mapping[int, str],
+) -> _Lined:
+    """The cells of a run's rows that are lines of a paragraph beside the table, not cells
+    of it, by id, each with the line it runs on into (see :data:`_Lined`). ``page`` holds
+    the lines around the run, top to bottom, ``tabled`` the cells of every run among them,
+    and ``texts`` the text of each of the run's cells, by id.
+
+    Such a cell runs its sentence on into the next line under it in its column of the run,
+    off the rows: the cell ends in a word a sentence can't stop at (see :data:`_RUNS_ON`:
+    "The House met at 6:30 p.m. and was") or in a broken word, after another word, and the
+    line under it starts in lowercase ("called to order by the Speaker."). The two are set
+    as a paragraph's lines are: in the same type, the lower one's baseline 0.4 to 1.6 ems
+    under the cell's, their left edges within 1.5 ems (a first line may be indented), with
+    no other cell of the column between them, and the line under the cell lies under its
+    column of the run alone (a note under a table, or the paragraph a table cuts, lies
+    across its columns). And the rest of the run must be the same table without them, row
+    for row, so they're found only where the table is plain without them.
+
+    A table's cells are names, numbers, labels and short entries: they don't end in such a
+    word with a line in lowercase right under them. One that does is a cell whose words wrap
+    onto the line under it, which is read as text anyway: the cell is read with it.
+    """
+    columns = _table_columns(run)
+    starts = [column[0].x0 for column in columns]  # its cells come sorted by x0
+    ends = [max(cell.x1 for cell in column) for column in columns]
+    lines = page.lines
+
+    def line_under(cell: _Segment, column: int) -> _Segment | None:
+        """The first segment, from the left, that reaches into ``column`` in the nearest line
+        0.4 to 1.6 ems under ``cell`` with anything there. Only the nearest PARAGRAPH_LOOKS
+        lines under it are looked at."""
+        size = cell.size
+        first = bisect.bisect_left(page.heights, 0.4 * size - cell.baseline)
+        for at in range(first, min(len(lines), first + PARAGRAPH_LOOKS)):
+            line = lines[at]
+            gap = cell.baseline - line.baseline
+            if gap > 1.6 * size:
+                return None
+            if gap <= 0.4 * size:
+                continue
+            x0s = page.starts(at)
+            begin = max(0, bisect.bisect_left(x0s, starts[column]) - 1)
+            for segment in line.segments[begin : bisect.bisect_left(x0s, ends[column])]:
+                if segment.x1 > starts[column]:
+                    return segment
+        return None
+
+    def runs_on_into(cell: _Segment, under: _Segment, column: int) -> bool:
+        """Whether ``cell`` runs on into ``under`` as a paragraph's lines do, where ``under``
+        is off the rows and lies under ``column`` alone."""
+        size = cell.size
+        return (
+            id(under) not in tabled
+            and bisect.bisect_right(ends, under.x0) == column  # it reaches into no column before
+            and bisect.bisect_left(starts, under.x1) == column + 1  # nor into one after
+            and abs(under.size - size) <= 0.1 * size
+            and abs(under.x0 - cell.x0) <= 1.5 * size
+            and _first_letter_is_lowercase(_segment_text(under))
+        )
+
+    lined: _Lined = {}
+    for number, column in enumerate(columns):
+        for cell in column:
+            text = texts[id(cell)]
+            if len(text.split()) < 2 or not _runs_on(text):
+                continue
+            under = line_under(cell, number)
+            if under is not None and runs_on_into(cell, under, number):
+                lined[id(cell)] = (cell, under)
+    return lined if lined and _same_without(run, lined.keys()) else {}
+
+
+def _read_lined(blocks: list[_PageBlock], lined: _Lined) -> list[_PageBlock]:
+    """A page's ``blocks``, once they have their roles, with each cell in ``lined`` (see
+    :func:`_paragraph_cells`) moved out of its table, to be read right before the line it
+    runs on into. Every other line stays where it was, and every block keeps its role, the
+    line it starts with and the line it ends with, so cleanup joins them all as before. What
+    cleanup takes a section for can still change: :func:`_find_chapters` checks that.
+    Only a raised 2 or 3 in a line by a moved one can change: with its own line back beside
+    it, it may be a unit's power (see :func:`_powers_over_line_ends`).
+
+    If that line is in a paragraph, but not its first line, the cell goes into the
+    paragraph, between that line and the one before it. If the line starts a paragraph, the
+    cell is read as a paragraph of its own right before it, which carries on the text
+    before it if the paragraph did, and which the paragraph carries on (cleanup joins
+    them). Put first in the paragraph, it would change how cleanup reads it, and the same
+    goes for a heading: one that starts in lowercase is text carried on from a line before
+    ("called to order by the Speaker."), but one that starts with a capital, with no text
+    under it, may be taken for a title page's and left out.
+
+    A heading's lines are never changed: they make a chapter's title, and how long it is and
+    its type decide which headings make it (see :func:`_heading_starts`). So if the line is
+    a heading's first, the cell is read as a paragraph of its own right before it, unless
+    that would open the page or come right after another heading (they may make one title)
+    or a bare numeral (it may number the heading): see :func:`_after_text`. Then, and if
+    the line is a heading's other line, the cell stays in its table. So it does if its line
+    is in a block that isn't the page's text (see :func:`_is_text`), or if it doesn't lie
+    between the two lines it would go between.
+    """
+    if not lined:
+        return blocks
+    partners: dict[int, list[_Segment]] = {}
+    for cell, partner in lined.values():
+        partners.setdefault(id(partner), []).append(cell)
+    moved: set[int] = set()
+    result: list[_PageBlock] = []
+    for block in blocks:
+        if not _is_text(block) or not any(
+            id(segment) in partners for line in block.lines for segment in line.segments
+        ):
+            result.append(block)
+            continue
+        heading = block.role is Role.HEADING
+        read: list[_Line] = []
+        opening: list[_Segment] = []  # cells that run on into the line the block starts with
+        for number, line in enumerate(block.lines):
+            cells = sorted(
+                (cell for segment in line.segments for cell in partners.get(id(segment), ())),
+                key=lambda cell: (-cell.baseline, cell.x0),
+            )
+            if number == 0:
+                opening = cells
+            elif cells and not heading and block.lines[number - 1].baseline > cells[0].baseline:
+                read.extend(_make_line([cell]) for cell in cells)
+                moved.update(id(cell) for cell in cells)
+            read.append(line)
+        if opening and (not heading or _after_text(result)):
+            lines = [_make_line([cell]) for cell in opening]
+            _power_over_line_end(lines[-1], block.lines[0])  # "12-", then "in² across"
+            continues = block.continues and not heading
+            result.append(_PageBlock(lines, block.page, block.unit, continues=continues))
+            moved.update(id(cell) for cell in opening)
+        block.lines = read
+        result.append(block)
+    for block in result:
+        if block.role is Role.TABLE and moved:
+            block.lines = [
+                _make_line([cell for cell in line.segments if id(cell) not in moved])
+                if any(id(cell) in moved for cell in line.segments)
+                else line
+                for line in block.lines
+            ]
+    return result
+
+
+def _is_text(block: _PageBlock) -> bool:
+    """Whether a block is the page's text, a paragraph or a heading: not a table, a note, a
+    caption, a sidenote, a page header or footer, or text read out of place."""
+    return (
+        block.role in (Role.BODY, Role.HEADING)
+        and block.band is None
+        and not block.sidenote
+        and not block.out_of_place
+        and not block.furniture
+    )
+
+
+def _after_text(before: Sequence[_PageBlock]) -> bool:
+    """Whether a paragraph can be read right before a heading after the page's blocks
+    ``before``: something other than a page header comes before it on the page, and the
+    nearest such block is neither a heading, which might make one title with it, nor a bare
+    numeral, which might be its number (see :func:`_numbers_title`)."""
+    last = next((block for block in reversed(before) if block.band is None), None)
+    return last is not None and last.role is not Role.HEADING and not _is_bare_numeral(last)
+
+
+def _runs_on(text: str) -> bool:
+    """Whether a line of text can't end its sentence: it ends in a word broken over the line,
+    or in a word a sentence can't stop at (see :data:`_RUNS_ON`), with nothing after it."""
+    text = _MARKER_SPAN.sub("", text).rstrip()
+    words = text.split()
+    return bool(words) and (_BROKEN_WORD.search(text) is not None or words[-1] in _RUNS_ON)
 
 
 def _is_running_text(cells: Sequence[str]) -> bool:
@@ -3051,10 +3322,14 @@ def _table_block(rows: Sequence[Sequence[_Segment]], page: int, unit: int) -> _P
 # --- Blocks ----------------------------------------------------------------------------------
 
 
-def _column_blocks(segments: Sequence[_Segment], page: int, unit: int) -> list[_PageBlock]:
-    """One column's blocks, with a table inside the column (if it has one) in its place."""
+def _column_blocks(
+    segments: Sequence[_Segment], page: int, unit: int, lined: _Lined
+) -> list[_PageBlock]:
+    """One column's blocks, with a table inside the column (if it has one) in its place. Its
+    cells that are lines of a paragraph go in ``lined``, to be moved (see
+    :func:`_read_lined`)."""
     lines = _group_lines(segments)
-    rows = _table_rows(lines)
+    rows = _table_rows(lines, lined)
     if not rows:
         return _unit_blocks(lines, page, unit)
     tabled = {id(cell) for row in rows for cell in row}
@@ -3452,8 +3727,108 @@ def _body_size(pages: Sequence[_Page]) -> float:
     return max(sizes.items(), key=lambda item: (item[1], -item[0]))[0] if sizes else 10.0
 
 
-def _classify(pages: Sequence[_Page], body: float) -> list[_PageBlock]:
-    """Give every block its role, and return them all in reading order."""
+type _Chapters = tuple[RawChapter, ...]
+
+
+def _find_chapters(
+    document: Any, pages: Sequence[_Page], body: float, title: str, authors: tuple[str, ...]
+) -> tuple[_Chapters, list[int]]:
+    """The document's chapters, and the pages that lost their text (see :func:`_lost_pages`).
+
+    A paragraph's line that is a table's cell is moved to its paragraph (see
+    :func:`_read_lined`), but never at the cost of other text. Cleanup judges a section by
+    its lines, a table's rows too: with the paragraph's line gone from its end, a row of
+    numbers ends like an index's line ("Gerry 69 5 236"), and one such row more can get a
+    whole section left out as an index. So the document is also read with every cell left
+    in its table, and cleaned both ways. If a chapter loses anything that way (see
+    :func:`_chapters_worse_off`), the cells on its pages stay in their tables. If text is
+    still lost, or can't be compared, they all do.
+    """
+    plain = _lay_out(document, pages, body, frozenset())
+    moving = {page.index for page in pages if page.lined}
+    for _ in range(MOVE_TRIES):
+        if not moving:
+            break
+        moved = _lay_out(document, pages, body, moving)
+        if moved == plain:
+            break
+        worse = _chapters_worse_off(
+            *(Book(title, authors, None, (), raw=chapters) for chapters, _ in (plain, moved))
+        )
+        if worse is None:
+            break
+        if not worse:
+            return moved
+        kept = {block.page for index in worse for block in plain[0][index].blocks}
+        if moving.isdisjoint(kept):
+            break
+        moving -= kept
+    return plain
+
+
+def _chapters_worse_off(before: Book, after: Book) -> list[int] | None:
+    """The chapters (their indices) of the book as read ``before`` some lines were moved that
+    lose something in the book as read ``after``. Either the default cleanup no longer speaks
+    all their letters and digits in the same order, or cleanup with every switch off now takes
+    them for front or back matter (with a table's rows read, it can judge a chapter otherwise).
+    None if the two don't have the same chapters."""
+    if [chapter.title for chapter in before.raw] != [chapter.title for chapter in after.raw]:
+        return None
+    spoken = zip(spoken_by_chapter(before), spoken_by_chapter(after), strict=True)
+    everything = CleanupOptions.keep_everything()
+    kinds = zip(
+        matter_by_chapter(before, everything), matter_by_chapter(after, everything), strict=True
+    )
+    return [
+        index
+        for index, ((said, says), (was, now)) in enumerate(zip(spoken, kinds, strict=True))
+        if (was is None and now is not None) or not _says_all(says, said)
+    ]
+
+
+def _says_all(text: str, other: str) -> bool:
+    """Whether every letter and digit of ``other`` is in ``text``, in the same order."""
+    if text == other:
+        return True
+    letters = filter(str.isalnum, text)
+    return all(letter in letters for letter in filter(str.isalnum, other))
+
+
+def _lay_out(
+    document: Any, pages: Sequence[_Page], body: float, moving: Set[int]
+) -> tuple[_Chapters, list[int]]:
+    """The document's chapters, and the pages that lost their text, with the paragraphs' lines
+    on the tables' rows of the pages ``moving`` moved to their paragraphs (see
+    :func:`_find_chapters`)."""
+    if any(page.lined for page in pages):
+        # it's laid out more than once, and that changes the blocks and their lines
+        pages = [
+            replace(
+                page,
+                blocks=[
+                    replace(block, lines=[replace(line) for line in block.lines])
+                    for block in page.blocks
+                ],
+            )
+            for page in pages
+        ]
+    blocks = _classify(pages, body, moving)
+    bookmarked = _bookmark_starts(document, pages, blocks)
+    contents = _contents_pages(blocks, len(pages))
+    chapter_starts = {start.block for start in bookmarked}
+    _number_sections(blocks, body, chapter_starts, contents, len(pages))
+    lost = _lost_pages(pages, blocks)
+    starts = _outline_starts(bookmarked, blocks, body)
+    starts = starts or _heading_starts(blocks, body, contents, len(pages))
+    blocks, starts = _without_gutenberg_boilerplate(blocks, starts)
+    return _assemble(blocks, starts, pages, body), lost
+
+
+def _classify(pages: Sequence[_Page], body: float, moving: Set[int]) -> list[_PageBlock]:
+    """Give every block its role, and return them all in reading order. On the pages
+    ``moving``, a paragraph's lines that were a table's cells are moved into it only then, so
+    every block has the role it would have with them in their table (see
+    :func:`_read_lined`)."""
     unfinished_note = False  # the last page's last footnote ran on to this page
     result: list[_PageBlock] = []
     for page in pages:
@@ -3469,6 +3844,9 @@ def _classify(pages: Sequence[_Page], body: float) -> list[_PageBlock]:
         for block in page.blocks:
             if block.role is Role.BODY and not block.sidenote and _is_heading(block, body):
                 block.role = Role.HEADING
+        if page.index in moving:
+            page.blocks = _read_lined(page.blocks, page.lined)
+            _powers_over_line_ends(page)  # again: the lines moved are by other lines now
         _settle_raised(page)
         result.extend(page.blocks)
     return result
