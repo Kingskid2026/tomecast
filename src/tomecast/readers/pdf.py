@@ -120,6 +120,8 @@ from tomecast.cleanup import (
     is_chapter_heading,
     is_page_number,
     join_lines,
+    matter_by_chapter,
+    spoken_by_chapter,
 )
 from tomecast.downloads import Cancelled, IsCancelled
 from tomecast.names import common_words
@@ -163,6 +165,8 @@ MARGIN_GAP_EMS = 2.0  # a line number this far from its line's text is in the ma
 LABEL_BASELINE_EMS = 0.2  # a label in the margin is this close to a line's baseline
 TABLE_WORDS = 2.5  # cells of running text hold this many words or more, on average
 PARAGRAPH_LOOKS = 8  # lines under a table's cell that it looks at for the next in its column
+MOVE_TRIES = 3  # times the paragraphs' lines on tables' rows are tried in their paragraphs, on
+# fewer pages each time, before they all stay in their tables (see _find_chapters)
 INDENT_EMS = 5.0  # a paragraph's first line is indented less than this; text set further in
 # is set narrower (beside a figure), or a quote
 LINE_NUMBER_STEP = 5  # line numbers not on every line come every fifth line (5, 10, 15)
@@ -550,11 +554,8 @@ def _read_document(
             for block in page.blocks:
                 for line in block.lines:
                     line.size *= body_size
-    blocks = _classify(pages, body_size)
-    bookmarked = _bookmark_starts(document, pages, blocks)
-    contents = _contents_pages(blocks, len(pages))
-    chapter_starts = {start.block for start in bookmarked}
-    _number_sections(blocks, body_size, chapter_starts, contents, len(pages))
+    title, authors = _metadata(document, path)
+    raw, lost = _find_chapters(document, pages, body_size, title, authors)
     warnings: list[str] = []
     # Picture pages that aren't a scan are left out, but never silently: they're named,
     # except the first page when it's the cover, and the OCR add-on can read them. Stamped
@@ -579,17 +580,11 @@ def _read_document(
             f"Text set sideways on {_page_list(sideways_pages)} is left out: Tomecast can't "
             "read sideways text yet."
         )
-    lost = _lost_pages(pages, blocks)
     if lost:
         warnings.append(
             f"{_page_list(lost).capitalize()} of the PDF can't be read (the file seems to be "
             f"damaged there), so {'its' if len(lost) == 1 else 'their'} text is missing."
         )
-    starts = _outline_starts(bookmarked, blocks, body_size)
-    starts = starts or _heading_starts(blocks, body_size, contents, len(pages))
-    blocks, starts = _without_gutenberg_boilerplate(blocks, starts)
-    raw = _assemble(blocks, starts, pages, body_size)
-    title, authors = _metadata(document, path)
     book = Book(
         title=title,
         authors=authors,
@@ -3070,7 +3065,8 @@ def _read_lined(blocks: list[_PageBlock], lined: _Lined) -> list[_PageBlock]:
     """A page's ``blocks``, once they have their roles, with each cell in ``lined`` (see
     :func:`_paragraph_cells`) moved out of its table, to be read right before the line it
     runs on into. Every other line stays where it was, and every block keeps its role, the
-    line it starts with and the line it ends with, so cleanup reads them all as before.
+    line it starts with and the line it ends with, so cleanup joins them all as before. What
+    cleanup takes a section for can still change: :func:`_find_chapters` checks that.
     Only a raised 2 or 3 in a line by a moved one can change: with its own line back beside
     it, it may be a unit's power (see :func:`_powers_over_line_ends`).
 
@@ -3155,8 +3151,8 @@ def _after_text(before: Sequence[_PageBlock]) -> bool:
     ``before``: something other than a page header comes before it on the page, and the
     nearest such block is neither a heading, which might make one title with it, nor a bare
     numeral, which might be its number (see :func:`_numbers_title`)."""
-    text = [block for block in before if block.band is None]
-    return bool(text) and text[-1].role is not Role.HEADING and not _is_bare_numeral(text[-1])
+    last = next((block for block in reversed(before) if block.band is None), None)
+    return last is not None and last.role is not Role.HEADING and not _is_bare_numeral(last)
 
 
 def _runs_on(text: str) -> bool:
@@ -3602,10 +3598,108 @@ def _body_size(pages: Sequence[_Page]) -> float:
     return max(sizes.items(), key=lambda item: (item[1], -item[0]))[0] if sizes else 10.0
 
 
-def _classify(pages: Sequence[_Page], body: float) -> list[_PageBlock]:
-    """Give every block its role, and return them all in reading order. A paragraph's lines
-    that were a table's cells are moved into it only then, so every block has the role it
-    would have with them in their table (see :func:`_read_lined`)."""
+type _Chapters = tuple[RawChapter, ...]
+
+
+def _find_chapters(
+    document: Any, pages: Sequence[_Page], body: float, title: str, authors: tuple[str, ...]
+) -> tuple[_Chapters, list[int]]:
+    """The document's chapters, and the pages that lost their text (see :func:`_lost_pages`).
+
+    A paragraph's line that is a table's cell is moved to its paragraph (see
+    :func:`_read_lined`), but never at the cost of other text. Cleanup judges a section by
+    its lines, a table's rows too: with the paragraph's line gone from its end, a row of
+    numbers ends like an index's line ("Gerry 69 5 236"), and one such row more can get a
+    whole section left out as an index. So the document is also read with every cell left
+    in its table, and cleaned both ways. If a chapter loses anything that way (see
+    :func:`_chapters_worse_off`), the cells on its pages stay in their tables. If text is
+    still lost, or can't be compared, they all do.
+    """
+    plain = _lay_out(document, pages, body, frozenset())
+    moving = {page.index for page in pages if page.lined}
+    for _ in range(MOVE_TRIES):
+        if not moving:
+            break
+        moved = _lay_out(document, pages, body, moving)
+        if moved == plain:
+            break
+        worse = _chapters_worse_off(
+            *(Book(title, authors, None, (), raw=chapters) for chapters, _ in (plain, moved))
+        )
+        if worse is None:
+            break
+        if not worse:
+            return moved
+        kept = {block.page for index in worse for block in plain[0][index].blocks}
+        if moving.isdisjoint(kept):
+            break
+        moving -= kept
+    return plain
+
+
+def _chapters_worse_off(before: Book, after: Book) -> list[int] | None:
+    """The chapters (their indices) of the book as read ``before`` some lines were moved that
+    lose something in the book as read ``after``. Either the default cleanup no longer speaks
+    all their letters and digits in the same order, or cleanup with every switch off now takes
+    them for front or back matter (with a table's rows read, it can judge a chapter otherwise).
+    None if the two don't have the same chapters."""
+    if [chapter.title for chapter in before.raw] != [chapter.title for chapter in after.raw]:
+        return None
+    spoken = zip(spoken_by_chapter(before), spoken_by_chapter(after), strict=True)
+    everything = CleanupOptions.keep_everything()
+    kinds = zip(
+        matter_by_chapter(before, everything), matter_by_chapter(after, everything), strict=True
+    )
+    return [
+        index
+        for index, ((said, says), (was, now)) in enumerate(zip(spoken, kinds, strict=True))
+        if (was is None and now is not None) or not _says_all(says, said)
+    ]
+
+
+def _says_all(text: str, other: str) -> bool:
+    """Whether every letter and digit of ``other`` is in ``text``, in the same order."""
+    if text == other:
+        return True
+    letters = filter(str.isalnum, text)
+    return all(letter in letters for letter in filter(str.isalnum, other))
+
+
+def _lay_out(
+    document: Any, pages: Sequence[_Page], body: float, moving: Set[int]
+) -> tuple[_Chapters, list[int]]:
+    """The document's chapters, and the pages that lost their text, with the paragraphs' lines
+    on the tables' rows of the pages ``moving`` moved to their paragraphs (see
+    :func:`_find_chapters`)."""
+    if any(page.lined for page in pages):
+        # it's laid out more than once, and that changes the blocks and their lines
+        pages = [
+            replace(
+                page,
+                blocks=[
+                    replace(block, lines=[replace(line) for line in block.lines])
+                    for block in page.blocks
+                ],
+            )
+            for page in pages
+        ]
+    blocks = _classify(pages, body, moving)
+    bookmarked = _bookmark_starts(document, pages, blocks)
+    contents = _contents_pages(blocks, len(pages))
+    chapter_starts = {start.block for start in bookmarked}
+    _number_sections(blocks, body, chapter_starts, contents, len(pages))
+    lost = _lost_pages(pages, blocks)
+    starts = _outline_starts(bookmarked, blocks, body)
+    starts = starts or _heading_starts(blocks, body, contents, len(pages))
+    blocks, starts = _without_gutenberg_boilerplate(blocks, starts)
+    return _assemble(blocks, starts, pages, body), lost
+
+
+def _classify(pages: Sequence[_Page], body: float, moving: Set[int]) -> list[_PageBlock]:
+    """Give every block its role, and return them all in reading order. On the pages
+    ``moving``, a paragraph's lines that were a table's cells are moved into it only then, so
+    every block has the role it would have with them in their table (see
+    :func:`_read_lined`)."""
     unfinished_note = False  # the last page's last footnote ran on to this page
     result: list[_PageBlock] = []
     for page in pages:
@@ -3621,7 +3715,7 @@ def _classify(pages: Sequence[_Page], body: float) -> list[_PageBlock]:
         for block in page.blocks:
             if block.role is Role.BODY and not block.sidenote and _is_heading(block, body):
                 block.role = Role.HEADING
-        if page.lined:
+        if page.index in moving:
             page.blocks = _read_lined(page.blocks, page.lined)
             _powers_over_line_ends(page)  # again: the lines moved are by other lines now
         _settle_raised(page)

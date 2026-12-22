@@ -170,6 +170,18 @@ def matter_by_chapter(book: Book, options: CleanupOptions | None = None) -> list
     return kinds
 
 
+def spoken_by_chapter(book: Book, options: CleanupOptions | None = None) -> list[str]:
+    """What :func:`clean` leaves to be voiced of each of ``book``'s chapters, its title first,
+    one per chapter of ``book`` itself: "" for one that's skipped or has nothing left. The
+    PDF reader uses this to check that a line it moves gets no other text skipped."""
+    result, sources = _clean(book, options if options is not None else CleanupOptions())
+    texts = [""] * len(book.raw or book.chapters)
+    for index in result.kept:
+        chapter = result.book.chapters[index]
+        texts[sources[index]] = "\n".join((chapter.title, *chapter.paragraphs))
+    return texts
+
+
 def _clean(book: Book, options: CleanupOptions) -> tuple[CleanupResult, list[int]]:
     """:func:`clean`, and for each chapter of the cleaned book the index of the raw chapter
     (or of ``book``'s chapter) it came from."""

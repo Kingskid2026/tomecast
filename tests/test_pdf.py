@@ -43,7 +43,7 @@ from pdf_factory import (
     wrap,
 )
 
-from tomecast.book import MARKER_END, MARKER_START, Band, Book, Role
+from tomecast.book import MARKER_END, MARKER_START, Band, Block, Book, RawChapter, Role
 from tomecast.chunking import split_sentences
 from tomecast.cleanup import CleanupOptions, CleanupResult, Matter, clean, join_lines
 from tomecast.downloads import Cancelled
@@ -52,6 +52,7 @@ from tomecast.readers import pdf as pdf_reader
 from tomecast.readers.pdf import (
     DROP_CAP_LOOKS,
     MARGIN_OPEN_RUNS,
+    _chapters_worse_off,
     _Char,
     _character,
     _combine_accents,
@@ -3637,6 +3638,138 @@ def test_a_line_on_a_row_by_a_heading_s_title_or_number_stays_in_the_table(
     assert book.chapters[-1].title == title
 
 
+# A paragraph of our own about a table of numbers, in lines as narrow as a column beside it.
+RETURNS_SENT = (
+    "Most of the towns had",
+    "sent their returns by",
+    "the first of the month,",
+    "but the returns from",
+    "the north were late.",
+)
+
+
+def _returns_page(
+    heading: str | None, *, numbers: bool, prose: Sequence[str] = RETURNS_SENT
+) -> PdfPage:
+    """A page with a table of six rows (under ``heading``, if it has one), a name and either
+    four numbers or two more names a row, and the paragraph ``prose`` on its right. The
+    paragraph's first line is on the table's last row, and the rest of it is under the
+    table."""
+    page = PageBuilder()
+    if heading is not None:
+        page.heading(heading)
+    top = page.y
+    for row in range(6):
+        cells = [ROLL_CALL_NAMES[row]]
+        if numbers:
+            cells += [str(10 + (7 * row + 31 * column) % 300) for column in range(1, 5)]
+        else:
+            cells += [ROLL_CALL_NAMES[row + 5], ROLL_CALL_NAMES[row + 10]]
+        for column, cell in enumerate(cells):
+            page.line(cell, size=8, y=top - row * 10, x=MARGIN + column * 50)
+    for number, text in enumerate(prose):
+        page.line(text, size=10, y=top - 50 - number * 15, x=MARGIN + 260)
+    return page.page
+
+
+def _story_chapters() -> list[PdfPage]:
+    return [
+        _story_page(heading, [wrap(plain(p)) for p in SAMPLE_CHAPTERS[2][1]])
+        for heading in ("The Hall", "The Clerk")
+    ]
+
+
+def test_a_line_moved_from_a_closing_table_of_numbers_never_gets_its_section_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A book's last section is a table of numbers with a paragraph beside it, whose first
+    line is on its last row ("Clymer 76 107 138 169 Most of the towns had"). Without
+    that line, every row ends in a number, as an index's lines do, and cleanup took the
+    section for an index and skipped it: the rest of the paragraph, spoken before, was lost.
+    So the line stays in the table, and the book reads just as without the rule for a
+    paragraph's lines on a table's rows."""
+    pages = [*_story_chapters(), _returns_page("The Returns", numbers=True)]
+    path = build_pdf(tmp_path / "returns.pdf", pages)
+
+    with monkeypatch.context() as patch:  # the line is moved, and the section skipped
+        patch.setattr(pdf_reader, "_chapters_worse_off", lambda before, after: [])
+        assert clean(read_pdf(path)).matter == (None, None, Matter.INDEX)
+    book = read_pdf(path)
+
+    assert clean(book).matter == (None, None, None)
+    assert book == _read_without_paragraph_lines(path, monkeypatch)
+    rest = " ".join(RETURNS_SENT[1:]).split()
+    assert _spoken_words(book)[-len(rest) - 2 :] == ["The", "Returns", *rest]
+
+
+def test_a_line_moved_into_a_short_opening_full_of_numbers_never_gets_it_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A book opens with a table of names and a short piece beside it, full of numbers and
+    ending in one, whose first line is on the table's last row. With that line, cleanup took
+    the piece for a contents list and skipped it, words it spoke before too. So the line stays
+    in the table, and the book reads just as without the rule for a paragraph's lines on a
+    table's rows."""
+    prose = ("The hall was 12 feet high and", "the Clerk had 14 desks in it for", "a House of 65")
+    pages = [_returns_page(None, numbers=False, prose=prose), *_story_chapters()]
+    path = build_pdf(tmp_path / "opening.pdf", pages)
+
+    with monkeypatch.context() as patch:  # the line is moved, and the piece skipped
+        patch.setattr(pdf_reader, "_chapters_worse_off", lambda before, after: [])
+        assert clean(read_pdf(path)).matter == (Matter.CONTENTS, None, None)
+    book = read_pdf(path)
+
+    assert clean(book).matter == (None, None, None)
+    assert book == _read_without_paragraph_lines(path, monkeypatch)
+    rest = " ".join(prose[1:]).split()
+    assert _spoken_words(book)[: len(rest)] == rest
+
+
+def test_a_line_that_stays_in_one_table_leaves_the_others_lines_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same closing section, after a chapter with a table of names set the same way. The
+    paragraph's first line beside the names costs nothing, so it's read in its place. Only
+    the closing section's stays in its table."""
+    pages = [
+        *_story_chapters(),
+        _returns_page("The Vote", numbers=False),
+        _returns_page("The Returns", numbers=True),
+    ]
+    path = build_pdf(tmp_path / "returns.pdf", pages)
+
+    result = clean(read_pdf(path))
+
+    without = clean(_read_without_paragraph_lines(path, monkeypatch))
+    assert result.matter == without.matter == (None,) * 4
+    whole, rest = " ".join(RETURNS_SENT), " ".join(RETURNS_SENT[1:])
+    assert [c.paragraphs for c in without.book.chapters[2:]] == [(rest,), (rest,)]
+    assert [c.paragraphs for c in result.book.chapters[2:]] == [(whole,), (rest,)]
+    assert result.book.chapters[:2] == without.book.chapters[:2]
+
+
+def test_a_chapter_is_worse_off_when_moved_lines_cost_it_any_text() -> None:
+    """The check behind that: a chapter is worse off if any letter or number spoken before
+    isn't spoken after, or not in its order. More text, or a word joined over its hyphen, is
+    fine. Books whose chapters differ can't be compared."""
+    story = RawChapter("One", (Block(("And the next day would be Christmas.",)),))
+
+    def book(*lines: str, title: str = "Two") -> Book:
+        blocks = tuple(Block((line,)) for line in lines)
+        return Book("The Hall", (), None, (), raw=(story, RawChapter(title, blocks)))
+
+    before = book("The roll was called.", "tinued until 6 at night.")
+
+    def worse(after: Book) -> list[int] | None:
+        return _chapters_worse_off(before, after)
+
+    assert worse(before) == []
+    assert worse(book("The roll was called.", "It con-tinued until 6 at night.")) == []
+    assert worse(book("The roll was called.", "It continued until at night.")) == [1]
+    assert worse(book("tinued until 6 at night.", "The roll was called.")) == [1]
+    assert worse(book("The roll was called.", "tinued until 6 at night.", title="II")) is None
+
+
 def test_a_line_over_a_roll_call_and_a_note_under_it_leave_it_a_table(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -4017,8 +4150,8 @@ def test_finding_a_paragraph_s_lines_on_a_page_of_many_short_tables_is_quick() -
     """A page of 60,000 rows of three short cells ("of the"), in runs of three rows, each
     run set off from the next so they don't line up: 20,000 tables of three rows. The page's
     lines are indexed once for all of them, not once for each, so finding a paragraph's
-    lines beside them takes well under a second, not most of a minute. Every row is still
-    a table's row, and no cell is taken for a paragraph's line."""
+    lines beside them takes about a second, not most of a minute. Every row is still a
+    table's row, and no cell is taken for a paragraph's line."""
     size, pitch, rows = 2.0, 2.4, 60_000
     cells = [
         _cell("of the", 10 + (7 * size if row // 3 % 2 else 0) + column * 20 * size, y, size)
@@ -4033,7 +4166,7 @@ def test_finding_a_paragraph_s_lines_on_a_page_of_many_short_tables_is_quick() -
     table = _table_rows(lines, lined)
     elapsed = time.perf_counter() - start
 
-    assert elapsed < 5.0  # well under a second; 45 s when each table indexed the page anew
+    assert elapsed < 5.0  # about a second; 45 s when each table indexed the page anew
     assert table == _table_rows(lines)
     assert len(table) == rows and sum(len(row) for row in table) == len(cells)
     assert lined == {}
