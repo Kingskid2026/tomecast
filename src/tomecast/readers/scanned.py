@@ -9,7 +9,10 @@ A scanned PDF's pages are pictures. Tomecast reads them like this:
 2. **Layout first.** A layout model (Docling Heron, :mod:`tomecast.readers.heron`) finds the
    boxes on the page: paragraphs, headings, footnotes, captions, headers and footers. A page
    with no text boxes (a blank page, a plate) never reaches the OCR model, so the model can't
-   invent text for it.
+   invent text for it. The boxes are turned to where they are on the page as it's shown, as a
+   reader sees it, by its /Rotate (:func:`_page_to_shown`), and stay so from there on. A
+   page whose /Rotate turns its print sideways or upside down is read as it's drawn instead
+   (:func:`_wrongly_turned`).
 3. **What gets read.** A confident header or footer box is page furniture, and a picture has
    no text to read: neither is sent to the model. Every other box is read, in the order of
    :func:`plan_page`: less sure headers, then the text column by column, then footnotes, then
@@ -66,7 +69,6 @@ A scanned PDF's pages are pictures. Tomecast reads them like this:
 
 from __future__ import annotations
 
-import ctypes
 import difflib
 import hashlib
 import json
@@ -95,6 +97,7 @@ from tomecast.readers.pdf import (
     _PageBlock,
     _picture_share,
     _png,
+    _shown,
 )
 from tomecast.readers.pdf_layout import (
     FURNITURE_SCORE,
@@ -194,11 +197,16 @@ CUT_THROUGH_LINES = (
     "it was read in parts, cut through printed lines that couldn't be told apart "
     "(a skewed or noisy scan), so a line may be garbled"
 )
+# A page turned by its /Rotate is read as drawn if its print is sideways or upside down as
+# shown in this many places or more, and in TURNED_SHARE times as many as it's upright in (see
+# _wrongly_turned).
+TURNED_LEAST = 12
+TURNED_SHARE = 3
 INK_SHARE = 0.6  # a pixel is ink if it's darker than this share of the paper's brightness
 LIVE_AFTER = 2  # pages read before the time left comes from this machine's own timing
 # Cache key: bump it when reading changes (9: left-out lines, repeats; 10: twin boxes read
-# once, MiniCPM-OCR's no-text mark never kept as text).
-PIPELINE_VERSION = "10"
+# once, MiniCPM-OCR's no-text mark never kept as text; 11: turned pages read as shown).
+PIPELINE_VERSION = "11"
 # Paragraphs in a column are read as one box up to this many square points: about a million
 # pixels at 144 dpi, within the nine tiles of about 448 x 448 MiniCPM-OCR cuts a picture
 # into, so the text isn't shrunk. Measured on a 1906 book: the same accuracy as box by box,
@@ -382,10 +390,86 @@ def _ink_threshold(image: PageImage) -> int:
     return max(16, int(INK_SHARE * paper))
 
 
+def _wrongly_turned(image: PageImage, rotation: int) -> bool:
+    """Whether a page's /Rotate, ``rotation``, leaves its print sideways or upside down.
+    ``image`` is the page as it's shown.
+
+    A scan stored upright can carry a wrong /Rotate: a page turned in a viewer and saved, or
+    every page of a scan turned for the sake of a few. Read as it's shown, its boxes would be
+    in the wrong order. Unless the print clearly says so, the /Rotate is right."""
+    if rotation in (90, 270):
+        return _printed_sideways(image)
+    return rotation == 180 and _printed_upside_down(image)
+
+
+def _printed_sideways(image: PageImage) -> bool:
+    """Whether the lines of print on a page run up or down it, not across.
+
+    The page is cut into squares of an inch. In one with print, going across the lines meets
+    a few bands of ink (3 to 7 lines an inch), and going along them meets many (15 to 25
+    strokes of letters). So the print runs down the square if its rows go from much ink to
+    little twice as often as its columns do. A table's figures still count as running across:
+    its columns make more bands than its rows do."""
+    cell = max(1, round(72 * image.scale))
+    ink = image.pixels.translate(_ink_table(image.ink))
+    stride = image.stride
+    across = down = 0
+    for top in range(0, image.height - cell + 1, cell):
+        for left in range(0, image.width - cell + 1, cell):
+            first = top * stride + left * 3 + 1  # the green channel
+            starts = range(first, first + cell * stride, stride)
+            rows = [ink[start : start + cell * 3 : 3].count(1) for start in starts]
+            total = sum(rows)
+            if not 0.02 * cell * cell <= total <= 0.5 * cell * cell:
+                continue  # empty, or a picture
+            columns = [
+                ink[start : start + cell * stride : stride].count(1)
+                for start in range(first, first + cell * 3, 3)
+            ]
+            down_page, across_page = _bands(rows, total / cell), _bands(columns, total / cell)
+            across += across_page >= 2 * down_page
+            down += down_page >= 2 * across_page
+    return down >= TURNED_LEAST and down >= TURNED_SHARE * across
+
+
+def _printed_upside_down(image: PageImage) -> bool:
+    """Whether the lines of print on a page are upside down.
+
+    Each line is looked at an inch at a time. Between its first and last rows with at least
+    half the ink of its fullest row lie the small letters. More ink stands over them (capitals,
+    "b", "d", "h", "l", "t") than hangs under them ("g", "p", "y"), so a piece of a line with
+    half as much again under them as over them is upside down."""
+    cell = max(1, round(72 * image.scale))
+    upright = turned = 0
+    for left in range(0, image.width - cell + 1, cell):
+        rows = image.ink_rows((left, 0, left + cell, image.height))
+        start: int | None = None
+        for row, count in enumerate([*rows, 0]):
+            if count > 1 and start is None:
+                start = row
+            elif count <= 1 and start is not None:
+                line, start = rows[start:row], None
+                if not SHORT_LINE * image.scale <= len(line) <= 20 * image.scale:
+                    continue
+                full = [place for place, ink in enumerate(line) if 2 * ink > max(line)]
+                if full[-1] - full[0] < 3:
+                    continue  # a rule
+                over, under = sum(line[: full[0]]), sum(line[full[-1] + 1 :])
+                upright += 2 * over > 3 * under
+                turned += 2 * under > 3 * over
+    return turned >= TURNED_LEAST and turned >= TURNED_SHARE * upright
+
+
+def _bands(counts: Sequence[int], mean: float) -> int:
+    """How often ``counts`` crosses ``mean``: twice for each band of ink."""
+    dark = bytes(count > mean for count in counts)
+    return dark.count(b"\0\1") + dark.count(b"\1\0")
+
+
 def pixel_box(
     to_pixel: Callable[[float, float], tuple[float, float]], region: Region, margin: float
 ) -> tuple[int, int, int, int]:
-    """A region's box (PDF points, y up) in the page picture's pixels, with ``margin`` points."""
+    """A region's box (points, y up) in the page picture's pixels, with ``margin`` points."""
     corners = [
         to_pixel(x, y)
         for x in (region.x0 - margin, region.x1 + margin)
@@ -396,26 +480,40 @@ def pixel_box(
     return math.floor(min(xs)), math.floor(min(ys)), math.ceil(max(xs)), math.ceil(max(ys))
 
 
+def _page_to_shown(page: Any) -> Callable[[float, float], tuple[float, float]]:
+    """A function from PDF page coordinates, where layout boxes and the page's objects are, to
+    points of the page as it's shown: turned by its /Rotate, from the bottom left corner of
+    the part its crop box shows, y going up.
+
+    A turned page's own coordinates are the page's before it's turned, so its top is a side
+    there. Boxes must be put in order as they're shown, or a title is read after its text.
+    On a page that isn't turned, whose crop box starts at 0, the two are the same.
+    """
+    left, bottom, right, top = (float(value) for value in page.get_bbox())
+    turn = _shown(int(page.get_rotation()), right - left, top - bottom)
+    return lambda x, y: turn(x - left, y - bottom)
+
+
+def _shown_region(
+    to_shown: Callable[[float, float], tuple[float, float]], region: Region
+) -> Region:
+    """``region``, a box in PDF page coordinates, where it is on the page as it's shown."""
+    ax, ay = to_shown(region.x0, region.y0)
+    bx, by = to_shown(region.x1, region.y1)
+    return replace(region, x0=min(ax, bx), y0=min(ay, by), x1=max(ax, bx), y1=max(ay, by))
+
+
 def _page_to_pixel(
     page: Any, width: int, height: int
 ) -> Callable[[float, float], tuple[float, float]]:
-    """A function from PDF page coordinates to pixels of the page drawn ``width`` x ``height``."""
-
-    def device(x: float, y: float) -> tuple[float, float]:
-        dx, dy = ctypes.c_int(), ctypes.c_int()
-        pdfium_c.FPDF_PageToDevice(page.raw, 0, 0, width * 16, height * 16, 0, x, y, dx, dy)
-        return dx.value / 16, dy.value / 16
-
-    page_width, page_height = (float(value) for value in page.get_size())
-    left, bottom, _, _ = (float(value) for value in page.get_cropbox())
-    ox, oy = device(left, bottom)
-    xx, xy = device(left + page_width, bottom)
-    yx, yy = device(left, bottom + page_height)
+    """A function from points of the page as it's shown (:func:`_page_to_shown`) to pixels of
+    the page drawn ``width`` x ``height``, which PDFium draws as it's shown too."""
+    page_width, page_height = (float(value) for value in page.get_size())  # as shown
 
     def transform(x: float, y: float) -> tuple[float, float]:
-        u = (x - left) / page_width if page_width else 0.0
-        v = (y - bottom) / page_height if page_height else 0.0
-        return ox + u * (xx - ox) + v * (yx - ox), oy + u * (xy - oy) + v * (yy - oy)
+        u = x / page_width if page_width else 0.0
+        v = y / page_height if page_height else 0.0
+        return u * width, height - v * height
 
     return transform
 
@@ -756,7 +854,8 @@ def trim_loop(text: str) -> str:
 class BlockText:
     """One box of a scanned page and what was read in it.
 
-    ``box`` is in PDF points (x0, y0, x1, y1, y going up). ``lines`` and ``line_height``
+    ``box`` is in points of the page as it's shown (x0, y0, x1, y1, y going up from the bottom
+    left corner: see :func:`_page_to_shown`). ``lines`` and ``line_height``
     (points) come from the picture: the printed lines and their usual height.
     """
 
@@ -1330,20 +1429,28 @@ def read_page(
     """Lay out and read one scanned page of an open PDF (see the module docstring)."""
     started = time.monotonic()
     page = document[index]
+    rotation = int(page.get_rotation())
     try:
-        width, height = (float(value) for value in page.get_size())
+        image = render_page(page, index, scale)
+        if _wrongly_turned(image, rotation):  # its print is upright as drawn: read it so
+            page.set_rotation(0)
+            image = render_page(page, index, scale)
+        width, height = (float(value) for value in page.get_size())  # as shown: turned
+        to_shown = _page_to_shown(page)
         layout_failed = None
         try:
-            regions = detector.detect(page, width, height)
+            found_regions = detector.detect(page, width, height)
         except Exception as error:  # the layout model failed: read the whole page as one block
             layout_failed = f"the layout model failed: {error}"
-            left, bottom, right, top = (float(value) for value in page.get_cropbox())
-            regions = [Region(Label.TEXT, 0.0, left, bottom, right, top)]
+            regions = [Region(Label.TEXT, 0.0, 0.0, 0.0, width, height)]
+        else:  # from here on, every box is where it is on the page as it's shown
+            regions = [_shown_region(to_shown, region) for region in found_regions]
         planned, left_out = plan_page(regions, merge_area=merge_area)
-        image = render_page(page, index, scale)
         to_pixel = _page_to_pixel(page, image.width, image.height)
-        drawn = _drawn_text(page)
+        drawn = [_shown_region(to_shown, region) for region in _drawn_text(page)]
     finally:
+        if page.get_rotation() != rotation:
+            page.set_rotation(rotation)  # the open document is left as it was
         page.close()
     scale = image.scale  # lower than asked on a huge page
 
@@ -1487,9 +1594,10 @@ def _left_out_text(
 
 
 def _drawn_text(page: Any) -> list[Region]:
-    """Where the page's own visible text is (a stamp on a scan, pdf-PDF-14), as boxes: the PDF
-    holds it as text, so it isn't printed lines of the scan that the layout model left out.
-    (An earlier OCR's text layer is drawn invisible, so it's no ink, and isn't counted.)"""
+    """Where the page's own visible text is (a stamp on a scan, pdf-PDF-14), as boxes in PDF
+    page coordinates (as drawn, before the page is turned). The PDF holds it as text, so it
+    isn't printed lines of the scan that the layout model left out. (An earlier OCR's text
+    layer is drawn invisible, so it's no ink, and isn't counted.)"""
     boxes = []
     for obj in page.get_objects(filter=(pdfium_c.FPDF_PAGEOBJ_TEXT,), max_depth=3):
         mode = pdfium_c.FPDFTextObj_GetTextRenderMode(obj.raw)
@@ -1588,8 +1696,8 @@ def _crosses(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> bool
 def _pixel_to_page(
     to_pixel: Callable[[float, float], tuple[float, float]],
 ) -> Callable[[float, float], tuple[float, float]]:
-    """The inverse of ``to_pixel`` (:func:`_page_to_pixel`, an affine map): pixels to page
-    points."""
+    """The inverse of ``to_pixel`` (:func:`_page_to_pixel`, an affine map): pixels to points of
+    the page as it's shown."""
     ox, oy = to_pixel(0.0, 0.0)
     ax, ay = to_pixel(1.0, 0.0)
     bx, by = to_pixel(0.0, 1.0)
