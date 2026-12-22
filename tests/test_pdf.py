@@ -68,6 +68,7 @@ from tomecast.readers.pdf import (
     _page_chars,
     _page_list,
     _PageBlock,
+    _place_drop_caps,
     _Segment,
     _table_rows,
     _without_gutenberg_boilerplate,
@@ -6532,6 +6533,228 @@ def test_a_drop_cap_close_to_its_lines_joins_a_capitalized_rest_as_before(
     path = build_pdf(tmp_path / "close-cap.pdf", [page.page])
 
     assert read_pdf(path).chapters[0].paragraphs == (initial + " ".join(lines),)
+
+
+ONE_DOLLAR_SHORT = (
+    "NE dollar and eighty-seven cents. That was all. And sixty",
+    "cents of it was in pennies.",
+)  # O. Henry, "The Gift of the Magi" (1905)
+TOMS_DREAMS = (
+    "HE adventure of the day mightily tormented",
+    "Tom's dreams that night. Four times he had his",
+    "hands on that rich treasure and four times it wasted",
+    "to nothingness in his fingers.",
+)  # Mark Twain, "The Adventures of Tom Sawyer" (1876)
+
+
+MORNING = (
+    "he next morning, when they were all seated at table,",
+    "and the good old man had read the letter through,",
+    "Elizabeth rose from her chair and went out to the garden.",
+)  # made up
+FOREIGNER = (
+    "family, though not of that country, his father being a",
+    "foreigner of Bremen, who settled first at Hull.",
+)  # after Daniel Defoe, "Robinson Crusoe" (1719)
+
+
+def _two_line_cap(
+    path: Path,
+    initial: str,
+    lines: Sequence[str],
+    *,
+    size: float,
+    hang: float,
+    drawn_before: int,
+    after: Sequence[str] = (),
+) -> tuple[str, ...]:
+    """The paragraphs of a page whose text starts with a two-line drop cap, standing on the
+    second line and drawn right before one of the lines (``drawn_before``), or after them
+    all. The two lines beside it start ``hang`` from it. ``after`` is the next paragraph."""
+    page = PageBuilder()
+    top = page.y
+
+    def draw_cap() -> None:
+        page.line(initial, size=size, y=top - LEADING, x=MARGIN)
+
+    for number, text in enumerate(lines):
+        if number == drawn_before:
+            draw_cap()
+        page.line(text, y=top - number * LEADING, x=MARGIN + (hang if number < 2 else 0.0))
+    if drawn_before >= len(lines):
+        draw_cap()
+    page.y = top - len(lines) * LEADING
+    for number, text in enumerate(after):
+        page.line(text, x=MARGIN + (18.0 if number == 0 else 0.0))
+    return read_pdf(build_pdf(path, [page.page])).chapters[0].paragraphs
+
+
+@pytest.mark.parametrize("size", [32.0, 34.0])
+@pytest.mark.parametrize("wide_box", [False, True], ids=["close", "wide-box"])
+@pytest.mark.parametrize(
+    ("initial", "lines", "expected"),
+    [
+        ("O", DROP_CAP_LINES, "O" + " ".join(DROP_CAP_LINES)),
+        ("O", ONE_DOLLAR_SHORT, "O" + " ".join(ONE_DOLLAR_SHORT)),
+        ("I", CRUSOE, "I " + " ".join(CRUSOE)),
+        ("I", CRUSOE_SHORT, "I " + " ".join(CRUSOE_SHORT)),
+        ("I", TWO_CITIES, "I" + " ".join(TWO_CITIES)),
+        ("I", STUDY_IN_SCARLET, "I" + " ".join(STUDY_IN_SCARLET)),
+        # The line the cap stands on starts with a name, so it could start a label's item.
+        ("T", TOMS_DREAMS, "T" + " ".join(TOMS_DREAMS)),
+    ],
+    ids=[
+        "one-dollar",
+        "one-dollar-two-lines",
+        "i-was",
+        "i-was-two-lines",
+        "it-was",
+        "in-the",
+        "toms-dreams",
+    ],
+)
+@pytest.mark.parametrize("drawn_before", [0, 1, 9], ids=["cap-first", "between", "cap-last"])
+def test_a_big_two_line_drop_cap_joins_its_word(
+    tmp_path: Path,
+    size: float,
+    wide_box: bool,
+    initial: str,
+    lines: tuple[str, ...],
+    expected: str,
+    drawn_before: int,
+) -> None:
+    """A two-line drop cap of the usual size is so big that its baseline, on the second line,
+    counted as the same as that of the line drawn after it. Drawn first, it was read apart
+    from its word, and the paragraph was cut after its first line ("O NE dollar … And",
+    "sixty cents…"). Drawn right before its second line, or after the last of only two
+    lines, it was read in the middle ("NE dollar … And O sixty cents"). Now it starts its
+    paragraph, whichever way it's drawn."""
+    hang = 0.8 * size if wide_box else INITIAL_WIDTHS[initial] * size + 2.0
+    after = ("My father was a foreigner of Bremen, who settled", "first at Hull.")
+    paragraphs = _two_line_cap(
+        tmp_path / "two-line-cap.pdf",
+        initial,
+        lines,
+        size=size,
+        hang=hang,
+        drawn_before=drawn_before,
+        after=after,
+    )
+
+    assert paragraphs == (expected, " ".join(after))
+
+
+def test_a_big_two_line_drop_cap_whose_paragraph_goes_on_with_a_name(tmp_path: Path) -> None:
+    """The first word is a word without the cap ("he"), and the line under the cap starts with
+    a capital, as a new paragraph would. The cap is drawn right before the first line and
+    makes a word with it ("The"), so it's the paragraph's drop cap."""
+    paragraphs = _two_line_cap(
+        tmp_path / "name.pdf", "T", MORNING, size=32.0, hang=22.0, drawn_before=0
+    )
+
+    assert paragraphs == ("T" + " ".join(MORNING),)
+
+
+@pytest.mark.parametrize(
+    ("initial", "lines", "expected"),
+    [
+        # A word after "A" may be the rest of one: the page can't tell, so the space stays.
+        ("A", ("LONG time ago there lived a man in the city of York,", *FOREIGNER), "A LONG"),
+        ("I", ("’VE lived a long time in the good old city of York,", *FOREIGNER), "I’VE lived"),
+        ("A", ("ND so there lived a man in the good old city of York,", *FOREIGNER), "AND so"),
+        # "O" isn't on the word list, but "OLORD" is no word either.
+        ("O", ("LORD, he lived a long time in the good city of York,", *FOREIGNER), "O LORD"),
+        ("\u201cO", DROP_CAP_LINES, "\u201cONE dollar"),
+    ],
+    ids=["a-long", "and", "ive", "o-lord", "an-opening-quote"],
+)
+def test_the_space_after_a_big_two_line_drop_cap(
+    tmp_path: Path, initial: str, lines: tuple[str, ...], expected: str
+) -> None:
+    """The lines beside a cap stand clear of it, and the gap reads as a space. It stays only
+    when the cap may be a word of its own; the paragraph is joined either way."""
+    size = 34.0
+    width = {"A": 0.722, "I": 0.333, "O": 0.722, "\u201cO": 1.166}[initial]
+    paragraphs = _two_line_cap(
+        tmp_path / "space.pdf", initial, lines, size=size, hang=width * size + 4.0, drawn_before=0
+    )
+
+    assert len(paragraphs) == 1
+    assert paragraphs[0].startswith(expected)
+    assert "".join(paragraphs[0].split()) == "".join((initial + "".join(lines)).split())
+
+
+@pytest.mark.parametrize("size", [32.0, 36.0, 40.0])
+@pytest.mark.parametrize("raised", [False, True], ids=["two-lines-tall", "raised"])
+@pytest.mark.parametrize("labels", ["B", "AB", "QA"])
+@pytest.mark.parametrize("case", ["lowercase", "sentence", "capitals"])
+@pytest.mark.parametrize("after", [(), NEXT_PARAGRAPH], ids=["nothing", "a-paragraph"])
+def test_a_big_label_merged_into_its_item_stays_apart(
+    tmp_path: Path, size: float, raised: bool, labels: str, case: str, after: tuple[str, ...]
+) -> None:
+    """A big label close to an item of two lines, as tall as they are or raised on the first,
+    is merged with the item's first line as a drop cap is. It's read before its item, with a
+    space ("B and the voyage out", not "Band the voyage out")."""
+    page = PageBuilder()
+    y = page.y
+    expected: list[str] = []
+    for label in labels:
+        lines = ("and the voyage out from Hull to the coast of Guinea,", TRADE)
+        if case == "sentence":
+            lines = (lines[0].capitalize(), lines[1])
+        elif case == "capitals":
+            lines = (lines[0].upper(), lines[1].upper())
+        page.line(label, size=size, y=y if raised else y - LEADING, x=MARGIN)
+        for text in lines:
+            page.line(text, y=y, x=MARGIN + 0.72 * size + 5.0)
+            y -= LEADING
+        expected += [label, *lines]
+        y -= LEADING
+    page.y = y + LEADING
+    for text in after:
+        page.line(text, x=MARGIN)
+
+    text = _reads_in_order(tmp_path, page, [*expected, *after])
+
+    for label, first_line in zip(expected[::3], expected[1::3], strict=True):
+        assert f"{label} {first_line}" in text
+
+
+def _merged(initial: str, line: str, x: float, y: float, size: float) -> _Segment:
+    """A big initial and the line beside it, a line higher, as one segment."""
+    cap = _set(initial, x, size, y - LEADING, 0.33)
+    return _Segment([*cap, *_set(line, x + 0.4 * size, 11.0, y)]).finish()
+
+
+def test_setting_merged_drop_caps_free_stays_within_the_budget() -> None:
+    """Each merged initial looked at costs a look at the whole page, charged to a budget, so
+    a page made of thousands of them is still quick to read. Those not looked at are read as
+    they're drawn. No letter is lost."""
+    page = [
+        segment
+        for n in range(2_000)
+        for x, y in [(54.0 + 1_000 * n, 500.0 + 1_000 * n)]
+        for segment in (
+            _merged("I", "was born in the year 1632, in the city of York", x, y, 32.0),
+            _Segment(
+                _set("of a good family, though not of that country,", x + 12.8, 11.0, y - 14)
+            ).finish(),
+            _Segment(
+                _set("my father being a foreigner of Bremen, who had", x, 11.0, y - 28)
+            ).finish(),
+        )
+    ]
+
+    start = time.perf_counter()
+    placed = _place_drop_caps(page)
+    elapsed = time.perf_counter() - start
+
+    moved = sum(len({char.baseline for char in segment.chars}) == 1 for segment in placed[::3])
+    assert 0 < moved <= DROP_CAP_LOOKS
+    assert elapsed < 5.0  # well under a second
+    assert [char.text for s in placed for char in s.chars] == [
+        char.text for s in page for char in s.chars
+    ]
 
 
 def _set(text: str, x: float, size: float, baseline: float = 500.0, em: float = 0.5) -> list[_Char]:

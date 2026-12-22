@@ -390,6 +390,7 @@ _TITLE_WORD = re.compile(r"[^\W\d_]{3,}")  # a centred title has a word of three
 _FORMULA = re.compile(r"[=+<>\u2212\u00d7\u00f7\u2264\u2265]")  # a centred formula isn't one
 # A word that ends a sentence or clause: "pennies." "all," "Jim!" (not "6:30" or "$1.87").
 _CLAUSE_END = re.compile(r"[^\W\d_]{2,}[.,;:!?\u2026][\"'\u201d\u2019)\]]*(?:\s|$)")
+_OPENING_QUOTES = "\"'\u201c\u2018"
 _JUNK_TITLE = re.compile(
     r"^(?:microsoft\s+word\s*-\s*|untitled\b)|\.(?:docx?|pdf|indd|tex|rtf)$", re.I
 )
@@ -787,6 +788,9 @@ class _Char:
     # two glyphs is judged by their ink alone (see _gap).
     pen_x0: float | None = None
     pen_x1: float | None = None
+    # The space before it isn't in the PDF: PDFium made it up, for the gap after a much
+    # bigger letter (see _free_drop_caps).
+    space_made: bool = False
 
 
 def _page_chars(
@@ -912,6 +916,8 @@ def _page_chars(
             pen_x0=pen_x0,
             pen_x1=pen_x1,
         )
+        if space and chars and chars[-1].size >= DROP_CAP_RATIO * size:
+            char.space_made = pdfium_c.FPDFText_IsGenerated(textpage, index - 1) == 1
         if not (tex and chars and _tex_symbol(chars[-1], char)):
             chars.append(char)
         space = False
@@ -1178,7 +1184,103 @@ def _segments(chars: Sequence[_Char]) -> list[_Segment]:
     return [segment.finish() for segment in segments]
 
 
-def _join_drop_caps(segments: Sequence[_Segment]) -> list[_Segment]:
+def _place_drop_caps(segments: Sequence[_Segment]) -> list[_Segment]:
+    """The page's segments with each drop cap joined to the first word of its paragraph (see
+    :func:`_join_drop_caps`), also one that was merged into a line as it was drawn (see
+    :func:`_free_drop_caps`). If one that was set free isn't joined after all, the page is
+    read as if none had been."""
+    freed, sure = _free_drop_caps(segments)
+    if sure:
+        joined = _join_drop_caps(freed, sure)
+        merged = {id(segment.chars) for segment in freed if id(segment) in sure}
+        if not any(id(segment.chars) in merged for segment in joined):
+            return joined
+    return _join_drop_caps(segments)
+
+
+def _free_drop_caps(segments: Sequence[_Segment]) -> tuple[list[_Segment], set[int]]:
+    """Take the drop caps that were merged into a line of their paragraph out of it.
+
+    Characters drawn one after another are one segment when their baselines are within 0.45
+    of the bigger one's size (see :func:`_segments`). A two-line drop cap of the usual size
+    is that close to its first line's baseline, and stands on its last line's. So it's
+    merged into the first line if it's drawn right before it ("O NE dollar", with "sixty
+    cents" left as a paragraph of its own), and into a later one if it's drawn right before
+    that ("NE dollar … And O sixty cents").
+
+    Returns the segments, with each such cap as a segment of its own, and the ids of those
+    caps. A raised initial, a label or a symbol with a raised number is merged with its line
+    the same way, and rightly, so a cap is set free only when the page leaves no doubt. It's
+    one capital (an opening quote may come before it), standing on the last of two lines or
+    more set beside it, as tall as they are (see :func:`_is_as_tall_as`), and they read as
+    its paragraph (see :func:`_starts_paragraph`). A cap merged into a later line may be a
+    label or a raised initial on that line, so there one of these must hold too: the line is
+    the middle of a sentence, as beside a narrow drop cap (see :func:`_cuts_a_sentence`), or
+    the first word lacks its first letter (see :func:`_lacks_a_letter`) and the text goes on
+    under the cap.
+
+    A gap after the cap isn't a space, though it's as wide as one: the lines beside a cap
+    stand a little clear of it. But when the gap was read as a space and the first word is a
+    word without the cap, the space stays unless the two make a word that's known. It stays
+    after "A" and "I" even then ("A" + "LONG"): the words can't tell. A space that's in the
+    PDF always stays.
+
+    Each look at the page is charged to a budget, as in :func:`_join_drop_caps`.
+    """
+    result: list[_Segment] = []
+    sure: set[int] = set()
+    looks = DROP_CAP_LOOKS * len(segments)
+    vocabulary = functools.cache(lambda: _page_words(segments))
+    for number, segment in enumerate(segments):
+        result.append(segment)
+        chars = segment.chars
+        count = 2 if chars[0].text in _OPENING_QUOTES else 1
+        if len(chars) < count + 2 or not chars[count - 1].text.isupper():
+            continue
+        if min(char.size for char in chars[:count]) < DROP_CAP_RATIO * chars[count].size:
+            continue
+        cap, line = _Segment(chars[:count]).finish(), _Segment(chars[count:]).finish()
+        looks -= 2 * len(segments)
+        if looks < 0:
+            result.extend(segments[number + 1 :])
+            break
+        block = [line, *(s for s in segments if s is not segment and _is_beside(cap, s))]
+        block.sort(key=lambda s: -s.baseline)
+        if (
+            not _is_beside(cap, line)
+            or not _is_as_tall_as(cap, block)
+            or not _tops_level(cap, block[0])
+        ):
+            continue
+        mine = {id(segment), *(id(s) for s in block)}
+        others = [s for s in segments if id(s) not in mine]
+        drawn_first = block[0] is line
+        if not _starts_paragraph(cap, block, others, vocabulary, drawn_first) or not (
+            drawn_first
+            or _cuts_a_sentence(cap, block, vocabulary)
+            or (
+                _lacks_a_letter(block[0].chars[:40])
+                and _makes_word(cap, block[0].chars[:40], vocabulary)
+                and _goes_on_under(cap, block, others)
+            )
+        ):
+            continue
+        first, letter = line.chars[0], cap.chars[-1]
+        if drawn_first and (not first.space_before or first.space_made):
+            word = next(_words(line.chars[:40]), "")
+            space = (
+                (first.space_before or _gap(letter, first))
+                and first.text.isalpha()
+                and _is_a_word(word)
+                and (letter.text in "AI" or not _makes_word(cap, line.chars[:40], vocabulary))
+            )
+            line.chars[0] = dataclasses.replace(first, space_before=space)
+        result[-1:] = [cap, line]
+        sure.add(id(cap))
+    return result, sure
+
+
+def _join_drop_caps(segments: Sequence[_Segment], sure: Set[int] = frozenset()) -> list[_Segment]:
     """Join each drop cap to the first word of its paragraph.
 
     A drop cap is a large initial (one to three characters, at least DROP_CAP_RATIO times the
@@ -1190,7 +1292,8 @@ def _join_drop_caps(segments: Sequence[_Segment]) -> list[_Segment]:
     paragraphs. They usually start within 1 em of it. A narrow cap in a box made for a wide
     one leaves them further on, as a big label in the margin leaves its item, and then
     they're taken only when the initial, read where it stands, would cut a sentence in two
-    (see :func:`_cuts_a_sentence` and :func:`_is_a_paragraph`).
+    (see :func:`_cuts_a_sentence` and :func:`_is_a_paragraph`). ``sure`` has the ids of the
+    initials already known to be drop caps (see :func:`_free_drop_caps`).
 
     A space comes after a drop cap if the PDF has one there, or if the first line starts a
     space further from it than the lines below it do: the cap is a word of its own ("I" +
@@ -1241,23 +1344,18 @@ def _join_drop_caps(segments: Sequence[_Segment]) -> list[_Segment]:
             break
         beside: list[tuple[_Segment, _Segment]] = []  # (as it came, as it is now)
         clear: list[tuple[_Segment, _Segment]] = []  # the same, starting more than 1 em on
-        box = max(cap.x1, cap.x0 + cap.size)  # the room a cap's box takes, at most
         for original in pool[low:high]:
             segment = now.get(id(original), original)
-            if (
-                segment is not None and segment is not cap
-                and DROP_CAP_RATIO * segment.size <= cap.size
-                and cap.x1 - 0.5 * segment.size <= segment.x0 <= box + segment.size
-                and segment.x0 > 0.5 * (cap.x0 + cap.x1)  # a line can't start in the cap
-                and cap.baseline - 0.5 * segment.size <= segment.baseline < cap.baseline + cap.size
-            ):  # fmt: skip
+            if segment is not None and segment is not cap and _is_beside(cap, segment):
                 near = segment.x0 <= cap.x1 + segment.size
                 (beside if near else clear).append((original, segment))
         if clear:
             # A narrow drop cap in a box made for a wide one, or a big label in the margin.
             lines = [*beside, *clear]
             block = sorted((segment for _, segment in lines), key=lambda line: -line.baseline)
-            if _cuts_a_sentence(cap, block, vocabulary):
+            if id(cap) in sure:
+                beside = lines
+            elif _cuts_a_sentence(cap, block, vocabulary):
                 looks -= len(segments)
                 mine = {id(cap), *(id(original) for original, _ in lines)}
                 if _is_a_paragraph(cap, block, (s for s in segments if id(s) not in mine)):
@@ -1265,11 +1363,8 @@ def _join_drop_caps(segments: Sequence[_Segment]) -> list[_Segment]:
         if not beside:
             continue
         first_original, first = max(beside, key=lambda pair: pair[1].baseline)
-        level_tops = abs(
-            (cap.baseline + 0.7 * cap.size) - (first.baseline + 0.7 * first.size)
-        ) <= max(first.size, 0.15 * cap.size)
         raised = abs(cap.baseline - first.baseline) <= 0.2 * first.size
-        if not (level_tops or raised):
+        if not (raised or _tops_level(cap, first)):
             continue
         below = [pair for pair in beside if pair[1].baseline < first.baseline]
         initial, chars = list(cap.chars), list(first.chars)
@@ -1296,6 +1391,122 @@ def _join_drop_caps(segments: Sequence[_Segment]) -> list[_Segment]:
     return [segment for segment in result if segment is not None]
 
 
+def _is_beside(cap: _Segment, line: _Segment) -> bool:
+    """Whether a line starts beside a big initial, within its height."""
+    box = max(cap.x1, cap.x0 + cap.size)  # the room a cap's box takes, at most
+    return (
+        DROP_CAP_RATIO * line.size <= cap.size
+        and cap.x1 - 0.5 * line.size <= line.x0 <= box + line.size
+        and line.x0 > 0.5 * (cap.x0 + cap.x1)  # a line can't start in the cap
+        and cap.baseline - 0.5 * line.size <= line.baseline < cap.baseline + cap.size
+    )
+
+
+def _tops_level(cap: _Segment, first: _Segment) -> bool:
+    """Whether a big initial's top is level with the top of a line."""
+    apart = (cap.baseline + 0.7 * cap.size) - (first.baseline + 0.7 * first.size)
+    return abs(apart) <= max(first.size, 0.15 * cap.size)
+
+
+def _is_as_tall_as(cap: _Segment, block: Sequence[_Segment]) -> bool:
+    """Whether a big initial stands on the last of the lines beside it (``block``, top to
+    bottom), two or more, evenly spaced and lined up (the first may start a space further
+    on), and is as tall as they are."""
+    top, last = block[0], block[-1]
+    size = last.size
+    steps = [a.baseline - b.baseline for a, b in itertools.pairwise(block)]
+    if not steps or min(steps) < 0.5 * size or max(steps) > 1.25 * min(steps):
+        return False
+    edge = min(line.x0 for line in block[1:])
+    return (
+        max(line.x0 for line in block[1:]) - edge <= 0.2 * size
+        and -0.2 * size <= top.x0 - edge <= 0.75 * size
+        and max(line.size for line in block) <= 1.05 * size  # not a heading over a label's item
+        and abs(cap.baseline - last.baseline) <= 0.5 * size
+        and 0.7 * cap.size >= DROP_CAP_REACH * (top.baseline + 0.7 * top.size - cap.baseline)
+    )
+
+
+def _makes_word(cap: _Segment, start: Sequence[_Char], vocabulary: Callable[[], Set[str]]) -> bool:
+    """Whether a big initial and the first word of a line make a word that's known."""
+    joined = (cap.chars[-1].text + next(_words(start), "")).lower()
+    return joined in _common_words() or joined in vocabulary()
+
+
+def _is_a_word(word: str) -> bool:
+    """Whether letters are a word on their own: on the common-word list, and with a vowel (the
+    list has parts of words too: "ll", "nd")."""
+    return word.lower() in _common_words() and any(letter in "aeiouy" for letter in word.lower())
+
+
+def _lacks_a_letter(start: Sequence[_Char]) -> bool:
+    """Whether a line's first word shows that a drop cap comes before it: it isn't a word
+    without it ("n the year"), or it's in capitals before lowercase ("NE dollar")."""
+    word = next(_words(start), "")
+    return not _is_a_word(word) or (word.isupper() and any(char.text.islower() for char in start))
+
+
+def _goes_on_under(
+    cap: _Segment, block: Sequence[_Segment], others: Iterable[_Segment], known: bool = False
+) -> bool:
+    """Whether the text beside a big initial (``block``, top to bottom) goes on under it: the
+    last line beside it doesn't end a sentence, or an item of a list with a semicolon, and
+    the next one starts where the initial does, a line lower. It starts in lowercase, unless
+    the initial is ``known`` to make a word with the first one. The lines are as long as the
+    text goes. An item's text never goes back under its label like that."""
+    last = block[-1]
+    size = last.size
+    step = (block[0].baseline - last.baseline) / (len(block) - 1)
+    end = "".join(char.text for char in last.chars[-4:])
+    if end.endswith(";") or _SENTENCE_END.search(end):
+        return False
+    return any(
+        abs(under.x0 - cap.x0) <= 0.5 * size
+        and 0.5 * step <= last.baseline - under.baseline <= 1.25 * step
+        and abs(under.size - size) <= 0.05 * size
+        and (known or under.chars[0].text[0].islower())
+        and _fills_lines([*block, under], size)
+        for under in others
+    )
+
+
+def _starts_paragraph(
+    cap: _Segment,
+    block: Sequence[_Segment],
+    others: Sequence[_Segment],
+    vocabulary: Callable[[], Set[str]],
+    drawn_first: bool,
+) -> bool:
+    """Whether the lines beside a big initial (``block``, top to bottom) are a paragraph that
+    it's the drop cap of, and not an item of a list that it labels.
+
+    The first word is all in lowercase or all in capitals, and isn't an article or another
+    "I" (or the line starts with an apostrophe: "I" + "'VE"). And one of these holds:
+
+    - The text goes on under the initial (see :func:`_goes_on_under`). If the initial was
+      ``drawn_first``, right before the first line, and makes a known word with the first
+      one, the line under it may start with a capital.
+    - The paragraph may end beside the initial. Then the lines must read as a paragraph's
+      (see :func:`_is_a_paragraph`), the initial must make a word with the first one, or be a
+      word before it ("I" + "WAS"), and the first word must show that it comes after a drop
+      cap (see :func:`_lacks_a_letter`).
+    """
+    start = block[0].chars[:40]  # no first word is longer: a crafted line costs no more to read
+    word = next(_words(start), "") if start[0].text.isalpha() else ""
+    if word:
+        if not (word.islower() or word.isupper()) or word.lower() in ("a", "an", "the", "i"):
+            return False
+    elif start[0].text not in "'\u2019":
+        return False
+    known = bool(word) and _makes_word(cap, start, vocabulary)
+    return _goes_on_under(cap, block, others, known and drawn_first) or (
+        bool(word)
+        and _lacks_a_letter(start)
+        and (known or _stands_alone(cap.chars, start, vocabulary))
+        and _is_a_paragraph(cap, block, others)
+    )
+
+
 def _cuts_a_sentence(
     cap: _Segment, block: Sequence[_Segment], vocabulary: Callable[[], Set[str]]
 ) -> bool:
@@ -1318,24 +1529,13 @@ def _cuts_a_sentence(
     - A sentence runs on into its line: that line starts in lowercase, and the one above it
       doesn't end a sentence, or an item of a list with a semicolon.
     """
-    letter = "".join(char.text for char in cap.chars).lstrip("\"'\u201c\u2018")
+    letter = "".join(char.text for char in cap.chars).lstrip(_OPENING_QUOTES)
     if len(letter) != 1 or not letter.isupper():
         return False
-    top, last = block[0], block[-1]
-    size = last.size
-    steps = [a.baseline - b.baseline for a, b in itertools.pairwise(block)]
-    if not steps or min(steps) < 0.5 * size or max(steps) > 1.25 * min(steps):
+    if not _is_as_tall_as(cap, block):
         return False
-    edge = min(line.x0 for line in block[1:])
-    if (
-        max(line.x0 for line in block[1:]) - edge > 0.2 * size
-        or not -0.2 * size <= top.x0 - edge <= 0.75 * size
-        or max(line.size for line in block) > 1.05 * size  # a heading over a label's item
-        or abs(cap.baseline - last.baseline) > 0.5 * size
-        or 0.7 * cap.size < DROP_CAP_REACH * (top.baseline + 0.7 * top.size - cap.baseline)
-    ):
-        return False
-    start = top.chars[:40]  # no first word is longer: a crafted line costs no more to read
+    last = block[-1]
+    start = block[0].chars[:40]  # no first word is longer: a crafted line costs no more to read
     word = next(_words(start), "")
     if (
         not start[0].text.isalpha()
@@ -1343,12 +1543,7 @@ def _cuts_a_sentence(
         or word.lower() in ("a", "an", "the", "i")
     ):
         return False
-    joined = (letter + word).lower()
-    if (
-        joined not in _common_words()
-        and joined not in vocabulary()
-        and not _stands_alone(cap.chars, start, vocabulary)
-    ):
+    if not _makes_word(cap, start, vocabulary) and not _stands_alone(cap.chars, start, vocabulary):
         return False
     above = "".join(char.text for char in block[-2].chars[-4:]).rstrip("\u2014\u2013-")
     ended = above.endswith(";") or _SENTENCE_END.search(above) is not None
@@ -1399,6 +1594,13 @@ def _is_a_paragraph(cap: _Segment, block: Sequence[_Segment], others: Iterable[_
         if under is None:
             return False
         lines.append(under)
+    return _fills_lines(lines, size, right)
+
+
+def _fills_lines(lines: Sequence[_Segment], size: float, right: float = 0.0) -> bool:
+    """Whether each line is as long as the text goes (to ``right``, or to the end of the
+    longest of them), so the next one's first word wouldn't have fitted on it."""
+    right = max(right, *(line.x1 for line in lines))
     return all(
         a.x1 + 0.5 * size + _word_width(b.chars[:40]) >= right for a, b in itertools.pairwise(lines)
     )
@@ -1958,7 +2160,7 @@ def _page_blocks(
     :func:`_read_lined`)."""
     if not segments:
         return []
-    segments = _join_drop_caps(segments)
+    segments = _place_drop_caps(segments)
     page_lines = _group_lines(segments)
     band_size = statistics.median(line.size for line in page_lines)
     top, bottom = _bands(page_lines, band_size, height)
