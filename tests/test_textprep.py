@@ -1422,6 +1422,7 @@ def test_every_word_around_a_date_is_said_once() -> None:
         "Signs: " + "<" * 20_000 + " 5 " + ">" * 20_000 + " x" + " <" * 10_000,
         "Chained signs: " + "1<" * 40_000 + "1",
         "Areas: " + " ".join(f"{n} m\u00b2, {n} sq. ft. and {n} in.\u00b3," for n in range(3_000)),
+        "Areas in brackets: " + "(2 m\u00b2) " * 10_000,
         "Titles: " + " ".join(f"Mme. Roland and Mlle Dupont {n}," for n in range(3_000)),
         "Hearts and words: " + "I < 3 " * 20_000 + "no divisor > 1 " * 10_000,
         "Chains and hyperbolic functions: " + "k > \u00b7 > kt, BC is > BH, a cosh (" * 5_000,
@@ -1454,6 +1455,7 @@ def test_every_word_around_a_date_is_said_once() -> None:
         "runs of signs",
         "chained signs",
         "squared units",
+        "squared units in brackets",
         "french titles",
         "hearts and words",
         "chains and hyperbolic functions",
@@ -2693,6 +2695,12 @@ _TITLES_MATHS_AND_UNITS = [
      "feet"),
     ("an area of 1500 in\u00b2 of board", "an area of one thousand five hundred inches squared "
      "of board"),
+    # "by" shows a year before "in^2", but superscript digits left there would be silent.
+    ("cut by 1500 in\u00b2 of tin", "cut by one thousand five hundred inches squared of tin"),
+    # "m" is metres after "less than" in prose, and always with a full stop.
+    ("a floor of less than 12 m\u00b2 or area > 5 m^2", "a floor of less than twelve metres "
+     "squared or area greater than five metres squared"),
+    ("3 m.\u00b2 + 2 m.^2", "three metres squared + two metres squared"),
 ]  # fmt: skip
 
 # The same symbols and words where they are something else: left as they are, but for their
@@ -2755,6 +2763,19 @@ _NOT_TITLES_MATHS_OR_UNITS = [
     ),
     # A spaced "m" in a formula that has a bare "m" too: a variable.
     ("x = 2 m^2 - 4 m + 4", "x = two m squared - four m + four"),
+    # ...and so it is next to a comparison, whose sign is words by then.
+    (
+        "9 m^2 > 8 and 9m\u00b2 < n",
+        "nine m squared greater than eight and nine m squared less than n",
+    ),
+    ("if n\u00b2 > 3 m\u00b2 then", "if n squared greater than three m squared then"),
+    (
+        "12 m\u00b2 + 3 m\u00b2 = 15 m\u00b2",
+        "twelve m squared + three m squared = fifteen m squared",
+    ),
+    # After money, "m" is millions and "in" the word.
+    ("It cost \u00a32m\u00b2 more", "It cost two million pounds squared more"),
+    ("He paid \u00a33 in^2 the end", "He paid three pounds in squared the end"),
     ("See p. 45 sq. The end.", "See page forty-five sq. The end."),
 ]
 

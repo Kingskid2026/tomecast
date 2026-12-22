@@ -3147,8 +3147,8 @@ def _enclosed_numbers(text: str) -> str:
 # Unit abbreviations said in full after a number: abbreviation -> (one, more than one). "in"
 # only with its full stop ("5 in.") or before a power ("40 in²"), since in "5 in the house" it
 # is the word "in". "mi" likewise ("3 mi.", "3 mi²"), and "m" only before a power ("5 m³"),
-# since "5 m" may be minutes or millions too, and only with a space before it and no sign
-# after the power, since "2m² + 3m" and "9 m² = 81" are algebra. "st." is
+# since "5 m" may be minutes or millions too, and not where it is a letter in algebra, as in
+# "2m² + 3m" and "9 m² = 81" (_m_is_a_letter). "st." is
 # stone ("9 st. 4 lb."), only with a space and its full stop, since "1st." is an ordinal.
 _UNITS = {
     "ft": ("foot", "feet"), "in": ("inch", "inches"), "yd": ("yard", "yards"),
@@ -3181,9 +3181,8 @@ _AMOUNT_AND_UNIT = re.compile(_AMOUNT + _ABBREVIATED_UNIT_AFTER.pattern)
 # "metres" only here, since "5 m" on its own may be minutes or a million. "in" may have its
 # full stop or not: before a power it is no word.
 _LENGTH_UNITS = {
-    **{unit: _UNITS[unit] for unit in ("cm", "mm", "km", "in", "ft", "yd", "yds")},
-    "m": ("metre", "metres"), "mi": ("mile", "miles"),
-}  # fmt: skip
+    unit: _UNITS[unit] for unit in ("cm", "mm", "km", "in", "ft", "yd", "yds", "m", "mi")
+}
 _LENGTH_UNIT_NAMES = "|".join(sorted(_LENGTH_UNITS, key=len, reverse=True))
 _UNIT_POWER = re.compile(
     rf"{_AMOUNT}\s?(?P<unit>{_LENGTH_UNIT_NAMES})\.?"
@@ -3220,39 +3219,86 @@ def _one_unit(match: re.Match[str]) -> bool:
 _FORMULA_SIGNS = frozenset("+-\u2212=\u00d7\u00b7*/^()[]<>\u2264\u2265")
 
 
-def _in_a_formula(match: re.Match[str]) -> bool:
-    """Whether a formula's signs stand next to ``match``, past spaces, on either side."""
-    text = match.string
-    before = text[max(0, match.start() - 3) : match.start()].strip()[-1:]
-    after = text[match.end() : match.end() + 3].strip()[:1]
+def _in_a_formula(text: str, start: int, end: int) -> bool:
+    """Whether a formula's signs stand next to ``text[start:end]``, past spaces, on either
+    side."""
+    before = text[max(0, start - 3) : start].strip()[-1:]
+    after = text[end : end + 3].strip()[:1]
     return bool(before and before in _FORMULA_SIGNS) or bool(after and after in _FORMULA_SIGNS)
 
 
 # An "m" after a number with no power, in a formula: the "4 m +" of "2 m^2 - 4 m + 4".
 _BARE_M = re.compile(r"\d\s?m(?![\w^\u00b2\u00b3.])\s*[-+\u2212=\u00d7\u00b7*/)]")
-# A year, and the words a year follows: "in 1859 in\u00b3".
-_YEAR_AMOUNT = re.compile(r"1\d{3}|20\d{2}")
-_WORDS_BEFORE_A_YEAR = frozenset({"in", "since", "until", "till", "circa"})
+# A sign after a power: "m" before it is a letter in algebra ("9 m² = 81", "4 m² - 1"). "<" and
+# ">" are words by then (_comparisons), which are a sign only before a number, a letter on its
+# own or a bracket: "9 m² less than 10", not "9 m² less than the first".
+_SIGN_AFTER = re.compile(
+    r"\s*[-+=<>*/\u00d7\u00f7\u2212\u2264\u2265\u2260]"
+    r"|\s*(?:less|greater) than (?:or equal to )?"
+    r"(?:[-\u2212]?[\d.(\[{]|(?![aAI]\b)[^\W\d_](?![\w'\u2019]))"
+)
+# A sign before the amount: "+ 3 m²" in "2 m² + 3 m²" is algebra too. Not a hyphen or a dash,
+# which join a range ("10-12 m²") or set off words. "<" and ">" in words count only after a
+# letter on its own, a bracket or a power: "n less than 3 m²", not "a floor of less than 3 m²".
+_SIGN_BEFORE = re.compile(
+    r"(?:[+=<>*/\u00d7\u00f7\u2212\u2264\u2265\u2260]"
+    r"|(?:(?<![^\W\d_'\u2019])(?![aAI]\b)[^\W\d_]|[)\]}\u00b2\u00b3]|\^[23]|squared|cubed)"
+    r" (?:less|greater) than(?: or equal to)?)\s*$"
+)
+
+
+def _m_is_a_letter(match: re.Match[str], start: int, end: int) -> bool:
+    """Whether the "m" of ``match``, whose amount starts at ``start`` and whose power ends at
+    ``end``, is a letter in algebra and not metres. It is with a sign after the power ("9 m² =
+    81") or before the amount, so both powers in "2 m² + 3 m²" read alike. So it is beside a
+    bracket or another sign of a formula, when it is joined to its number ("(4m²)") or there is
+    an "m" with no power near it too. With a full stop it is always metres ("3 m.² = ...")."""
+    text = match.string
+    if text[match.end("unit")] == ".":
+        return False
+    if (
+        _SIGN_AFTER.match(text, end) is not None
+        or _SIGN_BEFORE.search(text, max(0, start - 40), start) is not None
+    ):
+        return True
+    joined = not text[match.start("unit") - 1].isspace()
+    if not _in_a_formula(text, start, end):
+        return False
+    # Capped, so a long run of "(2 m²)" takes linear time.
+    return joined or _BARE_M.search(text, max(0, start - 200), end + 200) is not None
+
+
+# A year, which a unit's power can't follow: "in 1905 in² the morning" is a year and its
+# footnote marker, which the PDF reader kept as a power.
+_A_YEAR = re.compile(r"1\d{3}|20\d{2}")
+# The words that show it before superscript digits ("in 1859 in\u00b3"), which no rule says if
+# they are left: fewer than _YEAR_BEFORE, so "by 1500 in\u00b2" keeps its power.
+_YEAR_BEFORE_A_RAISED_NUMBER = frozenset({"in", "since", "until", "till", "circa"})
+
+
+def _is_a_year(text: str, amount: str, start: int, words: frozenset[str] = _YEAR_BEFORE) -> bool:
+    """Whether ``amount``, which starts at ``start``, is a year after "in", "by" and the like."""
+    return _A_YEAR.fullmatch(amount) is not None and _word_before(text, start) in words
+
+
+# Money before an amount, where "m" is millions ("£2m\u00b2") and "in" is the word.
+_MONEY_SIGNS = frozenset("$\u00a3\u20ac\u00a5")
 
 
 def _unit_power(match: re.Match[str]) -> str:
     """ "5 cm\u00b3" -> "5 centimetres cubed", "12 m\u00b2" -> "12 metres squared"."""
     text = match.string
-    # "2m\u00b2 + 3m": a variable, squared by the power rule. With a space ("2 m^2 - 4 m + 4")
-    # only where an "m" without a power stands in the formula too.
-    glued = match.start("unit") == match.end("amount")
-    if match["unit"] == "m" and _in_a_formula(match) and (glued or _BARE_M.search(text)):
-        return match.group(0)
+    if match["unit"] in ("m", "in") and text[match.start() - 1 : match.start()] in _MONEY_SIGNS:
+        return match.group(0)  # "£2m\u00b2": millions, which _currency says
+    if match["unit"] == "m" and _m_is_a_letter(match, match.start(), match.end()):
+        return match.group(0)  # "2m\u00b2 + 3m": the power rule says "m squared"
+    years = _YEAR_BEFORE_A_RAISED_NUMBER if match["raised"] else _YEAR_BEFORE
     if (
         match["unit"] == "in"
-        and match["raised"]
-        and text[match.end("unit") : match.end("unit") + 1] != "."
+        and text[match.end("unit")] != "."
         and (
-            _after_is_capital(text, match.end())
-            or (
-                _YEAR_AMOUNT.fullmatch(match["amount"]) is not None
-                and _word_before(text, match.start()) in _WORDS_BEFORE_A_YEAR
-            )
+            (match["raised"] and _after_is_capital(text, match.end()))
+            or _is_a_year(text, match["amount"], match.start(), years)
         )
     ):
         # "born in 1859 in\u00b3 London", "in 1859 in\u00b3 a small town": the word "in" and a
@@ -3298,14 +3344,6 @@ _TAKES_ST = re.compile(r"(?<!1)1$")
 
 # A power after a unit, as _powers says it: "40 in²" is "40 in squared" by then.
 _POWER_AFTER_UNIT = re.compile(r" (?:squared|cubed)\b")
-# A sign after a power: "m" before it is a letter in algebra ("9 m² = 81", "4 m² - 1").
-_SIGN_AFTER = re.compile(r"\s*[-+=<>*/\u00d7\u00f7\u2212\u2264\u2265\u2260]")
-# A sign before the amount: "+ 3 m²" in "2 m² + 3 m²" is algebra too. Not a hyphen or a dash,
-# which join a range ("10-12 m²") or set off words.
-_SIGN_BEFORE = re.compile(r"[+=<>*/\u00d7\u00f7\u2212\u2264\u2265\u2260]\s*$")
-# A year, which a unit's power can't follow: "in 1905 in² the morning" is a year and its
-# footnote marker, which the PDF reader kept as a power.
-_A_YEAR = re.compile(r"1\d{3}|20\d{2}")
 
 
 def _is_unit(match: re.Match[str], amount: str, start: int) -> bool:
@@ -3314,11 +3352,11 @@ def _is_unit(match: re.Match[str], amount: str, start: int) -> bool:
     False for "in" written without its full stop: that is the word "in". "st" is stone
     after a space and with its full stop ("9 st."), or before a number of pounds ("9 st 4
     lbs", "12st 7lb"), and never after a number that takes "st" ("21 st.", "the 1st 4 lbs").
-    "in" and "mi" need their full stop or a power after them, and "m" a power (_powers has
-    said it already: "40 in squared"), a space before it and no sign after the power
-    ("2m^2 + 3m" and "9 m^2 = 81" are algebra). Not after a year that follows "in", "by" and
-    the like ("in 1905 in^2 the morning"). Nor "m" after a sign before the amount, so both
-    powers in "2 m^2 + 3 m^2" read alike."""
+    "in" and "mi" need their full stop or a power after them, and "m" a power, a space before
+    it and no sign of algebra beside it (_m_is_a_letter). _unit_power has said the powers it
+    reads, so what is left here is one written in words ("40 in squared") or one it left alone,
+    which stays so. Not after a year that follows "in", "by" and the like ("in 1905 in^2 the
+    morning")."""
     unit = match["unit"]
     if unit in ("in", "mi", "m"):
         power = _POWER_AFTER_UNIT.match(match.string, match.end())
@@ -3326,14 +3364,10 @@ def _is_unit(match: re.Match[str], amount: str, start: int) -> bool:
             return unit != "m" and bool(match["dot"])
         if unit == "m" and (
             not match.string[match.start("unit") - 1].isspace()
-            or _SIGN_AFTER.match(match.string, power.end()) is not None
-            or _SIGN_BEFORE.search(match.string, max(0, start - 3), start) is not None
+            or _m_is_a_letter(match, start, power.end())
         ):
             return False
-        return not (
-            _A_YEAR.fullmatch(amount) is not None
-            and _word_before(match.string, start) in _YEAR_BEFORE
-        )
+        return not _is_a_year(match.string, amount, start)
     if unit == "st":
         start = match.start("unit")
         before = match.string[max(0, start - 3) : start]
@@ -3437,7 +3471,7 @@ CONSUMED_WORDS = EXPANDED_ABBREVIATIONS | frozenset(
         "nd", "rd", "th", "e", "g", "i", "et", "al", "n", "b", "a", "k", "d", "m", "am", "pm",
         "ad", "bc", "ce", "bce", "s", "nds", "rds", "ths", "l", "bn", "mn", "mm", "tn", "h",
     }
-    | {unit for unit in (*_UNITS, *_LENGTH_UNITS, "sq") if unit.isalpha()}
+    | {unit for unit in (*_UNITS, "sq") if unit.isalpha()}
     | _MATHS_WORDS
 )  # fmt: skip
 
