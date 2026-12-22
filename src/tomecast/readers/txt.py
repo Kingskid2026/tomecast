@@ -134,17 +134,18 @@ _ITALIC_MARK = re.compile(
     r"(?<!\w)_(?=[^\s_])|(?<=[^\s_])_(?!\w)|(?<=\d)_(?=[^\W\d_][^_]*(?<=[^\s_])_(?!\w))"
 )
 _RAISED_LETTERS = re.compile(r"(?<![^\W_])([^\W_]+)\^\{([^\W\d_](?:[^\W\d_]|[.'\u2019]){0,5})\}")
-# The marks a quoted line starts with (">", or "> >" and ">>" for a quote in a quote), and one
-# mark with the space around it. After them, a line of a letter goes on with a word, or with the
-# number of a list or a verse and a word ("> 1. The ship", "> 3:16 For God so loved").
-_QUOTE_MARKS = re.compile(r"(?P<marks>[ \t]*>(?:[ \t]?>)*)(?P<text>.*)")
-_WRAPPED_LINE = 40  # a line of wrapped prose is at least this long, and an item of a list seldom
-_QUOTE_MARK = re.compile(r"[ \t]*>[ \t]?")
+# The marks a quoted line starts with (">", or "> >" and ">>" for a quote in a quote). After them
+# a line of a letter goes on with a word ("> Dear Anna", "> I'm well"), maybe after the number of
+# a list or a verse ("> 1. The ship", "> 3:16 For God so loved").
+_QUOTE_MARKS = re.compile(r"[ \t]*>(?:[ \t]*>)*[ \t]?(?P<text>.*)")
 _STARTS_WITH_A_WORD = re.compile(
     r"[\s\"'(\[*_\u201c\u2018\u00ab-]*"
-    r"(?:(?:(?:\d{1,4}|[a-z])[.)]|\d{1,3}:\d{1,3}(?=\s+[\"'(\u201c\u2018]?[A-Z]))"
-    r"\s+[\"'(\u201c\u2018]*)?(?:[^\W\d_]{2}|[AIOa]\s)"
+    r"(?:(?:(?:\d{1,4}|[a-z])[.)\]]|\d{1,3}:\d{1,3}(?=\s+[\"'(\u201c\u2018]?[A-Z]))"
+    r"\s+[\"'(\u201c\u2018]*)?(?:[^\W\d_]['\u2019-]?[^\W\d_]|[AIOa]\b)"
 )
+# On a paragraph's first line one letter is enough ("> x < 5"): nothing stands before that mark for
+# it to compare.
+_STARTS_WITH_A_LETTER = re.compile(r"[\s\"'(\[*_\u201c\u2018\u00ab-]*[^\W\d_]")
 # What raised letters after a number say, when they're part of it ("1^{st}", "2^{d}").
 _ORDINAL_ENDINGS = frozenset({"st", "nd", "rd", "th", "d"})
 # A letter on its own that raised letters shorten a word with ("y^{e}" is "the"), where
@@ -552,40 +553,24 @@ class _Words:
 
 
 def _without_quote_marks(lines: Sequence[str]) -> list[str]:
-    """A paragraph's lines without the ">" that starts each line of a quoted block, as plain-text
-    letters and postings mark one ("> Dear Anna," / "> I am well."). Only here are the marks
-    plain to see: once the lines are joined, "> the ship had > 5 men aboard" may as well be
-    "more than five men", and text prep says a ">" before a number as "greater than".
+    """A paragraph's lines without the ">" that plain-text letters and postings start a quoted
+    line with ("> Dear Anna," / "> I am well."). Only here are the marks plain to see: once the
+    lines are joined, "> the ship had > 5 men aboard" may as well be "more than five men", and
+    text prep says a ">" before a number as "greater than".
 
-    A mark goes only where the line above or below has it too, so a comparison wrapped to the
-    start of a line stays. It goes only from a block that starts with a word, or most of whose
-    lines go on with one: in a list of limits ("> 65 years" / "> 75 years") each ">" means
-    something. Half of the lines will do in a paragraph that starts with a line as long as
-    wrapped prose has ("> 5 men were lost in the storm of that year, and" / "> nobody knew").
-    Nothing but marks goes, so no word can be lost.
+    If any line of the paragraph goes on with a word after its marks, or the first with a letter,
+    all of them lose theirs, however many each has: those lines are quoted, and one of them may
+    start with a number too. If none does, the marks stay, as they mean something: a list of limits
+    ("> 65 years" / "> 75 years"), or a comparison wrapped to the start of a line ("when it is" /
+    "> 5 atm"). Nothing but marks goes, so no word can be lost.
     """
-    marks = [_QUOTE_MARKS.match(line) for line in lines]
-    depths = [0 if found is None else found["marks"].count(">") for found in marks]
-    unmarked = list(lines)
-    start = 0
-    while start < len(lines):
-        end = start
-        while end < len(lines) and depths[end]:
-            end += 1
-        block = range(start, end)
-        texts = [found["text"] for found in marks[start:end] if found is not None]
-        words = [_goes_on_with_a_word(text) for text in texts if text.strip()]
-        wrapped = start == 0 and len(lines[0]) >= _WRAPPED_LINE
-        if len(block) > 1 and (words[:1] == [True] or 2 * sum(words) + wrapped > len(words)):
-            for i in block:
-                shared = max(depths[j] for j in (i - 1, i + 1) if j in block)
-                unmarked[i] = _QUOTE_MARK.sub("", lines[i], count=min(depths[i], shared))
-        start = max(end, start + 1)
-    return unmarked
-
-
-def _goes_on_with_a_word(text: str) -> bool:
-    return _STARTS_WITH_A_WORD.match(text) is not None
+    marked = [_QUOTE_MARKS.match(line) for line in lines]
+    if not (
+        any(found and _STARTS_WITH_A_LETTER.match(found["text"]) for found in marked[:1])
+        or any(found and _STARTS_WITH_A_WORD.match(found["text"]) for found in marked)
+    ):
+        return list(lines)
+    return [found["text"] if found else line for line, found in zip(lines, marked, strict=True)]
 
 
 def _join_wrapped(lines: Sequence[str], words: _Words) -> str:

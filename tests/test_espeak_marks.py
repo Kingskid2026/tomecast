@@ -348,9 +348,8 @@ def test_the_ocr_models_latex_is_said_in_words(
         # Real fn-scan replies: an inverse function before a number, and its integrals.
         (
             "\\(\\coth^{-1}2 - \\coth^{-1}3\\)",
-            # "coth" is "hyperbolic cotangent": eSpeak read it as a word, "koth".
-            "hˌaɪpɚbˈɑːlɪk kˈoʊtændʒənt tə ðə pˈaʊɚɹ ʌv mˈaɪnəs wˈʌn tˈuː mˈaɪnəs "
-            "hˌaɪpɚbˈɑːlɪk kˈoʊtændʒənt tə ðə pˈaʊɚɹ ʌv mˈaɪnəs wˈʌn θɹˈiː",
+            "kˈɑːθ tə ðə pˈaʊɚɹ ʌv mˈaɪnəs wˈʌn tˈuː mˈaɪnəs "
+            "kˈɑːθ tə ðə pˈaʊɚɹ ʌv mˈaɪnəs wˈʌn θɹˈiː",
         ),
         (
             "\\(\\int_{4}^{5} \\frac{dx}{x^{2} - 4x + 3} = -\\coth^{-1}(x - 2)\\big]_{4}^{5}\\)",
