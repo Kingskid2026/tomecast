@@ -16,21 +16,21 @@ Kokoro doesn't need this: it loses nothing beyond the recogniser's own noise.
 
 Ming also *adds* words. It says some rows of marks as made-up ones: *"The door opened slowly . . . and there stood my brother"* comes out as *"The door opened slowly, pond, and there stood my brother"*, and a line of dot leaders as up to 29 seconds of *"point point point"*. The check never counts extra words (below), so it passed them. So Ming is never sent those marks: `ming.plain_marks` changes them in the request, and nowhere else. The chunk's text, its ID, its file's name, the text the check compares and Kokoro's requests keep the marks as written. No letter or digit ever changes.
 
-Heard with the check's recogniser on audio.cpp 0.9.8-tc2 (Vulkan, RTX 3090, 5 flow steps). Each count is readings with a made-up word:
+Heard with the check's recogniser on audio.cpp 0.9.8-tc2 (Vulkan, RTX 3090, 5 flow steps), in one to four voices. Each count is readings with a made-up word:
 
 | Marks | As written | What Ming is sent |
 |---|---|---|
 | `. . .` and `. . . .` (UK_George) | 4 of 10 | `…` |
 | `. . . . . .` and longer (three voices) | 24 of 27 | `…` |
 | `..........` and longer (three voices) | 12 of 27 | `…` |
-| `...` and `....` (typed with no spaces) | 0 of 88 | as written |
+| `...` and `....` (typed with no spaces) | 0 of 176 | as written |
 | Four or more of `-` `—` `_` `*` `~` `=` `·` `•`, and of `,` `:` `^` `#` `>` `/` | up to 9 of 9 | `…` |
 | `==`, `~~` | 7 of 18 | `…` |
-| `—`, `——`, `———`, `---`, `***`, `* * *`, `___` | 0 | as written |
+| `—`, `——`, `———`, `---`, `***`, `* * *`, `___` | 0 of 5 each | as written |
 | A table's drawn line (`─`), even one | 2 of 3 | `…` |
 | A closing quote on its own (`one hundred ” Seminary`, a ditto mark) | 13 of 21 | `one hundred” Seminary` |
 
-- `…` had no made-up word in any place tried, except right after a comma (`,…`: 7 of 20). A row after a comma or another mark gets a space first (`, …`: 0 of 20).
+- `…` had no made-up word in 88 readings of the same sentences as `...`. Right after a comma it did (`,…`: 7 of 20). A row after a comma or another mark gets a space first (`, …`: 0 of 20).
 - A row of empty table cells (`| | | |`) is sent as `…` too: 16 of them had made-up words in 3 of 9.
 - Text with no letter or digit is silence: Ming says a word even for `…` on its own. The listen-back check can split such a piece off a chunk with a long row in it.
 - Pieces voiced before this may have made-up words in them, so the work folder's key has `marks=plain`, and they are never reused.
