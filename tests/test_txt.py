@@ -2984,6 +2984,33 @@ def test_a_quoted_list_loses_its_marks(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
+    ("quoted", "read", "spoken"),
+    [
+        (
+            "> 36:29 And they were coupled beneath, and coupled together at the head\n"
+            "> 2 by 2, to one ring.",
+            "36:29 And they were coupled beneath, and coupled together at the head 2 by 2, to one "
+            "ring.",
+            "coupled together at the head two by two, to one ring.",
+        ),
+        (
+            "> 5 men were lost at sea in the great storm of that year, and\n> nobody knew them.",
+            "5 men were lost at sea in the great storm of that year, and nobody knew them.",
+            "Five men were lost at sea in the great storm of that year, and nobody knew them.",
+        ),
+    ],
+)
+def test_a_quoted_block_that_starts_with_a_number_loses_its_marks(
+    tmp_path: Path, quoted: str, read: str, spoken: str
+) -> None:
+    """A verse's number, or a line as long as wrapped prose has, is no list of limits."""
+    paragraphs, said = _read_and_said(tmp_path, quoted)
+    assert read in paragraphs
+    assert spoken.casefold() in said.casefold()
+    assert "greater than" not in said.casefold()
+
+
+@pytest.mark.parametrize(
     ("lines", "read", "spoken"),
     [
         # A list of limits: each sign means something.
@@ -2992,6 +3019,11 @@ def test_a_quoted_list_loses_its_marks(tmp_path: Path) -> None:
             "> 65 years > 75 years > 85 years",
             "Greater than sixty-five years greater than seventy-five years greater than "
             "eighty-five years",
+        ),
+        (
+            "> 65 years\n> normal weight",
+            "> 65 years > normal weight",
+            "Greater than sixty-five years greater than normal weight",
         ),
         # A comparison that the line's end cut in two, once and twice.
         (
@@ -3027,6 +3059,18 @@ def test_a_long_quoted_block_is_read_in_time_that_grows_with_its_length(tmp_path
     assert time.perf_counter() - started < 20
     assert max(map(len, paragraphs)) == 20_000 * (len(line) - 2) - 1
     assert not any(">" in paragraph for paragraph in paragraphs)
+
+
+@pytest.mark.parametrize("line", ['"' * 200_000, "1. " + "(" * 200_000, "3:16" + " " * 200_000])
+def test_a_quoted_line_of_marks_is_read_in_time_that_grows_with_its_length(
+    tmp_path: Path, line: str
+) -> None:
+    # Where a quoted line starts with a word is looked for in one pass, however long its marks run.
+    text = f"The Quoted Test\n\nCHAPTER I.\n\nIt was cold.\n\n> {line}\n> {line}\n\nThe end.\n"
+    book = _write(tmp_path, text)
+    started = time.perf_counter()
+    read_txt(book)
+    assert time.perf_counter() - started < 10
 
 
 def test_a_paragraph_of_tens_of_thousands_of_lines_is_joined(tmp_path: Path) -> None:

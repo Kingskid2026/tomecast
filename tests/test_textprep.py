@@ -1,6 +1,6 @@
 import re
 import time
-from itertools import pairwise
+from itertools import cycle, pairwise, product
 from pathlib import Path
 
 import pytest
@@ -2795,16 +2795,33 @@ _TITLES_MATHS_AND_UNITS = [
     ("sin x = \u221a2/2, cos x = \u221a3/2", "sin x = \u221atwo slash two, cos x = \u221athree "
      "slash two"),
     ("2\u221a3/3 or \u221a 5/5", "two\u221athree slash three or \u221a five slash five"),
+    ("\u221a(3/2) and \u221c3/2", "the square root of (three slash two) and the fourth root of "
+     "three slash two"),
+    ("x^(3/2), \u221a[5](3/2), cosh(3/2)", "x^(three slash two), root five of (three slash two), "
+     "hyperbolic cosine (three slash two)"),
+    # Which root it is may be raised before the sign, or in brackets after it.
+    ("\u00b3\u221a(8), a \u00b3\u221a8, \u2075\u221ax", "the cube root of (eight), a cube root of "
+     "eight, root five of x"),
+    ("\u221a[3](8), \u221a[n]{x} or \u221a[5]", "the cube root of (eight), root n of {x} or the "
+     "square root of [five]"),
+    ("x\u00b2\u221a(y) at sea.\u00b3\u221a2", "x squared square root of (y) at "
+     "sea.\u00b3\u221atwo"),
     # "sqft" and the like in one word.
     ("a 1,200 sqft flat, or 100 sqm", "a one thousand two hundred square foot flat, or one hundred "
      "square metres"),
     ("$5 per sqft and 100 sqin of tin", "five dollars per square foot and one hundred square "
      "inches of tin"),
+    # After a fraction with no space, as "2\u00bdft" is.
+    ("a 2\u00bdsq ft tile, \u00bdsqm, 2\u00bdsq. miles", "a two and a half square foot tile, one "
+     "half square metre, two and a half square miles"),
 ]  # fmt: skip
 
 # The same symbols and words where they are something else: left as they are, but for their
 # numbers, which are said as before.
 _NOT_TITLES_MATHS_OR_UNITS = [
+    # Dates, after words that a formula has too.
+    ("at the root of 9/11", "at the root of September eleventh"),
+    ("greater than 9/11", "greater than September eleventh"),
     ("> quoted line", "> quoted line"),
     ("a <- b and a -> b", "a <- b and a -> b"),
     ("a => b, a <=> b and x <> y", "a => b, a <=> b and x <> y"),
@@ -2945,6 +2962,20 @@ _SIGNS_SAID = [
     ("at >-20 \u00b0C and <-20 \u00b0C", "at greater than minus twenty \u00b0C and less than minus "
      "twenty \u00b0C"),
     ("x<-2", "x less than minus two"),
+    ("x <-\u00bd and y > -2 1/2", "x less than minus one half and y greater than minus two and a "
+     "half"),
+    # A fraction beside a sign is no date.
+    ("x > 3/2, 5/12 < y", "x greater than three halves, five twelfths less than y"),
+    ("since 3/2 > 1 and (x > -3/2)", "since three halves greater than one and (x greater than "
+     "minus three halves)"),
+    ("x <= 5/12, y \u2265 13/45", "x less than or equal to five twelfths, y greater than or equal "
+     "to thirteen forty-fifths"),
+    ("\u03c0^2/6 > 1, \u221a3/2 < 1", "\u03c0^two slash six greater than one, \u221athree slash "
+     "two less than one"),
+    ("on 3/2 < 10 men, > 3/16 in.", "on March second less than ten men, greater than three "
+     "sixteenths inch."),
+    ("a depth of 1-1/2 > 1-1/4 in., y > -2-1/2", "a depth of one and a half greater than one and "
+     "one quarter inches, y greater than minus two and a half"),
     (">\u00bd in. and (<\u00bc)", "greater than one half inch and (less than one quarter)"),
     ("the \u201c<5 mg\u201d dose", "the \u201cless than five milligrams\u201d dose"),
     ("5 ft. > 4 ft.", "five feet greater than four feet."),
@@ -2971,6 +3002,7 @@ _SIGNS_SAID = [
     ("if x<infinity, 0<temperature<100", "if x less than infinity, zero less than temperature "
      "less than one hundred"),
     ("x> the mean, aged<eighteen", "x greater than the mean, aged less than eighteen"),
+    ("10 mg> normal", "ten milligrams greater than normal"),
     ("if income> costs or risks> rewards", "if income greater than costs or risks greater than "
      "rewards"),
     ("GDP> debt, and Paris> London", "GDP greater than debt, and Paris greater than London"),
@@ -2990,6 +3022,7 @@ _SIGNS_SAID = [
     ("hence sinh > > tanh.", "hence hyperbolic sine greater than greater than hyperbolic "
      "tangent."),
     ("> 5 men were aboard", "greater than five men were aboard"),
+    ("> 30) were ill, > 3:1", "greater than thirty) were ill, greater than three:one"),
     ("> men with a BMI > 30", "> men with a BMI greater than thirty"),  # a quoted line
     ("> two weeks, or age > 30", "greater than two weeks, or age greater than thirty"),
     ("Criteria: > Normal weight, age > 30", "Criteria: greater than Normal weight, age greater "
@@ -3007,11 +3040,21 @@ _SIGNS_SAID = [
     ("cosh u \u226e 1, sech u \u226f 1", "hyperbolic cosine u not less than one, hyperbolic secant "
      "u not greater than one"),
     ("x \u2272 5 and y \u2273 6", "x less than or about five and y greater than or about six"),
+    ("Stage I <3 CM, Type I <3 Years", "Stage one less than three CM, Type one less than three "
+     "Years"),
+    ("Am I not <3 years older?", "Am I not less than three years older?"),
+    ("Is a $5 > a $1 bill?", "Is a five dollars greater than a one-dollar bill?"),
     ("n >> 1, x << L", "n much greater than one, x much less than L"),
     ("SNR >> 1, if 1 << n and m >> 1", "SNR much greater than one, if one much less than n and m "
      "much greater than one"),
     ("v \u226a c and size \u226b wavelength", "v much less than c and size much greater than "
      "wavelength"),
+    ("5 ft. \u226a 50 ft., (\u226anormal) or (<<1%)", "five feet much less than fifty feet, (much "
+     "less than normal) or (much less than one percent)"),
+    # Two in one sentence that might be a pair of angle brackets.
+    ("aged<two; pH>-2", "aged less than two; pH greater than minus two"),
+    ("of <LOD and pH> 7", "of less than LOD and pH greater than seven"),
+    ("the rate < 5, x > cost", "the rate less than five, x greater than cost"),
     ("p\uff1c0.05", "p less than zero point zero five"),
 ]  # fmt: skip
 
@@ -3022,16 +3065,21 @@ _SIGNS_THAT_COMPARE_NOTHING = [
     ("> > Dear Anna, > > I am well.", "> > Dear Anna, > > I am well."),
     ("He wrote: > Dear Anna, > I am well.", "He wrote: > Dear Anna, > I am well."),
     ("> the ship had > 5 men aboard", "> the ship had > five men aboard"),
+    ("> 3:16 For God so loved > the world", "> three sixteen For God so loved > the world"),
+    ("> 1. The ship sailed.", "> one. The ship sailed."),
     # Steps on a menu or of a web page's path.
     ("Settings > Wi-Fi > 5", "Settings > Wi-Fi > five"),
     ("View > Zoom > 200%", "View > Zoom > two hundred percent"),
     ("Settings > [your name] > iCloud", "Settings > [your name] > iCloud"),
     ("Choose Image > Adjust, then Layer > Fill", "Choose Image > Adjust, then Layer > Fill"),
+    ("Filter > Blur\u2026 > More", "Filter > Blur\u2026 > More"),
+    ("Pick Open... > Mail in the menu", "Pick Open... > Mail in the menu"),
+    ("right-click > Mail... > Send", "right-click > Mail... > Send"),
     ("On the Insert tab > Table", "On the Insert tab > Table"),
     ("In the main menu, Mail > Add", "In the main menu, Mail > Add"),
     ("Chapter 1 > Section 2", "Chapter one > Section two"),
     # Hearts.
-    ("We <3 London", "We <three London"),
+    ("We <3 London, and Every Day I <3 You", "We <three London, and Every Day I <three You"),
     ("Love you <3 <3", "Love you <three <three"),
     ("Stop it >.< and he left >:(", "Stop it >.< and he left >:("),
     # The arrow of a link.
@@ -3044,6 +3092,8 @@ _SIGNS_THAT_COMPARE_NOTHING = [
     ("< see below >", "< see below >"),
     ("see <http://x.org for more", "see <http://x.org for more"),
     ("write to <anna@x.org or", "write to <anna@x.org or"),
+    ("<anna@x.org> 5 times", "<anna@x.org> five times"),
+    ("Map<Text, Page> m = new Map<Text, Page>()", "Map<Text, Page> m = new Map<Text, Page>()"),
     ("on page <12> 5 men", "on page <twelve> five men"),
     ("it was so >From the start", "it was so >From the start"),  # a mail program's
     ("mysql> SELECT 5; idle-test> help", "mysql> SELECT five; idle-test> help"),
@@ -3058,6 +3108,7 @@ _SIGNS_THAT_COMPARE_NOTHING = [
     ("the value <\u2014 see here", "the value <\u2014 see here"),
     ("Home >> News", "Home >> News"),
     ("<<Bonjour>> and \u226aBonjour\u226b", "<<Bonjour>> and \u226aBonjour\u226b"),
+    ("said \u226a Yes \u226b: \u226aAnna", "said \u226a Yes \u226b: \u226aAnna"),
     ("le <<14 juillet>> 1789", "le <<fourteen juillet>> one thousand seven hundred eighty-nine"),
     ("cout << 5", "cout << five"),
 ]
@@ -3076,7 +3127,7 @@ def test_a_sign_that_compares_nothing_stays_as_written(written: str, spoken: str
 _SAID_AS = {
     "<": "less than", ">": "greater than", "<=": "less than or equal to",
     ">=": "greater than or equal to", "\u2264": "less than or equal to",
-    "\u2265": "greater than or equal to", "\uff1c": "less than",
+    "\u2265": "greater than or equal to", "\uff1c": "less than", "\u226a": "much less than",
 }  # fmt: skip
 _BEFORE_A_SIGN = [
     "", "(", "[", "\u201c", "aged ", "aged", "x ", "x", "BMI ", "pH ", "of ", "I ", "5 ", "5% ",
@@ -3110,6 +3161,56 @@ def test_no_sign_before_a_number_a_letter_or_a_limits_name_is_ever_silent(sign: 
                     three = re.sub("three|third|thirty", "#", spoken, flags=re.IGNORECASE)
                     four = re.sub("four|quarter|forty", "#", other, flags=re.IGNORECASE)
                     assert "3/4" in after or three == four, (written, spoken, other)
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        "5", "1,250", "10 000", "2.5", ".05", "-5", "\u00bd", "1 1/2", "3/4", "1/16",
+        "5%", "5-10", "$5", "\u00a35.50", "$5 million", "\u00a33 10s.", "5 ft.", "5 ft. 6 in.",
+        "5 cm", "50 km/h", "6 in\u00b2", "5 cm\u00b3", "3 sq. ft.", "1,200 sqft", "No. 5", "p. 5",
+        "vol. ii", "Part I", "Part V", "Act III", "Stage I", "World War I", "Day I", "Sonnet V",
+        "Exercise X", "Henry VIII", "George V", "the 1990s", "4 May", "May 4, 1905", "1905",
+        "A.D. 5", "44 B.C.", "5 p.m.", "8:45", "Mr. Smith", "Mme. Bovary", "St. Paul",
+        "Baker St.", "Smith Jr.", "x\u00b2", "10^6", "\u221a2", "\u221a(x)", "\u221a3/2",
+        "3sinh x", "cosh 2x", "the nth", "1st", "\u00b15", "5 \u00b0C",
+        "1-1/2", "2-3/4", "2\u00bd", "2/3rds", "7/16 in.", "1/100", "$1 1/2", "$1.5m", "$5-10",
+        "\u00a31 2s. 3d.", "5p", "5 & 6", "5 \u00d7 6", "5x7", "the '90s", "5th Ave.", "pp. 5-10",
+        "Fig. 5", "John 3:16", "5:30 a.m.", "17:30", "5'10\"", "45\u00b0N", "H\u2082O",
+        "10\u207b\u00b3", "9.8 m/s\u00b2", "1 kg/m\u00b3", "5 mg/dL", "5 lbs.", "Dr. Smith",
+        "J. Smith", "et al.", "Jan. 5, 1905", "1905-06", "55 BC", "Louis XIV", "Chapter IV",
+        "Type I", "Phase II", "\u2248 5", "5 \u2212 5", "a/b", "he/she", "x \u2212 1", "2x\u00b2",
+        "n!", "B12", "COVID-19", "AT&T", "1.2.3", "5\u201310", "(5)", "\u201c5\u201d", "e^x",
+        "x^(1/2)", "\u221c16", "\u00b3\u221a(8)", "tanh(x)", "five-sixths", "the mean",
+    ],
+)  # fmt: skip
+def test_a_sign_changes_nothing_in_what_stands_beside_it(written: str) -> None:
+    """Signs are words before the other rules run, and those rules read the words around them:
+    "Stage I <3 cm" was once "Stage I less than", with the pronoun, and not "Stage one"."""
+    alone = _prepared_and_kept(written)
+    for sign, words in _SAID_AS.items():
+        left = _prepared_and_kept(f"{written} {sign} 5")
+        assert left == f"{alone.removesuffix('.')} {words} five"
+        assert _prepared_and_kept(f"5 {sign} {written}") == f"five {words} {alone}"
+
+
+@pytest.mark.parametrize("signs", ["<>", "\u226a\u226b"])
+@pytest.mark.parametrize("space", [("", ""), (" ", " "), (" ", ""), ("", " ")])
+def test_two_comparisons_are_not_taken_for_a_pair_of_brackets(
+    signs: str, space: tuple[str, str]
+) -> None:
+    """Two limits have a "<" and a later ">", as "<your name>" does: "aged<two; pH>-2". Both signs
+    are said, whatever they compare, where both are spaced alike."""
+    before, after = space
+    limits = ("5", "-2", "\u00bd", "$5", "two", "LOD", "the limit", "x\u00b2")
+    joined_by = cycle((" and ", "; ", ") and (", ", "))
+    for first, limit, second, other in product(
+        ("x", "aged", "10 mg", "none,"), limits, ("pH", "BMI", "of", "f(x)"), limits
+    ):
+        one = f"{first}{before}{signs[0]}{after}{limit}"
+        two = f"{second}{before}{signs[1]}{after}{other}"
+        spoken = _prepared_and_kept(f"The {one}{next(joined_by)}{two} were seen.")
+        assert (spoken.count("less than"), spoken.count("greater than")) == (1, 1), spoken
 
 
 @pytest.mark.parametrize("mark", ["> ", ">"])

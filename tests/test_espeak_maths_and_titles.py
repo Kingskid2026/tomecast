@@ -72,6 +72,9 @@ def phonemes() -> Callable[[str], str]:
         ("China > India", "China greater than India"),
         ("y = 4sinh\u00b3 x", "y equals four hyperbolic sine cubed x"),
         ("1,200 sqft of land", "one thousand two hundred square feet of land"),
+        ("Stage I <3 cm", "Stage one less than three centimetres"),
+        ("x > 3/2 and y < -1/2", "x greater than three halves and y less than minus one half"),
+        ("\u00b3\u221a(8)", "the cube root of eight"),
     ],
 )
 def test_espeak_says_the_words_text_prep_means(

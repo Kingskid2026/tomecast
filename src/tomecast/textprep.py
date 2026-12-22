@@ -59,6 +59,7 @@ from tomecast.language import normalize_language
 from tomecast.marks import folded, hyphens_spaced, normalised, speakable
 from tomecast.pronunciations import Pronunciations
 from tomecast.textprep_en import (
+    A_LETTER,
     COMPARISON_SIGNS,
     CONSUMED_WORDS,
     NOT_SENTENCE_ENDS,
@@ -207,7 +208,7 @@ _AFTER_A_NUMBER = re.compile(
 # Right after "sq", where the rules read a unit of length as "square ...": "100 sq ft", "per
 # sq m". Only those units may go there ("p. 45 sq. a long way" keeps its "a"): the names of
 # textprep_en._LENGTH_UNITS, which a test keeps in step.
-_AFTER_SQ = re.compile(r"(?<![^\W\d_])sq\.?[ \u00a0]?$")
+_AFTER_SQ = re.compile(rf"(?<!{A_LETTER})sq\.?[ \u00a0]?$")
 SQUARED_UNITS = frozenset({"cm", "mm", "km", "in", "ft", "yd", "yds", "m", "mi"})
 # The rest of an abbreviation whose full stop comes a word later: the "al." of "et al.".
 _WORD_AND_FULL_STOP = re.compile(r"\s+([^\W\d_]+)\.")
