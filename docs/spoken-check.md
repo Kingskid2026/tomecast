@@ -12,6 +12,30 @@ Ming-3.0-tts sometimes skips a few words in the middle of a chunk: *"it occurred
 
 Kokoro doesn't need this: it loses nothing beyond the recogniser's own noise.
 
+### Rows of marks (22 December)
+
+Ming also *adds* words. It says some rows of marks as made-up ones: *"The door opened slowly . . . and there stood my brother"* comes out as *"The door opened slowly, pond, and there stood my brother"*, and a line of dot leaders as up to 29 seconds of *"point point point"*. The check never counts extra words (below), so it passed them. So Ming is never sent those marks: `ming.plain_marks` changes them in the request, and nowhere else. The chunk's text, its ID, its file's name, the text the check compares and Kokoro's requests keep the marks as written. No letter or digit ever changes.
+
+Heard with the check's recogniser on audio.cpp 0.9.8-tc2 (Vulkan, RTX 3090, 5 flow steps). Each count is readings with a made-up word:
+
+| Marks | As written | What Ming is sent |
+|---|---|---|
+| `. . .` and `. . . .` (UK_George) | 4 of 10 | `…` |
+| `. . . . . .` and longer (three voices) | 24 of 27 | `…` |
+| `..........` and longer (three voices) | 12 of 27 | `…` |
+| `...` and `....` (typed with no spaces) | 0 of 88 | as written |
+| Four or more of `-` `—` `_` `*` `~` `=` `·` `•`, and of `,` `:` `^` `#` `>` `/` | up to 9 of 9 | `…` |
+| `==`, `~~` | 7 of 18 | `…` |
+| `—`, `——`, `———`, `---`, `***`, `* * *`, `___` | 0 | as written |
+| A table's drawn line (`─`), even one | 2 of 3 | `…` |
+| A closing quote on its own (`one hundred ” Seminary`, a ditto mark) | 13 of 21 | `one hundred” Seminary` |
+
+- `…` had no made-up word in any place tried, except right after a comma (`,…`: 7 of 20). A row after a comma or another mark gets a space first (`, …`: 0 of 20).
+- A row of empty table cells (`| | | |`) is sent as `…` too: 16 of them had made-up words in 3 of 9.
+- Text with no letter or digit is silence: Ming says a word even for `…` on its own. The listen-back check can split such a piece off a chunk with a long row in it.
+- Pieces voiced before this may have made-up words in them, so the work folder's key has `marks=plain`, and they are never reused.
+- Not covered: a single ornament or tick box (`❦`, `♦`, `☐`) is sent as written, and Ming may say a word for it.
+
 ## Which recogniser
 
 **Chosen: Moonshine Streaming Tiny (Q8_0, 60 MB, MIT), on the CPU, 2 threads, run by the audio.cpp engine Tomecast already ships.** Pinned as `RECOGNISER` in `manifest.py`: `Moonshine-Streaming-GGUF/moonshine-streaming-tiny-q8_0.gguf` from [`audio-cpp/audio.cpp-gguf`](https://huggingface.co/audio-cpp/audio.cpp-gguf) at revision `d10b30545a7488e023baf7e34833c26a431734d7`, 60,409,088 bytes, SHA-256 `0f795f14924dbfe40d2ee0e220382c9b23cd9e89064c6ffb97e236d81f1d7020`.
@@ -70,7 +94,7 @@ Whisper is slow on short chunks because it always encodes a 30-second window. Ca
 6. **Sentences.** The chunk's text is split into sentences (the chunker's own `split_sentences`). A sentence none of whose words was heard, with nothing that sounds like it in its place, is a **missing sentence**, however short (*Stop!*, a final *Never.*). *Yes.* heard as *Yeah.* is misheard, not missing.
 7. **Other scripts.** Only Latin-script words can be compared. A word in another script inside English text (*λόγος*) must be heard as *something*. Text where such words aren't outnumbered by Latin ones (Russian, Chinese, Greek, Hindi…) raises `UncheckableTextError` before anything is voiced: the check refuses rather than passing by default. A chunk that can be checked whole but holds a short quote in another script is never split so that the quote stands alone (see "Regenerating" below).
 
-Words the recogniser heard that weren't written (a repeated "oh dear", a filler) never count.
+Words the recogniser heard that weren't written (a repeated "oh dear", a filler) never count. Ming's made-up words for rows of marks are kept out of the audio instead ("Rows of marks", above).
 
 ## What counts as a skip
 
