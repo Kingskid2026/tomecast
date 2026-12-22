@@ -3444,6 +3444,62 @@ def test_a_paragraph_s_lines_on_a_roll_call_s_rows_are_read_in_their_places(
     assert [c.title for c in book.chapters] == [c.title for c in without.chapters]
 
 
+# Lines that end a paragraph of our own beside a roll call, set as PRAYED is.
+PRAYED_ON = (
+    "called on for the prayer. The",
+    "Journal of Monday last was",
+    "read and approved. Then the",
+    "Members of the House were",
+    "asked to rise for the flag.",
+)
+
+
+@pytest.mark.parametrize(
+    ("lines", "on_first_row"),
+    [
+        (("The House met in a hall of 12", "in^2^ in all, a small one, and the", *PRAYED_ON), 1),
+        (
+            (
+                "The House met at noon and the",
+                "Chaplain of the House had a 12-",
+                "in^2^ sheet for the prayer. The",
+                *PRAYED_ON[1:],
+            ),
+            1,
+        ),
+        (("Chaplain of the House had a 12-", "in^2^ sheet for the prayer. The", *PRAYED_ON[1:]), 0),
+    ],
+    ids=["power-on-the-row", "number-on-the-row", "number-on-the-row-opens-the-paragraph"],
+)
+def test_a_unit_power_broken_over_a_line_moved_from_a_table_is_kept(
+    tmp_path: Path, lines: tuple[str, ...], on_first_row: int
+) -> None:
+    """A unit's power whose number is on the line over it ("12⏎in²", "12-⏎in²") is known by
+    the two lines together. When one of them fell on a roll call's row, they're together only
+    once it's moved back to its paragraph. The power is kept then, not taken for the marker of
+    the page's note 2, and every word and power is spoken in order."""
+    names = ROLL_CALL_NAMES[:24]
+    rows = [names[at : at + 3] for at in range(0, len(names), 3)]
+    prose_width = max(typeset_width(text, 6) for text in lines)
+    step = max(typeset_width(name, 6) for name in names) + 10
+    page = PageBuilder()
+    top = page.y - 60
+    for number, text in enumerate(lines):
+        page.line(text, size=6, y=top + (on_first_row - number) * 9, x=MARGIN)
+    for number, row in enumerate(rows):
+        for column, name in enumerate(row):
+            page.line(name, size=6, y=top - number * 6, x=MARGIN + prose_width + 12 + column * step)
+    page.footnotes(["^2^ Or 13.", "^3^ Or 14."], size=5).footer("3")
+    result = clean(read_pdf(build_pdf(tmp_path / "roll-call.pdf", [page.page])))
+
+    written = " ".join(lines).replace("^2^", "^2").replace("12- in", "12-in")
+    assert _spoken_text(result) == written
+    assert ("tables", " / ".join(" ".join(row) for row in rows)) in [
+        (r.rule, r.text) for r in result.removed
+    ]
+    assert not any(r.rule == "footnote-markers" for r in result.removed)
+
+
 # A paragraph of our own whose last line falls on a roll call's first row.
 ANSWERED = ("The Clerk called the roll, and the", "following Members answered to their", "names:")
 

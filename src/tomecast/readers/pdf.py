@@ -1565,24 +1565,30 @@ def _powers_over_line_ends(page: _Page) -> None:
     sentence goes on ("3 m.²⏎more") or ended with a footnote marker ("300 ft.²⏎It was")."""
     for block in page.blocks:
         for above, line in itertools.pairwise(block.lines):
-            above_words = above.text.split()
-            if not above_words or not line.text:
-                continue
-            match = _RAISED_AT_START.match(line.text)
-            if match is not None:
-                number = above_words[-1]
-                joined = (  # "12-⏎in²" is one word, "12⏎in²" two
-                    f"{number}{match.group(1)}"
-                    if number[-1] in "-\u2010\u2011\u2013"
-                    else f"{number} {match.group(1)}"
-                )
-                if _is_unit_power(joined, line.text[match.end() :].lstrip()[:1]):
-                    run = match.group(2) or match.group(3)
-                    line.text = f"{match.group(1)}^{run}{line.text[match.end() :]}"
-            end = _RAISED_AT_END.search(above.text)
-            if end is not None and _is_unit_power(above.text[: end.start()], line.text[:1]):
-                run = end.group(1) or end.group(2)
-                above.text = f"{above.text[: end.start()]}^{run}"
+            _power_over_line_end(above, line)
+
+
+def _power_over_line_end(above: _Line, line: _Line) -> None:
+    """Settle a unit's power broken between two lines, ``line`` read right after ``above``
+    (see :func:`_powers_over_line_ends`)."""
+    above_words = above.text.split()
+    if not above_words or not line.text:
+        return
+    match = _RAISED_AT_START.match(line.text)
+    if match is not None:
+        number = above_words[-1]
+        joined = (  # "12-⏎in²" is one word, "12⏎in²" two
+            f"{number}{match.group(1)}"
+            if number[-1] in "-\u2010\u2011\u2013"
+            else f"{number} {match.group(1)}"
+        )
+        if _is_unit_power(joined, line.text[match.end() :].lstrip()[:1]):
+            run = match.group(2) or match.group(3)
+            line.text = f"{match.group(1)}^{run}{line.text[match.end() :]}"
+    end = _RAISED_AT_END.search(above.text)
+    if end is not None and _is_unit_power(above.text[: end.start()], line.text[:1]):
+        run = end.group(1) or end.group(2)
+        above.text = f"{above.text[: end.start()]}^{run}"
 
 
 def _is_formula(token: str) -> bool:
@@ -3065,6 +3071,8 @@ def _read_lined(blocks: list[_PageBlock], lined: _Lined) -> list[_PageBlock]:
     :func:`_paragraph_cells`) moved out of its table, to be read right before the line it
     runs on into. Every other line stays where it was, and every block keeps its role, the
     line it starts with and the line it ends with, so cleanup reads them all as before.
+    Only a raised 2 or 3 in a line by a moved one can change: with its own line back beside
+    it, it may be a unit's power (see :func:`_powers_over_line_ends`).
 
     If that line is in a paragraph, but not its first line, the cell goes into the
     paragraph, between that line and the one before it. If the line starts a paragraph, the
@@ -3113,6 +3121,7 @@ def _read_lined(blocks: list[_PageBlock], lined: _Lined) -> list[_PageBlock]:
             read.append(line)
         if opening and (not heading or _after_text(result)):
             lines = [_make_line([cell]) for cell in opening]
+            _power_over_line_end(lines[-1], block.lines[0])  # "12-", then "in² across"
             continues = block.continues and not heading
             result.append(_PageBlock(lines, block.page, block.unit, continues=continues))
             moved.update(id(cell) for cell in opening)
@@ -3612,7 +3621,9 @@ def _classify(pages: Sequence[_Page], body: float) -> list[_PageBlock]:
         for block in page.blocks:
             if block.role is Role.BODY and not block.sidenote and _is_heading(block, body):
                 block.role = Role.HEADING
-        page.blocks = _read_lined(page.blocks, page.lined)
+        if page.lined:
+            page.blocks = _read_lined(page.blocks, page.lined)
+            _powers_over_line_ends(page)  # again: the lines moved are by other lines now
         _settle_raised(page)
         result.extend(page.blocks)
     return result
