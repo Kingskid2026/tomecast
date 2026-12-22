@@ -12,7 +12,7 @@ import json
 import math
 import re
 from collections.abc import Callable, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -2103,6 +2103,264 @@ def test_a_page_the_layout_model_fails_on_is_read_whole(tmp_path: Path) -> None:
     assert page.layout_failed == "the layout model failed: bad input"
     assert [block.text for block in page.blocks] == ["So Della did it."]
     assert page.blocks[0].box == (0, 0, PAGE_WIDTH, PAGE_HEIGHT)
+
+
+# --- Pages turned by /Rotate -----------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Layout:
+    """A page of printed type as it's shown: its ink, and the boxes the layout model draws."""
+
+    ink: Callable[[PageBuilder], PageBuilder]
+    boxes: tuple[Region, ...]
+    order: tuple[str, ...]  # their labels, in reading order
+
+
+def _box(label: Label, score: float, x0: float, top: float, lines: int, marks: int) -> Region:
+    """The box around ``ink_lines(lines, y=top - 8, x=x0, marks=marks)``."""
+    return Region(label, score, x0 - 2, top - 12 * lines + 2, x0 + 8 * marks, top + 2)
+
+
+def _type(*blocks: tuple[float, float, int, int]) -> Callable[[PageBuilder], PageBuilder]:
+    """Blocks of type: (left edge, top, lines, marks a line)."""
+
+    def ink(builder: PageBuilder) -> PageBuilder:
+        for x, top, lines, marks in blocks:
+            builder.ink_lines(lines, y=top - 8, x=x, marks=marks)
+        return builder
+
+    return ink
+
+
+_HEAD, _FOOT = (120, 625, 1, 20), (210, 30, 1, 2)  # a running header, a page number
+_ONE_COLUMN = _Layout(
+    _type(_HEAD, (150, 590, 1, 12), (60, 560, 6, 38), (60, 460, 9, 36), (60, 200, 3, 34), _FOOT),
+    (
+        _box(Label.FOOTNOTE, 0.8, 60, 200, 3, 34),
+        _box(Label.TEXT, 0.95, 60, 460, 9, 36),
+        _box(Label.PAGE_FOOTER, 0.7, 210, 30, 1, 2),
+        _box(Label.TEXT, 0.9, 60, 560, 6, 38),
+        _box(Label.PAGE_HEADER, 0.7, 120, 625, 1, 20),
+        _box(Label.SECTION_HEADER, 0.9, 150, 590, 1, 12),
+    ),
+    ("page_header", "section_header", "text", "text", "footnote", "page_footer"),
+)
+_TWO_COLUMNS = _Layout(
+    _type(
+        _HEAD,
+        *((40, 580, 8, 20), (40, 460, 12, 20)),
+        *((240, 580, 14, 19), (240, 380, 7, 19)),
+        *((40, 150, 2, 18), (240, 150, 4, 17)),
+        _FOOT,
+    ),
+    (
+        _box(Label.TEXT, 0.95, 240, 380, 7, 19),
+        _box(Label.TEXT, 0.94, 40, 460, 12, 20),
+        _box(Label.TEXT, 0.93, 240, 580, 14, 19),
+        _box(Label.TEXT, 0.92, 40, 580, 8, 20),
+        _box(Label.FOOTNOTE, 0.9, 240, 150, 4, 17),
+        _box(Label.FOOTNOTE, 0.8, 40, 150, 2, 18),
+        _box(Label.PAGE_FOOTER, 0.7, 210, 30, 1, 2),
+        _box(Label.PAGE_HEADER, 0.7, 120, 625, 1, 20),
+    ),
+    ("page_header", *["text"] * 4, *["footnote"] * 2, "page_footer"),
+)
+_CROP = (16.0, 12.0, 424.0, 640.0)  # the part of the page its crop box shows, as shown
+
+
+class _TurnedDetector:
+    """The layout model on a page stored turned: it finds the boxes where they're shown, and
+    gives them in the PDF's own coordinates (the page before it's turned), as Heron does."""
+
+    def __init__(self, page: PdfPage, boxes: Sequence[Region]) -> None:
+        self.page = page
+        self.boxes = boxes
+
+    def detect(self, page: Any, width: float, height: float) -> list[Region]:
+        turned = []
+        for box in self.boxes:
+            ax, ay = self.page.drawn(box.x0, box.y0)
+            bx, by = self.page.drawn(box.x1, box.y1)
+            x0, x1 = min(ax, bx), max(ax, bx)
+            y0, y1 = min(ay, by), max(ay, by)
+            turned.append(replace(box, x0=x0, y0=y0, x1=x1, y1=y1))
+        return turned
+
+
+class _PictureReader:
+    """Knows each picture it was given by its pixels: a new one gets the next reply."""
+
+    def __init__(self) -> None:
+        self.known: dict[bytes, str] = {}
+
+    def read(
+        self,
+        crop: Crop,
+        *,
+        max_tokens: int,
+        temperature: float,
+        guard: Callable[[str], str | None],
+    ) -> ReadResult:
+        number = len(self.known) + 1
+        lines = "\n".join(f"Picture {number}, line {n}: Della counted it." for n in range(1, 31))
+        return ReadResult(self.known.setdefault(crop.png, lines), 1.0)
+
+
+def _turned(
+    tmp_path: Path,
+    layout: _Layout,
+    rotate: int,
+    *,
+    crop: tuple[float, float, float, float] | None = None,
+) -> tuple[Path, PdfPage]:
+    """``layout`` as a one-page PDF stored turned, with a /Rotate that shows it upright, and
+    a crop box that shows only ``crop`` of it (as shown)."""
+    page = layout.ink(PageBuilder()).page
+    page.rotate = rotate
+    path = build_pdf(tmp_path / f"turned-{rotate}.pdf", [page])
+    if crop is None:
+        return path, page
+    ax, ay = page.drawn(crop[0], crop[1])
+    bx, by = page.drawn(crop[2], crop[3])
+    document = pdfium.PdfDocument(path)
+    document[0].set_cropbox(min(ax, bx), min(ay, by), max(ax, bx), max(ay, by))
+    cropped = path.with_name(f"cropped-{rotate}.pdf")
+    document.save(cropped)
+    document.close()
+    return cropped, page
+
+
+def _read_turned(path: Path, detector: Any, reader: Any) -> ScannedPage:
+    document = pdfium.PdfDocument(path)
+    try:
+        page = read_page(document, 0, detector, reader)
+    finally:
+        document.close()
+    return replace(page, seconds=0.0)
+
+
+@pytest.mark.parametrize("crop", [None, _CROP], ids=["whole", "cropped"])
+@pytest.mark.parametrize("left_out", [False, True], ids=["boxed", "heading-in-no-box"])
+@pytest.mark.parametrize("layout", [_ONE_COLUMN, _TWO_COLUMNS], ids=["one-column", "two-columns"])
+def test_a_page_turned_by_rotate_is_read_as_it_is_shown(
+    tmp_path: Path,
+    layout: _Layout,
+    left_out: bool,
+    crop: tuple[float, float, float, float] | None,
+) -> None:
+    """The same page stored upright, sideways and upside down, with the /Rotate that shows it
+    upright, gives the same pictures to read, the same blocks and the same order. The boxes
+    come in the coordinates of the page before it's turned, and were put in order there: a
+    title was read after its text, and dialogue shuffled, with no warning."""
+    boxes = layout.boxes
+    if left_out:  # printed lines in no box: the second block read, a heading or a paragraph
+        second = max(
+            (box for box in boxes if box.label is not Label.PAGE_HEADER),
+            key=lambda box: (box.y1, -box.x0),
+        )
+        boxes = tuple(box for box in boxes if box is not second)
+    reader = _PictureReader()
+    pages = {}
+    for rotate in (0, 90, 180, 270):
+        path, page = _turned(tmp_path, layout, rotate, crop=crop)
+        pages[rotate] = _read_turned(path, _TurnedDetector(page, boxes), reader)
+        if rotate == 0:
+            pictures = len(reader.known)
+    assert len(reader.known) == pictures  # a turned page's pictures have the same pixels
+    upright = pages[0]
+    labels = [block.label.value for block in upright.blocks]
+    expected = list(layout.order)
+    if left_out:
+        expected[1] = "orphan"
+    assert labels == expected
+    # The boxes are where they are on the part of the page that's shown.
+    x, y = crop[:2] if crop is not None else (0.0, 0.0)
+    header = next(box for box in boxes if box.label is Label.PAGE_HEADER)
+    at = (header.x0 - x, header.y0 - y, header.x1 - x, header.y1 - y)
+    assert upright.blocks[0].box == pytest.approx(at, abs=0.01)
+    for rotate in (90, 180, 270):
+        turned = pages[rotate]
+        for one, other in zip(turned.blocks, upright.blocks, strict=True):
+            assert one.box == pytest.approx(other.box, abs=0.6)
+            assert one.line_height == pytest.approx(other.line_height, abs=0.6)
+            assert replace(one, box=other.box, line_height=other.line_height) == other
+        assert turned.problem == upright.problem and turned.left == upright.left
+
+
+def _strokes(x: float, top: float, lines: int, width: float) -> list[Rule]:
+    """Lines of type set as close as a book's: a stroke every 3 points, a line every 12, and
+    every third stroke stands taller, as an "l" does."""
+    return [
+        Rule(x + 3 * stroke, top - 8 - 12 * line, 1, 5 if stroke % 3 else 8)
+        for line in range(lines)
+        for stroke in range(int(width / 3))
+    ]
+
+
+def test_the_layout_model_failing_on_a_turned_page_reads_all_of_it(tmp_path: Path) -> None:
+    """The whole page is one box, as big as the page is shown, whichever way it's stored and
+    wherever its crop box starts."""
+    reader = _PictureReader()
+    for rotate in (0, 90, 180, 270):
+        path, _ = _turned(tmp_path, _ONE_COLUMN, rotate, crop=_CROP)
+        page = _read_turned(path, FakeDetector([RuntimeError("bad input")]), reader)
+        assert page.layout_failed == "the layout model failed: bad input"
+        assert [block.box for block in page.blocks] == [(0, 0, 408, 628)]
+    assert len(reader.known) == 1
+
+
+@pytest.mark.parametrize("rotate", [90, 180, 270])
+def test_a_scan_that_a_wrong_rotate_turns_is_read_as_it_is_drawn(
+    tmp_path: Path, rotate: int
+) -> None:
+    """A scan stored upright, then turned in a viewer and saved, is shown sideways or upside
+    down. Its print is upright as drawn, so it's read that way, as a text page is: put in
+    order as shown, a title would come after its text."""
+    builder = PageBuilder()
+    builder.page.rules += _strokes(150, 590, 1, 120) + _strokes(60, 560, 20, 300)
+    title = Region(Label.SECTION_HEADER, 0.9, 148, 580, 272, 592)
+    text = Region(Label.TEXT, 0.95, 58, 322, 362, 562)
+    path = build_pdf(tmp_path / "upright.pdf", [builder.page])
+    document = pdfium.PdfDocument(path)
+    reader = _PictureReader()
+    try:
+        upright = read_page(document, 0, FakeDetector([[text, title]]), reader)
+        document[0].set_rotation(rotate)
+        turned = read_page(document, 0, FakeDetector([[text, title]]), reader)
+        assert document[0].get_rotation() == rotate  # the open document is left as it was
+    finally:
+        document.close()
+    assert [block.label for block in upright.blocks] == [Label.SECTION_HEADER, Label.TEXT]
+    assert turned.blocks == upright.blocks
+
+
+@pytest.mark.parametrize("rotate", [90, 180, 270])
+def test_a_turned_page_of_figures_is_read_as_it_is_shown(tmp_path: Path, rotate: int) -> None:
+    """A table on a page stored turned: its narrow columns of figures run down the page, but
+    its lines still run across, so its /Rotate isn't taken for a wrong one."""
+    builder = PageBuilder()
+    builder.page.rotate = rotate
+    for column in range(14):
+        builder.page.rules += _strokes(40 + 26 * column, 560, 36, 18)
+    table = Region(Label.TABLE, 0.95, 38, 126, 400, 562)
+    path = build_pdf(tmp_path / "table.pdf", [builder.page])
+    page = _read_turned(path, _TurnedDetector(builder.page, [table]), _PictureReader())
+    (block,) = page.blocks
+    assert block.box == pytest.approx((38, 126, 400, 562), abs=0.01)
+    assert block.lines == 36
+
+
+def test_a_turned_book_is_spoken_as_the_upright_one_is(tmp_path: Path) -> None:
+    """From the PDF to the spoken text: headers, footnotes, page numbers and all."""
+    spoken = []
+    reader = _PictureReader()
+    for rotate in (0, 90, 180, 270):
+        path, page = _turned(tmp_path, _TWO_COLUMNS, rotate)
+        read = _read_turned(path, _TurnedDetector(page, _TWO_COLUMNS.boxes), reader)
+        spoken.append(_spoken(path, ScannedText({0: read}, accept_problems=True)))
+    assert "Picture 3, line 30: Della counted it." in spoken[0]
+    assert spoken == [spoken[0]] * 4
 
 
 def test_unsure_header_and_footer_lines_are_read_in_one_go(tmp_path: Path) -> None:
