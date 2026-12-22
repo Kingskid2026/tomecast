@@ -12,7 +12,8 @@ layouts with AI" share around it:
   (:func:`read_with_layout`), and what it found, to tell the user (:func:`found_text`).
 
 It's off by default: nothing here runs unless the user turns the pass on. A page whose boxes
-can't be trusted is read by the rules instead (``LayoutResult.fallbacks``), so the pass never
+can't be trusted is read by the rules instead (``LayoutResult.fallbacks``), and text the model
+calls a caption, a table or a footnote is one only where the rules say so too, so the pass never
 loses text.
 """
 
@@ -33,7 +34,7 @@ from tomecast.downloads import Cancelled, Consent, DownloadReporter, IsCancelled
 from tomecast.machine import voice_threads
 from tomecast.readers import format_of
 from tomecast.readers.heron import DEFAULT_THREADS, heron_layout
-from tomecast.readers.pdf import ScannedPages, _Char, _page_list, _PageBlock, read_pdf
+from tomecast.readers.pdf import LeftOut, ScannedPages, _Char, _page_list, _PageBlock, read_pdf
 from tomecast.readers.pdf_layout import HeronLayout, Label
 
 ADDON = manifest.LAYOUT_ADDON
@@ -59,6 +60,7 @@ class Found:
     """What the layout model found that the rules may have read as text."""
 
     furniture: int = 0  # page headers and footers (boxes that held words)
+    # Boxes the rules agree on, at least in part (the rest is read as text):
     footnotes: int = 0
     captions: int = 0  # picture captions
 
@@ -175,7 +177,8 @@ def read_with_layout(
     layout = make_layout(root, threads)
     if on_page is not None:
         on_page(0, pages, None)
-    book = read_pdf(path, layout=_Watched(layout, pages, on_page, cancelled), scanned=scanned)
+    watched = _Watched(layout, pages, on_page, cancelled)
+    book = read_pdf(path, layout=watched, scanned=scanned, cancelled=cancelled)
     return LayoutResult(
         book=book,
         pages=pages,
@@ -189,7 +192,8 @@ class _Watched:
     """The pass, reporting each page as it's read and stopping before the next when asked.
 
     A page with no text never reaches the pass (``read_pdf`` reads it alone), so the count
-    can jump; the next page with text catches up."""
+    can jump; the next page with text catches up. The clock for the time left starts at the
+    first page: the rules read the whole book before it, in a small part of the time."""
 
     def __init__(
         self,
@@ -202,15 +206,23 @@ class _Watched:
         self._pages = pages
         self._on_page = on_page
         self._cancelled = cancelled
-        self._started = time.monotonic()
+        self._started: float | None = None
 
     def page_blocks(
-        self, page: Any, index: int, chars: list[_Char], width: float, height: float
+        self,
+        page: Any,
+        index: int,
+        chars: list[_Char],
+        width: float,
+        height: float,
+        left_out: LeftOut,
     ) -> list[_PageBlock] | None:
         if self._cancelled is not None and self._cancelled():
             raise Cancelled
+        if self._started is None:
+            self._started = time.monotonic()
         try:
-            return self._layout.page_blocks(page, index, chars, width, height)
+            return self._layout.page_blocks(page, index, chars, width, height, left_out)
         finally:
             self._report(index + 1)
 
@@ -219,7 +231,7 @@ class _Watched:
             return
         total = max(self._pages, done)
         left = None
-        if done >= MIN_PAGES_FOR_ESTIMATE:
+        if done >= MIN_PAGES_FOR_ESTIMATE and self._started is not None:
             left = (time.monotonic() - self._started) / done * (total - done)
         self._on_page(done, total, left)
 

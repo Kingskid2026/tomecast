@@ -415,10 +415,18 @@ _TOPIC_ENTRY = re.compile(r"[^\W\d_],\s*\d{1,4}\.(?=\s|$)")
 class PageLayout(Protocol):
     """Lays out one page from its characters instead of the rules below: the optional AI pass
     (:class:`tomecast.readers.pdf_layout.HeronLayout`). It returns the page's blocks in reading
-    order, or None to leave the page to the rules (for example when its own check fails)."""
+    order, or None to leave the page to the rules (for example when its own check fails).
+    ``left_out`` is what the rules take for captions, tables and footnotes on the page (see
+    :func:`_left_out`): the pass may call nothing else one."""
 
     def page_blocks(
-        self, page: Any, index: int, chars: list[_Char], width: float, height: float
+        self,
+        page: Any,
+        index: int,
+        chars: list[_Char],
+        width: float,
+        height: float,
+        left_out: LeftOut,
     ) -> list[_PageBlock] | None: ...
 
 
@@ -440,7 +448,9 @@ def read_pdf(
     """Read a PDF book into a :class:`~tomecast.book.Book`.
 
     ``layout`` is the optional AI pass for page layout. Without it (the default) every page
-    is read by the rules in this module. ``scanned`` holds pages read by the OCR add-on
+    is read by the rules in this module. With it, the rules read every page first: the pass
+    may call a line a caption, a table's or a footnote only where they do (see
+    :func:`_left_out`). ``scanned`` holds pages read by the OCR add-on
     (:mod:`tomecast.readers.scanned`): those pages are taken from it instead of their text
     layer, so a scan, or the scanned pages of a mixed PDF, are read like any other page.
 
@@ -503,7 +513,7 @@ def _read_document(
         except pdfium.PdfiumError as error:
             raise InvalidEbookError(f"page {index + 1} of {path.name} can't be read") from error
         try:
-            pages.append(_read_page(page, index, layout, scanned))
+            pages.append(_read_page(page, index, scanned))
         finally:
             page.close()
         read += pages[-1].chars + pages[-1].sideways
@@ -551,6 +561,8 @@ def _read_document(
         raise InvalidEbookError(f"{path.name} has no readable text")
 
     body_size = _body_size(pages)
+    if layout is not None:
+        _use_layout(document, path, pages, body_size, layout, cancelled)
     for page in pages:
         if page.scanned:  # OCR'd lines come sized relative to the body text
             for block in page.blocks:
@@ -2030,6 +2042,7 @@ class _Page:
     # Lines of a paragraph that are a table's cells, read with their paragraph once the
     # page's blocks have their roles (see _read_lined).
     lined: _Lined = field(default_factory=dict)
+    read: list[_Char] = field(default_factory=list)  # its characters, for the AI pass
 
     def shown(self, x: float, y: float) -> tuple[float, float]:
         """Where a point on the page as drawn is on the page as it's read (see :func:`_shown`)."""
@@ -2047,9 +2060,7 @@ class _Rule:
     y: float
 
 
-def _read_page(
-    page: Any, index: int, layout: PageLayout | None = None, scanned: ScannedPages | None = None
-) -> _Page:
+def _read_page(page: Any, index: int, scanned: ScannedPages | None = None) -> _Page:
     width, height = (float(value) for value in page.get_size())  # as shown: turned
     rotation = int(page.get_rotation()) % 360
     drawn = (height, width) if rotation in (90, 270) else (width, height)
@@ -2084,15 +2095,8 @@ def _read_page(
     finally:
         textpage.close()
     sizes: Counter[float] = Counter(round(char.size, 1) for char in chars)
-    blocks = None
-    # The AI pass gives its boxes as the page is drawn, so a page read turned (a pdflscape
-    # landscape page) is left to the rules, whose characters are turned with it.
-    if layout and chars and not rotation:
-        blocks = layout.page_blocks(page, index, chars, width, height)
-    labelled = blocks is not None
     lined: _Lined = {}
-    if blocks is None:
-        blocks = _page_blocks(_segments(chars), index, width, height, lined)
+    blocks = _page_blocks(_segments(chars), index, width, height, lined)
     readable = sum(len(char.text) for char in chars)
     return _Page(
         index=index,
@@ -2101,18 +2105,100 @@ def _read_page(
         blocks=blocks,
         chars=len(chars),
         sideways=sideways,
-        rules=_rules(page, _shown(rotation, *drawn)) if chars and not labelled else (),
+        rules=_rules(page, _shown(rotation, *drawn)) if chars else (),
         # Pictures' bounds are given as the page is drawn, before it's turned.
         picture_share=_picture_share(page, *drawn) if len(chars) < 200 else 0.0,
         sizes=sizes,
         mostly_private=len(private) >= _PRIVATE_NOTE_MIN and len(private) > readable,
-        labelled=labelled,
         objects=int(pdfium_c.FPDFPage_CountObjects(page)),
         rotation=rotation,
         letters=sum(letter.isalpha() for char in chars for letter in char.text),
         sideways_text="".join(turned),
         lined=lined,
+        read=chars,
     )
+
+
+# The characters on a page (by id) that the rules take for a caption's, a table's or a
+# footnote's, each with that role.
+type LeftOut = Mapping[int, Role]
+
+
+def _use_layout(
+    document: Any,
+    path: Path,
+    pages: list[_Page],
+    body: float,
+    layout: PageLayout,
+    cancelled: IsCancelled | None,
+) -> None:
+    """Lay the pages out again with the AI pass (``layout``), but the pages read by OCR and
+    those it leaves to the rules. A page read turned (a pdflscape landscape page) is the
+    rules' too: the pass gives its boxes as the page is drawn, and the rules' characters are
+    turned with it."""
+    left_out = _left_out(pages, body)
+    for page in pages:
+        if page.scanned or page.rotation or not page.read:
+            continue
+        if cancelled is not None and cancelled():
+            raise Cancelled
+        try:
+            drawn = document[page.index]
+        except pdfium.PdfiumError as error:
+            raise InvalidEbookError(
+                f"page {page.index + 1} of {path.name} can't be read"
+            ) from error
+        try:
+            blocks = layout.page_blocks(
+                drawn, page.index, page.read, page.width, page.height, left_out[page.index]
+            )
+        finally:
+            drawn.close()
+        if blocks is not None:
+            page.blocks, page.labelled, page.rules, page.lined = blocks, True, (), {}
+
+
+def _left_out(pages: Sequence[_Page], body: float) -> list[LeftOut]:
+    """What the rules take for captions, tables and footnotes on each page: the text cleanup
+    leaves out by default. The AI pass may only call text one of these where the rules do too.
+    Its model labels boxes on a picture of the page, and now and then it calls a paragraph, a
+    heading or a list of equations one, which was then left out without a word.
+
+    The rules give a block its role from the whole document (the text's size, a note carried
+    over from the page before), so it's done here, on copies, before the pass reads a page. A
+    table's cell that's a line of a paragraph (``_Page.lined``) isn't the table's."""
+    copies = _copies(pages)
+    _classify(copies, body, frozenset())
+    result: list[LeftOut] = []
+    for page in copies:
+        roles: dict[int, Role] = {}
+        for block in page.blocks:
+            role = block.role
+            if role is Role.BODY and is_caption(block.text):
+                role = Role.CAPTION  # to cleanup
+            if role not in (Role.CAPTION, Role.TABLE, Role.FOOTNOTE):
+                continue
+            for line in block.lines:
+                for segment in line.segments:
+                    if id(segment) not in page.lined:
+                        roles.update((id(char), role) for char in segment.chars)
+        result.append(roles)
+    return result
+
+
+def _copies(pages: Sequence[_Page]) -> list[_Page]:
+    """The pages with blocks and lines of their own, for giving the blocks their roles, which
+    changes them, more than once."""
+    return [
+        replace(
+            page,
+            blocks=[
+                replace(block, lines=[replace(line) for line in block.lines])
+                for block in page.blocks
+            ],
+        )
+        for page in pages
+    ]
 
 
 def _rules(page: Any, shown: Callable[[float, float], tuple[float, float]]) -> tuple[_Rule, ...]:
@@ -4033,17 +4119,7 @@ def _lay_out(
     on the tables' rows of the pages ``moving`` moved to their paragraphs (see
     :func:`_find_chapters`)."""
     if any(page.lined for page in pages):
-        # it's laid out more than once, and that changes the blocks and their lines
-        pages = [
-            replace(
-                page,
-                blocks=[
-                    replace(block, lines=[replace(line) for line in block.lines])
-                    for block in page.blocks
-                ],
-            )
-            for page in pages
-        ]
+        pages = _copies(pages)  # it's laid out more than once
     blocks = _classify(pages, body, moving)
     bookmarked = _bookmark_starts(document, pages, blocks)
     contents = _contents_pages(blocks, len(pages))

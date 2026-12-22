@@ -8,7 +8,10 @@ file (set ``TOMECAST_HERON_MODEL``); it's skipped otherwise, so no test download
 
 from __future__ import annotations
 
+import dataclasses
+import itertools
 import os
+from collections import Counter
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
@@ -35,7 +38,7 @@ from tomecast.book import Band, Role
 from tomecast.chunking import split_sentences
 from tomecast.cleanup import CleanupOptions, Matter, clean
 from tomecast.readers import heron
-from tomecast.readers.pdf import _page_chars, read_pdf
+from tomecast.readers.pdf import _body_size, _left_out, _page_chars, _read_page, read_pdf
 from tomecast.readers.pdf_layout import (
     HeronLayout,
     Label,
@@ -121,14 +124,12 @@ def lay_out(path: Path, boxes: Sequence[Region], page: int = 0) -> PageLayoutRes
     document = pdfium.PdfDocument(path)
     try:
         pdf_page = document[page]
-        width, height = (float(v) for v in pdf_page.get_size())
-        textpage = pdf_page.get_textpage()
-        chars, _ = _page_chars(textpage)
-        textpage.close()
+        read = _read_page(pdf_page, page)
         pdf_page.close()
     finally:
         document.close()
-    return layout_page(chars, boxes, page, width, height)
+    left_out = _left_out([read], _body_size([read]))[0]
+    return layout_page(read.read, boxes, page, read.width, read.height, left_out)
 
 
 def texts(result: PageLayoutResult) -> list[tuple[Role, Band | None, bool, str]]:
@@ -300,6 +301,188 @@ def test_text_on_a_picture_is_a_caption(tmp_path: Path) -> None:
     result = lay_out(path, boxes)
 
     assert texts(result)[-1] == (Role.CAPTION, None, False, "Figure 1: The flat at $8 per week.")
+
+
+# --- Labels the rules don't agree with ----------------------------------------------------------
+
+THIRD = [
+    "Which instigates the moral reflection that life is made up",
+    "of sobs, sniffles, and smiles, with sniffles predominating.",
+]
+LEFT_OUT = (Label.CAPTION, Label.PICTURE, Label.TABLE, Label.FOOTNOTE)
+
+
+def _spoken(path: Path, layout: HeronLayout | None = None, **options: Any) -> list[str]:
+    """Every title and paragraph of the book as spoken, read by the rules or by ``layout``."""
+    book = clean(read_pdf(path, layout=layout), CleanupOptions(**options)).book
+    return [text for c in book.chapters for text in (c.title, *c.paragraphs) if text]
+
+
+def three_paragraphs(tmp_path: Path) -> tuple[Path, list[Region]]:
+    """A chapter of three paragraphs, and the boxes around them (heading, then each)."""
+    page = PageBuilder()
+    page.heading("Chapter One")
+    edges = [page.y + 11]
+    for paragraph in (FIRST, SECOND, THIRD):
+        page.paragraph(paragraph)
+        edges.append(page.y + 11)
+    boxes = [box(Label.SECTION_HEADER, TEXT_LEFT, edges[0], TEXT_RIGHT, PAGE_HEIGHT - MARGIN + 4)]
+    boxes += [
+        box(Label.TEXT, TEXT_LEFT, low, TEXT_RIGHT, high) for high, low in itertools.pairwise(edges)
+    ]
+    return build_pdf(tmp_path / "three.pdf", [page.page]), boxes
+
+
+@pytest.mark.parametrize("label", LEFT_OUT)
+@pytest.mark.parametrize("which", [0, 1, 2, 3])
+def test_text_the_model_calls_a_caption_a_table_or_a_note_is_still_read(
+    tmp_path: Path, label: Label, which: int
+) -> None:
+    """Heron calls headings and paragraphs these now and then, and cleanup leaves such text
+    out. Nothing about these is one to the rules, so they're read, and where they were
+    printed: a footnote's box isn't moved to the page's end."""
+    path, boxes = three_paragraphs(tmp_path)
+    boxes[which] = dataclasses.replace(boxes[which], label=label, score=0.97)
+    layout = HeronLayout(FakeDetector([boxes]))
+
+    spoken = _spoken(path, layout)
+
+    assert layout.fallbacks == []
+    assert spoken == _spoken(path)
+    assert (
+        " ".join(spoken).split()
+        == plain(
+            " ".join(["Chapter One", *FIRST, *SECOND, *THIRD]).replace("butch- er", "butcher")
+        ).split()
+    )
+
+
+@pytest.mark.parametrize("label", LEFT_OUT)
+def test_two_columns_in_one_doubted_box_are_read_one_by_one(tmp_path: Path, label: Label) -> None:
+    """A table's box drawn around two columns of text: the text is read as the rules read
+    it, down one column and then the other, never across them."""
+    page = PageBuilder()
+    left = [*LEFT, *LEFT]
+    right = [*RIGHT, *RIGHT]
+    for a, b in zip(left, right, strict=True):
+        page.line(b, y=page.y, x=MARGIN + 174)
+        page.line(a)
+    path = build_pdf(tmp_path / "columns.pdf", [page.page])
+
+    spoken = _spoken(path, HeronLayout(FakeDetector([[box(label, 0, 0, 612, PAGE_HEIGHT)]])))
+
+    assert " ".join(spoken) == " ".join([*left, *right])
+    assert spoken == _spoken(path)
+
+
+ROLL = [("Aderholt", "Yea", "14"), ("Babin", "Nay", "22"), ("Cole", "Yea", "31")]
+
+
+def table_page() -> PdfPage:
+    page = PageBuilder()
+    page.paragraph(FIRST)
+    page.gap(12)
+    for row in ROLL:
+        y = page.y
+        for number, cell in enumerate(row):
+            page.line(cell, y=y, x=MARGIN + 110 * number)
+        page.y -= LEADING
+    page.gap(12)
+    page.paragraph(SECOND)
+    return page.page
+
+
+@pytest.mark.parametrize("whole_page", [False, True])
+def test_a_table_the_rules_see_too_is_left_out_and_nothing_with_it(
+    tmp_path: Path, whole_page: bool
+) -> None:
+    """The label counts where the rules agree: the rows are a table's, and the switch leaves
+    them out. A box drawn around the paragraphs too takes only the rows, and with tables kept
+    the rows are read in their place."""
+    path = build_pdf(tmp_path / "table.pdf", [table_page()])
+    whole = [box(Label.TABLE, 0, 0, PAGE_WIDTH, PAGE_HEIGHT)]
+    top = PAGE_HEIGHT - MARGIN - 11 - len(FIRST) * LEADING - 12
+    tight = [
+        box(Label.TEXT, TEXT_LEFT, top + 12, TEXT_RIGHT, PAGE_HEIGHT),
+        box(Label.TABLE, TEXT_LEFT, top - 2 * LEADING - 4, TEXT_RIGHT, top + 11),
+        box(Label.TEXT, TEXT_LEFT, 40, TEXT_RIGHT, top - 2 * LEADING - 5),
+    ]
+    boxes = whole if whole_page else tight
+    text = [plain(" ".join(FIRST)).replace("butch- er", "butcher"), " ".join(SECOND)]
+
+    assert _spoken(path, HeronLayout(FakeDetector([boxes]))) == text
+    kept = _spoken(path, HeronLayout(FakeDetector([boxes])), tables=False)
+    assert kept == [text[0], *(" ".join(row) for row in ROLL), text[1]]
+
+
+def test_a_captions_box_takes_only_the_captions_own_lines(tmp_path: Path) -> None:
+    """The model drew one caption's box around a caption and the paragraph under it: the
+    caption is left out, as the rules leave it out, and the paragraph is read."""
+    page = PageBuilder()
+    page.paragraph(FIRST)
+    page.gap(12)
+    page.line("Figure 1: Della at her mirror.", x=MARGIN + 60)
+    page.paragraph(SECOND, indent=0)
+    path = build_pdf(tmp_path / "caption.pdf", [page.page])
+    edge = PAGE_HEIGHT - MARGIN - 11 - len(FIRST) * LEADING + 6
+    boxes = [
+        box(Label.TEXT, TEXT_LEFT, edge, TEXT_RIGHT, PAGE_HEIGHT),
+        box(Label.CAPTION, TEXT_LEFT, 40, TEXT_RIGHT, edge),
+    ]
+
+    layout = HeronLayout(FakeDetector([boxes]))
+    result = clean(read_pdf(path, layout=layout))
+
+    assert layout.pages[0].regions[1].label is Label.CAPTION  # still counted as a caption
+    assert result.book.chapters[0].paragraphs[1:] == (" ".join(SECOND),)
+    captions = [r.text for r in result.removed if r.rule == "captions"]
+    assert captions == ["Figure 1: Della at her mirror."]
+
+
+def test_a_footnotes_box_around_text_and_a_note_leaves_out_only_the_note(tmp_path: Path) -> None:
+    """The rules find the note by its marker in the text. The paragraph over it in the same
+    box is read where it was printed."""
+    page = PageBuilder()
+    page.paragraph(FIRST)
+    page.y = MARGIN + 60
+    page.paragraph(SECOND, indent=0)
+    page.footnotes([NOTE])
+    path = build_pdf(tmp_path / "foot.pdf", [page.page])
+    boxes = [
+        box(Label.TEXT, TEXT_LEFT, 300, TEXT_RIGHT, PAGE_HEIGHT),
+        box(Label.FOOTNOTE, TEXT_LEFT, 0, TEXT_RIGHT, 200),
+    ]
+    layout = HeronLayout(FakeDetector([boxes]))
+
+    spoken = _spoken(path, layout)
+
+    text = [plain(" ".join(FIRST)).replace("butch- er", "butcher"), " ".join(SECOND)]
+    assert spoken == text
+    at_the_end = _spoken(path, HeronLayout(FakeDetector([boxes])), footnotes="end")
+    assert at_the_end == [*text, "Della is the wife of James Dillingham Young."]
+    labels = Counter(region.label for region in layout.pages[0].regions)
+    assert labels == {Label.TEXT: 1, Label.FOOTNOTE: 1, Label.DOUBTED: 1}
+
+
+def test_a_note_carried_over_from_the_page_before_is_still_a_note(tmp_path: Path) -> None:
+    """What the rules know of the whole document counts: the rest of a note, with no label of
+    its own, is a note because the page before ended in the middle of one."""
+    first = PageBuilder()
+    first.paragraph(FIRST)
+    first.footnotes(["^1^ Della is the wife of James Dillingham Young, who"])
+    second = PageBuilder()
+    second.paragraph(SECOND)
+    second.footnotes(
+        ["had been getting thirty dollars per week, when", "the income shrank to $20."]
+    )
+    path = build_pdf(tmp_path / "carried.pdf", [first.page, second.page])
+    page_boxes = [box(Label.TEXT, TEXT_LEFT, 200, TEXT_RIGHT, PAGE_HEIGHT), NOTES]
+    boxes = [page_boxes, page_boxes]
+
+    spoken = _spoken(path, HeronLayout(FakeDetector(boxes)))
+
+    assert spoken == [plain(" ".join(FIRST)).replace("butch- er", "butcher"), " ".join(SECOND)]
+    assert spoken == _spoken(path)
 
 
 # --- Reading order -------------------------------------------------------------------------------
