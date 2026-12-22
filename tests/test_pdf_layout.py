@@ -119,17 +119,17 @@ def story_boxes() -> list[Region]:
     ]
 
 
-def lay_out(path: Path, boxes: Sequence[Region], page: int = 0) -> PageLayoutResult:
-    """Lay out one page of ``path`` with ``boxes``, as the AI pass would."""
+def lay_out(path: Path, boxes: Sequence[Region]) -> PageLayoutResult:
+    """Lay out the first page of ``path`` with ``boxes``, as the AI pass would."""
     document = pdfium.PdfDocument(path)
     try:
-        pdf_page = document[page]
-        read = _read_page(pdf_page, page)
+        pdf_page = document[0]
+        read = _read_page(pdf_page, 0)
         pdf_page.close()
+        left_out = _left_out(document, [read], _body_size([read]))[0]
     finally:
         document.close()
-    left_out = _left_out([read], _body_size([read]))[0]
-    return layout_page(read.read, boxes, page, read.width, read.height, left_out)
+    return layout_page(read.read, boxes, 0, read.width, read.height, left_out)
 
 
 def texts(result: PageLayoutResult) -> list[tuple[Role, Band | None, bool, str]]:
@@ -462,6 +462,154 @@ def test_a_footnotes_box_around_text_and_a_note_leaves_out_only_the_note(tmp_pat
     assert at_the_end == [*text, "Della is the wife of James Dillingham Young."]
     labels = Counter(region.label for region in layout.pages[0].regions)
     assert labels == {Label.TEXT: 1, Label.FOOTNOTE: 1, Label.DOUBTED: 1}
+
+
+def numbered_pages(count: int, *, header: str = "THE GIFT OF THE MAGI") -> list[PdfPage]:
+    """Pages with a running head, a paragraph, one more at the foot over its note, and a page
+    number."""
+    pages: list[PdfPage] = []
+    for number in range(count):
+        page = PageBuilder().header(header)
+        page.paragraph(FIRST)
+        page.y = MARGIN + 60
+        page.paragraph(SECOND, indent=0)
+        page.footnotes([NOTE])
+        pages.append(page.footer(str(number + 3)).page)
+    return pages
+
+
+UPPER = box(Label.TEXT, TEXT_LEFT, 300, TEXT_RIGHT, PAGE_HEIGHT - 45)
+LOWER = box(Label.TEXT, TEXT_LEFT, MARGIN + 23, TEXT_RIGHT, 200)
+
+
+@pytest.mark.parametrize("label", LEFT_OUT)
+@pytest.mark.parametrize(
+    "area",
+    [
+        pytest.param((0, 20, PAGE_WIDTH, 45), id="the page number"),
+        pytest.param((TEXT_LEFT, 0, TEXT_RIGHT, MARGIN + 22), id="the note and the page number"),
+        pytest.param((TEXT_LEFT, 0, TEXT_RIGHT, 200), id="text, the note and the page number"),
+        pytest.param((0, PAGE_HEIGHT - 40, PAGE_WIDTH, PAGE_HEIGHT - 20), id="the running head"),
+        pytest.param((0, 0, PAGE_WIDTH, PAGE_HEIGHT), id="the page"),
+    ],
+)
+def test_page_numbers_running_heads_and_notes_in_a_wrong_box_arent_read(
+    tmp_path: Path, label: Label, area: tuple[float, float, float, float]
+) -> None:
+    """The rules leave these out, so a box with the wrong label is no reason to read them. The
+    text in it is read, and every word of the page is still there with the switches off."""
+    path = build_pdf(tmp_path / "pages.pdf", numbered_pages(4))
+    wrong = box(label, *area)
+    others = [HEADER, UPPER, LOWER, NOTES, FOOTER]
+    # Text boxes take their words from a table's or a picture's box over them.
+    boxes = [wrong, *(b for b in others if b.y1 <= wrong.y0 or b.y0 >= wrong.y1)]
+    if area[0] > 0 and area[3] == 200:
+        boxes = [wrong, UPPER, HEADER]
+    layout = HeronLayout(FakeDetector([boxes] * 4))
+
+    spoken = _spoken(path, layout)
+
+    text = [plain(" ".join(FIRST)).replace("butch- er", "butcher"), " ".join(SECOND)]
+    assert layout.fallbacks == []
+    assert spoken == text * 4 == _spoken(path)
+    keep: dict[str, Any] = {"page_numbers": False, "footnotes": "keep", "captions": False}
+    everything = _spoken(path, HeronLayout(FakeDetector([boxes] * 4)), **keep)
+    assert Counter(" ".join(everything).split()) == Counter(" ".join(_spoken(path, **keep)).split())
+
+
+@pytest.mark.parametrize("label", LEFT_OUT)
+def test_a_header_the_rules_read_is_read_in_a_wrong_box_too(tmp_path: Path, label: Label) -> None:
+    """A line at the top of one page only isn't a running head to the rules."""
+    path = build_pdf(tmp_path / "page.pdf", numbered_pages(1, header="A letter from Jim"))
+    wrong = box(label, 0, PAGE_HEIGHT - 40, PAGE_WIDTH, PAGE_HEIGHT - 20)
+
+    spoken = _spoken(path, HeronLayout(FakeDetector([[wrong, UPPER, LOWER, NOTES, FOOTER]])))
+
+    assert spoken[0] == "A letter from Jim"
+    assert spoken == _spoken(path)
+
+
+@pytest.mark.parametrize("label", LEFT_OUT)
+def test_section_numbers_at_the_top_of_pages_are_read_in_a_wrong_box(
+    tmp_path: Path, label: Label
+) -> None:
+    """A bare numeral at the top of a page looks like its number. The rules know it for a
+    section's, as the numerals count on from page to page."""
+    pages: list[PdfPage] = []
+    for number, numeral in enumerate(("I", "II", "III")):
+        page = PageBuilder()
+        page.line(numeral, x=PAGE_WIDTH / 2)
+        page.gap(24)
+        page.paragraph(FIRST)
+        pages.append(page.footer(str(number + 3)).page)
+    path = build_pdf(tmp_path / "sections.pdf", pages)
+    edge = PAGE_HEIGHT - MARGIN - 20
+    boxes = [
+        box(label, 0, edge, PAGE_WIDTH, PAGE_HEIGHT),
+        box(Label.TEXT, TEXT_LEFT, 100, TEXT_RIGHT, edge),
+        FOOTER,
+    ]
+
+    spoken = _spoken(path, HeronLayout(FakeDetector([boxes] * 3)))
+
+    assert spoken == _spoken(path)
+    assert [text for text in spoken if len(text) <= 3] == ["I", "II", "III"]
+
+
+@pytest.mark.parametrize("label", LEFT_OUT)
+def test_a_table_in_a_box_with_another_label_is_still_a_table(tmp_path: Path, label: Label) -> None:
+    path = build_pdf(tmp_path / "table.pdf", [table_page()])
+    whole = [box(label, 0, 0, PAGE_WIDTH, PAGE_HEIGHT)]
+    text = [plain(" ".join(FIRST)).replace("butch- er", "butcher"), " ".join(SECOND)]
+
+    assert _spoken(path, HeronLayout(FakeDetector([whole]))) == text
+    kept = _spoken(path, HeronLayout(FakeDetector([whole])), tables=False)
+    assert kept == [text[0], *(" ".join(row) for row in ROLL), text[1]]
+
+
+@pytest.mark.parametrize("label", LEFT_OUT)
+def test_line_numbers_in_a_wrong_box_arent_read(tmp_path: Path, label: Label) -> None:
+    page = PageBuilder()
+    lines = [*FIRST, *SECOND, *THIRD]
+    for number, line in enumerate(lines, start=1):
+        if number % 5 == 0:
+            page.line(str(number), size=8, y=page.y, x=MARGIN - 24)
+            page.y += LEADING
+        page.line(line)
+    path = build_pdf(tmp_path / "lines.pdf", [page.page])
+
+    spoken = _spoken(path, HeronLayout(FakeDetector([[box(label, 0, 0, 612, PAGE_HEIGHT)]])))
+
+    assert spoken == _spoken(path)
+    assert {"5", "10"}.isdisjoint(" ".join(spoken).split())
+
+
+def test_a_line_centred_under_two_columns_doesnt_mix_them(tmp_path: Path) -> None:
+    """The model called the line a footnote, and the rules don't. Its box lies across the gap
+    between the columns, which are still read one after the other."""
+    page = PageBuilder()
+    top = page.y
+    boxes: list[Region] = []
+    for x, column in ((MARGIN, LEFT), (MARGIN + 260, RIGHT)):
+        page.y = top
+        for _ in range(3):
+            high = page.y + 10
+            for line in column:
+                page.line(line, x=x)
+            boxes.append(box(Label.TEXT, x - 4, page.y + 10, x + 190, high))
+            page.gap(20)
+    foot = "Copyright 1905 by the Four Million Press of New York"
+    page.line(foot, x=MARGIN + 120)
+    page.line("and of London.", x=MARGIN + 160)  # two lines, so not a footer to the rules
+    boxes.append(box(Label.FOOTNOTE, MARGIN + 115, page.y + 10, MARGIN + 365, page.y + 38))
+    path = build_pdf(tmp_path / "columns.pdf", [page.page])
+    layout = HeronLayout(FakeDetector([boxes]))
+
+    spoken = _spoken(path, layout)
+
+    assert layout.fallbacks == []
+    assert [region.label for region in layout.pages[0].regions].count(Label.DOUBTED) == 1
+    assert " ".join(spoken) == " ".join([*LEFT * 3, *RIGHT * 3, foot, "and of London."])
 
 
 def test_a_note_carried_over_from_the_page_before_is_still_a_note(tmp_path: Path) -> None:

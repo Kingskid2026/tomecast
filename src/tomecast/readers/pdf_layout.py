@@ -22,9 +22,9 @@ document index and so on. It never reads the words. Every word comes from the PD
    (cleanup's "page numbers" switch removes them), footnotes are footnotes (dropped or read
    at the chapter's end, as cleanup's switch says), captions and text on pictures are
    captions, tables are tables, section headers and titles are headings. The first three are
-   left out by default, and a label is only the model's guess from a picture, so the words of
-   such a box have that role only where the rules reader gives it to them too. The rest are
-   read as text, where the box is (:func:`_checked`).
+   left out by default, and a label is only the model's guess from a picture, so in such a box
+   the rules reader says what each word is: a caption's, a table's, a footnote's, a header's
+   or a footer's, or text, read where the box is (:func:`_checked`).
 5. **Every word is accounted for:** :func:`check_words` checks that every word of the page
    that isn't a header or footer is in the blocks exactly once. If it isn't, the page is
    read by the rules instead (``HeronLayout.fallbacks`` says which pages and why).
@@ -35,7 +35,7 @@ from __future__ import annotations
 import statistics
 import time
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Sequence, Set
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Any, Protocol
@@ -83,8 +83,8 @@ class Label(StrEnum):
     KEY_VALUE_REGION = "key_value_region"
     # Not the model's:
     ORPHAN = "orphan"  # words that no box covered
-    # Words in a box the model called a caption, a picture, a table or a footnote, which the
-    # rules take for text (see _checked).
+    # A box the model called a caption, a picture, a table or a footnote, and the rules don't
+    # (see _checked).
     DOUBTED = "doubted"
 
 
@@ -108,8 +108,8 @@ _ROLES = {
     Label.SECTION_HEADER: Role.HEADING,
     Label.TITLE: Role.HEADING,
 }
-# The roles cleanup leaves out by default: a box keeps one only for the words the rules give it
-# to too (see _checked).
+# The roles cleanup leaves out by default: in a box with one, the rules say what each word is
+# (see _checked).
 _LEFT_OUT = frozenset({Role.FOOTNOTE, Role.CAPTION, Role.TABLE})
 SNAP_EMS = 0.5  # a word just outside a box (boxes are often drawn tight) joins the nearest one
 ORPHAN_GAP_EMS = 1.5  # left-over words this close together make one orphan box
@@ -312,15 +312,22 @@ def _gutter(regions: Sequence[Region]) -> float | None:
     return gutter
 
 
-def reading_order(regions: Sequence[Region], depth: int = 0) -> list[list[Region]]:
+def reading_order(
+    regions: Sequence[Region], depth: int = 0, loose: Set[int] = frozenset()
+) -> list[list[Region]]:
     """The boxes in reading order, as columns: lists of boxes read one after another.
 
     Boxes are taken top to bottom. If there's a gutter, a run of boxes that don't cross it
     is read left column first, then right (each side ordered the same way, so a column can
     have columns of its own); a box that crosses the gutter is read where it is.
+
+    The ``loose`` boxes (by id) don't hide a gutter the others leave: a narrow line centred
+    under two columns is no reason to read across them.
     """
     by_top = sorted(regions, key=lambda r: (-r.y1, r.x0))
-    gutter = _gutter(by_top) if depth < 3 else None
+    gutter = None
+    if depth < 3:
+        gutter = _gutter([r for r in by_top if id(r) not in loose]) or _gutter(by_top)
     if gutter is None:
         return [by_top] if by_top else []
     columns: list[list[Region]] = []
@@ -332,7 +339,7 @@ def reading_order(regions: Sequence[Region], depth: int = 0) -> list[list[Region
         left = [r for r in run if r.x0 + r.x1 < 2 * gutter]
         right = [r for r in run if r.x0 + r.x1 >= 2 * gutter]
         for side in (left, right):
-            columns.extend(reading_order(side, depth + 1))
+            columns.extend(reading_order(side, depth + 1, loose))
         run.clear()
 
     for region in by_top:
@@ -393,7 +400,8 @@ def layout_page(
     left_out: LeftOut,
 ) -> PageLayoutResult:
     """Lay out one page from its characters and the model's boxes (see the module docstring).
-    ``left_out`` is what the rules take for captions, tables and footnotes on the page.
+    ``left_out`` is what the rules take for captions, tables, footnotes, headers and footers
+    on the page.
 
     Raises:
         LayoutMismatch: if the blocks don't hold every non-furniture word exactly once.
@@ -411,12 +419,13 @@ def layout_page(
     for region, group in _orphan_regions(left_over, height):
         regions.append(region)
         members.append(group)
-    used = [
-        checked
-        for region, group in zip(regions, members, strict=True)
-        if group
-        for checked in _checked(region, group, left_out)
-    ]
+    used: list[tuple[Region, list[_Word]]] = []
+    loose: set[int] = set()  # footnotes' boxes read with the text, often set across its columns
+    for region, group in zip(regions, members, strict=True):
+        checked = _checked(region, group, left_out) if group else []
+        used.extend(checked)
+        if region.label is Label.FOOTNOTE:
+            loose.update(id(r) for r, _ in checked if r.label is Label.DOUBTED)
 
     furniture = [(r, g) for r, g in used if r.label in _FURNITURE]
     body_size = statistics.median(word.size for word in words) if words else 0.0
@@ -439,7 +448,7 @@ def layout_page(
     for region, group in used:
         if banded.get(id(region)) is Band.TOP:
             blocks.append(_band_block(group, Band.TOP, page, unit))
-    for column in reading_order([region for region, _ in flow]):
+    for column in reading_order([region for region, _ in flow], loose=loose):
         unit += 1
         blocks.extend(_column_blocks(column, words_of, page, unit, left_out))
     for column in reading_order([region for region, _ in notes]):
@@ -473,32 +482,56 @@ def layout_page(
 def _checked(
     region: Region, words: list[_Word], left_out: LeftOut
 ) -> list[tuple[Region, list[_Word]]]:
-    """A box the model called a caption, a picture, a table or a footnote, with that label
-    only for the words the rules take for one too (``left_out``). Cleanup leaves such text
-    out, and the label is a guess from a picture: the model calls paragraphs, headings and
-    lists of equations one now and then. The rest is the text's (:data:`Label.DOUBTED`), read
-    where the box is.
+    """A box the model called a caption, a picture, a table or a footnote, with what the rules
+    take its words for (``left_out``). Cleanup leaves such text out, and the label is a guess
+    from a picture: the model calls paragraphs, headings and lists of equations one now and
+    then. So what the rules read is the text's (:data:`Label.DOUBTED`), read where the box is.
 
-    A footnotes' box is cut in two if the rules take only part of it for notes, since notes
-    are read last. Any other box stays one, and :func:`_column_blocks` tells its words apart."""
+    What the rules keep out of the text stays out of it, whatever the model called the box:
+    their footnotes make a footnotes' box, one for each column, and each header, footer, page
+    number or line number a header's or a footer's box, outright only if cleanup leaves it out
+    without the pass too. The rest stays one box, and :func:`_column_blocks` tells a table's
+    cells in it from the text."""
     role = label_role(region.label)
     if role not in _LEFT_OUT:
         return [(region, words)]
-    agreed = [word for word in words if _agreed(word, role, left_out)]
-    if len(agreed) == len(words) or (agreed and role is not Role.FOOTNOTE):
+    text: list[_Word] = []
+    notes: dict[int, list[_Word]] = {}  # by column
+    bands: dict[int, tuple[_PageBlock, list[_Word]]] = {}  # by the rules' block
+    for word in words:
+        block = _ruled(word, left_out)
+        if block is not None and block.band is not None:
+            bands.setdefault(id(block), (block, []))[1].append(word)
+        elif block is not None and block.role is Role.FOOTNOTE:
+            notes.setdefault(block.unit, []).append(word)
+        else:
+            text.append(word)
+    if role is Role.FOOTNOTE and not text and not bands and len(notes) == 1:
         return [(region, words)]
-    if not agreed:
-        return [(replace(region, label=Label.DOUBTED), words)]
-    rest = [word for word in words if not _agreed(word, role, left_out)]
-    return [
-        (_around(region.label, region.score, agreed), agreed),
-        (_around(Label.DOUBTED, region.score, rest), rest),
-    ]
+    result: list[tuple[Region, list[_Word]]] = []
+    if text:
+        if role is Role.FOOTNOTE and len(text) < len(words):
+            region = _around(region.label, region.score, text)  # the notes are read last
+        if not any(_agreed(word, role, left_out) for word in text):
+            region = replace(region, label=Label.DOUBTED)
+        result.append((region, text))
+    result += [(_around(Label.FOOTNOTE, region.score, group), group) for group in notes.values()]
+    for block, group in bands.values():
+        label = Label.PAGE_HEADER if block.band is Band.TOP else Label.PAGE_FOOTER
+        result.append((_around(label, 1.0 if block.furniture else 0.0, group), group))
+    return result
+
+
+def _ruled(word: _Word, left_out: LeftOut) -> _PageBlock | None:
+    """The rules' block that all of ``word`` is in, if it isn't the page's text to them."""
+    blocks = [left_out.get(id(char)) for char in word.chars]
+    return blocks[0] if all(block is blocks[0] for block in blocks) else None
 
 
 def _agreed(word: _Word, role: Role, left_out: LeftOut) -> bool:
-    """Whether the rules give every character of ``word`` this ``role`` too."""
-    return all(left_out.get(id(char)) is role for char in word.chars)
+    """Whether the rules give all of ``word`` this ``role`` too."""
+    block = _ruled(word, left_out)
+    return block is not None and block.role is role
 
 
 def _around(label: Label, score: float, words: Sequence[_Word]) -> Region:
@@ -573,7 +606,7 @@ def _column_blocks(
         role = label_role(region.label)
         whole = all(_agreed(word, role, left_out) for word in words)
         doubted = region.label is Label.DOUBTED or (role in _LEFT_OUT and not whole)
-        if doubted and role is Role.TABLE:
+        if doubted and any(_agreed(word, Role.TABLE, left_out) for word in words):
             built = _table_blocks(words, page, unit, left_out)
         elif doubted:  # a caption's lines past its own are read too: see _join_captions
             built = _text_blocks(words, page, unit)
@@ -608,8 +641,9 @@ def _column_blocks(
 def _table_blocks(
     words: Sequence[_Word], page: int, unit: int, left_out: LeftOut
 ) -> list[_PageBlock]:
-    """A table's box: the cells the rules take for a table's too as a table, in its place
-    among the rest, which is text (the paragraph over it, or a column of prose beside it)."""
+    """A box with a table in it: the cells the rules take for a table's as a table, in its
+    place among the rest, which is text (the paragraph over it, or a column of prose beside
+    it)."""
     cells = [word for word in words if _agreed(word, Role.TABLE, left_out)]
     rows = _group_lines(_segments(_chars(cells)))
     rest = [word for word in words if not _agreed(word, Role.TABLE, left_out)]

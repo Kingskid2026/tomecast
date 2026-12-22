@@ -116,6 +116,7 @@ from tomecast.cleanup import (
     CleanupOptions,
     carries_on,
     clean,
+    find_furniture,
     is_caption,
     is_chapter_heading,
     is_page_number,
@@ -416,8 +417,9 @@ class PageLayout(Protocol):
     """Lays out one page from its characters instead of the rules below: the optional AI pass
     (:class:`tomecast.readers.pdf_layout.HeronLayout`). It returns the page's blocks in reading
     order, or None to leave the page to the rules (for example when its own check fails).
-    ``left_out`` is what the rules take for captions, tables and footnotes on the page (see
-    :func:`_left_out`): the pass may call nothing else one."""
+    ``left_out`` is what the rules take for captions, tables, footnotes, headers and footers on
+    the page (see :func:`_left_out`): the pass may call nothing else a caption, a table or a
+    footnote."""
 
     def page_blocks(
         self,
@@ -2119,9 +2121,10 @@ def _read_page(page: Any, index: int, scanned: ScannedPages | None = None) -> _P
     )
 
 
-# The characters on a page (by id) that the rules take for a caption's, a table's or a
-# footnote's, each with that role.
-type LeftOut = Mapping[int, Role]
+# The characters on a page (by id) that aren't the page's text to the rules, each with the
+# rules' block it's in: a caption, a table or a footnote (its ``role``), or a header, a footer
+# or a line number (its ``band``, with ``furniture`` if cleanup leaves it out).
+type LeftOut = Mapping[int, _PageBlock]
 
 
 def _use_layout(
@@ -2136,7 +2139,7 @@ def _use_layout(
     those it leaves to the rules. A page read turned (a pdflscape landscape page) is the
     rules' too: the pass gives its boxes as the page is drawn, and the rules' characters are
     turned with it."""
-    left_out = _left_out(pages, body)
+    left_out = _left_out(document, pages, body)
     for page in pages:
         if page.scanned or page.rotation or not page.read:
             continue
@@ -2158,31 +2161,33 @@ def _use_layout(
             page.blocks, page.labelled, page.rules, page.lined = blocks, True, (), {}
 
 
-def _left_out(pages: Sequence[_Page], body: float) -> list[LeftOut]:
-    """What the rules take for captions, tables and footnotes on each page: the text cleanup
-    leaves out by default. The AI pass may only call text one of these where the rules do too.
-    Its model labels boxes on a picture of the page, and now and then it calls a paragraph, a
-    heading or a list of equations one, which was then left out without a word.
+def _left_out(document: Any, pages: Sequence[_Page], body: float) -> Sequence[LeftOut]:
+    """What the rules take for captions, tables, footnotes, headers, footers and line numbers
+    on each page: the text cleanup leaves out by default, or may. In a box the AI pass's model
+    calls a caption, a table or a footnote, only this text is one. The model labels boxes on a
+    picture of the page, and now and then it calls a paragraph, a heading or a list of
+    equations one, which was then left out without a word. Nor is a page number or a note in
+    such a box read as text, since the rules don't.
 
     The rules give a block its role from the whole document (the text's size, a note carried
-    over from the page before), so it's done here, on copies, before the pass reads a page. A
-    table's cell that's a line of a paragraph (``_Page.lined``) isn't the table's."""
+    over from the page before, a running head that repeats, a numeral that counts sections),
+    so it's done here, on copies, before the pass reads a page. A table's cell that's a line
+    of a paragraph (``_Page.lined``) isn't the table's."""
     copies = _copies(pages)
-    _classify(copies, body, frozenset())
-    result: list[LeftOut] = []
-    for page in copies:
-        roles: dict[int, Role] = {}
-        for block in page.blocks:
-            role = block.role
-            if role is Role.BODY and is_caption(block.text):
-                role = Role.CAPTION  # to cleanup
-            if role not in (Role.CAPTION, Role.TABLE, Role.FOOTNOTE):
-                continue
-            for line in block.lines:
-                for segment in line.segments:
-                    if id(segment) not in page.lined:
-                        roles.update((id(char), role) for char in segment.chars)
-        result.append(roles)
+    blocks, _, _ = _numbered(document, copies, body, frozenset())
+    for _, number in find_furniture([RawChapter("", tuple(_block(block) for block in blocks))]):
+        blocks[number].furniture = True
+    result: list[dict[int, _PageBlock]] = [{} for _ in pages]
+    for block in blocks:
+        if block.role is Role.BODY and not block.furniture and is_caption(block.text):
+            block.role = Role.CAPTION  # to cleanup
+        if block.band is None and block.role not in (Role.CAPTION, Role.TABLE, Role.FOOTNOTE):
+            continue
+        lined = copies[block.page].lined
+        for line in block.lines:
+            for segment in line.segments:
+                if id(segment) not in lined:
+                    result[block.page].update((id(char), block) for char in segment.chars)
     return result
 
 
@@ -4120,16 +4125,26 @@ def _lay_out(
     :func:`_find_chapters`)."""
     if any(page.lined for page in pages):
         pages = _copies(pages)  # it's laid out more than once
-    blocks = _classify(pages, body, moving)
-    bookmarked = _bookmark_starts(document, pages, blocks)
-    contents = _contents_pages(blocks, len(pages))
-    chapter_starts = {start.block for start in bookmarked}
-    _number_sections(blocks, body, chapter_starts, contents, len(pages))
+    blocks, bookmarked, contents = _numbered(document, pages, body, moving)
     lost = _lost_pages(pages, blocks)
     starts = _outline_starts(bookmarked, blocks, body)
     starts = starts or _heading_starts(blocks, body, contents, len(pages))
     blocks, starts = _without_gutenberg_boilerplate(blocks, starts)
     return _assemble(blocks, starts, pages, body), lost
+
+
+def _numbered(
+    document: Any, pages: Sequence[_Page], body: float, moving: Set[int]
+) -> tuple[list[_PageBlock], list[_Start], set[int]]:
+    """The document's blocks with their roles (see :func:`_classify`) and its sections' numbers
+    told from its page numbers (see :func:`_number_sections`), with where its bookmarks point
+    and which of its pages are contents pages."""
+    blocks = _classify(pages, body, moving)
+    bookmarked = _bookmark_starts(document, pages, blocks)
+    contents = _contents_pages(blocks, len(pages))
+    chapter_starts = {start.block for start in bookmarked}
+    _number_sections(blocks, body, chapter_starts, contents, len(pages))
+    return blocks, bookmarked, contents
 
 
 def _classify(pages: Sequence[_Page], body: float, moving: Set[int]) -> list[_PageBlock]:
