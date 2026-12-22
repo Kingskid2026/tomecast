@@ -35,7 +35,7 @@ from __future__ import annotations
 import statistics
 import time
 from collections import Counter
-from collections.abc import Sequence, Set
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Any, Protocol
@@ -312,22 +312,27 @@ def _gutter(regions: Sequence[Region]) -> float | None:
     return gutter
 
 
-def reading_order(
-    regions: Sequence[Region], depth: int = 0, loose: Set[int] = frozenset()
-) -> list[list[Region]]:
+def _above_doubted_foot(regions: Sequence[Region]) -> list[Region]:
+    """The boxes without the doubted ones that lie under all the others."""
+    foot = min((r.y0 for r in regions if r.label is not Label.DOUBTED), default=0.0)
+    return [r for r in regions if r.label is not Label.DOUBTED or r.y0 + r.y1 > 2 * foot]
+
+
+def reading_order(regions: Sequence[Region], depth: int = 0) -> list[list[Region]]:
     """The boxes in reading order, as columns: lists of boxes read one after another.
 
     Boxes are taken top to bottom. If there's a gutter, a run of boxes that don't cross it
     is read left column first, then right (each side ordered the same way, so a column can
     have columns of its own); a box that crosses the gutter is read where it is.
 
-    The ``loose`` boxes (by id) don't hide a gutter the others leave: a narrow line centred
-    under two columns is no reason to read across them.
+    If the boxes leave no gutter, the doubted ones under all the others don't count: a narrow
+    line centred under two columns is no reason to read across them. Any other doubted box
+    counts like the text it is, because without a paragraph the gap may seem to run through it.
     """
     by_top = sorted(regions, key=lambda r: (-r.y1, r.x0))
     gutter = None
     if depth < 3:
-        gutter = _gutter([r for r in by_top if id(r) not in loose]) or _gutter(by_top)
+        gutter = _gutter(by_top) or _gutter(_above_doubted_foot(by_top))
     if gutter is None:
         return [by_top] if by_top else []
     columns: list[list[Region]] = []
@@ -339,7 +344,7 @@ def reading_order(
         left = [r for r in run if r.x0 + r.x1 < 2 * gutter]
         right = [r for r in run if r.x0 + r.x1 >= 2 * gutter]
         for side in (left, right):
-            columns.extend(reading_order(side, depth + 1, loose))
+            columns.extend(reading_order(side, depth + 1))
         run.clear()
 
     for region in by_top:
@@ -420,12 +425,9 @@ def layout_page(
         regions.append(region)
         members.append(group)
     used: list[tuple[Region, list[_Word]]] = []
-    loose: set[int] = set()  # footnotes' boxes read with the text, often set across its columns
     for region, group in zip(regions, members, strict=True):
-        checked = _checked(region, group, left_out) if group else []
-        used.extend(checked)
-        if region.label is Label.FOOTNOTE:
-            loose.update(id(r) for r, _ in checked if r.label is Label.DOUBTED)
+        if group:
+            used.extend(_checked(region, group, left_out))
 
     furniture = [(r, g) for r, g in used if r.label in _FURNITURE]
     body_size = statistics.median(word.size for word in words) if words else 0.0
@@ -448,7 +450,7 @@ def layout_page(
     for region, group in used:
         if banded.get(id(region)) is Band.TOP:
             blocks.append(_band_block(group, Band.TOP, page, unit))
-    for column in reading_order([region for region, _ in flow], loose=loose):
+    for column in reading_order([region for region, _ in flow]):
         unit += 1
         blocks.extend(_column_blocks(column, words_of, page, unit, left_out))
     for column in reading_order([region for region, _ in notes]):

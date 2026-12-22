@@ -584,9 +584,10 @@ def test_line_numbers_in_a_wrong_box_arent_read(tmp_path: Path, label: Label) ->
     assert {"5", "10"}.isdisjoint(" ".join(spoken).split())
 
 
-def test_a_line_centred_under_two_columns_doesnt_mix_them(tmp_path: Path) -> None:
-    """The model called the line a footnote, and the rules don't. Its box lies across the gap
-    between the columns, which are still read one after the other."""
+@pytest.mark.parametrize("label", LEFT_OUT)
+def test_a_line_centred_under_two_columns_doesnt_mix_them(tmp_path: Path, label: Label) -> None:
+    """The model called the line a footnote, say, and the rules don't. Its box lies across the
+    gap between the columns, which are still read one after the other."""
     page = PageBuilder()
     top = page.y
     boxes: list[Region] = []
@@ -601,7 +602,7 @@ def test_a_line_centred_under_two_columns_doesnt_mix_them(tmp_path: Path) -> Non
     foot = "Copyright 1905 by the Four Million Press of New York"
     page.line(foot, x=MARGIN + 120)
     page.line("and of London.", x=MARGIN + 160)  # two lines, so not a footer to the rules
-    boxes.append(box(Label.FOOTNOTE, MARGIN + 115, page.y + 10, MARGIN + 365, page.y + 38))
+    boxes.append(box(label, MARGIN + 115, page.y + 10, MARGIN + 365, page.y + 38))
     path = build_pdf(tmp_path / "columns.pdf", [page.page])
     layout = HeronLayout(FakeDetector([boxes]))
 
@@ -610,6 +611,32 @@ def test_a_line_centred_under_two_columns_doesnt_mix_them(tmp_path: Path) -> Non
     assert layout.fallbacks == []
     assert [region.label for region in layout.pages[0].regions].count(Label.DOUBTED) == 1
     assert " ".join(spoken) == " ".join([*LEFT * 3, *RIGHT * 3, foot, "and of London."])
+
+
+@pytest.mark.parametrize("label", LEFT_OUT)
+def test_a_wrong_box_in_a_column_doesnt_mix_the_columns(tmp_path: Path, label: Label) -> None:
+    """The paragraph under a short heading has the wrong label. Without its box the gap between
+    the columns would seem to run through it, so the box counts."""
+    page = PageBuilder()
+    top = page.y
+    page.line("SUMMARY.", x=MARGIN)
+    heading = box(Label.TEXT, MARGIN - 4, page.y + 10, MARGIN + 60, top + 10)
+    page.gap(20)
+    high = page.y + 10
+    for line in LEFT * 3:
+        page.line(line, x=MARGIN)
+    wrong = box(label, MARGIN - 4, page.y + 10, MARGIN + 190, high)
+    page.y = top
+    for line in RIGHT * 4:
+        page.line(line, x=MARGIN + 260)
+    right = box(Label.TEXT, MARGIN + 256, page.y + 10, MARGIN + 450, top + 10)
+    path = build_pdf(tmp_path / "columns.pdf", [page.page])
+    layout = HeronLayout(FakeDetector([[heading, wrong, right]]))
+
+    spoken = _spoken(path, layout)
+
+    assert layout.fallbacks == []
+    assert " ".join(spoken) == " ".join(["SUMMARY.", *LEFT * 3, *RIGHT * 4])
 
 
 def test_a_note_carried_over_from_the_page_before_is_still_a_note(tmp_path: Path) -> None:
@@ -695,6 +722,25 @@ def test_reading_order_of_boxes() -> None:
     assert [region for column in columns for region in column] == [
         title, left_top, left_low, right_top, right_low, figure, after,
     ]  # fmt: skip
+
+
+def test_a_doubted_box_among_the_others_is_ordered_like_text() -> None:
+    """Sums with their numbers at the right, and a line of text between them. Leaving the line's
+    box out would make two columns of them, and read the sums before their numbers."""
+    boxes = [
+        box(Label.FORMULA, 100, 700, 250, 720),
+        box(Label.TEXT, 270, 695, 290, 715),
+        box(Label.TEXT, 50, 660, 300, 680),
+        box(Label.FORMULA, 100, 630, 250, 650),
+        box(Label.TEXT, 270, 625, 290, 645),
+        box(Label.FORMULA, 100, 600, 250, 620),
+        box(Label.TEXT, 270, 595, 290, 615),
+        box(Label.TEXT, 50, 500, 500, 590),
+    ]
+    for n, region in enumerate(boxes):
+        doubted = [*boxes[:n], dataclasses.replace(region, label=Label.DOUBTED), *boxes[n + 1 :]]
+        columns = reading_order(doubted)
+        assert [r for column in columns for r in column] == doubted
 
 
 def test_page_order_needs_only_the_boxes() -> None:
