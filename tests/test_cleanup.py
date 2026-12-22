@@ -34,6 +34,7 @@ from tomecast.cleanup import (
     join_lines,
     matter_by_chapter,
     reads_as_index,
+    spoken_by_chapter,
 )
 from tomecast.convert import plan_chunks
 from tomecast.gui.models import display_title
@@ -1184,7 +1185,7 @@ def test_a_copyright_notice_over_the_authors_prose_is_not_a_copyright_page() -> 
     assert find_matter(book) == (None, Matter.COPYRIGHT, None)
 
 
-def test_matter_by_chapter_is_one_kind_per_chapter_of_the_book_given() -> None:
+def test_matter_and_spoken_by_chapter_are_one_per_chapter_of_the_book_given() -> None:
     """Cleanup drops a chapter with nothing left in it (an illustration's caption alone), so
     its result has fewer chapters than the book. matter_by_chapter lines the kinds up with
     the book's own chapters again, so a reader can tell which of its sections is which."""
@@ -1204,6 +1205,14 @@ def test_matter_by_chapter_is_one_kind_per_chapter_of_the_book_given() -> None:
         Matter.CONTENTS,
         None,
         None,
+    ]
+    # Its spoken text is lined up the same way.
+    assert spoken_by_chapter(book) == [
+        "",
+        "",
+        "",
+        f"Chapter 1\n{WORDS_200}",
+        f"Chapter 2\n{WORDS_200}",
     ]
 
 
