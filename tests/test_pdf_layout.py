@@ -28,6 +28,7 @@ from pdf_factory import (
     Line,
     PageBuilder,
     PdfPage,
+    Span,
     build_pdf,
     build_sample_book,
     plain,
@@ -227,9 +228,8 @@ def test_an_unsure_footer_box_is_read_unless_cleanup_calls_it_furniture(tmp_path
 
 
 def test_a_running_header_called_a_section_header_still_goes(tmp_path: Path) -> None:
-    """Heron sometimes labels a small running header as a section header. One line in the
-    top fifth, no bigger than the text, is a header line instead: it goes once it repeats,
-    and the real (big) chapter heading stays."""
+    """Heron sometimes labels a small running header as a section header. The rules see that it
+    repeats, so it's a header line instead and goes, and the real chapter heading stays."""
     pages = [story_page(), story_page(), story_page()]
     path = build_pdf(tmp_path / "story.pdf", pages)
     as_heading = box(Label.SECTION_HEADER, *(HEADER.x0, HEADER.y0, HEADER.x1, HEADER.y1))
@@ -706,6 +706,337 @@ def test_two_columns_are_read_left_then_right(tmp_path: Path) -> None:
         " ".join(RIGHT),
         "2 The backyard is behind the flat.",
     ]
+
+
+# A one-line heading in body type, at the top or the foot of a page or a column, is read where
+# it was printed: only a line the rules leave out as a running head is a header.
+
+
+def in_order(result: PageLayoutResult) -> str:
+    return " ".join(text for *_, text in texts(result))
+
+
+def headed_page(where: str) -> tuple[PdfPage, list[Region], list[str]]:
+    """A page of flush paragraphs with a body-size heading near its top or its foot, its boxes,
+    and its lines in order. A sentence runs on from the page before into its first line."""
+    page = PageBuilder()
+    lines: list[str] = []
+    boxes: list[Region] = []
+
+    def add(label: Label, text: Sequence[str]) -> None:
+        high = page.y + 11
+        page.paragraph(text, indent=0, font="bold" if label is Label.SECTION_HEADER else "regular")
+        boxes.append(box(label, TEXT_LEFT, page.y + 10, TEXT_RIGHT, high))
+        lines.extend(text)
+        page.gap(6)
+
+    add(Label.TEXT, ["with sniffles predominating, and smiles."])
+    if where == "top":
+        add(Label.SECTION_HEADER, ["2.2 The Flat"])
+    while page.y > MARGIN + 11 * LEADING:
+        add(Label.TEXT, SECOND)
+    if where == "foot":
+        add(Label.SECTION_HEADER, ["2.3 The Watch"])
+    add(Label.TEXT, THIRD)
+    return page.page, boxes, lines
+
+
+@pytest.mark.parametrize("where", ["top", "foot"])
+def test_a_heading_near_the_edge_of_a_page_is_read_in_its_place(tmp_path: Path, where: str) -> None:
+    """It used to go to the very top or bottom of the page, before the end of the sentence
+    above it or after the text it stands over."""
+    page, boxes, lines = headed_page(where)
+    path = build_pdf(tmp_path / "headed.pdf", [page])
+
+    result = lay_out(path, boxes)
+
+    assert in_order(result) == " ".join(lines)
+    assert [text for role, _, _, text in texts(result) if role is Role.HEADING] == [
+        next(line for line in lines if line.startswith("2."))
+    ]
+    layout = HeronLayout(FakeDetector([boxes]))
+    assert " ".join(_spoken(path, layout)) == " ".join(lines) == " ".join(_spoken(path))
+    assert layout.fallbacks == []
+
+
+def column_page(heading_at: str) -> tuple[PdfPage, list[Region], list[str]]:
+    """Two columns, with a heading in body type at the top or the foot of the second."""
+    page = PageBuilder()
+    top, rows = page.y, 42
+    left, right = ((LEFT * 14)[:rows], (RIGHT * 14)[:rows])
+    split = 1 if heading_at == "top" else rows - 3
+    right[split] = "III. Background"
+    for row in range(rows):
+        y = top - row * LEADING
+        page.line(left[row], y=y, x=MARGIN)
+        page.line(right[row], y=y, x=MARGIN + 174, font="bold" if row == split else "regular")
+    x0, x1 = MARGIN + 170, MARGIN + 350
+    line = top - split * LEADING  # the heading's baseline
+    boxes = [
+        box(Label.TEXT, TEXT_LEFT, 0, MARGIN + 165, PAGE_HEIGHT),
+        box(Label.TEXT, x0, line + 10, x1, PAGE_HEIGHT),
+        box(Label.SECTION_HEADER, x0, line - 3, x1, line + 9),
+        box(Label.TEXT, x0, 0, x1, line - 4),
+    ]
+    return page.page, boxes, [*left, *right]
+
+
+@pytest.mark.parametrize("heading_at", ["top", "foot"])
+def test_a_heading_near_the_edge_of_a_column_is_read_in_its_place(
+    tmp_path: Path, heading_at: str
+) -> None:
+    page, boxes, lines = column_page(heading_at)
+    path = build_pdf(tmp_path / "columns.pdf", [page])
+
+    result = lay_out(path, boxes)
+
+    assert in_order(result) == " ".join(lines)
+    assert (Role.HEADING, None, False, "III. Background") in texts(result)
+
+
+def test_a_heading_centred_over_two_columns_doesnt_mix_them(tmp_path: Path) -> None:
+    """The heading covers the gap between the columns, so it isn't counted when the gap is
+    looked for: each column is read whole, though the right one's box starts a little higher."""
+    page = PageBuilder()
+    page.line("THE GIFT OF THE MAGI, A STORY BY O. HENRY, FIRST PRINTED IN 1905").gap(20)
+    page.line("CHAPTER II", x=MARGIN + 130, font="bold").gap(8)
+    top = page.y
+    for row, (left, right) in enumerate(zip(LEFT * 2, RIGHT * 2, strict=True)):
+        page.line(left, y=top - row * LEADING, x=MARGIN)
+        page.line(right, y=top - row * LEADING, x=MARGIN + 174)
+    path = build_pdf(tmp_path / "centred.pdf", [page.page])
+    heading = top + 8 + LEADING
+    boxes = [
+        box(Label.SECTION_HEADER, TEXT_LEFT, PAGE_HEIGHT - MARGIN - 14, TEXT_RIGHT, PAGE_HEIGHT),
+        box(Label.SECTION_HEADER, MARGIN + 128, heading - 3, MARGIN + 200, heading + 9),
+        box(Label.TEXT, TEXT_LEFT, 400, MARGIN + 150, top + 10),
+        box(Label.TEXT, MARGIN + 170, 400, MARGIN + 340, top + 10.5),
+    ]
+
+    result = lay_out(path, boxes)
+
+    assert [text for *_, text in texts(result)] == [
+        "THE GIFT OF THE MAGI, A STORY BY O. HENRY, FIRST PRINTED IN 1905",
+        "CHAPTER II",
+        " ".join(LEFT * 2),
+        " ".join(RIGHT * 2),
+    ]
+
+
+def test_a_lone_line_at_the_top_called_a_heading_is_one(tmp_path: Path) -> None:
+    """A line at the top of one page only isn't a running head to the rules, so the heading
+    stays one."""
+    path = build_pdf(tmp_path / "page.pdf", numbered_pages(1, header="A letter from Jim"))
+    heading = box(Label.SECTION_HEADER, *(HEADER.x0, HEADER.y0, HEADER.x1, HEADER.y1))
+
+    result = lay_out(path, [heading, UPPER, LOWER, NOTES, FOOTER])
+
+    assert texts(result)[0] == (Role.HEADING, None, False, "A letter from Jim")
+
+
+def test_a_running_head_called_a_section_header_is_a_header_line(tmp_path: Path) -> None:
+    """At the top or the foot of the page, it goes on every page and takes nothing with it,
+    and with the switch off it's read, in the header's or the footer's place."""
+    pages = numbered_pages(4)
+    path = build_pdf(tmp_path / "pages.pdf", pages)
+    as_heading = [
+        dataclasses.replace(b, label=Label.SECTION_HEADER) if b in (HEADER, FOOTER) else b
+        for b in (HEADER, UPPER, LOWER, NOTES, FOOTER)
+    ]
+    text = [plain(" ".join(FIRST)).replace("butch- er", "butcher"), " ".join(SECOND)]
+    layout = HeronLayout(FakeDetector([as_heading] * 4))
+
+    assert _spoken(path, layout) == text * 4
+    assert layout.fallbacks == []
+    kept = _spoken(path, HeronLayout(FakeDetector([as_heading] * 4)), page_numbers=False)
+    assert kept == [line for n in range(4) for line in ("THE GIFT OF THE MAGI", *text, str(n + 3))]
+
+
+# --- Drop caps -----------------------------------------------------------------------------------
+
+CAPPED = {
+    "three-lines": ("O", 44.0, 3, "ONE dollar"),
+    "two-lines": ("O", 30.0, 2, "ONE dollar"),
+    "two-lines-merged": ("O", 34.0, 2, "ONE dollar"),
+    "raised": ("O", 30.0, 1, "ONE dollar"),
+}
+CAPPED_LINES = (
+    "NE dollar and eighty-seven cents. That was all. And",
+    "sixty cents of it was in pennies. Pennies saved one",
+    "and two at a time by bulldozing the grocer and the vegetable",
+    "man and the butcher until one’s cheeks burned with the silent",
+    "imputation of parsimony that such close dealing implied.",
+)
+BORN = (  # Daniel Defoe, "Robinson Crusoe" (1719)
+    "WAS born in the year 1632, in the city of York, of a good",
+    "family, though not of that country, my father being a foreigner",
+    "of Bremen, who settled first at Hull. He got a good estate by",
+    "merchandise, and leaving off his trade, lived afterwards at York.",
+)
+
+
+def add_capped(
+    page: PageBuilder, cap: str, size: float, beside: int, lines: Sequence[str], *, last: bool
+) -> tuple[Region, Region]:
+    """A paragraph with a drop cap beside its first lines, drawn before them (or ``last``), at
+    ``page.x``. Returns the box of the paragraph and the box of the cap."""
+    top, x = page.y, page.x
+    width = {"O": 0.72, "I": 0.33}[cap] * size
+    foot = top - (beside - 1) * LEADING
+    if not last:
+        page.line(cap, size=size, y=foot, x=x)
+    for number, text in enumerate(lines):
+        # A raised initial is set like any other letter, right before the next.
+        hang = width + (2 if beside > 1 else 0)
+        page.line(text, indent=hang if number < beside else 0.0)
+    if last:
+        page.line(cap, size=size, y=foot, x=x)
+    high = max(top + 10, foot + 0.75 * size)
+    paragraph = box(Label.TEXT, x - 4, page.y + 10, x + 400, high)
+    return paragraph, box(Label.TEXT, x - 1, foot - 2, x + width, high, score=0.95)
+
+
+@pytest.mark.parametrize("last", [False, True], ids=["cap-first", "cap-last"])
+@pytest.mark.parametrize("where", ["inside", "own box", "no box"])
+@pytest.mark.parametrize("kind", CAPPED)
+def test_a_drop_cap_is_read_as_part_of_its_word(
+    tmp_path: Path, kind: str, where: str, last: bool
+) -> None:
+    """The initial goes with its word, whatever box the model gave it, or none. It used to
+    start the line it stands on: "NE dollar … And O and two at a time"."""
+    cap, size, beside, start = CAPPED[kind]
+    page = PageBuilder()
+    page.heading("Chapter One")
+    heading = box(Label.SECTION_HEADER, TEXT_LEFT, page.y + 24, TEXT_RIGHT, PAGE_HEIGHT - 60)
+    page.gap(24)
+    whole, own = add_capped(page, cap, size, beside, CAPPED_LINES, last=last)
+    page.gap(10)
+    after = box(Label.TEXT, TEXT_LEFT, 0, TEXT_RIGHT, page.y + 11)
+    page.paragraph(SECOND, indent=0)
+    path = build_pdf(tmp_path / "cap.pdf", [page.page])
+    under = LEADING * (len(CAPPED_LINES) - beside)
+    split = whole.y0 + under  # between the lines beside the cap and those under it
+    boxes = {
+        "inside": [heading, whole, after],
+        "own box": [heading, own, whole, after],
+        # One box drawn tight around the lines beside the cap, and one around the rest.
+        "no box": [
+            heading,
+            dataclasses.replace(whole, x0=own.x1 + 1, y0=split),
+            dataclasses.replace(whole, y1=split - 0.1),
+            after,
+        ],
+    }[where]
+    layout = HeronLayout(FakeDetector([boxes]))
+
+    spoken = _spoken(path, layout)
+
+    assert layout.fallbacks == []
+    assert spoken == ["Chapter One", cap + " ".join(CAPPED_LINES), " ".join(SECOND)]
+    assert spoken[1].startswith(start)
+    assert spoken == _spoken(path)
+
+
+@pytest.mark.parametrize("own_box", [False, True])
+def test_a_drop_cap_that_is_a_word_of_its_own_goes_with_the_next_one(
+    tmp_path: Path, own_box: bool
+) -> None:
+    """ "I" beside "WAS born", with the first word in capitals: two words, read in order."""
+    page = PageBuilder()
+    page.gap(30)
+    whole, own = add_capped(page, "I", 44.0, 3, BORN, last=False)
+    path = build_pdf(tmp_path / "i-was.pdf", [page.page])
+    layout = HeronLayout(FakeDetector([[own, whole] if own_box else [whole]]))
+
+    assert _spoken(path, layout) == ["I " + " ".join(BORN)] == _spoken(path)
+    assert layout.fallbacks == []
+
+
+def test_a_drop_cap_before_small_capitals_starts_its_word(tmp_path: Path) -> None:
+    """The rest of the word is set in smaller capitals than the line's own letters."""
+    page = PageBuilder()
+    page.gap(30)
+    top = page.y
+    page.line("O", size=44.0, y=top - 2 * LEADING, x=MARGIN)
+    page.page.lines.append(
+        Line(MARGIN + 34, top, (Span("NE DOLLAR", size=8.5), Span(CAPPED_LINES[0][9:], size=11.0)))
+    )
+    page.y = top - LEADING
+    for number, text in enumerate(CAPPED_LINES[1:]):
+        page.line(text, indent=34 if number < 2 else 0)
+    path = build_pdf(tmp_path / "small-caps.pdf", [page.page])
+    layout = HeronLayout(
+        FakeDetector([[box(Label.TEXT, TEXT_LEFT, 0, TEXT_RIGHT, PAGE_HEIGHT - 60)]])
+    )
+
+    text = "ONE DOLLAR" + " ".join((CAPPED_LINES[0][9:], *CAPPED_LINES[1:]))
+    assert _spoken(path, layout) == [text] == _spoken(path)
+    assert layout.fallbacks == []
+
+
+@pytest.mark.parametrize("own_box", [False, True])
+def test_a_drop_cap_in_the_second_column(tmp_path: Path, own_box: bool) -> None:
+    """The cap stays in its column, though it's drawn first on the page."""
+    page = PageBuilder()
+    top = page.y
+    x = MARGIN + 190
+    right = ("NE dollar and eighty-seven", "cents. That was all. And", "sixty cents of it was in",
+             "pennies. Pennies saved one and", "two at a time by bulldozing.")  # fmt: skip
+    page.line("O", size=44.0, y=top - 2 * LEADING, x=x)
+    for row, text in enumerate(right):
+        page.line(text, y=top - row * LEADING, x=x + (34 if row < 3 else 0))
+    left = [*LEFT, *LEFT][:5]
+    for row, text in enumerate(left):
+        page.line(text, y=top - row * LEADING, x=MARGIN)
+    path = build_pdf(tmp_path / "column-cap.pdf", [page.page])
+    boxes = [
+        box(Label.TEXT, x - 4, 400, x + 190, PAGE_HEIGHT - MARGIN + 4),
+        box(Label.TEXT, TEXT_LEFT, 400, MARGIN + 170, PAGE_HEIGHT - MARGIN + 4),
+    ]
+    if own_box:
+        boxes.append(box(Label.TEXT, x - 1, top - 30, x + 32, PAGE_HEIGHT - MARGIN + 4, score=0.97))
+
+    result = lay_out(path, boxes)
+
+    assert in_order(result) == " ".join([*left, "O" + right[0], *right[1:]])
+
+
+def test_a_box_that_cuts_through_the_lines_beside_a_drop_cap_leaves_the_page_to_the_rules(
+    tmp_path: Path,
+) -> None:
+    """The cap's own box is drawn over the first words of its lines, so they'd be read apart
+    from the rest. Every word is there, only out of order: the page is the rules'."""
+    page = PageBuilder()
+    page.gap(30)
+    whole, own = add_capped(page, "O", 44.0, 3, CAPPED_LINES, last=False)
+    path = build_pdf(tmp_path / "cut.pdf", [page.page])
+    layout = HeronLayout(FakeDetector([[dataclasses.replace(own, x1=own.x1 + 60), whole]]))
+
+    assert _spoken(path, layout) == ["O" + " ".join(CAPPED_LINES)]
+    assert [index for index, _ in layout.fallbacks] == [0]
+    assert "drop cap" in layout.fallbacks[0][1]
+
+
+def test_the_check_still_catches_a_lost_drop_cap_and_a_lost_word_beside_it(tmp_path: Path) -> None:
+    page = PageBuilder()
+    page.gap(30)
+    whole, _ = add_capped(page, "O", 44.0, 3, CAPPED_LINES, last=False)
+    path = build_pdf(tmp_path / "cap.pdf", [page.page])
+    result = lay_out(path, [whole])
+    document = pdfium.PdfDocument(path)
+    textpage = document[0].get_textpage()
+    words = page_words(_page_chars(textpage)[0])
+    textpage.close()
+    document.close()
+    assert [word.text for word in words[:2]] == ["ONE", "dollar"]
+    check_words(words, result)
+
+    line = result.blocks[0].lines[0]
+    for text in (line.text.replace("ONE", "NE"), line.text.replace("dollar ", "")):
+        lost = [dataclasses.replace(line, text=text), *result.blocks[0].lines[1:]]
+        block = dataclasses.replace(result.blocks[0], lines=lost)
+        with pytest.raises(LayoutMismatch, match=r"ONE|dollar"):
+            check_words(words, dataclasses.replace(result, blocks=[block]))
 
 
 def test_reading_order_of_boxes() -> None:

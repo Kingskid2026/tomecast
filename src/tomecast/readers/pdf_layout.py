@@ -7,7 +7,8 @@ document index and so on. It never reads the words. Every word comes from the PD
 :mod:`tomecast.readers.pdf` use), and is put in the box it sits in:
 
 1. **Words:** the page's characters are cut into words exactly where the rules' line builder
-   puts spaces, so a word is never split between two boxes.
+   puts spaces, so a word is never split between two boxes. A drop cap is part of the word it
+   starts, joined to it by the rules.
 2. **Boxes:** each word goes to one box: the text-like box it sits in (the most confident
    one if boxes overlap), else a table, picture or index box, else the nearest box within
    half an em. A word in no box is never dropped: nearby left-over words make a box of their
@@ -21,21 +22,24 @@ document index and so on. It never reads the words. Every word comes from the PD
    and paragraph builder, then given the box's role: headers and footers are page furniture
    (cleanup's "page numbers" switch removes them), footnotes are footnotes (dropped or read
    at the chapter's end, as cleanup's switch says), captions and text on pictures are
-   captions, tables are tables, section headers and titles are headings. The first three are
+   captions, tables are tables, section headers and titles are headings (unless the rules
+   leave the line out as a running head, see :func:`_running_head`). Notes, captions and tables are
    left out by default, and a label is only the model's guess from a picture, so in such a box
    the rules reader says what each word is: a caption's, a table's, a footnote's, a header's
    or a footer's, or text, read where the box is (:func:`_checked`).
 5. **Every word is accounted for:** :func:`check_words` checks that every word of the page
-   that isn't a header or footer is in the blocks exactly once. If it isn't, the page is
+   that isn't a header or footer is in the blocks exactly once, and :func:`_check_drop_caps`
+   that no box cuts through the lines beside a drop cap. If one does, or a word isn't, the page is
    read by the rules instead (``HeronLayout.fallbacks`` says which pages and why).
 """
 
 from __future__ import annotations
 
+import itertools
 import statistics
 import time
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Sequence, Set
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Any, Protocol
@@ -47,6 +51,7 @@ from tomecast.readers.pdf import (
     _MAYBE_START,
     _NOTE_START,
     BAND_SHARE,
+    DROP_CAP_RATIO,
     FRACTION_SLASH,
     LeftOut,
     _Char,
@@ -54,7 +59,9 @@ from tomecast.readers.pdf import (
     _gap,
     _group_lines,
     _PageBlock,
+    _place_drop_caps,
     _reading_units,
+    _Segment,
     _segments,
     _unit_blocks,
 )
@@ -149,25 +156,45 @@ class LayoutMismatch(RuntimeError):
 # --- Words -----------------------------------------------------------------------------------
 
 
+@dataclass(frozen=True, slots=True)
+class _Capped:
+    """The first line of a paragraph with a drop cap or a raised initial."""
+
+    line: _Segment
+    first: list[_Char]  # its first word, without the drop cap
+
+
 @dataclass(slots=True)
 class _Word:
     chars: list[_Char]
+    # Set on the word a drop cap or a raised initial starts ("ONE"), or on both words if the
+    # initial is one of its own ("I" and "WAS").
+    capped: _Capped | None = None
+    # The line this word starts, if it's one of the lines a drop cap was joined to or set beside.
+    line: _Segment | None = None
 
     @property
     def text(self) -> str:
         return "".join(char.text for char in self.chars)
 
     @property
+    def _placed(self) -> list[_Char]:
+        """The characters that say where the word is. A drop cap is as tall as several lines,
+        so a word with one is where the rest of it is."""
+        return self.chars if self.capped is None else self.capped.first
+
+    @property
     def size(self) -> float:
-        return max(char.size for char in self.chars)
+        return max(char.size for char in self._placed)
 
     def box(self) -> tuple[float, float, float, float]:
         """(x0, y0, x1, y1): from just under the baseline to about the cap height."""
+        chars = self._placed
         return (
-            min(char.x0 for char in self.chars),
-            min(char.baseline - 0.2 * char.size for char in self.chars),
-            max(char.x1 for char in self.chars),
-            max(char.baseline + 0.7 * char.size for char in self.chars),
+            min(char.x0 for char in chars),
+            min(char.baseline - 0.2 * char.size for char in chars),
+            max(char.x1 for char in chars),
+            max(char.baseline + 0.7 * char.size for char in chars),
         )
 
 
@@ -175,17 +202,40 @@ def page_words(chars: Sequence[_Char]) -> list[_Word]:
     """The page's words, cut exactly where :func:`tomecast.readers.pdf._line_text` puts a
     space: at a segment break, a space character, or a gap between words (see
     :func:`tomecast.readers.pdf._gap`; a gap inside a monospaced glyph's cell isn't one). A
-    stacked fraction is the exception: see :func:`check_words`."""
+    stacked fraction is the exception: see :func:`check_words`.
+
+    A drop cap is part of the word it starts, wherever it was drawn: the rules join it to its
+    line first (see :func:`tomecast.readers.pdf._place_drop_caps`), as they do without the pass."""
     words: list[_Word] = []
-    for segment in _segments(chars):
+    drawn = _segments(chars)
+    before = {id(segment.chars): segment.x0 for segment in drawn}
+    for segment in _place_drop_caps(drawn):
+        letters = _cap_letters(segment)
+        start = len(words)
+        first, offset = start, 0  # where the text after the drop cap starts
         previous: _Char | None = None
-        for char in segment.chars:
+        for index, char in enumerate(segment.chars):
             if previous is None or char.space_before or _gap(previous, char):
-                words.append(_Word([char]))
-            else:
-                words[-1].chars.append(char)
+                words.append(_Word([]))
+            if index == letters:
+                first, offset = len(words) - 1, len(words[-1].chars)
+            words[-1].chars.append(char)
             previous = char
+        if before.get(id(segment.chars)) != segment.x0:
+            words[start].line = segment
+        if letters:
+            capped = _Capped(segment, words[first].chars[offset:])
+            for word in words[start : first + 1]:
+                word.capped = capped
     return words
+
+
+def _cap_letters(line: _Segment) -> int:
+    """How many of a line's first characters are a drop cap that the rules joined to it, or an
+    initial raised on it (with an opening quote before it, if there is one)."""
+    big = DROP_CAP_RATIO * line.size
+    letters = [n for n, c in enumerate(line.chars[:3], 1) if c.size >= big and c.text.isalpha()]
+    return letters[-1] if letters else 0
 
 
 # What the line builder adds to a line's text: the brackets around a footnote marker and
@@ -318,7 +368,9 @@ def _above_doubted_foot(regions: Sequence[Region]) -> list[Region]:
     return [r for r in regions if r.label is not Label.DOUBTED or r.y0 + r.y1 > 2 * foot]
 
 
-def reading_order(regions: Sequence[Region], depth: int = 0) -> list[list[Region]]:
+def reading_order(
+    regions: Sequence[Region], depth: int = 0, *, small: Set[Region] = frozenset()
+) -> list[list[Region]]:
     """The boxes in reading order, as columns: lists of boxes read one after another.
 
     Boxes are taken top to bottom. If there's a gutter, a run of boxes that don't cross it
@@ -328,11 +380,16 @@ def reading_order(regions: Sequence[Region], depth: int = 0) -> list[list[Region
     If the boxes leave no gutter, the doubted ones under all the others don't count: a narrow
     line centred under two columns is no reason to read across them. Any other doubted box
     counts like the text it is, because without a paragraph the gap may seem to run through it.
+
+    The ``small`` headings don't count when the gutter is looked for either: a chapter's
+    number centred over two columns is no reason to read across them (see
+    :func:`_is_small_heading`). They're read in their place like any other box.
     """
     by_top = sorted(regions, key=lambda r: (-r.y1, r.x0))
     gutter = None
     if depth < 3:
-        gutter = _gutter(by_top) or _gutter(_above_doubted_foot(by_top))
+        counted = [region for region in by_top if region not in small]
+        gutter = _gutter(counted) or _gutter(_above_doubted_foot(counted))
     if gutter is None:
         return [by_top] if by_top else []
     columns: list[list[Region]] = []
@@ -344,7 +401,7 @@ def reading_order(regions: Sequence[Region], depth: int = 0) -> list[list[Region
         left = [r for r in run if r.x0 + r.x1 < 2 * gutter]
         right = [r for r in run if r.x0 + r.x1 >= 2 * gutter]
         for side in (left, right):
-            columns.extend(reading_order(side, depth + 1))
+            columns.extend(reading_order(side, depth + 1, small=small))
         run.clear()
 
     for region in by_top:
@@ -430,15 +487,11 @@ def layout_page(
             used.extend(_checked(region, group, left_out))
 
     furniture = [(r, g) for r, g in used if r.label in _FURNITURE]
-    body_size = statistics.median(word.size for word in words) if words else 0.0
-    banded = {id(r): band for r, g in used if (band := _heading_in_band(r, g, body_size, height))}
     notes = [(r, g) for r, g in used if r.label is Label.FOOTNOTE]
-    flow = [
-        (r, g)
-        for r, g in used
-        if r.label not in _FURNITURE and r.label is not Label.FOOTNOTE and id(r) not in banded
-    ]
+    flow = [(r, g) for r, g in used if r.label not in _FURNITURE and r.label is not Label.FOOTNOTE]
     words_of = {id(region): group for region, group in used}
+    body_size = statistics.median(word.size for word in words) if words else 0.0
+    small = {r for r, g in flow if _is_small_heading(r, g, body_size, height)}
 
     blocks: list[_PageBlock] = []
     unit = 0
@@ -447,19 +500,13 @@ def layout_page(
         key=lambda item: (-item[0].y1, item[0].x0),
     ):
         blocks.append(_furniture_block(region, group, page, unit))
-    for region, group in used:
-        if banded.get(id(region)) is Band.TOP:
-            blocks.append(_band_block(group, Band.TOP, page, unit))
-    for column in reading_order([region for region, _ in flow]):
+    for column in reading_order([region for region, _ in flow], small=small):
         unit += 1
         blocks.extend(_column_blocks(column, words_of, page, unit, left_out))
     for column in reading_order([region for region, _ in notes]):
         unit += 1
         blocks.extend(_column_blocks(column, words_of, page, unit, left_out))
     unit += 1
-    for region, group in used:
-        if banded.get(id(region)) is Band.BOTTOM:
-            blocks.append(_band_block(group, Band.BOTTOM, page, unit))
     for region, group in sorted(
         (item for item in furniture if item[0].label is Label.PAGE_FOOTER),
         key=lambda item: (-item[0].y1, item[0].x0),
@@ -478,6 +525,7 @@ def layout_page(
         ],
     )
     check_words(words, result)
+    _check_drop_caps(words, result)
     return result
 
 
@@ -495,6 +543,8 @@ def _checked(
     without the pass too. The rest stays one box, and :func:`_column_blocks` tells a table's
     cells in it from the text."""
     role = label_role(region.label)
+    if role is Role.HEADING:
+        return [(_running_head(region, words, left_out) or region, words)]
     if role not in _LEFT_OUT:
         return [(region, words)]
     text: list[_Word] = []
@@ -524,9 +574,27 @@ def _checked(
     return result
 
 
+def _running_head(region: Region, words: Sequence[_Word], left_out: LeftOut) -> Region | None:
+    """The header's or footer's box that a heading's box is, if the rules take all of it for
+    one line that cleanup leaves out: a running head that repeats, or a page number. (Heron
+    sometimes calls a running head a section header.) It isn't furniture outright: cleanup
+    asks again whether it repeats, now that the pass has read the pages, so a heading like
+    "PROP. VI.—Theorem." at the top of a few pages is read if the pass finds it isn't one.
+    Any other heading is read where it is."""
+    block = _ruled(words[0], left_out)
+    if block is None or block.band is None or not block.furniture:
+        return None
+    if any(_ruled(word, left_out) is not block for word in words):
+        return None
+    label = Label.PAGE_HEADER if block.band is Band.TOP else Label.PAGE_FOOTER
+    return replace(region, label=label, score=0.0)
+
+
 def _ruled(word: _Word, left_out: LeftOut) -> _PageBlock | None:
     """The rules' block that all of ``word`` is in, if it isn't the page's text to them."""
-    blocks = [left_out.get(id(char)) for char in word.chars]
+    # The rules made the characters of a drop cap anew, but not the end of its line.
+    chars = word.chars if word.capped is None else word.capped.line.chars[-1:]
+    blocks = [left_out.get(id(char)) for char in chars]
     return blocks[0] if all(block is blocks[0] for block in blocks) else None
 
 
@@ -549,29 +617,18 @@ def _around(label: Label, score: float, words: Sequence[_Word]) -> Region:
     )
 
 
-def _heading_in_band(
+def _is_small_heading(
     region: Region, words: Sequence[_Word], body_size: float, height: float
-) -> Band | None:
-    """Whether a heading box is more likely a running header or footer: one line in the top
-    or bottom fifth of the page, set no bigger than the page's usual text. (Heron sometimes
-    calls a running header a section header.) Such a line becomes a header or footer line
-    that cleanup removes only if it repeats, like the rules reader's bands, so a real heading
-    there is still read."""
-    if region.label not in (Label.SECTION_HEADER, Label.TITLE) or not words:
-        return None
-    if max(word.size for word in words) > 1.1 * body_size:
-        return None
-    if len(_group_lines(_segments(_chars(words)))) != 1:
-        return None
-    if region.y0 >= (1 - BAND_SHARE) * height:
-        return Band.TOP
-    if region.y1 <= BAND_SHARE * height:
-        return Band.BOTTOM
-    return None
-
-
-def _band_block(words: list[_Word], band: Band, page: int, unit: int) -> _PageBlock:
-    return _PageBlock(_group_lines(_segments(_chars(words))), page, unit, band=band)
+) -> bool:
+    """Whether a heading's box is one line in the top or bottom fifth of the page, set no
+    bigger than the page's usual text. Such a line is often centred, and says nothing about
+    where the columns are."""
+    return (
+        region.label in (Label.SECTION_HEADER, Label.TITLE)
+        and (region.y0 >= (1 - BAND_SHARE) * height or region.y1 <= BAND_SHARE * height)
+        and max(word.size for word in words) <= 1.1 * body_size
+        and len(_group_lines(_word_segments(words))) == 1
+    )
 
 
 def _outright(region: Region) -> bool:
@@ -580,14 +637,27 @@ def _outright(region: Region) -> bool:
 
 
 def _furniture_block(region: Region, words: list[_Word], page: int, unit: int) -> _PageBlock:
-    lines = _group_lines(_segments(_chars(words)))
+    lines = _group_lines(_word_segments(words))
     band = _FURNITURE[region.label]
     return _PageBlock(lines, page, unit, band=band, furniture=_outright(region))
 
 
-def _chars(words: Sequence[_Word]) -> list[_Char]:
-    """The words' characters, in the page's drawing order."""
-    return [char for word in words for char in word.chars]
+def _word_segments(words: Sequence[_Word]) -> list[_Segment]:
+    """The words' segments, in the page's drawing order, as the page has them. A line with a
+    drop cap, or beside one, starts a segment of its own, where the rules start it: at the cap."""
+    segments: list[_Segment] = []
+    run: list[_Char] = []
+    starts: dict[int, float] = {}
+    for word in words:
+        if word.line is not None:
+            segments += _segments(run)
+            run = []
+            starts[id(word.chars[0])] = word.line.x0
+        run += word.chars
+    segments += _segments(run)
+    for segment in segments:
+        segment.x0 = min(segment.x0, starts.get(id(segment.chars[0]), segment.x0))
+    return segments
 
 
 def _column_blocks(
@@ -613,7 +683,7 @@ def _column_blocks(
         elif doubted:  # a caption's lines past its own are read too: see _join_captions
             built = _text_blocks(words, page, unit)
         else:
-            lines = _group_lines(_segments(_chars(words)))
+            lines = _group_lines(_word_segments(words))
             if role in (Role.TABLE, Role.HEADING):
                 built = [_PageBlock(lines, page, unit)]
             else:
@@ -647,7 +717,7 @@ def _table_blocks(
     place among the rest, which is text (the paragraph over it, or a column of prose beside
     it)."""
     cells = [word for word in words if _agreed(word, Role.TABLE, left_out)]
-    rows = _group_lines(_segments(_chars(cells)))
+    rows = _group_lines(_word_segments(cells))
     rest = [word for word in words if not _agreed(word, Role.TABLE, left_out)]
     blocks = _text_blocks(rest, page, unit)
     top = rows[0].baseline
@@ -662,7 +732,7 @@ def _text_blocks(words: Sequence[_Word], page: int, unit: int) -> list[_PageBloc
     text), in paragraphs, each saying whether it may carry on the one before."""
     return [
         block
-        for column in _reading_units(_segments(_chars(words)))
+        for column in _reading_units(_word_segments(words))
         for block in _unit_blocks(_group_lines(column), page, unit)
     ]
 
@@ -695,6 +765,28 @@ def check_words(words: Sequence[_Word], result: PageLayoutResult) -> None:
     numbers = all(any(char.isdigit() for char in token) for token in missing + extra)
     if (missing or extra) and not (numbers and _characters(missing) == _characters(extra)):
         raise LayoutMismatch(_difference(expected, spoken))
+
+
+def _check_drop_caps(words: Sequence[_Word], result: PageLayoutResult) -> None:
+    """Check that each line the rules joined a drop cap to, and each line beside one, is whole
+    in the blocks: a box that cuts through them reads the paragraph out of order, and
+    :func:`check_words` only counts words.
+
+    Raises:
+        LayoutMismatch: naming the start of a line that is in pieces.
+    """
+    lines = [word.line for word in words if word.line is not None]
+    if not lines:
+        return
+    after: dict[int, int] = {}  # each character's next one on its line, by their ids
+    for block in result.blocks:
+        for built in block.lines:
+            chars = [char for segment in built.segments for char in segment.chars]
+            after.update((id(a), id(b)) for a, b in itertools.pairwise(chars))
+    for line in lines:
+        if any(after.get(id(a)) != id(b) for a, b in itertools.pairwise(line.chars)):
+            text = "".join(" " * char.space_before + char.text for char in line.chars[:40])
+            raise LayoutMismatch(f"a line at a drop cap is in pieces: {text.strip()!r}")
 
 
 def _characters(words: Counter[str]) -> Counter[str]:
