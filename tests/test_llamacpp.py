@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -289,14 +290,15 @@ def _alive(pid: int) -> bool:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
-    # A zombie (not reaped yet) counts as stopped. The process can be reaped between the
+    # A zombie (not reaped yet) counts as stopped, and so does "X (dead)", which it shows for a
+    # moment while it is being reaped. The process can be reaped between the
     # check above and this read (/proc/<pid> then vanishes, or raises ProcessLookupError on
     # read): that counts as stopped too.
     try:
         status = Path(f"/proc/{pid}/status").read_text()
     except OSError:
         return False
-    return "zombie" not in status
+    return re.search(r"^State:\s*[ZXx]\b", status, re.M) is None
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="/proc")
@@ -315,6 +317,22 @@ def test_a_server_reaped_while_it_is_checked_counts_as_stopped(
     assert _alive(os.getpid())
     monkeypatch.setattr(Path, "read_text", reaped)
     assert not _alive(os.getpid())
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="/proc")
+@pytest.mark.parametrize(
+    ("state", "alive"),
+    [("S (sleeping)", True), ("R (running)", True), ("Z (zombie)", False), ("X (dead)", False)],
+)
+def test_a_server_being_reaped_counts_as_stopped(
+    monkeypatch: pytest.MonkeyPatch, state: str, alive: bool
+) -> None:
+    """A killed server is a zombie, then "X (dead)" for a moment while it is reaped, when
+    ``os.kill(pid, 0)`` can still find it: stopped both times, not stopped and then alive."""
+    monkeypatch.setattr(
+        Path, "read_text", lambda _self: f"Name:\tllama-server\nState:\t{state}\nTgid:\t1\n"
+    )
+    assert _alive(os.getpid()) is alive
 
 
 @pytest.mark.parametrize("when", ["before the process", "after the process"])
