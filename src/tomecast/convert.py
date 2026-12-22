@@ -16,9 +16,11 @@ import contextlib
 import hashlib
 import itertools
 import logging
+import re
 import shutil
 import tempfile
 import threading
+import unicodedata
 import wave
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
@@ -48,6 +50,11 @@ SCENE_BREAK_SECONDS = 0.8
 
 # Even very fast narration stays well under this, so shorter audio means text was cut off.
 MAX_CHARS_PER_SECOND = 40.0
+# In a text's length for that, a stretch with no letter or digit in it counts as at most this
+# many characters: a row of marks (a blank to fill in, dot leaders) makes no sound. Ordinary
+# punctuation is shorter, a spaced ellipsis too, so ordinary text is counted whole.
+_LONGEST_GAP = 8
+_LONG_GAP = re.compile(rf"[\W_]{{{_LONGEST_GAP + 1},}}")
 # Audio quieter than this (as a fraction of full scale) counts as silence.
 SILENCE_LEVEL = 0.01
 
@@ -690,12 +697,26 @@ def _voice_checked(
             concatenate_wavs(pieces, output, gap_seconds=PIECE_GAP_SECONDS)
 
 
+def _characters_said(text: str) -> int:
+    """How many characters of ``text`` its audio must be long enough for: all of them, but for
+    long rows of marks (:data:`_LONGEST_GAP`), and none if it has no letter or digit. An accent
+    written apart from its letter isn't counted again."""
+    if not any(character.isalnum() for character in text):
+        return 0
+    composed = unicodedata.normalize("NFC", text)
+    return min(len(text), len(_LONG_GAP.sub(" " * _LONGEST_GAP, composed)))
+
+
 def audio_problem(wav: Path, text: str, speed: float = 1.0) -> str:
     """Describe what's wrong with ``wav`` as audio for ``text``, or return "" if it's fine.
 
     ``speed`` is how fast the voice was asked to speak: faster narration is allowed to be
     proportionally shorter. Slower than 1.0 gets no extra allowance, so the check never
     weakens below its strength at normal speed.
+
+    A long row of marks (a blank to fill in, dot leaders, empty table cells) makes no sound, so
+    it hardly counts (:func:`_characters_said`). Text with no letter or digit at all has no
+    shortest length: its audio only has to be whole and not silent.
 
     The file is read to its end, so one holding fewer frames than its header says (cut
     short, by a power cut say) fails too: packaging needs every frame the header promises."""
@@ -709,9 +730,9 @@ def audio_problem(wav: Path, text: str, speed: float = 1.0) -> str:
         return "expected mono 16-bit audio"
     if info.frames == 0:
         return "the audio is empty"
-    shortest = len(text) / MAX_CHARS_PER_SECOND / max(1.0, speed)
-    if info.seconds < shortest:
-        return f"only {info.seconds:.2f}s of audio for {len(text)} characters (text was cut off?)"
+    characters = _characters_said(text)
+    if info.seconds < characters / MAX_CHARS_PER_SECOND / max(1.0, speed):
+        return f"only {info.seconds:.2f}s of audio for {characters} characters (text was cut off?)"
     try:
         data = read_wav(wav)
     except (wave.Error, EOFError, OSError) as error:

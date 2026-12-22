@@ -635,6 +635,41 @@ def test_with_cpu_a_piece_too_slow_there_as_well_gets_two_tries_not_four(
     assert backends == ["vulkan", "vulkan", "cpu", "cpu"]  # and none started only to be closed
 
 
+@pytest.mark.parametrize("premium", [0, 1, 7, 12])
+def test_a_resumed_book_whose_card_wont_start_says_the_rest_is_in_kokoro(
+    tmp_path: Path, fake_server: Path, book: Book, monkeypatch: pytest.MonkeyPatch, premium: int
+) -> None:
+    """The note said the book was in Kokoro "instead of the premium voice", with most of it in
+    the premium voice already."""
+    pieces = [c.text for c in _pieces(book)]
+    assert len(pieces) == 12
+    workdir = tmp_path / "work"
+    if premium == len(pieces):
+        _convert(book, _engine(tmp_path, fake_server), tmp_path / "first.m4b", workdir)
+    elif premium:
+        _stopped_after(premium, tmp_path, fake_server, book, workdir)
+    assert (_rates(workdir) if premium else []) == [44_100] * premium
+    monkeypatch.setenv("FAKE_ONLY_MODEL", "ming")
+    monkeypatch.setenv("FAKE_CRASH_VULKAN", "1")
+
+    again = _engine(tmp_path, fake_server)
+    _convert(book, again, tmp_path / "alice.m4b", workdir)
+
+    # Each piece once: the premium voice's are kept, and Kokoro reads the others.
+    assert [text for _, _, text in _voiced(tmp_path)] == pieces
+    assert _rates(workdir) == [44_100] * premium + [24_000] * (12 - premium)
+    if premium:
+        assert again.warning == (
+            "The graphics card stopped working, so the rest of this book uses Kokoro's George "
+            "(similar British voice)."
+        )
+    else:
+        assert again.warning == (
+            "The graphics card didn't work, so this book uses Kokoro's George (similar British "
+            "voice) instead of the premium voice."
+        )
+
+
 def test_a_book_kokoro_never_took_over_carries_on_in_the_premium_voice(
     tmp_path: Path, fake_server: Path, book: Book
 ) -> None:

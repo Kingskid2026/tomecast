@@ -155,9 +155,15 @@ def test_the_check_and_the_premium_voice_agree_on_languages() -> None:
 
 
 def test_pieces_made_before_the_check_are_never_reused_as_checked() -> None:
-    assert ming.work_key("UK_George").endswith("/spoken-check=on")
+    assert "/spoken-check=on/" in ming.work_key("UK_George")
     # 0.2.x and the preview keyed them "off" (or not at all): another work folder.
     assert "spoken-check=off" not in ming.work_key("UK_George")
+
+
+def test_pieces_that_may_have_made_up_words_in_them_are_never_reused() -> None:
+    """Pieces voiced before rows of marks were sent as one pause: the check passed "pond" for
+    ". . .", so only another work folder keeps them out of a resumed book."""
+    assert ming.work_key("UK_George").endswith("/marks=plain")
 
 
 # --- A whole book --------------------------------------------------------------------------------

@@ -32,7 +32,11 @@ wasn't measured again.
   loop, never from inside the engine): a speech recogniser hears every chunk, a failing one
   is voiced again with a new seed, then in smaller pieces, and if nothing fixes it, the
   closest Kokoro voice (:attr:`MingServer.fallback_voice`) reads that chunk and the user is
-  told.
+  told;
+* **it speaks rows of marks**: a spaced ellipsis (". . .") comes out as "pond" or "point
+  point", and a row of dot leaders as many seconds of it. The listen-back check never counts
+  extra words, so the request has each row as one "\u2026", which is a clean pause
+  (:func:`plain_marks`).
 
 **If the graphics card fails** (it runs out of memory, the device is lost, or the engine
 build won't run on it, as the book starts or partway), :class:`AutoMing` does what
@@ -63,12 +67,13 @@ another language would go unnoticed.
 from __future__ import annotations
 
 import contextlib
+import re
 import wave
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Literal
 
-from tomecast.audio import is_silence, wav_info
+from tomecast.audio import is_silence, wav_info, write_silence
 from tomecast.chunking import Chunk
 from tomecast.downloads import Asset, CheckResult, IsCancelled, VoiceCheck, local_path
 from tomecast.engines import audiocpp, recogniser
@@ -133,6 +138,62 @@ CPU_SECONDS_PER_CHARACTER = 15.0
 # within 0.7 dB. Used while manifest.AUDIOCPP_MING_FLOW_STEPS says the pinned build reads them.
 FLOW_SETTINGS = {"AUDIOCPP_MING_FLOW_STEPS": "5", "AUDIOCPP_MING_FLOW_SCHEDULE": "uniform"}
 CAPPED_NOTE = "The premium voice goes up to 2\u00d7, so this book is made at 2\u00d7."
+
+
+# Characters of no width: Standard Ebooks puts U+FEFF beside dashes, inside a row of them too.
+_NO_WIDTH = "\\u200b-\\u200d\\u2060\\ufeff"
+
+
+def _row(marks: str, at_least: int) -> str:
+    """A regular expression for ``at_least`` or more of ``marks``, with nothing between them
+    but spaces (no-break and thin ones too)."""
+    return f"[{marks}](?:[\\s{_NO_WIDTH}]*[{marks}]){{{at_least - 1},}}"
+
+
+# The rows of marks that Ming says as made-up words, from the fewest marks it was heard to
+# (docs/spoken-check.md, "Rows of marks"): four or more of the marks used for leaders, scene
+# breaks, blanks to fill in, lines and empty table cells; "==" and "~~"; dots with spaces
+# between them; and the characters that draw a table's lines, even one. Marks that are read
+# as words ("+", "%", "@", "\u00b0") aren't here.
+_ROWS = (
+    _row(r"\-\u2010-\u2015\u2212_*=~|.\u2026\u00b7\u2022\u2219\u22c5\u2500-\u257f", 4),
+    _row(",:^#>/", 4),  # apart, so the comma before a row of dots stays
+    _row("=~", 2),
+    _row(r".\u2026", 2),
+    _row(r"\u2500-\u257f", 1),
+)
+_ROW_OF_MARKS = re.compile(f"[{_NO_WIDTH}]*(?:{'|'.join(_ROWS)})[{_NO_WIDTH}]*")
+# But an ellipsis typed as dots with no space between them is clean, so it's sent as written.
+_CLEAN_ROW = re.compile(f"[{_NO_WIDTH}]*[.]{{2,4}}[{_NO_WIDTH}]*")
+_PAUSE = "\u2026"
+_OPENING = "\"'\u201c\u2018([{"  # opening quotes and brackets: the row goes right after them
+# A closing quote with a space before it, which Ming says as a word too: a ditto mark in a
+# table ("one hundred \u201d"), or the outer quote of a nested pair ("\u2019 \u201d").
+_LONE_QUOTE = re.compile(f"(?:^|(?<=\\S))[\\s{_NO_WIDTH}]*\u201d(?=\\s|$)")
+# Text with no word in it (marks split off from a long row of them) becomes this much silence:
+# Ming says a word for "\u2026" on its own.
+_WORDLESS_SECONDS = 0.3
+
+
+def plain_marks(text: str) -> str:
+    """``text`` as Ming is sent it: each row of marks that Ming would say as made-up words
+    ("He paused . . . then", dot leaders, blanks to fill in) as one ellipsis, which it reads as
+    a clean pause and which ends a sentence as the row did, and a closing quote that stands
+    alone moved to the word before it. Only marks and the spaces beside them change, never a
+    letter or a digit, and a row between two words still keeps them apart. A single mark, and
+    a short row Ming reads cleanly ("...", "\u2014\u2014", "* * *"), stays as it is."""
+
+    def pause(row: re.Match[str]) -> str:
+        if _CLEAN_ROW.fullmatch(row.group()):
+            return row.group()
+        before, after = text[: row.start()][-1:], text[row.end() :][:1]
+        # Clean after a word or a space, but ",\u2026" isn't: a space keeps them apart.
+        apart = before and not (before.isalnum() or before.isspace() or before in _OPENING)
+        joined = before.isalnum() and after.isalnum()
+        return f"{' ' if apart else ''}{_PAUSE}{' ' if joined else ''}"
+
+    said = _ROW_OF_MARKS.sub(pause, text)
+    return _LONE_QUOTE.sub(lambda quote: "\u201d" if quote.start() else "", said).lstrip()
 
 
 def capped_speed(speed: float) -> float:
@@ -216,6 +277,12 @@ def kokoro_started(workdir: Path) -> bool:
     """True if every spoken piece in ``workdir`` is Kokoro's own: the card failed on an earlier
     run before the premium voice had voiced anything, so there's no voice to keep to."""
     return _speech_rates(workdir) == {audiocpp.SAMPLE_RATE}
+
+
+def premium_voice_started(workdir: Path) -> bool:
+    """True if any spoken piece in ``workdir`` is at the premium voice's sample rate: if Kokoro
+    reads on from here, it reads the rest of the book, not all of it."""
+    return SAMPLE_RATE in _speech_rates(workdir)
 
 
 def _speech_rates(workdir: Path) -> set[int]:
@@ -316,9 +383,11 @@ def work_key(voice: str) -> str:
     steps, which change the audio (so a book is never half one setting, half the other), and
     ``spoken-check=on``: every piece in it was checked for left-out words, so pieces made
     before the check (keyed ``off``, or without it) are never reused as if they had been.
-    (The speed isn't in it: the premium voice always speaks at 1.0 and the whole book is
-    stretched afterwards, so a book resumes at any speed.)"""
-    return f"{MODEL_ID}/{voice}/{flow_key()}/spoken-check=on"
+    ``marks=plain`` does the same for pieces made before :func:`plain_marks`: some have made-up
+    words in them, and the check passed them. (The speed isn't in it: the premium voice always
+    speaks at 1.0 and the whole book is stretched afterwards, so a book resumes at any
+    speed.)"""
+    return f"{MODEL_ID}/{voice}/{flow_key()}/spoken-check=on/marks=plain"
 
 
 def flow_key() -> str:
@@ -443,12 +512,21 @@ class MingServer(KokoroServer):
             return super()._cpu_seconds_per_character()
         return CPU_SECONDS_PER_CHARACTER
 
+    def synthesize(self, text: str, output: Path) -> None:
+        """Voice ``text`` into ``output``. A piece with no letter or digit is silence, as a
+        scene break is: the listen-back check can split one off a chunk with a long row of
+        marks in it."""
+        if self.switched_to is None and not any(character.isalnum() for character in text):
+            write_silence(output, _WORDLESS_SECONDS, SAMPLE_RATE)
+            return
+        super().synthesize(text, output)
+
     def _request_body(self, text: str) -> dict[str, object]:
         if self.switched_to is not None:
             return super()._request_body(text)
         return {
             "model": MODEL_ID,
-            "input": text,
+            "input": plain_marks(text),
             "response_format": "wav",
             "options": {
                 "template_name": "ip",
@@ -509,6 +587,7 @@ class AutoMing(MingServer, AutoKokoro):
         self.where: Callable[[], tuple[int, bool]] | None = None
         self._takeover_failed: EngineError | None = None
         self._starting_over = False  # Kokoro had started this book (resume_from)
+        self._premium_started = False  # the premium voice has read some of it (resume_from)
 
     def __enter__(self) -> AutoMing:
         self.start()
@@ -532,10 +611,13 @@ class AutoMing(MingServer, AutoKokoro):
         Otherwise the premium voice carries on. If Kokoro had read the book from its first
         piece (:func:`kokoro_started`), the premium voice reads those pieces again
         (:func:`~tomecast.convert.convert_book` replaces them), and :attr:`warning` says so
-        once it has started; if the card fails again first, Kokoro keeps them."""
+        once it has started; if the card fails again first, Kokoro keeps them. If the premium
+        voice has read some of the book, and the card then fails as it starts, the note says
+        that Kokoro reads the rest of it."""
         if self.switched_to is not None:
             return
         self._starting_over = kokoro_started(workdir)
+        self._premium_started = premium_voice_started(workdir)
         if not kokoro_took_over(workdir):
             return
         self._become_kokoro()
@@ -605,9 +687,9 @@ class AutoMing(MingServer, AutoKokoro):
         if self.if_card_fails == "cpu":
             self._ming_on_cpu()
             return
-        if at_start:  # nothing voiced yet in this run
+        if at_start and not self._premium_started:  # nothing in the premium voice yet
             note = switch_note(self.premium_voice)
-        elif self.where is None:  # partway, but where in the book isn't known
+        elif at_start or self.where is None:  # partway, but where in the book isn't known
             note = switch_note(self.premium_voice, chapters_done=None)
         else:
             done, partway = self.where()

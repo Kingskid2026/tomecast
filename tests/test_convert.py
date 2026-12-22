@@ -5,6 +5,7 @@ import os
 import subprocess
 import threading
 import time
+import unicodedata
 import wave
 from pathlib import Path
 from typing import Literal
@@ -250,6 +251,79 @@ def test_slow_speeds_do_not_weaken_the_audio_check(tmp_path: Path) -> None:
     text = "x" * 60
     _write_speech_like(wav, text, chars_per_second=60.0)  # 1.0 s: too short for 60 characters
     assert audio_problem(wav, text, 0.5) == audio_problem(wav, text, 1.0) != ""
+
+
+@pytest.mark.parametrize(
+    ("text", "spoken"),
+    [
+        ("Name " + "_" * 90 + " and nothing else.", "Name and nothing else."),
+        ("Name: " + "_" * 190, "Name:"),
+        ("1. " + "_" * 190, "one."),
+        ("Total " + "-" * 150 + " nine", "Total nine"),
+        ("Total " + "=" * 150, "Total"),
+        ("Total " + "~" * 150, "Total"),
+        ("Total" + " ." * 90, "Total"),
+        ("table" + " |" * 90, "table"),
+        ("The ___ is ___ on the ___ of ___ in ___ or ___.", "The is on the of in or."),
+    ],
+)
+def test_marks_that_make_no_sound_dont_make_good_audio_too_short(
+    tmp_path: Path, text: str, spoken: str
+) -> None:
+    """A form's blank to fill in was "cut off" on every run, so the book was never finished."""
+    wav = tmp_path / "x.wav"
+    _write_speech_like(wav, spoken)
+    assert audio_problem(wav, text) == ""
+
+
+@pytest.mark.parametrize("marks", ["_" * 90, "-" * 90, ". " * 45, "=" * 90, "| " * 45])
+def test_audio_cut_off_beside_a_row_of_marks_is_still_too_short(tmp_path: Path, marks: str) -> None:
+    wav = tmp_path / "x.wav"
+    text = f"A sentence long enough that five characters {marks} of audio cannot be all of it."
+    _write_speech_like(wav, text[:5])
+    assert "cut off" in audio_problem(wav, text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "A perfectly normal sentence.",
+        "“Oh!”",
+        "“I’m a—I’m a—”",
+        "‘It is K. K. K.,’ said I.",
+        "Wait . . . what?",
+        "नमस्ते, आप कैसे हैं? मैं ठीक हूँ।",
+        "Doc., P. L. G., F. T. C. D., F. R. U. I., F. R. C. P. I. and F. R. C. S. I.",
+        "Name ___ of ___",
+        "क़िताब पढ़ो।",  # NFC writes these letters as two characters
+    ],
+)
+def test_ordinary_text_needs_as_much_audio_as_before(tmp_path: Path, text: str) -> None:
+    """One second for every 40 characters of it, marks and spaces included."""
+    wav = tmp_path / "x.wav"
+    _write_speech_like(wav, text, chars_per_second=39.0)
+    assert audio_problem(wav, text) == ""
+    _write_speech_like(wav, text, chars_per_second=41.0)
+    assert audio_problem(wav, text).endswith(f"for {len(text)} characters (text was cut off?)")
+
+
+def test_an_accent_written_apart_isnt_counted_twice(tmp_path: Path) -> None:
+    wav = tmp_path / "x.wav"
+    text = "\u00e9\u00e8\u00ea\u00eb" * 20
+    _write_speech_like(wav, text, chars_per_second=39.0)
+    assert audio_problem(wav, text) == audio_problem(wav, unicodedata.normalize("NFD", text)) == ""
+
+
+def test_text_with_no_letter_or_digit_still_needs_whole_audible_audio(tmp_path: Path) -> None:
+    wav, text = tmp_path / "x.wav", "_" * 150
+    _write_speech_like(wav, "one.")
+    assert audio_problem(wav, text) == ""
+    _damage(wav, "cut short")
+    assert "cut short" in audio_problem(wav, text)
+    write_silence(wav, seconds=2.0, sample_rate=SAMPLE_RATE)
+    assert "silent" in audio_problem(wav, text)
+    write_silence(wav, seconds=0, sample_rate=SAMPLE_RATE)
+    assert "empty" in audio_problem(wav, text)
 
 
 class FastEngine(FakeEngine):

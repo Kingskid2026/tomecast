@@ -10,15 +10,17 @@ from epub_factory import NavPoint, Page, build_epub
 from fake_engine import write_fake_server
 
 from tomecast import manifest
-from tomecast.audio import wav_info
+from tomecast.audio import is_silence, wav_info
+from tomecast.chunking import split_sentences
 from tomecast.convert import convert_book, plan_chunks
 from tomecast.downloads import Cancelled
 from tomecast.engines import audiocpp, ming
-from tomecast.engines.audiocpp import AUDIOCPP_CPU, AUDIOCPP_VULKAN, EngineError
-from tomecast.engines.ming import AutoMing, MingServer
+from tomecast.engines.audiocpp import AUDIOCPP_CPU, AUDIOCPP_VULKAN, EngineError, KokoroServer
+from tomecast.engines.ming import AutoMing, MingServer, plain_marks
 from tomecast.manifest import ASSETS, MING_Q8, RECOGNISER
 from tomecast.readers import read_book
 from tomecast.speed import engine_speed
+from tomecast.spoken_check import spoken_words
 
 _DEVICES = json.dumps(
     {
@@ -156,7 +158,7 @@ def test_the_flow_steps_are_part_of_the_work_folder_key(monkeypatch: pytest.Monk
     five = ming.work_key("UK_George")
     assert "/flow=5-uniform/" in five
     monkeypatch.setattr(ming, "AUDIOCPP_MING_FLOW_STEPS", False)
-    assert ming.work_key("UK_George") == "ming/UK_George/flow=default/spoken-check=on"
+    assert ming.work_key("UK_George") == ("ming/UK_George/flow=default/spoken-check=on/marks=plain")
     assert ming.work_key("UK_George") != five
     assert ming.work_key("UK_George") != ming.work_key("US_Emma")
 
@@ -201,6 +203,146 @@ def test_all_of_the_speed_is_the_packagers_stretch(tmp_path: Path, fake_server: 
     assert engine.tempo == 0.5
     with pytest.raises(EngineError):
         engine.speed = 3.0
+
+
+# --- Rows of marks ------------------------------------------------------------------------
+
+# Forms Ming was heard to say as made-up words ("pond", "point point"), and what it's sent.
+_ROWS = [
+    ("He paused . . . then he went on.", "He paused … then he went on."),
+    ("He paused . . . . Then he went on.", "He paused … Then he went on."),
+    ("He paused\xa0.\xa0.\xa0. then he went on.", "He paused\xa0… then he went on."),
+    ("He paused\u2009.\u2009.\u2009. then.", "He paused\u2009… then."),
+    ("He stopped. . . . Then he went on.", "He stopped… Then he went on."),
+    ("She waited for him . . .", "She waited for him …"),
+    ("She waited for him. . . .", "She waited for him…"),
+    ("“Perhaps . . .” said the old man.", "“Perhaps …” said the old man."),
+    ("“Who . . . ?” he asked.", "“Who … ?” he asked."),
+    (". . . and then he went on.", "… and then he went on."),
+    ("He paused . . then.", "He paused … then."),
+    ("He paused..... then.", "He paused… then."),
+    ("He paused ... ... then.", "He paused … then."),
+    ("Total.....nine", "Total… nine"),
+    ("He paused …… then.", "He paused … then."),
+    ("He paused … … then.", "He paused … then."),
+    ("Rice,................... one dollar", "Rice, … one dollar"),
+    ("The additional......three hundred", "The additional… three hundred"),
+    ("Preface" + "." * 150 + "nine", "Preface… nine"),
+    ("For the poor" + " ." * 40 + " six thousand livres", "For the poor … six thousand livres"),
+    ("Pearlash ………………….", "Pearlash …"),
+    ("Name " + "_" * 90 + " and nothing else.", "Name … and nothing else."),
+    ("Dear Mister ____________,", "Dear Mister …,"),
+    ("He stopped ---------- and went on.", "He stopped … and went on."),
+    ("He stopped - - - - - and went on.", "He stopped … and went on."),
+    ("one half ————There are left", "one half …There are left"),
+    ("He paused————then he went on.", "He paused… then he went on."),
+    ("vivendo, —\ufeff—\ufeff— —\ufeff—\ufeff— manducando", "vivendo, … manducando"),
+    ("as ****\ufeff—And if", "as …And if"),
+    ("to **** *** ** *** ******?", "to …?"),
+    ("said my father, * * * * * *—nay", "said my father, …nay"),
+    ("Tea ········ two pence", "Tea … two pence"),
+    ("Tea • • • • two pence", "Tea … two pence"),
+    ("Total ==== nine", "Total … nine"),
+    ("Total == nine", "Total … nine"),
+    ("Total ~~~~~~ nine", "Total … nine"),
+    ("| one | | | | | | |", "| one …"),
+    ("Total ──────── nine", "Total … nine"),
+    ("│ one │ two │", "… one … two …"),
+    ("He paused─then he went on.", "He paused… then he went on."),
+    ("What?. . . No.", "What? … No."),
+    ("one hundred ” Seminary for missions", "one hundred” Seminary for missions"),
+    ("” For the poor . . . . fifty ”", "For the poor … fifty”"),
+    ("“You call that ‘strategy.’ ”", "“You call that ‘strategy.’”"),
+    ("Total ,,,,,, nine", "Total … nine"),
+    ("Total :::: nine", "Total … nine"),
+    ("Total ^^^^ nine", "Total … nine"),
+    ("Total #### nine", "Total … nine"),
+    ("Total >>>> nine", "Total … nine"),
+    ("Total //// nine", "Total … nine"),
+    ("Well, . . . no.", "Well, … no."),
+]
+
+
+@pytest.mark.parametrize(("written", "sent"), _ROWS)
+def test_marks_ming_says_as_words_are_sent_as_ones_it_reads_cleanly_and_no_word_changes(
+    written: str, sent: str
+) -> None:
+    assert plain_marks(written) == sent
+    assert spoken_words(sent) == spoken_words(written)
+    assert [c for c in sent if c.isalnum()] == [c for c in written if c.isalnum()]
+    # A row that ended a sentence still does.
+    assert len(split_sentences(sent)) == len(split_sentences(written))
+    assert plain_marks(sent) == sent
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Hello, Alice.",
+        "He paused … then he went on.",
+        "He paused... then. He paused .... Then. Wait...what? “Who...?” The additional....three",
+        "He paused.. then, and \ufeff...\ufeff so on.",
+        "Mr. J. R. R. Tolkien, of the U.S.A., paid 5.50.",
+        "“I’m a—I’m a—”",
+        "And when a village curate came to D——, the Bishop",
+        "a pause———then --- and - - - and *** and * * * and · · ·",
+        "Name ___ and | one | two | | |",
+        "a = b, about ~5, and/or, e.g. this",
+        "What?! No!!!! “‘Yes.’”",
+        "C++ and A++++, 5%%%%, @@@@",
+        "",
+    ],
+)
+def test_marks_ming_reads_cleanly_are_sent_as_written(text: str) -> None:
+    assert plain_marks(text) == text
+
+
+def test_only_mings_request_has_plain_marks(tmp_path: Path, fake_server: Path) -> None:
+    """The book's text, the pieces' names and Kokoro's request keep the marks as written."""
+    text = "He paused . . . then he went on. Name ____________ and nothing else."
+    path = build_epub(tmp_path / "s.epub", [Page("one.xhtml", f"<p>{text}</p>")], title="S")
+    book = read_book(path)
+    planned = [c for chunks in plan_chunks(book, ming.MAX_CHARS) for c in chunks]
+    written = [c.text for c in planned]
+    assert " ".join(written).endswith(text)
+
+    with _server(tmp_path, fake_server) as engine:
+        convert_book(book, engine, tmp_path / "s.m4b", workdir=tmp_path / "work")
+    assert _voiced(tmp_path) == [plain_marks(t) for t in written]
+    assert "He paused … then he went on." in _voiced(tmp_path)
+    kokoro = KokoroServer(tmp_path / "data", executable=fake_server, startup_timeout=20)
+    with kokoro:
+        convert_book(book, kokoro, tmp_path / "k.m4b", workdir=tmp_path / "kokoro")
+    assert _voiced(tmp_path)[len(written) :] == written
+    names = [
+        sorted(w.name for w in (tmp_path / d / "chunks").iterdir()) for d in ("work", "kokoro")
+    ]
+    assert names[0] == names[1]
+
+
+def test_marks_on_their_own_are_silence_not_a_made_up_word(
+    tmp_path: Path, fake_server: Path
+) -> None:
+    """The listen-back check splits a chunk it isn't happy with, and 40 characters of a long
+    row can be a piece of its own."""
+    with _server(tmp_path, fake_server) as engine:
+        for marks in ("_" * 40, ". . . .", "\u2026"):
+            engine.synthesize(marks, tmp_path / "out.wav")
+            assert is_silence(tmp_path / "out.wav")
+            assert wav_info(tmp_path / "out.wav").sample_rate == 44_100
+        engine.synthesize("I . . . .", tmp_path / "out.wav")
+    assert _voiced(tmp_path) == ["I \u2026"]
+
+
+def test_kokoro_gets_the_marks_as_written_after_a_takeover(
+    tmp_path: Path, fake_server: Path
+) -> None:
+    text = "He paused . . . then he went on."
+    engine = AutoMing(tmp_path / "data", executable=fake_server, use_gpu=False, startup_timeout=20)
+    engine._become_kokoro()
+    with engine:
+        engine.synthesize(text, tmp_path / "out.wav")
+    assert _voiced(tmp_path) == [text]
 
 
 # --- A whole book ----------------------------------------------------------------------
