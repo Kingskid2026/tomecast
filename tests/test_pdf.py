@@ -13,6 +13,7 @@ import time
 import unicodedata
 import zlib
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -32,10 +33,12 @@ from pdf_factory import (
     Line,
     PageBuilder,
     PdfPage,
+    ScanWord,
     Span,
     build_pdf,
     build_sample_book,
     justified_line,
+    ocr_layer,
     plain,
     spans,
     tex_spans,
@@ -9354,6 +9357,227 @@ def test_only_a_pdf_read_is_cancelled(tmp_path: Path) -> None:
 def test_a_missing_file_is_an_os_error(tmp_path: Path) -> None:
     with pytest.raises(OSError):
         read_pdf(tmp_path / "nowhere.pdf")
+
+
+# --- Scans with an earlier OCR's text --------------------------------------------------------
+
+SCANNED_LINES = (
+    "One dollar and eighty-seven cents. That was all. And",
+    "sixty cents of it was in pennies. Pennies saved one and",
+    "two at a time by bulldozing the grocer and the vegetable",
+    "man and the butcher until one's cheeks burned with the",
+    "silent imputation of parsimony that such close dealing",
+    "implied. Three times Della counted it. One dollar and",
+    "eighty-seven cents. And the next day would be Christmas.",
+    "There was clearly nothing to do but flop down on the",
+    "shabby little couch and howl. So Della did it. Which",
+    "instigates the moral reflection that life is made up of",
+    "sobs, sniffles, and smiles, with sniffles predominating.",
+)
+# How much wider or narrower than its font an OCR program draws each word, one after another.
+STRETCHES = (0.75, 0.42, 0.9, 0.6, 1.15, 0.5, 0.8)
+
+
+def _scanned_words(
+    lines: Sequence[str], *, x: float = 60.0, top: float = 560.0
+) -> list[tuple[float, float, list[ScanWord]]]:
+    """``lines`` as Tesseract writes them: one type size, and each word squeezed to fit."""
+    count = 0
+    result: list[tuple[float, float, list[ScanWord]]] = []
+    for number, line in enumerate(lines):
+        words = []
+        for word in line.split():
+            words.append(ScanWord(word, stretch=STRETCHES[count % len(STRETCHES)]))
+            count += 1
+        result.append((x, top - number * LEADING, words))
+    return result
+
+
+def _spoken(book: Book) -> str:
+    return "\n".join(text for chapter in clean(book).book.chapters for text in chapter.paragraphs)
+
+
+@pytest.mark.parametrize("rotate", [0, 90, 180, 270])
+@pytest.mark.parametrize("tilt", [0, 1, 2, 3.5, -2, -3.5, 8])
+def test_a_crooked_scans_squeezed_words_are_all_read_in_order(
+    tmp_path: Path, tilt: float, rotate: int
+) -> None:
+    """A page scanned a little crooked, with a text layer whose words are each squeezed to fit
+    the picture, as Tesseract draws them. PDFium's angle for a word squeezed to half its width
+    is twice the page's tilt, so "it", "in" and "all" were left out as sideways without a
+    warning. At 3.5 degrees a line ends over a line's height above where it starts."""
+    landscape = rotate in (90, 270)
+    width, height = (PAGE_HEIGHT, PAGE_WIDTH) if landscape else (PAGE_WIDTH, PAGE_HEIGHT)
+    lines = _scanned_words(SCANNED_LINES, top=height - 90)
+    page = ocr_layer(lines, tilt=tilt, rotate=rotate, width=width, height=height)
+
+    book = read_pdf(build_pdf(tmp_path / "scan.pdf", [page]))
+
+    assert _spoken(book) == " ".join(SCANNED_LINES)
+    assert book.warnings == ()
+
+
+@pytest.mark.parametrize("tilt", [0, 2, -3.5])
+def test_text_set_sideways_on_a_scan_is_still_left_out_and_named(
+    tmp_path: Path, tilt: float
+) -> None:
+    """A quarter turn is sideways, on a crooked page too: the page's text is read, and the page
+    is named for the text that's left out."""
+    page = ocr_layer(_scanned_words(SCANNED_LINES[:5]), tilt=tilt)
+    page.lines.append(
+        Line(410, 100, spans("The magi were wise men, wonderfully wise men."), 90 + tilt, True, 0.7)
+    )
+
+    book = read_pdf(build_pdf(tmp_path / "scan.pdf", [page]))
+
+    assert _spoken(book) == " ".join(SCANNED_LINES[:5])
+    assert book.warnings == (
+        "Text set sideways on page 1 is left out: Tomecast can't read sideways text yet.",
+    )
+    sideways = [ocr_layer(_scanned_words(SCANNED_LINES), tilt=90 + tilt) for _ in range(2)]
+    for page in sideways:
+        page.pictures.clear()  # or it's a scan with nothing to read
+    with pytest.raises(InvalidEbookError, match="has text set sideways"):
+        read_pdf(build_pdf(tmp_path / "sideways.pdf", sideways))
+
+
+def test_letters_set_at_a_slant_on_a_straight_page_stay_out_of_its_text(tmp_path: Path) -> None:
+    """A map's river has its name bent along it, each letter turned a little its own way. On a
+    page that isn't crooked, visible text at a slant is left out, as it was, and the page's
+    text doesn't move."""
+    builder = PageBuilder()
+    for lines in SECTIONS:
+        builder.paragraph(lines)
+    straight = read_pdf(build_pdf(tmp_path / "straight.pdf", [builder.page]))
+    for number, letter in enumerate("River"):
+        builder.page.lines.append(Line(200 + 9 * number, 300, spans(letter), 4 + number))
+
+    book = read_pdf(build_pdf(tmp_path / "map.pdf", [builder.page]))
+
+    assert book.raw == straight.raw
+
+
+def test_a_visible_page_set_crooked_is_read(tmp_path: Path) -> None:
+    """Some scans' text is drawn in ink, not over a picture. A page all of whose text is turned
+    the same few degrees is a crooked page, whatever it's drawn in."""
+    lines = [
+        (x, y, [replace(word, stretch=0.75) for word in words])
+        for x, y, words in _scanned_words(SCANNED_LINES)
+    ]
+    page = ocr_layer(lines, tilt=3.5)
+    page.lines = [replace(line, invisible=False) for line in page.lines]
+
+    book = read_pdf(build_pdf(tmp_path / "crooked.pdf", [page]))
+
+    assert _spoken(book).split() == " ".join(SCANNED_LINES).split()
+
+
+def _fitted_words(line: str, count: int) -> list[ScanWord]:
+    """A line as the Internet Archive writes it: each word in the type size that makes it as
+    wide as its picture, on a baseline of its own (lower if a letter reaches below it)."""
+    return [
+        ScanWord(
+            word,
+            size=BODY_SIZE * (0.7, 1.35, 1.0, 0.85, 1.2, 0.95, 1.05)[(count + number) % 7],
+            rise=-3.0 if any(letter in "gjpqy,;" for letter in word) else 0.0,
+        )
+        for number, word in enumerate(line.split())
+    ]
+
+
+def _fitted_page(
+    lines: Sequence[str], *, title: str | None = None, gap: float = 5.0, top: float = 560.0
+) -> PdfPage:
+    """A page of ``lines`` with an Internet Archive text layer, under ``title`` in bigger type
+    if there is one."""
+    layer = [(40.0, top - n * LEADING, _fitted_words(line, 3 * n)) for n, line in enumerate(lines)]
+    if title is not None:
+        size = 1.6 * BODY_SIZE
+        words = [ScanWord(word, size=size) for word in title.split()]
+        layer.insert(0, (120.0, top + 3 * LEADING, words))
+    return ocr_layer(layer, gap=gap)
+
+
+def test_uneven_sizes_in_an_ocr_layer_cut_no_sentence(tmp_path: Path) -> None:
+    """The Internet Archive gives each word of a scan a type size of its own, so a line's size
+    varies by a third or more. None of that is a heading, and no word goes to a line of its
+    own or out as a footnote's marker. The title over the first page, clearly bigger and set
+    apart from the text, still starts its chapter."""
+    half = len(SCANNED_LINES) // 2
+    pages = [
+        _fitted_page(SCANNED_LINES[:half], title="THE GIFT OF THE MAGI"),
+        _fitted_page(SCANNED_LINES[half:]),
+    ]
+
+    book = read_pdf(build_pdf(tmp_path / "archive.pdf", pages))
+
+    result = clean(book)
+    assert [chapter.title for chapter in result.book.chapters] == ["THE GIFT OF THE MAGI"]
+    assert not any(block.role is Role.HEADING for block in book.raw[0].blocks)
+    assert _spoken(book) == " ".join(SCANNED_LINES)
+    assert not [removed for removed in result.removed if removed.rule != "page-numbers"]
+
+
+def test_a_bigger_line_in_the_middle_of_a_sentence_is_text(tmp_path: Path) -> None:
+    """A line of an OCR layer that comes out half as big again (words in capitals do), between
+    two lines of its paragraph, isn't a heading: it's read in its sentence."""
+    lines = _scanned_words(SCANNED_LINES)
+    big = [replace(word, size=1.5 * BODY_SIZE, stretch=0.75) for word in lines[3][2]]
+    lines[3] = (*lines[3][:2], big)
+
+    book = read_pdf(build_pdf(tmp_path / "scan.pdf", [ocr_layer(lines)]))
+
+    assert [len(chapter.paragraphs) for chapter in book.chapters] == [1]
+    assert _spoken(book) == " ".join(SCANNED_LINES)
+
+
+def test_justified_words_in_an_ocr_layer_arent_a_tables_cells(tmp_path: Path) -> None:
+    """The words of a justified line in a narrow column stand over an em apart, so each is a
+    piece of its own, and three such lines line up like a table's rows. A table is left out,
+    so in an OCR layer a cell needs a wider gap."""
+    lines = _scanned_words(SCANNED_LINES[:3])
+    wide = ["it was a very odd old hat", "he had a pet cat to mind", "so I ate a big red bun"]
+    page = ocr_layer(lines)
+    rows = [(60.0, 500.0 - 14 * n, [ScanWord(w) for w in line.split()])
+            for n, line in enumerate(wide)]  # fmt: skip
+    page.lines += ocr_layer(rows, gap=1.3 * BODY_SIZE).lines
+    page.lines += ocr_layer(_scanned_words(SCANNED_LINES[3:], top=400)).lines
+
+    book = read_pdf(build_pdf(tmp_path / "scan.pdf", [page]))
+
+    expected = [*SCANNED_LINES[:3], *wide, *SCANNED_LINES[3:]]
+    assert _spoken(book).split() == " ".join(expected).split()
+    table = [(60.0, 500.0 - 14 * n, [ScanWord(f"{n}{m}.5") for m in range(4)]) for n in range(4)]
+    kept = read_pdf(build_pdf(tmp_path / "table.pdf", [ocr_layer(table, gap=60)]))
+    assert [block.role for block in kept.raw[0].blocks] == [Role.TABLE]
+
+
+def test_a_raised_number_in_an_ocr_layer_is_still_a_footnotes_marker(tmp_path: Path) -> None:
+    lines = _scanned_words(SCANNED_LINES[:3])
+    lines[1][2].append(ScanWord("2", size=0.6 * BODY_SIZE, rise=0.4 * BODY_SIZE))
+
+    book = read_pdf(build_pdf(tmp_path / "scan.pdf", [ocr_layer(lines, gap=3)]))
+
+    assert f"{MARKER_START}2{MARKER_END}" in book.raw[0].blocks[0].lines[1]
+    assert _spoken(book) == " ".join(SCANNED_LINES[:3])
+
+
+def test_the_same_sizes_in_ink_are_type_sizes(tmp_path: Path) -> None:
+    """Only an invisible layer's sizes are evened out. In a PDF made from digital text, a line
+    a fifth bigger than the body is a heading, and one half as big again starts a chapter."""
+    builder = PageBuilder()
+    builder.heading("The Gift of the Magi")
+    builder.paragraph(SECTIONS[0])
+    builder.gap(LEADING)
+    builder.line("The Shabby Little Couch", size=1.2 * BODY_SIZE)
+    builder.gap(LEADING)
+    builder.paragraph(SECTIONS[1])
+
+    book = read_pdf(build_pdf(tmp_path / "digital.pdf", [builder.page]))
+
+    assert [chapter.title for chapter in book.raw] == ["The Gift of the Magi"]
+    headings = [block.lines for block in book.raw[0].blocks if block.role is Role.HEADING]
+    assert headings == [("The Shabby Little Couch",)]
 
 
 # --- Choosing the reader -------------------------------------------------------------------------

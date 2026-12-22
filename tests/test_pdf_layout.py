@@ -28,8 +28,10 @@ from pdf_factory import (
     Line,
     PageBuilder,
     PdfPage,
+    ScanWord,
     build_pdf,
     build_sample_book,
+    ocr_layer,
     plain,
     tex_spans,
 )
@@ -1142,6 +1144,20 @@ def test_heron_keeps_every_sentence_of_the_sample_book(tmp_path: Path) -> None:
                 found = text.find(sentence, position)
                 assert found >= 0, f"missing or out of order: {sentence!r}"
                 position = found + len(sentence)
+
+
+def test_a_crooked_page_turned_back_straight_is_left_to_the_rules(tmp_path: Path) -> None:
+    """The model's boxes are on the page as it's drawn, and the characters of a crooked scan
+    are turned back straight, so the two wouldn't line up: the page doesn't go to the model."""
+    lines = [
+        (60.0, 560.0 - 14 * number, [ScanWord(word, stretch=0.7) for word in line.split()])
+        for number, line in enumerate(SECOND)
+    ]
+    path = build_pdf(tmp_path / "crooked.pdf", [ocr_layer(lines, tilt=3)])
+    book = read_pdf(path, layout=HeronLayout(FakeDetector([])))  # no boxes to hand out
+
+    assert book == read_pdf(path)
+    assert " ".join(book.chapters[0].paragraphs) == " ".join(SECOND)
 
 
 def test_a_confident_table_box_does_not_drop_the_text_box_under_it() -> None:

@@ -73,6 +73,10 @@ a stamp up every page's margin, or a figure's labels) are named in ``Book.warnin
 So is a page that lost its text (nothing on it, with a paragraph running on across it),
 which is what a damaged content stream looks like.
 
+The text of a page scanned a little crooked is turned back straight before anything else (see
+:func:`_straighten`), and the uneven type sizes in the invisible text an OCR program lays over
+a scan are evened out (see :func:`_even_out`), so they make no headings.
+
 Encrypted and damaged PDFs raise :class:`InvalidEbookError`, and so do PDFs whose pages are
 mostly set sideways. Scans (pages that are pictures with no text layer) raise
 :class:`~tomecast.readers.errors.ScannedPdfError`, unless their pages come already read by the
@@ -173,6 +177,12 @@ INDENT_EMS = 5.0  # a paragraph's first line is indented less than this; text se
 # is set narrower (beside a figure), or a quote
 LINE_NUMBER_STEP = 5  # line numbers not on every line come every fifth line (5, 10, 15)
 EVERY_LINE_RUN = 3  # line numbers on every line come at least this many in a row
+MAX_TILT = 10.0  # degrees: text turned less than this is a crooked scan's, more is sideways
+MIN_TILT = 0.3  # degrees: a page's text turned back is turned at least this far
+TILT_SLACK = 1.5  # degrees: text this near the page's tilt is turned as the page is
+TILTED_SHARE = 0.8  # a page is tilted if this much of its text is turned the same way
+HIDDEN_SHARE = 0.5  # a page's text is an earlier OCR's if more than this much is invisible
+HIDDEN_CELL_GAP_EMS = 2.0  # the gap between a table's cells in such text, wider than words'
 YEAR_LIKE = 1000  # a number this big may be a year, so it's held to more (see _counting_up)
 FULL_LINE = 0.8  # a line that reaches this share of the text's width across is a full line
 MARGIN_OPEN_RUNS = 64  # a margin with more lines than this within reach of each other at once
@@ -805,6 +815,10 @@ class _Char:
     # The space before it isn't in the PDF: PDFium made it up, for the gap after a much
     # bigger letter (see _free_drop_caps).
     space_made: bool = False
+    # How far the text it's in was turned anticlockwise, in radians, before the page's text was
+    # turned back straight (see _straighten). 0 if it wasn't.
+    tilt: float = 0.0
+    hidden: bool = False  # drawn invisible, as OCR programs lay text over a scan
 
 
 def _page_chars(
@@ -838,8 +852,14 @@ def _page_chars(
     symbol font's letter) are skipped too. If ``private`` is given, they're added to it, and
     if ``turned`` is, the sideways characters are, with a space before each that doesn't
     follow the last right away (after a space, a line break or upright text).
+
+    The text of a page scanned a little crooked is turned back straight (see
+    :func:`_straighten`), and the sizes in an earlier OCR's text are evened out (see
+    :func:`_even_out`).
     """
     chars: list[_Char] = []
+    middles: list[float] = []  # how high up the page the middle of each one's ink is
+    slants: list[bool] = []  # and whether it's visible text that PDFium doesn't call upright
     sideways = 0
     shown = _shown(rotation, width, height)
     turn = math.radians(rotation)
@@ -885,8 +905,9 @@ def _page_chars(
         if not text or text.isspace():
             space = True
             continue
-        # PDFium measures the angle clockwise, as /Rotate turns the page.
-        if not _upright(float(pdfium_c.FPDFText_GetCharAngle(textpage, index)) + turn):
+        placed = bool(pdfium_c.FPDFText_GetMatrix(textpage, index, matrix))
+        tilt = _text_tilt(textpage, index, matrix if placed else None, turn)
+        if tilt is None:
             sideways += 1
             if turned is not None:
                 turned.append(text if index == turned_end + 1 else " " + text)
@@ -905,7 +926,12 @@ def _page_chars(
         x1, y1 = shown(right.value, top.value)
         pen_x0, baseline = shown(origin_x.value, origin_y.value)
         size = float(pdfium_c.FPDFText_GetFontSize(textpage, index))
-        if pdfium_c.FPDFText_GetMatrix(textpage, index, matrix):
+        hidden = _is_hidden(textpage, index)
+        if placed and hidden:
+            # How tall the matrix makes it, not how wide: OCR programs squeeze or stretch each
+            # word across to fit the picture of it.
+            size *= math.hypot(matrix.c, matrix.d) or 1.0
+        elif placed:
             size *= math.sqrt(abs(matrix.a * matrix.d - matrix.b * matrix.c)) or 1.0
         if size <= 0:
             size = max(1.0, abs(y1 - y0))
@@ -929,13 +955,37 @@ def _page_chars(
             space_before=space,
             pen_x0=pen_x0,
             pen_x1=pen_x1,
+            tilt=tilt,
+            hidden=hidden,
         )
         if space and chars and chars[-1].size >= DROP_CAP_RATIO * size:
             char.space_made = pdfium_c.FPDFText_IsGenerated(textpage, index - 1) == 1
         if not (tex and chars and _tex_symbol(chars[-1], char)):
             chars.append(char)
+            middles.append((y0 + y1) / 2)
+            slants.append(
+                not hidden and not _upright(tilt) and not _pdfium_upright(textpage, index, turn)
+            )
         space = False
-    return _combine_accents(chars), sideways
+    if rotation in (90, 270):
+        width, height = height, width
+    if not _straighten(chars, middles, width / 2, height / 2):
+        chars, slanting = _without_slanting(chars, slants)
+        sideways += len(slanting)
+        if turned is not None:
+            turned.extend(" " * (not number or char.space_before) + char.text
+                          for number, char in enumerate(slanting))  # fmt: skip
+    chars = _combine_accents(chars)
+    _even_out(chars)
+    return chars, sideways
+
+
+def _is_hidden(textpage: Any, index: int) -> bool:
+    """Whether a character is drawn invisible."""
+    drawn = pdfium_c.FPDFText_GetTextObject(textpage, index)
+    return bool(drawn) and (
+        pdfium_c.FPDFTextObj_GetTextRenderMode(drawn) == pdfium_c.FPDF_TEXTRENDERMODE_INVISIBLE
+    )
 
 
 def _tex_symbol(previous: _Char, char: _Char) -> bool:
@@ -1068,10 +1118,33 @@ def _next_to(char: _Char, following: _Char) -> bool:
     )
 
 
-def _upright(angle: float) -> bool:
-    """Whether a character turned ``angle`` radians (clockwise) stands upright."""
-    angle %= 2 * math.pi
-    return not 0.05 < angle < 2 * math.pi - 0.05
+def _upright(angle: float, most: float = 0.05) -> bool:
+    """Whether text turned ``angle`` radians stands upright, or no more than ``most`` off."""
+    return abs(math.remainder(angle, 2 * math.pi)) <= most
+
+
+def _text_tilt(textpage: Any, index: int, matrix: Any, turn: float) -> float | None:
+    """How far a character is turned from upright, in radians (anticlockwise), on a page turned
+    ``turn`` radians clockwise to be read, or None if it's set sideways. ``matrix`` is its
+    matrix, or None if PDFium has none.
+
+    The way the text runs is the matrix's (a, b). PDFium's own angle, atan2(c, a), isn't: it
+    grows as a character is squeezed across, and OCR programs squeeze each word to fit the
+    picture of it. On a page scanned 2 degrees crooked it says 4 degrees for a word squeezed
+    to half its width. Up to MAX_TILT is a crooked scan's text, which is read. Text PDFium
+    calls upright is always read, whatever its matrix (one that slants, say).
+    """
+    if matrix is not None and (matrix.a or matrix.b):
+        tilt = math.remainder(math.atan2(matrix.b, matrix.a) - turn, 2 * math.pi)
+        if _upright(tilt, math.radians(MAX_TILT)):
+            return tilt
+    return 0.0 if _pdfium_upright(textpage, index, turn) else None
+
+
+def _pdfium_upright(textpage: Any, index: int, turn: float) -> bool:
+    """Whether a character stands upright by PDFium's angle, on a page turned ``turn`` radians
+    clockwise to be read. PDFium measures it clockwise too, as /Rotate turns the page."""
+    return _upright(float(pdfium_c.FPDFText_GetCharAngle(textpage, index)) + turn)
 
 
 def _reading_turn(textpage: Any, rotation: int) -> int:
@@ -1089,14 +1162,229 @@ def _reading_turn(textpage: Any, rotation: int) -> int:
     turn = math.radians(rotation)
     blank = {0xA0, *_HYPHEN_CODES, *_SKIPPED_CODES}  # and everything up to a space
     as_drawn = as_shown = 0
+    matrix = pdfium_c.FS_MATRIX()
     for index in range(textpage.count_chars()):
         code = int(pdfium_c.FPDFText_GetUnicode(textpage, index))
         if code <= 0x20 or code in blank:
             continue
-        angle = float(pdfium_c.FPDFText_GetCharAngle(textpage, index))
-        as_drawn += _upright(angle)
-        as_shown += _upright(angle + turn)
+        placed = matrix if pdfium_c.FPDFText_GetMatrix(textpage, index, matrix) else None
+        as_drawn += _text_tilt(textpage, index, placed, 0.0) is not None
+        as_shown += _text_tilt(textpage, index, placed, turn) is not None
     return 0 if as_drawn > as_shown else rotation
+
+
+def _straighten(chars: Sequence[_Char], middles: Sequence[float], x: float, y: float) -> bool:
+    """Turn a crooked page's text back straight, about the page's middle (``x``, ``y``).
+    Returns whether the page is crooked.
+
+    A page scanned 3 degrees crooked has lines that end a line's height above or below where
+    they start, so pieces of two lines may share a baseline. ``middles`` is how high up the
+    page the middle of each character's ink is. A page is crooked if at least TILTED_SHARE of
+    its characters are turned the same way, within TILT_SLACK degrees, by at least MIN_TILT.
+    Any other page's text stays where it is: a title set at a slant doesn't move the text.
+    """
+    tilt = statistics.median(char.tilt for char in chars) if chars else 0.0
+    slack = math.radians(TILT_SLACK)
+    same = sum(abs(char.tilt - tilt) <= slack for char in chars)
+    if abs(tilt) < math.radians(MIN_TILT) or same < TILTED_SHARE * len(chars):
+        return False
+    cos, sin = math.cos(tilt), math.sin(tilt)
+    for char, middle in zip(chars, middles, strict=True):
+        pen = char.x0 if char.pen_x0 is None else char.pen_x0
+        rise = (char.baseline - y) * sin
+        across = x + (middle - y) * sin
+        char.x0 = across + (char.x0 - x) * cos
+        char.x1 = across + (char.x1 - x) * cos
+        if char.pen_x0 is not None:
+            char.pen_x0 = x + (char.pen_x0 - x) * cos + rise
+        if char.pen_x1 is not None:
+            char.pen_x1 = x + (char.pen_x1 - x) * cos + rise
+        char.baseline = y + (char.baseline - y) * cos - (pen - x) * sin
+        char.tilt = tilt
+    return True
+
+
+def _without_slanting(
+    chars: Sequence[_Char], slants: Sequence[bool]
+) -> tuple[list[_Char], list[_Char]]:
+    """The characters of a page that isn't crooked, and those of them that are left out as
+    sideways: visible ones set at a slant of their own (``slants``: the letters of a river's
+    name bent along it on a map, a stamp). An earlier OCR's invisible text is always kept."""
+    kept: list[_Char] = []
+    slanting: list[_Char] = []
+    space = False
+    for char, slant in zip(chars, slants, strict=True):
+        if slant:
+            slanting.append(char)
+            space = space or char.space_before
+            continue
+        char.space_before = char.space_before or space
+        char.tilt, space = 0.0, False
+        kept.append(char)
+    return kept, slanting
+
+
+# Quote marks, and what OCR reads for them: they sit high on their line, and some OCR programs
+# give them a baseline up there.
+_HIGH_MARKS = frozenset("\"'*`^\u2018\u2019\u201c\u201d")
+# Characters that reach below the baseline: a word with one of them has the bottom of its box
+# for a baseline in some OCR programs' text.
+_LOW_LETTERS = frozenset("gjpqyQJ,;()[]{}|/$&_@")
+
+
+def _even_out(chars: Sequence[_Char]) -> None:
+    """Even out the type sizes and baselines in the invisible text an OCR program laid over a
+    scan, in place. Any other text stays as it is.
+
+    Such text is there to be searched, not seen. The Internet Archive's gives each word the
+    size that makes it as wide as its picture (5 to 11 points in one line of 8-point type) and
+    a baseline a little off its neighbours', and Tesseract gives each line a size a point or
+    two off. Read as type, a line or a word a little big would be a heading or a chapter in
+    the middle of a sentence, and a word a little high a line of its own.
+
+    So each line gets one size, the median of its characters', and one baseline. That size is
+    the page's usual one, too, unless it's clearly off: under 0.85 of it (small print), or at
+    least CHAPTER_RATIO times it on lines that stand apart as a heading does (see
+    :func:`_sets_apart`). A doubtful line is read as text. A small raised or lowered number
+    (a footnote's marker, a fraction) keeps its size and its place, and so does a large
+    initial at the start of a line.
+    """
+    if not chars or sum(char.hidden for char in chars) <= HIDDEN_SHARE * len(chars):
+        return
+    unit = statistics.median(char.size for char in chars)
+    lines = [_ScanLine(line) for line in _scan_lines(chars, unit)]
+    body = statistics.median(line.size for line in lines for _ in line.chars)
+    drops = [a.baseline - b.baseline for a, b in itertools.pairwise(lines)]
+    pitch = statistics.median([drop for drop in drops if 0.6 * unit < drop < 3 * unit] or [0.0])
+    big: list[int] = []  # lines in larger type, one right under the other
+    for index, line in enumerate(lines):
+        if line.size < CHAPTER_RATIO * body:
+            continue
+        big.append(index)
+        following = lines[index + 1] if index + 1 < len(lines) else None
+        if (
+            following is not None
+            and following.size >= CHAPTER_RATIO * body
+            and _right_under(line, following, pitch)
+        ):
+            continue
+        above = lines[big[0] - 1] if big[0] else None
+        if not _sets_apart([lines[number] for number in big], above, following, pitch):
+            for number in big:
+                lines[number].size = body
+        biggest = max(lines[number].size for number in big)
+        for number in big:  # one title's lines share a size
+            if lines[number].size * CHAPTER_RATIO > biggest:
+                lines[number].size = biggest
+        big = []
+    for line in lines:
+        if 0.85 * body <= line.size < CHAPTER_RATIO * body:
+            line.size = body
+        for char in line.own:
+            char.size, char.baseline = line.size, line.baseline
+
+
+def _scan_lines(chars: Sequence[_Char], unit: float) -> list[list[_Char]]:
+    """An OCR layer's characters as lines, or pieces of lines, in the order they're drawn. Each
+    goes on from the one before it: on about its baseline (a quote mark may be higher) and next
+    to it, with no column's gap between. ``unit`` is the page's usual type size."""
+    lines: list[list[_Char]] = []
+    level = 0.0  # the baseline of the line's last character that isn't a high mark
+    only_marks = False  # whether the line has nothing but high marks so far
+    for char in chars:
+        high = char.text in _HIGH_MARKS
+        if lines:
+            last = lines[-1][-1]
+            off = abs(char.baseline - level)
+            reach = (1.0 if high or only_marks else 0.6) * unit
+            if off < reach and -0.6 * unit < char.x0 - last.x1 < 3 * unit:
+                lines[-1].append(char)
+                if not high:
+                    level, only_marks = char.baseline, False
+                continue
+        lines.append([char])
+        level, only_marks = char.baseline, high
+    return lines
+
+
+class _ScanLine:
+    """A line of an OCR layer, with the one size and baseline its characters get (``own``: not
+    the small raised or lowered numbers in it, or a large initial)."""
+
+    def __init__(self, chars: list[_Char]) -> None:
+        self.chars = chars
+        self.size = statistics.median(char.size for char in chars)
+        words: list[list[_Char]] = []
+        for char in chars:
+            if not words or char.space_before or char.size != words[-1][-1].size:
+                words.append([])
+            words[-1].append(char)
+        level = [
+            char.baseline
+            for word in words
+            if not any(char.text in _LOW_LETTERS or char.text in _HIGH_MARKS for char in word)
+            for char in word
+        ]
+        self.baseline = statistics.median(level or [char.baseline for char in chars])
+        self.own = [
+            char
+            for number, word in enumerate(words)
+            if not self._apart(word, first=number == 0)
+            for char in word
+        ]
+        self.text = "".join(" " * char.space_before + char.text for char in chars).strip()
+
+    def _apart(self, word: Sequence[_Char], *, first: bool) -> bool:
+        size, off = word[0].size, word[0].baseline - self.baseline
+        if first and len(word) == 1 and word[0].text.isalpha():
+            return size >= DROP_CAP_RATIO * self.size
+        number = all(char.text.isdigit() for char in word)
+        return number and size <= 0.8 * self.size and not -0.15 <= off / self.size <= 0.25
+
+
+def _right_under(above: _ScanLine, line: _ScanLine, pitch: float) -> bool:
+    """Whether ``line`` is right under ``above``, no further than the page's lines are."""
+    size = max(above.size, line.size)
+    return 0 < above.baseline - line.baseline <= max(1.25 * pitch, 1.5 * size)
+
+
+def _sets_apart(
+    lines: Sequence[_ScanLine], above: _ScanLine | None, below: _ScanLine | None, pitch: float
+) -> bool:
+    """Whether ``lines``, larger type in an OCR layer, one right under the other, are a heading
+    for sure, given the lines before and after them.
+
+    A heading starts with a word, not in lowercase, and not with a quote mark (speech). It
+    isn't in the run of the text: not with lines right above and right below it, nor right
+    under a line that doesn't end a sentence, nor right over one that starts with a lowercase
+    word, nor right over or under a line while it ends in a stop or a comma, as text does."""
+    text = " ".join(line.text for line in lines)
+    if is_chapter_heading(text) or is_chapter_heading(lines[0].text):
+        return True
+    word = _LETTER_RUN.search(text)
+    if (
+        _TITLE_WORD.search(text) is None
+        or word is None
+        or word.group().islower()
+        or text[0] in _HIGH_MARKS
+    ):
+        return False
+    under = above is not None and _snug(above, lines[0], pitch)
+    over = below is not None and _snug(lines[-1], below, pitch)
+    if under and over:
+        return False
+    if under and above is not None and not _SENTENCE_END.search(above.text):
+        return False
+    if over and below is not None:
+        start = _LETTER_RUN.search(below.text)
+        if start is not None and start.group().islower():
+            return False
+    return not ((under or over) and text.endswith((".", ",", ";", "-")))
+
+
+def _snug(above: _ScanLine, line: _ScanLine, pitch: float) -> bool:
+    """Whether two lines are as close as the lines of a paragraph."""
+    return 0 < above.baseline - line.baseline <= 1.25 * pitch
 
 
 def _shown(
@@ -2137,11 +2425,12 @@ def _use_layout(
 ) -> None:
     """Lay the pages out again with the AI pass (``layout``), but the pages read by OCR and
     those it leaves to the rules. A page read turned (a pdflscape landscape page) is the
-    rules' too: the pass gives its boxes as the page is drawn, and the rules' characters are
-    turned with it."""
+    rules' too, and so is one whose text was turned back straight (a crooked scan, see
+    :func:`_straighten`): the pass gives its boxes as the page is drawn, and the rules'
+    characters are turned."""
     left_out = _left_out(document, pages, body)
     for page in pages:
-        if page.scanned or page.rotation or not page.read:
+        if page.scanned or page.rotation or not page.read or page.read[0].tilt:
             continue
         if cancelled is not None and cancelled():
             raise Cancelled
@@ -3322,8 +3611,12 @@ def _table_rows(lines: Sequence[_Line], lined: _Lined | None = None) -> list[lis
     in it. They're left in the rows, so the page is laid out as it would be without them,
     and are moved to their paragraphs once its blocks have their roles (see
     :func:`_read_lined`).
+
+    In an earlier OCR's text over a scan, the words of a justified line stand so far apart
+    that each may be a piece of its own, and a table is left out: there only a gap wider than
+    those (see :func:`_cell_count`) sets a cell apart.
     """
-    rows = [line.segments for line in lines if len(line.segments) >= 3]
+    rows = [line.segments for line in lines if _cell_count(line.segments) >= 3]
     if len(rows) < 3:
         return []
     runs: list[list[list[_Segment]]] = []
@@ -3359,6 +3652,22 @@ def _table_rows(lines: Sequence[_Line], lined: _Lined | None = None) -> list[lis
         if cells:
             table.extend(_table_rows(_group_lines(cells)))
     return table
+
+
+def _cell_count(segments: Sequence[_Segment]) -> int:
+    """How many cells a line may have: its pieces, but in an earlier OCR's text only those with
+    a gap of HIDDEN_CELL_GAP_EMS or more between them."""
+    if len(segments) < 3 or not _is_hidden_text(segments):
+        return len(segments)
+    return 1 + sum(
+        after.x0 - before.x1 >= HIDDEN_CELL_GAP_EMS * max(before.size, after.size)
+        for before, after in itertools.pairwise(segments)
+    )
+
+
+def _is_hidden_text(segments: Sequence[_Segment]) -> bool:
+    """Whether a line is from an invisible text layer, as OCR programs lay over a scan."""
+    return any(char.hidden for segment in segments for char in segment.chars[:1])
 
 
 def _lines_up(above: Sequence[_Segment], row: Sequence[_Segment]) -> bool:
@@ -4298,7 +4607,9 @@ def _is_bare_numeral(block: _PageBlock) -> bool:
 def _is_heading(block: _PageBlock, body: float) -> bool:
     if len(block.lines) > 4 or len(block.text) > 200:
         return False
-    if block.size >= HEADING_RATIO * body or block.centred:
+    # An earlier OCR's sizes are only near the type's (see _even_out), from page to page too.
+    hidden = _is_hidden_text(block.lines[0].segments)
+    if block.size >= (CHAPTER_RATIO if hidden else HEADING_RATIO) * body or block.centred:
         return True
     return len(block.lines) == 1 and is_chapter_heading(block.text)
 
