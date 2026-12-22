@@ -316,6 +316,34 @@ def test_the_reader_returns_plain_text_and_names_markup_it_cannot_read(
     assert result.problem == "it wrote formula markup that couldn't be turned into words (\\Wobble)"
 
 
+def test_the_reader_returns_a_table_as_plain_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No tag of the model's table markup reaches the voice, and LaTeX in a cell is read. The
+    tags aren't text, so what the model wrote is measured without them."""
+    pieces = json.dumps(["<otsl><fcel>Ha", "y<ecel><fcel>\\(\\frac{1}{2}\\)<n", "l></otsl>"])
+    with _reader(tmp_path, monkeypatch, FAKE_PIECES=pieces) as server:
+        result = LlamaOcrReader(server).read(CROP, max_tokens=64, temperature=0.0, guard=_never)
+    assert (result.text, result.problem) == ("Hay, \u00bd.", None)
+    assert result.written == len("Hay, \\(\\frac{1}{2}\\).")
+    pieces = json.dumps(["<fcel>Hay<zcel>", "Oats<nl>"])
+    with _reader(tmp_path, monkeypatch, FAKE_PIECES=pieces) as server:
+        result = LlamaOcrReader(server).read(CROP, max_tokens=64, temperature=0.0, guard=_never)
+    assert (result.text, result.written) == ("Hay, Oats.", 0)
+    assert result.problem == "it wrote table markup that isn't known (<zcel>)"
+
+
+def test_a_row_of_blank_cells_isn_t_a_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Thirty blank cells are 180 characters of one repeated tag. The tags aren't text: the
+    guard sees a mark for each, and doesn't count them toward what the box can hold."""
+    pieces = json.dumps(["<fcel>Hay", *["<ecel>"] * 30, "<nl><fcel>Oats<nl>"])
+    with _reader(tmp_path, monkeypatch, FAKE_PIECES=pieces) as server:
+        result = LlamaOcrReader(server).read(
+            CROP, max_tokens=4096, temperature=0.0, guard=lambda text: loop_reason(text, 60)
+        )
+    assert (result.text, result.stopped) == ("Hay.\nOats.", None)
+
+
 # What the review of the first version found, each against the eSpeak Tomecast ships
 # (tests/test_espeak_marks.py measures them).
 SAID_IN_WORDS = [

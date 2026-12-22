@@ -30,10 +30,12 @@ from pdf_factory import (
     spans,
     wrap,
 )
+from table_pictures import drawn_table
 
 from tomecast.book import MARKER_END, MARKER_START, Band, Role
 from tomecast.cleanup import CleanupOptions, clean
 from tomecast.ocr_latex import plain_text, raised_as_text
+from tomecast.ocr_tables import plain_rows
 from tomecast.readers.errors import InvalidEbookError, ScannedPdfError
 from tomecast.readers.pdf import read_pdf
 from tomecast.readers.pdf_layout import Label, Region, label_role
@@ -67,6 +69,7 @@ from tomecast.readers.scanned import (
     ScannedPage,
     ScannedText,
     Survey,
+    TableLeast,
     TimeLeft,
     _page_to_pixel,
     _split,
@@ -181,6 +184,24 @@ class LatexReader(FakeReader):
         plain = plain_text(result.text)
         written = len(result.text.strip()) if plain.text != result.text else 0
         return replace(result, text=plain.text, problem=plain.problem, written=written)
+
+
+class TableReader(LatexReader):
+    """A :class:`LatexReader` whose replies go through plain_rows first, as LlamaOcrReader's
+    do."""
+
+    def read(
+        self,
+        crop: Crop,
+        *,
+        max_tokens: int,
+        temperature: float,
+        guard: Callable[[str], str | None],
+    ) -> ReadResult:
+        rows = plain_rows(self.replies[0])
+        self.replies[0] = rows.text
+        result = super().read(crop, max_tokens=max_tokens, temperature=temperature, guard=guard)
+        return replace(result, problem=rows.problem or result.problem)
 
 
 class FakeDetector:
@@ -791,6 +812,176 @@ def test_a_doubt_after_a_loop_or_in_a_half_is_named() -> None:
     text, _, attempts, problem = read_block(reader, image, box, 500)
     assert (text, attempts) == ("One dollar Wobble and\neighty-seven cents.", 4)
     assert problem is not None and "\\Wobble" in problem
+
+
+# --- Tables: every row printed is read, or the page is named ----------------------------------
+
+# A ruled table with blank cells, as MiniCPM-OCR stopped early in ("Day Oats Hay Coal / Monday
+# 4<ecel><ecel>", and nothing for the other days).
+_LEDGER = [
+    ["Day", "Oats", "Hay", "Coal"],
+    ["Monday", "14", "", ""],
+    ["Tuesday", "", "22", ""],
+    ["Wednesday", "", "", "7"],
+    ["Thursday", "", "5", ""],
+    ["Friday", "3", "", ""],
+]
+_LEDGER_ROWS = [
+    "Day, Oats, Hay, Coal.",
+    "Monday, 14.",
+    "Tuesday, 22.",
+    "Wednesday, 7.",
+    "Thursday, 5.",
+    "Friday, 3.",
+]
+
+
+def _marked(lines: Sequence[Sequence[str]]) -> str:
+    """``lines`` of cells as the model writes a table."""
+    rows = "".join(
+        "".join(f"<fcel>{cell}" if cell else "<ecel>" for cell in line) + "<nl>" for line in lines
+    )
+    return f"<otsl>{rows}</otsl>"
+
+
+def _table_image(lines: Sequence[Sequence[str]], *, ruled: bool = True) -> PageImage:
+    """A drawn table with the margin a box is cut with around it."""
+    margin = round(CROP_MARGIN * RENDER_SCALE)
+    rows = drawn_table(lines, ruled=ruled)
+    side, above = "." * margin, ["." * (len(rows[0]) + 2 * margin)] * margin
+    return _image([*above, *(side + row + side for row in rows), *above])
+
+
+def _read_table(
+    image: PageImage, replies: Sequence[str]
+) -> tuple[str, int, str | None, TableReader]:
+    reader = TableReader(replies)
+    box = (0, 0, image.width, image.height)
+    text, _, attempts, problem = read_block(reader, image, box, 2000, TableLeast(1))
+    return text, attempts, problem, reader
+
+
+def test_a_table_read_whole_is_read_once() -> None:
+    text, attempts, problem, _ = _read_table(_table_image(_LEDGER), [_marked(_LEDGER)])
+    assert (text.split("\n"), attempts, problem) == (_LEDGER_ROWS, 1, None)
+
+
+@pytest.mark.parametrize("kept", [1, 2, 4, 5])
+def test_a_table_read_short_is_read_again(kept: int) -> None:
+    replies = [_marked(_LEDGER[:kept]), _marked(_LEDGER)]
+    text, attempts, problem, reader = _read_table(_table_image(_LEDGER), replies)
+    assert (text.split("\n"), attempts, problem) == (_LEDGER_ROWS, 2, None)
+    assert [call[2] for call in reader.calls] == [0.0, RETRY_TEMPERATURE]
+
+
+def test_a_table_read_short_twice_is_read_in_halves() -> None:
+    short = _marked(_LEDGER[:2])
+    replies = [short, short, _marked(_LEDGER[:3]), _marked(_LEDGER[3:])]
+    text, attempts, problem, _ = _read_table(_table_image(_LEDGER), replies)
+    assert (text.split("\n"), attempts, problem) == (_LEDGER_ROWS, 4, None)
+
+
+def test_a_table_s_half_read_short_is_split_once_more() -> None:
+    short = _marked(_LEDGER[:2])
+    first, last = _marked(_LEDGER[:3]), _marked(_LEDGER[3:4])
+    quarters = [_marked(_LEDGER[3:5]), _marked(_LEDGER[5:])]
+    image = _table_image(_LEDGER)
+    text, attempts, problem, reader = _read_table(image, [short, short, first, last, *quarters])
+    assert not reader.replies and attempts == 6 <= MOST_READS
+    assert (text.split("\n"), problem) == (_LEDGER_ROWS, None)
+
+
+def test_a_table_that_stays_short_keeps_its_most_text_and_its_page_is_named() -> None:
+    short = _marked(_LEDGER[:2])
+    replies = [short, short, _marked(_LEDGER[:3]), *[_marked(_LEDGER[3:4])] * 3]
+    text, attempts, problem, _ = _read_table(_table_image(_LEDGER), replies)
+    assert text.split("\n")[:4] == _LEDGER_ROWS[:4] and attempts <= MOST_READS
+    assert problem is not None and "table" in problem
+    table = _block(text, label=Label.TABLE, role=Role.TABLE, problem=problem)
+    with pytest.raises(OcrProblem, match=r"page 3\).*left out part of a table") as caught:
+        ScannedText({2: ScannedPage(2, (table,))})
+    assert caught.value.pages == (2,)
+
+
+def test_a_table_whose_cells_run_over_several_lines_is_not_flagged() -> None:
+    """The rows printed are three and the lines eight: all the letters are there."""
+    printed = [
+        ["Type", "Change", "Location"],
+        ["Editorial", "Added definitions", "Appendix A"],
+        ["", "for processing", ""],
+        ["", "and predictability", ""],
+        ["Substantive", "Clarified", "Figures 6-1,"],
+        ["", "flowcharts for", "6-2, and 6-3"],
+        ["", "xAL selection", ""],
+    ]
+    reply = (
+        "<otsl><fcel>Type<fcel>Change<fcel>Location<nl><fcel>Editorial<fcel>Added definitions "
+        "for processing and predictability<fcel>Appendix A<nl><fcel>Substantive<fcel>Clarified "
+        "flowcharts for xAL selection<fcel>Figures 6-1, 6-2, and 6-3<nl></otsl>"
+    )
+    for ruled in (True, False):
+        text, attempts, problem, _ = _read_table(_table_image(printed, ruled=ruled), [reply])
+        assert (attempts, problem) == (1, None)
+        assert text.split("\n") == [
+            "Type, Change, Location.",
+            "Editorial, Added definitions for processing and predictability, Appendix A.",
+            "Substantive, Clarified flowcharts for xAL selection, Figures 6-1, 6-2, and 6-3.",
+        ]
+
+
+def test_thin_type_that_fades_in_a_scan_is_not_flagged() -> None:
+    """Each letter's middle is paler than a line's ink, but not a table's: at a line's ink every
+    letter would be two, and a table read whole would seem to be half there."""
+    image = _table_image(_LEDGER, ruled=False)
+    solid, faded = bytes(3) * 6, bytes(3) * 2 + bytes([165]) * 6 + bytes(3) * 2
+    faint = replace(image, pixels=image.pixels.replace(solid, faded), ink=153)  # 60% of white
+    assert faint.pixels != image.pixels
+    assert _read_table(faint, [_marked(_LEDGER)])[1:3] == (1, None)
+    assert _read_table(faint, [_marked(_LEDGER[:2]), _marked(_LEDGER)])[1:3] == (2, None)
+
+
+def test_only_a_table_s_letters_are_counted() -> None:
+    """A box of text is held against its least, as before: a paragraph's ink isn't counted."""
+    image = _table_image(_LEDGER, ruled=False)
+    box = (0, 0, image.width, image.height)
+    reader = TableReader(["Day Oats Hay Coal"])
+    assert read_block(reader, image, box, 2000, 5) == ("Day Oats Hay Coal", 2.0, 1, None)
+    for label in Label:
+        least = fewest_chars(Region(label, 0.9, 100, 300, 260, 516), 6, 8.0, 6.0)
+        tables = {Label.TABLE, Label.DOCUMENT_INDEX, Label.FORM, Label.KEY_VALUE_REGION}
+        assert isinstance(least, TableLeast) == (label in tables)
+
+
+def test_a_page_s_table_read_short_is_named_and_no_tag_is_spoken(tmp_path: Path) -> None:
+    """Through read_page: a table of six lines of eighteen letters, read whole, then one that
+    stops after a row however often it's read."""
+    days = ["Mondays", "Tuesday", "Friday2", "Sundays", "Monday2", "Sunday2"]
+    rows = [f"<fcel>{day}<ecel><ecel><fcel>of appendix A<ecel><nl>" for day in days]
+    region = Region(Label.TABLE, 0.9, 50, 410, 220, 512)
+    builder = PageBuilder().ink_lines(6, y=500, x=54, marks=18)
+    path = build_pdf(tmp_path / "table.pdf", [builder.page])
+    document = pdfium.PdfDocument(path)
+    try:
+        whole = read_page(document, 0, FakeDetector([[region]]), TableReader(["".join(rows)]))
+        short = read_page(document, 0, FakeDetector([[region]]), TableReader(rows[:1] * 8))
+    finally:
+        document.close()
+    assert whole.problem is None and len(whole.blocks) == 1
+    assert whole.blocks[0].text == "\n".join(f"{day}, of appendix A." for day in days)
+    assert short.problem is not None and "part of a table" in short.problem
+    with pytest.raises(OcrProblem, match=r"page 1\)"):
+        ScannedText({0: short})
+    scan = build_pdf(tmp_path / "scan.pdf", [_scan()])
+    spoken = _spoken(scan, ScannedText({0: whole}))
+    assert "<" not in spoken
+    assert all(f"{day}, of appendix A." in spoken for day in days)
+
+
+def test_markup_the_table_format_doesn_t_have_flags_the_box() -> None:
+    reply = _marked(_LEDGER).replace("<fcel>22", "<bcel>22")
+    text, attempts, problem, _ = _read_table(_table_image(_LEDGER), [reply])
+    assert (text.split("\n"), attempts) == (_LEDGER_ROWS, 1)
+    assert problem == "it wrote table markup that isn't known (<bcel>)"
 
 
 def test_header_and_footer_lines_with_markup_left_are_read_on_their_own() -> None:
@@ -2305,6 +2496,33 @@ def test_a_cached_page_with_latex_in_it_is_spoken_without_it(tmp_path: Path) -> 
     _put_as_an_older_build(tmp_path / "cache", looped)
     again = cache.get(7)
     assert again is not None and again.problem == "it kept repeating"
+
+
+def test_a_cached_page_with_table_markup_is_spoken_without_it(tmp_path: Path) -> None:
+    """A page saved by a build that left the model's table tags in, whether or not that build
+    turned LaTeX into plain text. NIST SP 800-63-3's abbreviations and its table of levels."""
+    folder = tmp_path / "cache"
+    cache = OcrCache(folder, "key")
+    terms = "Abbreviation\tTerm<nl>>N/A\tNot Applicable<nl>>OMB\tOffice of Management<nl>"
+    levels = "Personal Safety<fcel>N/A<fcel>\\(\\frac{1}{2}\\)<nl>"
+    _put_as_an_older_build(folder, ScannedPage(4, (_block(terms), _block(levels)), seconds=3.0))
+    loaded = cache.get(4)
+    assert loaded is not None and loaded.problem is None and loaded.seconds == 3.0
+    assert [block.text for block in loaded.blocks] == [
+        "Abbreviation, Term.\nN/A, Not Applicable.\nOMB, Office of Management.",
+        "Personal Safety, N/A, \u00bd.",
+    ]
+    # Saved by a build that read the LaTeX already: it isn't read as LaTeX a second time.
+    cost = "<fcel>Hay<fcel>$x$ and $y$<nl><fcel>Oats<zcel>5<nl>"
+    data = {**ScannedPage(5, (_block(cost),)).to_json(), "plain_text": True}
+    (folder / "page-00006.json").write_text(json.dumps(data), "utf-8")
+    loaded = cache.get(5)
+    assert loaded is not None and loaded.blocks[0].text == "Hay, $x$ and $y$.\nOats, 5."
+    assert loaded.problem == "it wrote table markup that isn't known (<zcel>)"
+    # Saved by this build: a tag in it is a word the book prints, and stays.
+    printed = ScannedPage(6, (_block("Write x<fcel>y for a cell."),))
+    cache.put(printed)
+    assert OcrCache(folder, "key").get(6) == printed
 
 
 def _put_as_an_older_build(folder: Path, page: ScannedPage) -> None:

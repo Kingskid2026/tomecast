@@ -32,7 +32,9 @@ A scanned PDF's pages are pictures. Tomecast reads them like this:
    shorter than the box's printed lines (:func:`fewest_chars`) means the model stopped early:
    the lines are counted and measured from the ink (:func:`printed_lines`), and a reply for a
    box of many lines must get past about the first third of them. An empty reply for a box
-   with printed lines (a heading, say) fails too.
+   with printed lines (a heading, say) fails too. A table is mostly white, so its letters are
+   counted from the ink instead (:mod:`tomecast.readers.table_check`), and a reply without
+   some of its rows or cells fails.
    Either way the box is read again at a raised temperature; if that fails too, the box is
    split at its emptiest row and each half is read. If that fails as well, the block keeps
    the most text it got and the page is flagged: :class:`ScannedText` refuses flagged pages
@@ -86,6 +88,7 @@ import pypdfium2.raw as pdfium_c
 from tomecast.book import MARKER_END, MARKER_START, Band, Role
 from tomecast.cleanup import carries_on
 from tomecast.ocr_latex import plain_text, raised_as_text
+from tomecast.ocr_tables import plain_rows
 from tomecast.readers.errors import InvalidEbookError
 from tomecast.readers.pdf import (
     _SECTION_NUMBER,
@@ -104,6 +107,8 @@ from tomecast.readers.pdf_layout import (
     label_role,
     reading_order,
 )
+from tomecast.readers.table_check import INK as TABLE_INK
+from tomecast.readers.table_check import printed_letters, table_short
 from tomecast.textprep_en import ROMAN_PATTERN, roman_value
 
 RENDER_SCALE = 2.0  # pixels per point (144 dpi), as MiniCPM-OCR's own tools draw PDF pages
@@ -197,8 +202,9 @@ CUT_THROUGH_LINES = (
 INK_SHARE = 0.6  # a pixel is ink if it's darker than this share of the paper's brightness
 LIVE_AFTER = 2  # pages read before the time left comes from this machine's own timing
 # Cache key: bump it when reading changes (9: left-out lines, repeats; 10: twin boxes read
-# once, MiniCPM-OCR's no-text mark never kept as text).
-PIPELINE_VERSION = "10"
+# once, MiniCPM-OCR's no-text mark never kept as text; 11: table markup turned into rows, and
+# tables checked for the letters printed in them).
+PIPELINE_VERSION = "11"
 # Paragraphs in a column are read as one box up to this many square points: about a million
 # pixels at 144 dpi, within the nine tiles of about 448 x 448 MiniCPM-OCR cuts a picture
 # into, so the text isn't shrunk. Measured on a 1906 book: the same accuracy as box by box,
@@ -219,8 +225,8 @@ class OcrUnavailable(RuntimeError):
 
 class OcrProblem(InvalidEbookError):
     """Some pages couldn't be read cleanly (the model kept repeating itself on them, or
-    stopped before the end of a box, or a layout box cut its lines short, or it wrote formula
-    markup that couldn't be turned into words)."""
+    stopped before the end of a box, or left out part of a table, or a layout box cut its lines
+    short, or it wrote formula or table markup that couldn't be turned into words)."""
 
     def __init__(self, message: str, pages: Sequence[int]) -> None:
         super().__init__(message)
@@ -635,10 +641,11 @@ class ReadResult:
     # couldn't turn into words). Reading again wouldn't settle it, and could come back worse
     # with nothing to show it, so the text is kept and its page named.
     problem: str | None = None
-    # How many characters the model wrote, if the reader changed its text (it turned formula
-    # markup into plain text), else 0. A read is measured against its box's least on what the
-    # model wrote (:func:`short_reason`): markup that became fewer words isn't a read that
-    # stopped early, which would be read again and could be replaced with nothing to show it.
+    # How many characters the model wrote, table markup aside, if the reader changed its text
+    # (it turned formula markup into plain text), else 0. A read is measured against its box's
+    # least on what the model wrote (:func:`short_reason`): markup that became fewer words
+    # isn't a read that stopped early, which would be read again and could be replaced with
+    # nothing to show it.
     written: int = 0
 
 
@@ -670,6 +677,16 @@ _SPARSE = frozenset({Label.TABLE, Label.DOCUMENT_INDEX, Label.FORMULA})
 _RUNNING = frozenset({Label.TEXT, Label.LIST_ITEM, Label.FOOTNOTE, Label.ORPHAN})
 
 
+# The boxes that hold a table, whose letters are counted (:class:`TableLeast`).
+_TABLES = frozenset({Label.TABLE, Label.DOCUMENT_INDEX, Label.FORM, Label.KEY_VALUE_REGION})
+
+
+class TableLeast(int):
+    """The fewest characters a reply for a table should have (:func:`fewest_chars`). A table is
+    mostly white, so that's no more than a heading and a row, and :func:`read_block` also holds
+    the reply against the letters printed in the box (:mod:`tomecast.readers.table_check`)."""
+
+
 def fewest_chars(region: Region, lines: int, line_height: float, full: float) -> int:
     """The fewest characters a reply for ``region`` should have. ``lines``, ``line_height``
     (points) and ``full`` (full lines) are the box's printed lines as :func:`printed_lines`
@@ -677,8 +694,14 @@ def fewest_chars(region: Region, lines: int, line_height: float, full: float) ->
 
     Fewer means the model stopped early and text is missing (see :data:`SHORT_SHARE`). A box
     with printed lines too short to tell how much they hold (a heading, a page number) should
-    still have something: 1. A box with none (or only a rule) may have nothing: 0.
+    still have something: 1. A box with none (or only a rule) may have nothing: 0. A table's
+    is a :class:`TableLeast`.
     """
+    least = _fewest_chars(region, lines, line_height, full)
+    return TableLeast(least) if region.label in _TABLES else least
+
+
+def _fewest_chars(region: Region, lines: int, line_height: float, full: float) -> int:
     if lines <= 0 or line_height < SHORT_LINE:
         return 0
     span = full * (region.x1 - region.x0) / line_height  # printed text, in line heights
@@ -703,6 +726,16 @@ def short_reason(text: str, least: int, written: int = 0) -> str | None:
     if not written:
         return "it read nothing in a box with printed lines"
     return f"it stopped early ({written} characters for a box that should hold {least} or more)"
+
+
+def table_reason(image: PageImage, box: Box, text: str) -> str | None:
+    """Why ``text``, read in the table in ``box`` (pixels), is missing some of the letters
+    printed there, or ``None`` (:func:`~tomecast.readers.table_check.table_short`)."""
+    x0, y0, x1, y1 = image.clamp(box)
+    table = _ink_table(min(255, round(image.ink * TABLE_INK / INK_SHARE)))
+    starts = range(y0 * image.stride + 1, y1 * image.stride + 1, image.stride)  # green
+    rows = [image.pixels[at + x0 * 3 : at + x1 * 3 : 3].translate(table) for at in starts]
+    return table_short(raised_as_text(text), printed_letters(rows, image.scale))
 
 
 def loop_reason(text: str, limit: int) -> str | None:
@@ -785,7 +818,9 @@ def read_block(
     attempts, problem).
 
     A read fails if the loop guard stopped it, or if it has fewer than ``least`` characters
-    (:func:`fewest_chars`): the model stopped before the end of the box. MiniCPM-OCR's mark
+    (:func:`fewest_chars`): the model stopped before the end of the box. A read of a table
+    (``least`` is a :class:`TableLeast`) also fails if letters or rows printed in the box are
+    missing from it (:func:`table_reason`). MiniCPM-OCR's mark
     for no text is taken out of every reply first (:func:`without_no_text_mark`), so a reply
     that is only the mark is an empty one, and fails as one does. 1. Greedy
     (temperature 0). 2. Again at :data:`RETRY_TEMPERATURE`. 3. The box split in two at its
@@ -793,7 +828,8 @@ def read_block(
     (:func:`_read_halves`): both halves are always read, so a half that loops (a refrain the
     book really repeats) can't lose the other half's text. A half that loops is split once
     more if it holds two lines or more, and each quarter read greedy; a quarter that still
-    loops, or a half of one line, is cut back to one copy of what it repeats. Each half must
+    loops, or a half of one line, is cut back to one copy of what it repeats. So is a table's
+    half with text missing. Each half must
     hold its share of ``least`` (by its printed lines), and the two together all of it. That's
     at most :data:`MOST_READS` reads (2 whole, 2 halves, 4 quarters). A box of one line isn't
     split. Where :func:`_split` has to cut through the ink (a skewed, noisy or faint
@@ -820,13 +856,25 @@ def read_block(
         attempts += 1
         return replace(result, text=without_no_text_mark(result.text))
 
+    margin = round(CROP_MARGIN * image.scale)  # what's printed there isn't the box's
+    inside = (pixels[0] + margin, pixels[1] + margin, pixels[2] - margin, pixels[3] - margin)
+
+    def missing(box: Box, text: str) -> str | None:
+        """Why ``text``, read in ``box``, is missing part of a table, if it is."""
+        if not isinstance(least, TableLeast):
+            return None
+        x0, y0, x1, y1 = box
+        a0, b0, a1, b1 = inside
+        return table_reason(image, (max(x0, a0), max(y0, b0), min(x1, a1), min(y1, b1)), text)
+
     failed: list[tuple[str, str]] = []  # (text, problem) of each failed read
 
     def accept(result: ReadResult) -> bool:
         if result.stopped is not None:
             failed.append((trim_loop(result.text), result.stopped))
             return False
-        if (short := short_reason(result.text, least, result.written)) is not None:
+        short = short_reason(result.text, least, result.written) or missing(pixels, result.text)
+        if short is not None:
             failed.append((result.text.strip(), short))
             return False
         return True
@@ -839,7 +887,10 @@ def read_block(
             return result.text.strip(), seconds, attempts, result.problem
     split = _split(image, pixels)
     if split is not None:
-        parts = _read_halves(lambda box: attempt(box, 0.0, limit), image, split, least, splits=1)
+        parts = _read_halves(
+            lambda box: attempt(box, 0.0, limit), missing, image, split, least, splits=1
+        )
+        parts = parts._replace(short=parts.short or missing(pixels, parts.text))
         if parts.loop is None and parts.short is None:
             # Read in full, unless cut or a half has a doubt.
             return parts.text, seconds, attempts, parts.cut or parts.doubt
@@ -873,6 +924,7 @@ class _Parts(NamedTuple):
 
 def _read_halves(
     read: Callable[[Box], ReadResult],
+    missing: Callable[[Box, str], str | None],
     image: PageImage,
     split: Split,
     least: int,
@@ -887,6 +939,9 @@ def _read_halves(
     cleanly: parts joined top to bottom aren't always the text in order (a line turned on its
     side reads backwards), so the page is still named. Each half must hold its share of
     ``least`` (by its printed lines), and the two together all of it.
+
+    A table's half with text missing (``missing`` says why) is split again too, but its parts
+    are its text if they read cleanly: a table's rows go down the page.
     """
     texts: list[str] = []
     loops: list[str] = []
@@ -901,15 +956,24 @@ def _read_halves(
         if result.stopped is None:
             text = result.text.strip()
             reason = short_reason(text, part_least, result.written)
+            measure, unsure = result.written, result.problem
+            if (gap := missing(half, text)) is not None:
+                reason = reason or gap
+                again = _split(image, half) if splits > 0 else None
+                if again is not None:
+                    parts = _read_halves(read, missing, image, again, part_least, splits - 1)
+                    if parts.loop is None and len(parts.text) >= len(text):
+                        text, measure, unsure = parts.text, parts.written, parts.doubt
+                        reason = parts.short or missing(half, text)
+                        cut = cut or parts.cut
             shorts += [reason] if reason else []
-            doubt = doubt or result.problem
-            measure = result.written
+            doubt = doubt or unsure
         else:
             text = trim_loop(result.text)
             loops.append(result.stopped)
             again = _split(image, half) if splits > 0 else None
             if again is not None:
-                parts = _read_halves(read, image, again, part_least, splits - 1)
+                parts = _read_halves(read, missing, image, again, part_least, splits - 1)
                 clean = parts.loop is None and parts.short is None
                 if clean or len(parts.text) >= len(text):
                     text = parts.text
@@ -1755,7 +1819,9 @@ class OcrCache:
     model's LaTeX in, goes through :func:`~tomecast.ocr_latex.plain_text` as it's loaded, so
     it's spoken without it, even if that build had the same pipeline version (two changes
     merged with the same number). A block with markup that can't be turned into words keeps
-    the rest as plain text and is flagged, as a fresh read of it would be.
+    the rest as plain text and is flagged, as a fresh read of it would be. The same goes for
+    table markup (:func:`~tomecast.ocr_tables.plain_rows`), which has a mark of its own: a page
+    with only the first mark is by a build that left the model's table tags in.
     """
 
     def __init__(self, folder: Path, key: str) -> None:
@@ -1782,31 +1848,39 @@ class OcrCache:
             return None
         if result.page != page:
             return None
-        if isinstance(data, dict) and data.get(_PLAIN_TEXT) is True:
-            return result
-        return _without_markup(result)
+        return _without_markup(
+            result,
+            latex=data.get(_PLAIN_TEXT) is not True,
+            tables=data.get(_PLAIN_TABLES) is not True,
+        )
 
     def put(self, result: ScannedPage) -> None:
         """Save ``result``, whose text the reader already turned into plain text."""
-        data = {**result.to_json(), _PLAIN_TEXT: True}
+        data = {**result.to_json(), _PLAIN_TEXT: True, _PLAIN_TABLES: True}
         _write_atomic(self._path(result.page), json.dumps(data, ensure_ascii=False))
 
 
 # In a cached page saved by a build that turns LaTeX into plain text as it reads.
 _PLAIN_TEXT = "plain_text"
+# In one saved by a build that turns table markup into rows as well.
+_PLAIN_TABLES = "plain_tables"
 
 
-def _without_markup(page: ScannedPage) -> ScannedPage:
-    """``page`` with any LaTeX left in its text turned into plain text. A block with markup
-    that couldn't be turned into words keeps the rest as plain text and is flagged
-    (:attr:`~tomecast.ocr_latex.PlainText.problem`), as the reader flags such a read now:
-    reading it again could come back worse, with nothing to show it."""
+def _without_markup(page: ScannedPage, *, latex: bool, tables: bool) -> ScannedPage:
+    """``page`` with any LaTeX (``latex``) and table markup (``tables``) left in its text turned
+    into plain text. A block with markup that couldn't be turned into words keeps the rest as
+    plain text and is flagged (:attr:`~tomecast.ocr_latex.PlainText.problem`), as the reader
+    flags such a read now: reading it again could come back worse, with nothing to show it."""
     blocks = []
     for block in page.blocks:
-        plain = plain_text(block.text)
-        if plain.text != block.text or plain.unresolved:
-            block = replace(block, text=plain.text, problem=block.problem or plain.problem)
-        blocks.append(block)
+        text, problem = block.text, block.problem
+        if tables:
+            rows = plain_rows(text)
+            text, problem = rows.text, problem or rows.problem
+        if latex:
+            plain = plain_text(text)
+            text, problem = plain.text, problem or plain.problem
+        blocks.append(replace(block, text=text, problem=problem))
     return replace(page, blocks=tuple(blocks))
 
 
@@ -1953,10 +2027,10 @@ class ScannedText:
             which = f"page {numbers}" if len(flagged) == 1 else f"pages {numbers}{more}"
             raise OcrProblem(
                 f"Some pages couldn't be read cleanly ({which}): the OCR model kept repeating "
-                "itself or stopped early, or couldn't read printed lines the layout model left "
-                "out, or read part of the lines its box cut short apart from the rest, or wrote "
-                "formula markup that couldn't be turned into words, so text may be missing, out "
-                "of order or garbled there",
+                "itself, stopped early or left out part of a table, or couldn't read printed "
+                "lines the layout model left out, or read part of the lines its box cut short "
+                "apart from the rest, or wrote formula markup or table markup that couldn't be "
+                "turned into words, so text may be missing, out of order or garbled there",
                 flagged,
             )
 

@@ -15,6 +15,10 @@ fractions, accents and formulas ("9.30\\(\\frac{1}{2}\\)") into plain text ("9.3
 reply is returned, so the voice never reads markup out. Markup it can't turn into words is
 the read's ``problem``: the text is kept as read, and its page flagged.
 
+:func:`~tomecast.ocr_tables.plain_rows` first turns the table markup the model writes for many
+tables ("<fcel>Metric<fcel>Range<nl>") into plain rows, a line each. Markup the format doesn't
+have is taken out, and is the read's ``problem`` too.
+
 :func:`minicpm_ocr` gives the pinned model files (:mod:`tomecast.manifest`), and refuses
 cleanly if they or the server program aren't installed.
 """
@@ -29,6 +33,7 @@ from typing import Any
 from tomecast import downloads, manifest
 from tomecast.engines.llamacpp import LlamaServer, LlamaServerError, ServerConfig
 from tomecast.ocr_latex import plain_text
+from tomecast.ocr_tables import plain_rows, untagged
 from tomecast.readers.scanned import Crop, OcrUnavailable, ReadResult
 
 PROMPT = "Text Recognition:"  # MiniCPM-OCR's prompt for a block of text
@@ -124,13 +129,16 @@ class LlamaOcrReader:
         """
         body = request_body(crop, self.prompt, max_tokens=max_tokens, temperature=temperature)
         try:
-            reply = self.server.stream_chat(body, timeout=READ_TIMEOUT, guard=guard)
+            reply = self.server.stream_chat(
+                body, timeout=READ_TIMEOUT, guard=lambda text: guard(untagged(text))
+            )
         except LlamaServerError as error:
             raise type(error)(f"page {crop.page + 1}: {error}") from error
         stopped = reply.stopped
         if stopped is None and reply.finish == "length":
             stopped = "it reached the token limit"
-        plain = plain_text(reply.text)
+        table = plain_rows(reply.text)
+        plain = plain_text(table.text)
         return ReadResult(
             text=plain.text,
             seconds=reply.seconds,
@@ -138,9 +146,11 @@ class LlamaOcrReader:
             # Markup it couldn't turn into words: the read is kept and its page named, not
             # read again. A warmer read or the box's halves can lose a sign or put numbers out
             # of order, and nothing would show it.
-            problem=plain.problem,
-            # A read is measured on what the model wrote, as before its markup was plain text.
-            written=len(reply.text.strip()) if plain.text != reply.text else 0,
+            problem=table.problem or plain.problem,
+            # A read is measured on what the model wrote, as before its LaTeX was plain text.
+            # Table markup never counts: it's not text, and a table that stopped early can be
+            # mostly tags.
+            written=len(table.text.strip()) if plain.text != table.text else 0,
             prompt_tokens=reply.prompt_tokens,
             generated_tokens=reply.generated_tokens,
         )
