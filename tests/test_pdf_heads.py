@@ -188,6 +188,35 @@ def test_a_chapter_line_repeated_as_the_running_head_starts_one_chapter(tmp_path
     assert spoken(read(tmp_path, pages)) == [("CHAPTER I.", " ".join(TEXT))]
 
 
+def test_the_text_under_a_wide_head_keeps_its_order(tmp_path: Path) -> None:
+    """On a short last page of loosely justified lines, a wide head can be all that keeps the
+    wide word gaps from looking like a gutter between two columns. It comes out, and the text
+    is read as it was, line by line."""
+    head = "THE BRIEF DEBUT OF TILDY"
+    pages = flow(lambda page, n: centred(page, head, size=14, y=HEAD_Y), title="The Comb")
+    last = PageBuilder()
+    centred(last, head, size=14, y=HEAD_Y)
+    rows = [
+        [(0, "her; and the red hand groped among the butter chips till")],
+        [(0, "Don't you fret, said she"), (155, "who did not know all")],
+        [(0, "That turnip-faced one"), (155, "is not worth it, he is")],
+        [(0, "not a gentleman, or if"), (155, "he was he would not")],
+        [(0, "have stood there by the door and then have apologised.")],
+    ]
+    count = [sum(len(text.replace(" ", "")) for _, text in row) for row in rows]
+    assert count[0] + count[-1] < sum(count[1:-1]) < count[0] + count[-1] + len(head) - 4
+    for row in rows:
+        for at, text in row:
+            last.line(text, x=MARGIN + at, y=last.y)
+        last.gap(14)
+    title_page = PageBuilder(top=PAGE_HEIGHT - 200)
+    title_page.heading(head, size=24)
+
+    text = " ".join(text for _, text in spoken(read(tmp_path, [title_page, *pages, last])))
+
+    assert text.endswith(" ".join(" ".join(text for _, text in row) for row in rows))
+
+
 # --- Text at the top of a page ----------------------------------------------------------------
 
 

@@ -2416,17 +2416,54 @@ class _EdgeLine:
 def _mark_running_heads(pages: Sequence[_Page], body: float, title: str) -> None:
     """Make the running heads and page numbers found in the whole document (see
     :func:`_running_heads`) their pages' headers and footers. A page whose head was taken for
-    a line of its text (:func:`_bands` sees one page at a time) is laid out again without it."""
+    a line of its text (:func:`_bands` sees one page at a time) is laid out again without it,
+    so that a paragraph it cut goes on. But if that would read the rest in another order, or
+    as a table (a wide head can be all that keeps a short page from looking like two
+    columns), the page stays as it was, and only the head comes out."""
     for index, bands in _running_heads(pages, body, title).items():
         page = pages[index]
-        if not bands <= {block.band for block in page.blocks}:
+        for band in bands - {block.band for block in page.blocks}:
+            line = page.lines[0 if band is Band.TOP else -1]
+            head = {_spot(char) for segment in line.segments for char in segment.chars}
+            taken = {b for b in Band if any(block.band is b for block in page.blocks)}
+            lined: _Lined = {}
             segments = _place_drop_caps(_segments(page.read))
-            page.lined, page.lines = {}, _group_lines(segments)
-            page.blocks = _page_blocks(
-                segments, page.lines, index, page.width, page.height, page.lined, bands
+            lines = _group_lines(segments)
+            again = _page_blocks(
+                segments, lines, index, page.width, page.height, lined, {band, *taken}
             )
+            if _as_read(again, head) == _as_read(page.blocks, head):
+                page.blocks, page.lines, page.lined = again, lines, lined
+                continue
+            for block in page.blocks:
+                chars = [char for ln in block.lines for seg in ln.segments for char in seg.chars]
+                if {_spot(char) for char in chars} == head:
+                    block.band, block.continues = band, False
         for block in page.blocks:
             block.running = block.band in bands
+
+
+type _Spot = tuple[str, float, float]
+
+
+def _spot(char: _Char) -> _Spot:
+    """What tells a character on a page from the others: what it is and where."""
+    return char.text, char.x0, char.baseline
+
+
+def _as_read(
+    blocks: Sequence[_PageBlock], head: Set[_Spot]
+) -> list[tuple[_Spot, Role, Band | None, bool]]:
+    """A page's characters in the order they're read, but those of its ``head``, each with
+    what kind of text it's in."""
+    return [
+        (_spot(char), block.role, block.band, block.sidenote)
+        for block in blocks
+        for line in block.lines
+        for segment in line.segments
+        for char in segment.chars
+        if _spot(char) not in head
+    ]
 
 
 def _running_heads(pages: Sequence[_Page], body: float, title: str) -> dict[int, set[Band]]:
