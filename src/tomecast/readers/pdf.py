@@ -93,7 +93,7 @@ import struct
 import unicodedata
 import zlib
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
+from collections.abc import Callable, Iterable, Iterator, Sequence, Set
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol
@@ -159,7 +159,7 @@ ENTRY_LOOKAHEAD = 3  # one-line blocks allowed between a "Chapter N" contents li
 PAGE_NUMBER_LIMIT = 999  # a bigger number is a page number only in a PDF with that many pages
 DROP_CAP_RATIO = 1.6  # an initial this many times the size of the text beside it is a drop cap
 DROP_CAP_LOOKS = 50  # lines a page may look at, per segment, to find its drop caps
-DROP_CAP_REACH = 0.72  # how much of the lines beside it a drop cap set clear of them spans
+DROP_CAP_REACH = 0.72  # how much of the lines' height a drop cap set clear of them spans
 MARGIN_GAP_EMS = 2.0  # a line number this far from its line's text is in the margin
 LABEL_BASELINE_EMS = 0.2  # a label in the margin is this close to a line's baseline
 TABLE_WORDS = 2.5  # cells of running text hold this many words or more, on average
@@ -1183,9 +1183,10 @@ def _join_drop_caps(segments: Sequence[_Segment]) -> list[_Segment]:
     and "sixty cents". Grouped by baseline it would start the wrong line ("O sixty cents"),
     so it becomes the first character of the first line. The lines beside a drop cap are
     indented to make room for it, so they're moved to start where it does: they aren't new
-    paragraphs. They usually start within 1 em of it; a narrow cap in a box made for a wide
-    one leaves them further on, and they're taken only when the page shows a drop cap (see
-    :func:`_set_beside`).
+    paragraphs. They usually start within 1 em of it. A narrow cap in a box made for a wide
+    one leaves them further on, as a big label in the margin leaves its item, and then
+    they're taken only when the initial, read where it stands, would cut a sentence in two
+    (see :func:`_cuts_a_sentence` and :func:`_is_a_paragraph`).
 
     A space comes after a drop cap if the PDF has one there, or if the first line starts a
     space further from it than the lines below it do: the cap is a word of its own ("I" +
@@ -1226,7 +1227,6 @@ def _join_drop_caps(segments: Sequence[_Segment]) -> list[_Segment]:
     joined_ids: set[int] = set()
     looks = DROP_CAP_LOOKS * len(segments)
     vocabulary = functools.cache(lambda: _page_words(segments))
-    marks = functools.cache(lambda: _by_baseline(segments))  # every segment, big ones too
     for cap in caps:
         if id(cap) in joined_ids or id(cap) in now:
             continue
@@ -1249,18 +1249,15 @@ def _join_drop_caps(segments: Sequence[_Segment]) -> list[_Segment]:
             ):  # fmt: skip
                 near = segment.x0 <= cap.x1 + segment.size
                 (beside if near else clear).append((original, segment))
-        if clear and looks > 0:
-            # A narrow cap in a box sized for a wide one ("I" where "O" would fit) leaves its
-            # lines starting more than 1 em on. They're taken only when the page shows a drop
-            # cap: its paragraph goes on under it, and nothing shows a label.
+        if clear:
+            # A narrow drop cap in a box made for a wide one, or a big label in the margin.
             lines = [*beside, *clear]
-            limit = min(looks, DROP_CAP_LOOKS)  # the lines around them may look at
-            block, looked = _set_beside(
-                cap, [segment for _, segment in lines], pool, baselines, now, limit, marks
-            )
-            looks -= looked
-            if block:
-                beside = lines
+            block = sorted((segment for _, segment in lines), key=lambda line: -line.baseline)
+            if _cuts_a_sentence(cap, block, vocabulary):
+                looks -= len(segments)
+                mine = {id(cap), *(id(original) for original, _ in lines)}
+                if _is_a_paragraph(cap, block, (s for s in segments if id(s) not in mine)):
+                    beside = lines
         if not beside:
             continue
         first_original, first = max(beside, key=lambda pair: pair[1].baseline)
@@ -1295,108 +1292,112 @@ def _join_drop_caps(segments: Sequence[_Segment]) -> list[_Segment]:
     return [segment for segment in result if segment is not None]
 
 
-def _set_beside(
-    cap: _Segment,
-    lines: Sequence[_Segment],
-    pool: Sequence[_Segment],
-    baselines: Sequence[float],
-    now: Mapping[int, _Segment | None],
-    limit: int,
-    marks: Callable[[], tuple[Sequence[_Segment], Sequence[float]]],
-) -> tuple[bool, int]:
-    """Whether lines that start more than 1 em right of a big initial are a narrow drop cap's
-    paragraph, and how many segments were looked at to tell (at most ``limit``).
+def _cuts_a_sentence(
+    cap: _Segment, block: Sequence[_Segment], vocabulary: Callable[[], Set[str]]
+) -> bool:
+    """Whether a big initial, read where it stands, comes in the middle of its own sentence.
 
-    A narrow drop cap ("I") in a box made for a wide one leaves the lines beside it starting
-    up to a cap's em from its left edge. A big label raised on its item's line, with the
-    text hanging as far, has the line above it within its height too, and where the lines
-    stand can make the two the same. So the lines are taken only when the page shows a
-    drop cap, and nothing shows a label:
+    ``block`` is the lines beside it, top to bottom, starting more than 1 em from it. A
+    narrow drop cap ("I") in a box made for a wide one is set like that, and so is a big
+    label raised on its item's line, under a line set where the item is. Where the lines
+    stand can't tell the two apart, but the line the initial stands on can. A label's line
+    starts its item, so the label is read right there. A drop cap's line is the middle of a
+    sentence that the cap starts, so there it's read wrong: "WAS born in the year 1632, …
+    of a good I family". All of this must hold:
 
-    - the initial is a single letter, with nothing after it (an opening quote may come
-      before it), and two lines or more are within its height, lined up (the first may
-      start a space further on);
-    - its cap height spans DROP_CAP_REACH or more of the way from its baseline to the top
-      line's top: a drop cap's top reaches its first line's;
-    - the top line's first word doesn't start a sentence: a capital followed by lowercase
-      ("The", "What"), or "A" or "I" on its own. The rest of a drop cap's word goes on in
-      lowercase or capitals ("t was", "T was", "WAS born"); a line set above a label, or a
-      label's own text, starts a sentence;
-    - its paragraph goes on under it: the next line, a line down, in the same size, starts
-      back at the initial's left edge. A label's item hangs: its next line, and the next
-      item's text, stay clear of the label;
-    - the top line has no label of its own in the margin, and the line above it doesn't
-      start where the block does in the same size. Those are a list's items, single-spaced:
-      a drop cap starts its paragraph.
-
-    Anything else is read where it stands, as before: a paragraph that ends beside the
-    initial (it can't be told from a label raised below a line set as its item is), a block
-    that carries on below it at its indent (a label beside a paragraph), and a line too
-    crowded to look at.
+    - The initial is one capital, with nothing after it (an opening quote may come before
+      it). It stands on the last of two lines or more, evenly spaced and lined up (the
+      first may start a space further on), and it's as tall as they are.
+    - It goes with the first word, which is all in lowercase or all in capitals and isn't an
+      article or another "I": the two make a word ("I" + "T was", "J" + "ust"), or they're
+      two words ("I" + "WAS born": see :func:`_stands_alone`).
+    - A sentence runs on into its line: that line starts in lowercase, and the one above it
+      doesn't end a sentence, or an item of a list with a semicolon.
     """
-    text = "".join(char.text for char in cap.chars)
-    if sum(char.isalpha() for char in text) != 1 or not text[-1].isalpha():
-        return False, 0  # a numeral ("IV", "I."), or a letter with a mark after it: a label
-    ordered = sorted(lines, key=lambda segment: -segment.baseline)
-    size = max(segment.size for segment in ordered)
-    steps = [a.baseline - b.baseline for a, b in itertools.pairwise(ordered)]
-    if len(ordered) < 2 or min(steps) < 0.5 * size:
-        return False, 0  # one line (a raised initial), or two segments on one line
-    edge = min(segment.x0 for segment in ordered[1:])
-    if max(segment.x0 for segment in ordered[1:]) - edge > 0.2 * size or not (
-        -0.2 * size <= ordered[0].x0 - edge <= 0.75 * size
+    letter = "".join(char.text for char in cap.chars).lstrip("\"'\u201c\u2018")
+    if len(letter) != 1 or not letter.isupper():
+        return False
+    top, last = block[0], block[-1]
+    size = last.size
+    steps = [a.baseline - b.baseline for a, b in itertools.pairwise(block)]
+    if not steps or min(steps) < 0.5 * size or max(steps) > 1.25 * min(steps):
+        return False
+    edge = min(line.x0 for line in block[1:])
+    if (
+        max(line.x0 for line in block[1:]) - edge > 0.2 * size
+        or not -0.2 * size <= top.x0 - edge <= 0.75 * size
+        or max(line.size for line in block) > 1.05 * size  # a heading over a label's item
+        or abs(cap.baseline - last.baseline) > 0.5 * size
+        or 0.7 * cap.size < DROP_CAP_REACH * (top.baseline + 0.7 * top.size - cap.baseline)
     ):
-        return False, 0
-    top, step = ordered[0], max(steps)
-    span = top.baseline + 0.7 * top.size - cap.baseline  # from its baseline to the top line's top
-    if 0.7 * cap.size < DROP_CAP_REACH * span:
-        return False, 0  # a label raised on a line, with the line above it in its height
-    word = next(_words(top.chars), "")
-    if word in ("A", "I") or (len(word) > 1 and word[0].isupper() and word[1].islower()):
-        return False, 0  # a sentence starts beside it, not the rest of the initial's word
-    # The line below the block must go on under the initial, back at its left edge.
-    low = bisect.bisect_left(baselines, ordered[-1].baseline - 1.25 * step)
-    high = bisect.bisect_right(baselines, ordered[-1].baseline - 0.75 * step)
-    looked = high - low
-    if looked > limit:
-        return False, limit  # too many to look at: read the initial where it stands
-    if not any(
-        (segment := now.get(id(original), original)) is not None
-        and abs(segment.x0 - cap.x0) <= 0.5 * segment.size
-        and abs(segment.size - size) <= 0.05 * size
-        for original in pool[low:high]
+        return False
+    start = top.chars[:40]  # no first word is longer: a crafted line costs no more to read
+    word = next(_words(start), "")
+    if (
+        not start[0].text.isalpha()
+        or not (word.islower() or word.isupper())
+        or word.lower() in ("a", "an", "the", "i")
     ):
-        return False, looked  # the paragraph ends beside it, or carries on at its indent
-    # The line above the block mustn't start where the block does: a list's item above.
-    low = bisect.bisect_left(baselines, top.baseline + 0.75 * step)
-    high = bisect.bisect_right(baselines, top.baseline + 1.25 * step)
-    if high - low > limit - looked:
-        return False, limit
-    looked += high - low
-    if any(
-        (segment := now.get(id(original), original)) is not None
-        and abs(segment.x0 - edge) <= 0.2 * segment.size
-        and abs(segment.size - size) <= 0.05 * size
-        for original in pool[low:high]
+        return False
+    joined = (letter + word).lower()
+    if (
+        joined not in _common_words()
+        and joined not in vocabulary()
+        and not _stands_alone(cap.chars, start, vocabulary)
     ):
-        return False, looked  # the block carries on above the initial: a list
-    everything, levels = marks()
-    low = bisect.bisect_left(levels, top.baseline - 0.5 * top.size)
-    high = bisect.bisect_right(levels, top.baseline + 0.5 * top.size)
-    if high - low > limit - looked:
-        return False, limit
-    looked += high - low
-    for original in everything[low:high]:
-        segment = now.get(id(original), original)
-        if (
-            segment is not None
-            and original is not cap
-            and all(segment is not line for line in ordered)
-            and cap.x0 - cap.size <= segment.x0
-            and segment.x1 <= top.x0
-        ):
-            return False, looked  # the top line has a label of its own: a list
-    return True, looked
+        return False
+    above = "".join(char.text for char in block[-2].chars[-4:]).rstrip("\u2014\u2013-")
+    ended = above.endswith(";") or _SENTENCE_END.search(above) is not None
+    return last.chars[0].text[0].islower() and not ended
+
+
+def _is_a_paragraph(cap: _Segment, block: Sequence[_Segment], others: Iterable[_Segment]) -> bool:
+    """Whether the lines beside a narrow initial are a paragraph of their own, not a labelled
+    item with a line above it.
+
+    ``block`` is the lines, top to bottom, and ``others`` everything else on the page. All of
+    this must hold:
+
+    - No other initial of about its size stands in its column (joined to its line or not),
+      and nothing else stands before its lines. Those are a list's labels.
+    - No other line of about their size starts where they do. Those are a list's items, or a
+      paragraph that carries on above or below, beside a label in the margin.
+    - They run on as a paragraph does, down to a line that ends a sentence or to the line
+      under the initial: each is as long as the text goes, so the next one's first word
+      wouldn't have fitted on it. A heading, a line leading in to a list, or an item ends
+      short.
+    """
+    top, last = block[0], block[-1]
+    size = last.size
+    step = (top.baseline - last.baseline) / (len(block) - 1)
+    edge = min(line.x0 for line in block[1:])
+    right = max(line.x1 for line in block)
+    under: _Segment | None = None
+    for other in others:
+        if cap.x0 - cap.size <= other.x0 < edge:
+            title = len(other.chars) > 3 and other.size >= DROP_CAP_RATIO * size
+            if not title and abs(other.chars[0].size - cap.size) <= 0.25 * cap.size:
+                return False
+            if other.x1 <= edge and (
+                last.baseline - 0.5 * size <= other.baseline <= top.baseline + 0.5 * size
+            ):
+                return False
+        if abs(other.size - size) > 0.25 * size:
+            continue
+        if abs(other.x0 - edge) <= 0.2 * size:
+            return False
+        if other.x0 < edge and other.x1 > cap.x0:
+            right = max(right, other.x1)
+            if 0 < last.baseline - other.baseline <= 1.25 * step:
+                under = other
+    lines = list(block)
+    if _SENTENCE_END.search("".join(char.text for char in last.chars[-4:])) is None:
+        if under is None:
+            return False
+        lines.append(under)
+    return all(
+        a.x1 + 0.5 * size + _word_width(b.chars[:40]) >= right for a, b in itertools.pairwise(lines)
+    )
 
 
 @functools.cache
@@ -1446,12 +1447,6 @@ def _words(chars: Sequence[_Char]) -> Iterator[str]:
             word += char.text
     if word:
         yield word
-
-
-def _by_baseline(segments: Iterable[_Segment]) -> tuple[list[_Segment], list[float]]:
-    """``segments`` in order of baseline, and their baselines, to look up by bisection."""
-    ordered = sorted(segments, key=lambda segment: segment.baseline)
-    return ordered, [segment.baseline for segment in ordered]
 
 
 def _page_words(segments: Sequence[_Segment]) -> frozenset[str]:
@@ -3413,7 +3408,11 @@ def _text_without_labels(line: _Line) -> str:
 
 def _first_word_width(line: _Line) -> float:
     """How wide the line's first word is (after a label in the margin, if it has one)."""
-    chars = next((s for s in line.segments if not s.label), line.segments[0]).chars
+    return _word_width(next((s for s in line.segments if not s.label), line.segments[0]).chars)
+
+
+def _word_width(chars: Sequence[_Char]) -> float:
+    """How wide the first word in a run of characters is."""
     end = chars[0].x1
     for before, char in itertools.pairwise(chars):
         if char.space_before or _gap(before, char):

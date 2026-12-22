@@ -6,14 +6,13 @@ of the Magi", 1905), so each test knows exactly where every line, header and foo
 
 from __future__ import annotations
 
-import functools
 import logging
 import random
 import struct
 import time
 import unicodedata
 import zlib
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -53,7 +52,6 @@ from tomecast.readers import pdf as pdf_reader
 from tomecast.readers.pdf import (
     DROP_CAP_LOOKS,
     MARGIN_OPEN_RUNS,
-    _by_baseline,
     _Char,
     _character,
     _combine_accents,
@@ -69,7 +67,6 @@ from tomecast.readers.pdf import (
     _page_list,
     _PageBlock,
     _Segment,
-    _set_beside,
     _without_gutenberg_boilerplate,
     read_pdf,
 )
@@ -4525,25 +4522,34 @@ NEXT_PARAGRAPH = (
     "My father was a foreigner of Bremen, who settled first at Hull.",
     "He got a good estate by merchandise.",
 )  # Daniel Defoe, "Robinson Crusoe" (1719)
+NEXT_PARAGRAPHS = (
+    "My father was a foreigner of Bremen, who settled first at Hull.",
+    "He got a good estate by merchandise, and leaving off his trade,",
+    "lived afterwards at York, from whence he had married my mother.",
+)  # Daniel Defoe, "Robinson Crusoe" (1719)
+STUDY_IN_SCARLET = (
+    "n the year 1878 I took my degree of Doctor of Medicine of",
+    "the University of London, and proceeded to Netley to go",
+    "through the course prescribed for surgeons in the army.",
+)  # Arthur Conan Doyle, "A Study in Scarlet" (1887)
+AS_IN_A_DREAM = (
+    "UST as in a dream when all is uncertain, unreasoning, and",
+    "contradictory, except the feeling that guides the dream, so in",
+    "this intercourse contrary to all laws of reason, the words",
+    "themselves were not consecutive and clear.",
+)  # Leo Tolstoy, "War and Peace" (translated by Louise and Aylmer Maude, 1922)
 
 
 @pytest.mark.parametrize(
-    ("lines", "lines_beside", "size", "space", "after", "expected"),
+    ("initial", "lines", "lines_beside", "size", "space", "expected"),
     [
-        (CRUSOE, 2, 30.0, 0.0, (), ("I " + " ".join(CRUSOE),)),
-        (CRUSOE, 2, 30.0, 2.75, (), ("I " + " ".join(CRUSOE),)),
-        (CRUSOE, 2, 26.0, 0.0, (), ("I " + " ".join(CRUSOE),)),
-        (CRUSOE, 3, 44.0, 0.0, (), ("I " + " ".join(CRUSOE),)),
-        (TWO_CITIES, 2, 30.0, 0.0, (), ("I" + " ".join(TWO_CITIES),)),
-        # The paragraph ends beside the cap, and the next one starts back at the margin.
-        (
-            CRUSOE_SHORT,
-            2,
-            30.0,
-            0.0,
-            NEXT_PARAGRAPH,
-            ("I " + " ".join(CRUSOE_SHORT), " ".join(NEXT_PARAGRAPH)),
-        ),
+        ("I", CRUSOE, 2, 30.0, 0.0, "I " + " ".join(CRUSOE)),
+        ("I", CRUSOE, 2, 30.0, 2.75, "I " + " ".join(CRUSOE)),
+        ("I", CRUSOE, 2, 26.0, 0.0, "I " + " ".join(CRUSOE)),
+        ("I", CRUSOE, 3, 44.0, 0.0, "I " + " ".join(CRUSOE)),
+        ("I", TWO_CITIES, 2, 30.0, 0.0, "I" + " ".join(TWO_CITIES)),
+        ("I", STUDY_IN_SCARLET, 2, 30.0, 0.0, "I" + " ".join(STUDY_IN_SCARLET)),
+        ("J", AS_IN_A_DREAM, 2, 28.0, 0.0, "J" + " ".join(AS_IN_A_DREAM)),
     ],
     ids=[
         "four-lines",
@@ -4551,71 +4557,65 @@ NEXT_PARAGRAPH = (
         "four-lines-smaller-cap",
         "three-lines-beside",
         "it-was",
-        "two-lines-then-a-paragraph-set-flush",
+        "in-the-year",
+        "just",
     ],
 )
+@pytest.mark.parametrize("cap_last", [False, True], ids=["cap-first", "cap-last"])
 def test_a_narrow_drop_cap_in_a_wide_box_joins_its_paragraph(
     tmp_path: Path,
+    initial: str,
     lines: tuple[str, ...],
     lines_beside: int,
     size: float,
     space: float,
-    after: tuple[str, ...],
-    expected: tuple[str, ...],
+    expected: str,
+    cap_last: bool,
 ) -> None:
-    """A narrow initial ("I") set in a box made for a wide one ("O") leaves the lines beside
-    it starting more than 1 em from it. When the text goes on under it, back at its left
-    edge, it's joined to the first line, not read in the middle of the second ("…of a good
-    I family") with the first word losing its initial."""
+    """A narrow initial ("I") set in a box made for a wide one leaves the lines beside it
+    starting more than 1 em from it. It's joined to the first line, not read in the middle
+    of the second ("…of a good I family") with the first word losing its initial."""
     page = PageBuilder()
     top = page.y
-    page.line("I", size=size, y=top - (lines_beside - 1) * LEADING, x=MARGIN)
+
+    def draw_cap() -> None:
+        page.line(initial, size=size, y=top - (lines_beside - 1) * LEADING, x=MARGIN)
+
+    if not cap_last:
+        draw_cap()
     for number, text in enumerate(lines):
-        indent = INITIAL_WIDTHS["O"] * size + 2.0 if number < lines_beside else 0.0
+        indent = size if number < lines_beside else 0.0
         page.line(text, y=top - number * LEADING, x=MARGIN + indent + (space if number == 0 else 0))
-    page.y = top - len(lines) * LEADING
-    for text in after:
-        page.line(text, x=MARGIN)
+    if cap_last:
+        draw_cap()
     path = build_pdf(tmp_path / "narrow-cap.pdf", [page.page])
 
-    paragraphs = read_pdf(path).chapters[0].paragraphs
-
-    assert paragraphs == expected
-    # No text lost: every letter on the page is read once, in order.
-    assert "".join("".join(paragraphs).split()) == "".join("".join(("I", *lines, *after)).split())
+    assert read_pdf(path).chapters[0].paragraphs == (expected,)
 
 
-NEXT_PARAGRAPHS = (
-    "My father was a foreigner of Bremen, who settled first at Hull.",
-    "He got a good estate by merchandise, and leaving off his trade,",
-    "lived afterwards at York, from whence he had married my mother.",
-)  # Daniel Defoe, "Robinson Crusoe" (1719)
-
-
+@pytest.mark.parametrize("size", [24.0, 28.0, 30.0])
 @pytest.mark.parametrize(
     ("after", "indent", "quote"),
     [
         ((), 0.0, False),
+        (NEXT_PARAGRAPHS, 0.0, False),
         (NEXT_PARAGRAPHS, 18.0, False),
-        (NEXT_PARAGRAPHS, 23.7, False),
-        (NEXT_PARAGRAPHS, 33.0, True),
+        (NEXT_PARAGRAPHS, 48.0, True),
     ],
-    ids=["nothing", "a-paragraph", "a-paragraph-lined-up", "a-quote"],
+    ids=["nothing", "a-paragraph-set-flush", "a-paragraph", "a-quote"],
 )
-def test_a_narrow_drop_cap_whose_paragraph_ends_beside_it_is_read_as_before(
-    tmp_path: Path, after: tuple[str, ...], indent: float, quote: bool
+def test_a_narrow_drop_cap_beside_a_paragraph_that_ends_beside_it_joins_it(
+    tmp_path: Path, size: float, after: tuple[str, ...], indent: float, quote: bool
 ) -> None:
-    """A narrow drop cap ("I") in a box made for a wide one, beside a paragraph that ends
-    beside it, is set as a big label raised on its item's line is, under a line set where
-    the item is (see test_a_raised_label_stays_below_a_line_set_where_its_item_is): nothing
-    on the page tells the two apart. So it's read where it stands, as before: at the start
-    of its own line. The order is wrong, but no letter is lost, and labels stay in order."""
-    size = 30.0
+    """A two-line paragraph beside a narrow drop cap in a wide box ends beside the cap, so
+    nothing goes on under it. The cap was read as part of the second line ("…of a good I
+    family…"). A sentence runs on into that line, so it doesn't start there, as a label's
+    line does: the cap belongs to the first line."""
     page = PageBuilder()
     top = page.y
     page.line("I", size=size, y=top - LEADING, x=MARGIN)
     for number, text in enumerate(CRUSOE_SHORT):
-        page.line(text, y=top - number * LEADING, x=MARGIN + INITIAL_WIDTHS["O"] * size + 2.0)
+        page.line(text, y=top - number * LEADING, x=MARGIN + size)
     page.y = top - len(CRUSOE_SHORT) * LEADING
     for number, text in enumerate(after):
         page.line(text, x=MARGIN + (indent if quote or number == 0 else 0.0))
@@ -4623,10 +4623,36 @@ def test_a_narrow_drop_cap_whose_paragraph_ends_beside_it_is_read_as_before(
 
     paragraphs = read_pdf(path).chapters[0].paragraphs
 
-    assert paragraphs[0] == f"{CRUSOE_SHORT[0]} I {CRUSOE_SHORT[1]}"
-    assert sorted("".join(paragraphs).replace(" ", "")) == sorted(
-        "".join(("I", *CRUSOE_SHORT, *after)).replace(" ", "")
-    )
+    assert paragraphs == tuple(" ".join(part) for part in (("I", *CRUSOE_SHORT), after) if part)
+
+
+@pytest.mark.parametrize(
+    ("initial", "lines", "after_indent"),
+    [
+        ("I", ("WAS born in the year 1632, in the fair old city of", "York, of a good family."), 0),
+        ("I", ("WAS born in York, of a good family of that city.", "My father was of Bremen."), 0),
+        ("J", ("OHN was born in the year 1632, in the city of York, of a", "good family."), 0),
+        ("I", CRUSOE_SHORT, 30),
+    ],
+    ids=["a-name-starts-its-line", "a-sentence-ends-above-it", "an-unknown-word", "lined-up"],
+)
+def test_a_narrow_drop_cap_that_may_be_a_label_is_read_where_it_stands(
+    tmp_path: Path, initial: str, lines: tuple[str, ...], after_indent: int
+) -> None:
+    """When a sentence may start on the line a narrow initial stands on, or its letter and
+    the first word make no word that's known, or the text under it starts where the lines
+    beside it do, it's set as a label is. So it's read where it stands, as before 0.3.0: a
+    label stays on its item, and no letter is lost from a drop cap."""
+    page = PageBuilder()
+    top = page.y
+    page.line(initial, size=30.0, y=top - LEADING, x=MARGIN)
+    for number, text in enumerate(lines):
+        page.line(text, y=top - number * LEADING, x=MARGIN + 30.0)
+    page.y = top - len(lines) * LEADING
+    for number, text in enumerate(NEXT_PARAGRAPHS):
+        page.line(text, x=MARGIN + (after_indent if number == 0 else 0))
+
+    _reads_in_order(tmp_path, page, [lines[0], initial, lines[1], *NEXT_PARAGRAPHS])
 
 
 @pytest.mark.parametrize(
@@ -4694,49 +4720,6 @@ def test_a_big_label_beside_text_that_goes_on_under_it_isnt_a_drop_cap(
 
     assert paragraphs[0].startswith(f"{first_line} {label} {lines[1]}")
     assert sorted(words) == sorted((label, *" ".join((*lines, *NEXT_PARAGRAPH)).split()))
-
-
-def _narrow_cap_page(below: int, x: float = 54.0) -> list[_Segment]:
-    """A narrow drop cap beside two lines set more than 1 em from it, and ``below`` short
-    segments on the line just below, starting at ``x`` (the cap's left edge, by default)."""
-    return [
-        _cell("I", 54.0, 486.0, 30.0),
-        _cell("WASborn", 90.0, 500.0, 11.0),
-        _cell("family", 90.0, 486.0, 11.0),
-        *(_cell("ab", x + 0.001 * n, 472.0, 11.0) for n in range(below)),
-    ]
-
-
-def test_telling_a_narrow_drop_cap_from_a_label_stays_within_the_budget() -> None:
-    """Telling a narrow drop cap from a label looks at the line just below the lines beside
-    it, the line above them and the top line's own baseline, at most DROP_CAP_LOOKS
-    segments, and charges only what it looks at to the page's budget. A line with more
-    segments than that leaves the initial where it stands, as before: a crowded page once
-    copied every segment below each cap before cutting the list short."""
-    joined = _join_drop_caps(_narrow_cap_page(3))
-    assert "".join(char.text for char in joined[0].chars) == "IWASborn"
-    crowded = _narrow_cap_page(DROP_CAP_LOOKS + 1)
-    assert [char.text for char in _join_drop_caps(crowded)[0].chars] == ["I"]
-
-    page = _narrow_cap_page(20_000, x=90.0)
-    cap, lines, pool = page[0], page[1:3], sorted(page[1:], key=lambda s: s.baseline)
-    baselines = [segment.baseline for segment in pool]
-    marks = functools.partial(_by_baseline, page)
-    assert _set_beside(cap, lines, pool, baselines, {}, DROP_CAP_LOOKS, marks) == (
-        False,
-        DROP_CAP_LOOKS,
-    )
-    # Three segments a line below. At the lines' indent, the text doesn't go on under the
-    # cap, and nothing else is looked at. At the cap's left edge, it does: then the line
-    # above (nothing) and the top line's own baseline (itself) are looked at too.
-    for x, expected in ((90.0, (False, 3)), (54.0, (True, 4))):
-        small = _narrow_cap_page(3, x=x)
-        few = sorted(small[1:], key=lambda s: s.baseline)
-        looked = _set_beside(
-            cap, small[1:3], few, [s.baseline for s in few], {}, DROP_CAP_LOOKS,
-            functools.partial(_by_baseline, small),
-        )  # fmt: skip
-        assert looked == expected
 
 
 @pytest.mark.parametrize(("label", "gap"), [("A", 35.0), ("I", 23.6), ("A", 60.0), ("IV", 50.0)])
@@ -4891,6 +4874,421 @@ def test_a_raised_label_stays_below_a_line_set_where_its_item_is(
     assert text.startswith(LEAD_IN)
 
 
+def _labelled_list(
+    items: Sequence[tuple[str, Sequence[str]]],
+    *,
+    size: float,
+    hang: float,
+    lead_in: str = "",
+    pitch: float = LEADING,
+    gap: float = 0.0,
+    labels_last: bool = False,
+    after: Sequence[str] = (),
+) -> tuple[PageBuilder, list[str]]:
+    """A page with a list whose big labels are raised on their items' first lines, the text
+    hanging ``hang`` from them, and its lines in the order they're read. ``lead_in`` is a
+    line above it, set where the items are; the items are ``pitch`` apart, with ``gap`` more
+    between them; ``labels_last`` draws the labels after all the text, as some PDF makers do
+    with text in another style; ``after`` is a paragraph set flush at the margin."""
+    page = PageBuilder()
+    y = page.y
+    expected: list[str] = []
+    if lead_in:
+        page.line(lead_in, y=y, x=MARGIN + hang)
+        expected.append(lead_in)
+        y -= LEADING
+    marks: list[tuple[str, float]] = []
+    for label, lines in items:
+        marks.append((label, y))
+        if not labels_last:
+            page.line(label, size=size, y=y, x=MARGIN)
+        expected += [label, *lines]
+        for number, text in enumerate(lines):
+            page.line(text, y=y, x=MARGIN + hang)
+            y -= LEADING if number + 1 < len(lines) else pitch + gap
+    page.y = y
+    for text in after:
+        page.line(text, x=MARGIN)
+    if labels_last:
+        for label, at in marks:
+            page.line(label, size=size, y=at, x=MARGIN)
+    return page, [*expected, *after]
+
+
+WRAPPED_ITEM = (
+    "The voyage out from Hull to the coast of Guinea,",
+    "and the trade there in gold dust and ivory.",
+)
+
+
+@pytest.mark.parametrize(
+    ("labels", "size", "hang"), [("HIJ", 30.0, 40.0), ("RIR", 24.0, 32.0), ("AB", 30.0, 38.0)]
+)
+@pytest.mark.parametrize("gap", [0.0, 6.0], ids=["single-spaced", "loosely-spaced"])
+@pytest.mark.parametrize("labels_last", [False, True], ids=["in-order", "labels-last"])
+@pytest.mark.parametrize("after", [(), NEXT_PARAGRAPH], ids=["nothing", "a-paragraph"])
+@pytest.mark.parametrize("lowercase", [False, True], ids=["capital-items", "lowercase-items"])
+def test_a_raised_label_stays_on_its_item_under_one_that_wraps(
+    tmp_path: Path,
+    labels: str,
+    size: float,
+    hang: float,
+    gap: float,
+    labels_last: bool,
+    after: tuple[str, ...],
+    lowercase: bool,
+) -> None:
+    """An item that runs on to a second line, then a one-line item with a big label of its
+    own. The two lines the label is as tall as are set as a narrow drop cap's are, and the
+    label was once read a line early, in the middle of the item above ("I and the trade
+    there … The wreck…", "Band the trade"). It stays on its own line, whether the list is
+    single-spaced or not, and its labels are drawn in order or after the text, and also when
+    the items start in lowercase."""
+    texts = [WRAPPED_ITEM if n % 2 == 0 else (WRECK,) for n in range(len(labels))]
+    if lowercase:
+        texts = [(lines[0][0].lower() + lines[0][1:], *lines[1:]) for lines in texts]
+    page, expected = _labelled_list(
+        list(zip(labels, texts, strict=True)),
+        size=size,
+        hang=hang,
+        gap=gap,
+        labels_last=labels_last,
+        after=after,
+    )
+
+    _reads_in_order(tmp_path, page, expected)
+
+
+@pytest.mark.parametrize("size", [24.0, 30.0])
+@pytest.mark.parametrize("labels_last", [False, True], ids=["in-order", "labels-last"])
+def test_a_raised_label_stays_on_its_item_under_the_end_of_another(
+    tmp_path: Path, size: float, labels_last: bool
+) -> None:
+    """The end of an item from the page before, then an item that runs on under its big
+    label, the only one on the page. Items that start in lowercase end with a semicolon, so
+    the label isn't moved onto the line above it ("Band all the planks…")."""
+    page = PageBuilder()
+    top = page.y
+    lines = (
+        "and all the planks and boards that I could get at;",
+        "bread, rice, three Dutch cheeses, and five pieces of",
+        "dried goat's flesh, which we lived much upon, and some corn.",
+    )
+    if not labels_last:
+        page.line("B", size=size, y=top - LEADING, x=MARGIN)
+    for number, text in enumerate(lines):
+        page.line(text, y=top - number * LEADING, x=MARGIN + (size + 8.0 if number < 2 else 0.0))
+    if labels_last:
+        page.line("B", size=size, y=top - LEADING, x=MARGIN)
+
+    _reads_in_order(tmp_path, page, [lines[0], "B", *lines[1:]])
+
+
+@pytest.mark.parametrize(
+    "lead_in",
+    [
+        "1632 to 1640: the voyages",
+        "12 apostles, and the lives of them",
+        "(from the first edition)",
+        "\u2014 the voyages in their order",
+        "$100 was the price of them",
+        "CONTENTS",
+        "THE CHAPTERS OF THIS BOOK",
+        "and the chapters of this book are these:\u2014",
+        "contents of this book",
+        "THINGS WE TOOK FROM THE WRECK",
+    ],
+)
+@pytest.mark.parametrize(
+    ("labels", "pitch"),
+    [
+        (("I", "II", "III"), 17.0),
+        (("J", "K", "L"), 17.0),
+        (("A", "B"), 14.0),
+        (("I",), 14.0),
+        (("Q",), 14.0),
+    ],
+    ids=["I-II-III", "J-K-L", "A-B", "I", "Q"],
+)
+@pytest.mark.parametrize("after", [(), NEXT_PARAGRAPH], ids=["nothing", "a-paragraph"])
+@pytest.mark.parametrize("lowercase", [False, True], ids=["capital-items", "lowercase-items"])
+def test_a_raised_label_doesnt_move_onto_a_heading_or_a_lead_in(
+    tmp_path: Path,
+    lead_in: str,
+    labels: tuple[str, ...],
+    pitch: float,
+    after: tuple[str, ...],
+    lowercase: bool,
+) -> None:
+    """A heading in capitals, or a line in lowercase or starting with a number or a sign, set
+    where the items are, a line above a list with big raised labels. Such a line doesn't
+    start a sentence as "The chapters…" does, so it once passed for the rest of a drop
+    cap's word, and took the first label ("I CONTENTS The voyage…", "JCONTENTS",
+    "J1632 to…"). The label stays on its item, one that starts in lowercase too."""
+    texts = (VOYAGE, WRECK, VOYAGE)[: len(labels)]
+    if lowercase:
+        texts = tuple(text[0].lower() + text[1:].rstrip(".") for text in texts)
+    page, expected = _labelled_list(
+        [(label, (text,)) for label, text in zip(labels, texts, strict=True)],
+        size=24.0,
+        hang=34.0,
+        lead_in=lead_in,
+        pitch=pitch,
+        after=after,
+    )
+
+    _reads_in_order(tmp_path, page, expected)
+
+
+@pytest.mark.parametrize(
+    "above", ["THE END OF THE FIRST PART.", "THE END OF THE FIRST PART", "and so the story ends"]
+)
+@pytest.mark.parametrize("first_line", [CRUSOE[0], CRUSOE[0].replace("WAS", "was")])
+@pytest.mark.parametrize("size", [24.0, 30.0, 36.0])
+def test_a_raised_initial_stays_on_its_own_paragraph(
+    tmp_path: Path, above: str, first_line: str, size: float
+) -> None:
+    """An initial raised on the first line of its own paragraph, under a line set a little
+    further in: as tall as the two lines, it was once read a line early ("I THE END OF THE
+    FIRST PART. WAS born…"). The line above is short, and the paragraph doesn't run on from
+    it."""
+    page = PageBuilder()
+    top = page.y
+    page.line(above, y=top, x=MARGIN + INITIAL_WIDTHS["I"] * size + 14.0)
+    page.line(first_line, y=top - LEADING, x=MARGIN + INITIAL_WIDTHS["I"] * size + 7.7)
+    for number, text in enumerate(CRUSOE[1:], start=2):
+        page.line(text, y=top - number * LEADING, x=MARGIN)
+    page.line("I", size=size, y=top - LEADING, x=MARGIN)
+
+    text = _reads_in_order(tmp_path, page, [above, "I", first_line, *CRUSOE[1:]])
+
+    assert text.startswith(f"{above} I {first_line}")
+
+
+# A narrow drop cap set clear of its lines, piece by piece: the text of each, where it
+# starts, its baseline and its size. Every line is as long as it can be. The second page is
+# the same with three lines beside the cap.
+_Piece = tuple[str, float, float, float]
+CLEAR_CAP: dict[str, _Piece] = {
+    "cap": ("I", 54.0, 486.0, 30.0),
+    "top": ("was born in the year 1632, in the city of York, of a", 90.0, 500.0, 11.0),
+    "last": ("good family, though not of that country, my father being", 90.0, 486.0, 11.0),
+    "under": ("a foreigner of Bremen, who settled first at Hull. He got a", 54.0, 472.0, 11.0),
+}
+CLEAR_CAP_OF_THREE: dict[str, _Piece] = {
+    "cap": ("I", 54.0, 472.0, 50.0),
+    "top": ("was born in the year 1632, in the city of York, of a", 90.0, 500.0, 11.0),
+    "middle": ("good family, though not of that country, my father being", 90.0, 486.0, 11.0),
+    "last": ("a foreigner of Bremen, who settled first at Hull. He got", 90.0, 472.0, 11.0),
+    "under": ("a good estate by merchandise, and leaving off his trade, lived", 54.0, 458.0, 11.0),
+}
+
+
+def _pieces(pieces: Mapping[str, _Piece | None]) -> list[_Segment]:
+    """Each piece as a segment. The big letters are a third of an em wide, as an "I" is."""
+    return [
+        _Segment(_set(text, x, size, baseline, 0.5 if size < 15 else 0.33)).finish()
+        for text, x, baseline, size in filter(None, pieces.values())
+    ]
+
+
+def _joined(segments: Sequence[_Segment]) -> list[str]:
+    """The text of each segment once the drop caps are joined, without spaces."""
+    return ["".join(char.text for char in s.chars) for s in _join_drop_caps(segments)]
+
+
+@pytest.mark.parametrize("page", [CLEAR_CAP, CLEAR_CAP_OF_THREE], ids=["two-lines", "three-lines"])
+def test_a_narrow_drop_cap_set_clear_of_its_lines_is_joined(page: dict[str, _Piece]) -> None:
+    """The page the cases below each change one thing on: the cap joins the first line."""
+    texts = [text.replace(" ", "") for text, *_ in page.values()]
+    joined = _join_drop_caps(_pieces(page))
+
+    assert _joined(_pieces(page)) == [texts[0] + texts[1], *texts[2:]]
+    assert joined[0].chars[1].space_before  # "I was", not "Iwas"
+    assert all(segment.x0 == 54.0 for segment in joined)  # no line starts a paragraph
+
+
+@pytest.mark.parametrize(
+    ("page", "changes"),
+    [
+        # The initial, and how the lines are set.
+        (CLEAR_CAP, {"cap": ("II", 54, 486, 30), "top": ("t " + CLEAR_CAP["top"][0], 90, 500, 11)}),
+        (CLEAR_CAP, {"cap": ("I.", 54, 486, 30)}),
+        (CLEAR_CAP, {"cap": ("i", 54, 486, 30)}),
+        (CLEAR_CAP, {"cap": ("I", 60, 486, 20)}),
+        (CLEAR_CAP, {"cap": ("I", 54, 480, 36)}),
+        (
+            CLEAR_CAP,
+            {
+                "top": (CLEAR_CAP["top"][0], 94, 500, 11),
+                "last": (CLEAR_CAP["last"][0], 85, 486, 11),
+            },
+        ),
+        (CLEAR_CAP, {"top": ("was born in the year 1632, in the city of York", 90, 500, 13)}),
+        (
+            CLEAR_CAP_OF_THREE,
+            {"middle": ("good family, though not of that country, my father was", 96, 486, 11)},
+        ),
+        (CLEAR_CAP_OF_THREE, {"middle": (CLEAR_CAP["last"][0], 90, 483, 11)}),
+        # The words beside it.
+        (
+            CLEAR_CAP,
+            {"top": ("1632 was the year he was born in, in the city of York", 90, 500, 11)},
+        ),
+        (
+            CLEAR_CAP,
+            {"cap": ("B", 54, 486, 30), "top": ("(and " + CLEAR_CAP["top"][0], 90, 500, 11)},
+        ),
+        (CLEAR_CAP, {"top": ("Was born in the year 1632, in the city of York, of a", 90, 500, 11)}),
+        (CLEAR_CAP, {"top": ("the year 1632, when he was born in York, a city of a", 90, 500, 11)}),
+        (CLEAR_CAP, {"cap": ("J", 54, 486, 30)}),
+        # Its own line starts something.
+        (
+            CLEAR_CAP,
+            {"last": ("Good family, though not of that country, my father being", 90, 486, 11)},
+        ),
+        (
+            CLEAR_CAP,
+            {"last": ("1632, though not of that country, my father being a good", 90, 486, 11)},
+        ),
+        (CLEAR_CAP, {"top": ("was born in the year 1632, in the fine city of York.", 90, 500, 11)}),
+        (
+            CLEAR_CAP,
+            {"top": ("was born in the year 1632, in the fine city of York:—", 90, 500, 11)},
+        ),
+        (CLEAR_CAP, {"top": ("was born in the year 1632, in the fine city of York;", 90, 500, 11)}),
+        # Signs of a list on the page.
+        (CLEAR_CAP, {"label": ("J", 54, 200, 30)}),
+        (CLEAR_CAP, {"label": ("J", 60, 200, 24)}),
+        (CLEAR_CAP, {"mark": ("3", 72, 500, 11)}),
+        (CLEAR_CAP, {"item": ("and the trade there", 90, 200, 11)}),
+        (CLEAR_CAP, {"item": ("and the trade there", 90, 200, 9)}),
+        # The lines don't run on.
+        (CLEAR_CAP, {"top": ("was born in the year 1632, in the city", 90, 500, 11)}),
+        (CLEAR_CAP, {"last": ("good family, though not of that country", 90, 486, 11)}),
+        (CLEAR_CAP, {"under": None}),
+        (CLEAR_CAP, {"under": None, "column": ("the trade there in", -150, 472, 11)}),
+    ],
+    ids=[
+        "a-numeral",
+        "a-letter-with-a-full-stop",
+        "a-lowercase-letter",
+        "too-short-for-two-lines",
+        "below-its-last-line",
+        "first-line-further-in",
+        "bigger-line-above",
+        "lines-not-lined-up",
+        "lines-not-evenly-spaced",
+        "a-number-beside-it",
+        "a-bracket-beside-it",
+        "a-sentence-beside-it",
+        "an-article-beside-it",
+        "no-known-word",
+        "its-line-starts-with-a-capital",
+        "its-line-starts-with-a-digit",
+        "a-sentence-ends-above-its-line",
+        "a-line-leads-in-above-its-line",
+        "an-item-ends-above-its-line",
+        "another-initial-in-its-column",
+        "a-smaller-initial-in-its-column",
+        "a-mark-before-its-lines",
+        "another-line-starts-with-them",
+        "a-line-in-smaller-type-starts-with-them",
+        "the-first-line-ends-short",
+        "the-last-line-ends-short",
+        "nothing-under-it",
+        "only-another-column-under-it",
+    ],
+)
+def test_any_sign_of_a_label_leaves_a_narrow_initial_where_it_stands(
+    page: dict[str, _Piece], changes: dict[str, _Piece | None]
+) -> None:
+    """The page above with one thing changed, so that the initial may be a label raised on
+    its item's line. Nothing is joined: every piece is read where it stands."""
+    pieces = {**page, **changes}
+
+    assert _joined(_pieces(pieces)) == [
+        piece[0].replace(" ", "") for piece in pieces.values() if piece
+    ]
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"cap": ("“I", 54, 486, 30)},
+        {"title": ("Robinson Crusoe", 54, 560, 30)},
+        {
+            "note": (
+                "Hull is a port on the river Humber, in the county of York, by the sea.",
+                90,
+                90,
+                8,
+            )
+        },
+        {
+            "cap": ("J", 54, 486, 30),
+            "top": ("ohn " + CLEAR_CAP["top"][0], 90, 500, 11),
+            "name": ("John", 54, 90, 11),
+        },
+        {"last": ("good family.", 90, 486, 11), "under": None},
+        {"column": ("the trade there in gold", -150, 472, 11)},
+    ],
+    ids=[
+        "an-opening-quote",
+        "a-title-as-big",
+        "small-type",
+        "a-name-used-again",
+        "two-lines-only",
+        "a-column",
+    ],
+)
+def test_what_isnt_a_sign_of_a_label_doesnt_stop_a_narrow_drop_cap(
+    changes: dict[str, _Piece | None],
+) -> None:
+    """The page above with things a book's page may have: a quote opened by the cap, a title
+    set as big as it, a footnote in smaller type, the name the cap starts used again, a
+    paragraph that ends beside the cap, and another column. The cap still joins its first
+    line."""
+    pieces = {**CLEAR_CAP, **changes}
+    cap, top = (piece[0].replace(" ", "") for piece in (pieces["cap"], pieces["top"]) if piece)
+
+    assert _joined(_pieces(pieces))[0] == cap + top
+
+
+def test_an_initial_joined_to_its_line_shows_a_list_too() -> None:
+    """A big label drawn close to its item's text comes joined to it, starting at the
+    label's own left edge. It's still another label in the initial's column."""
+    item = _Segment([*_set("K", 54.0, 30.0, 200.0), *_set(" and the trade", 69.0, 11.0, 200.0)])
+    page = [*_pieces(CLEAR_CAP), item.finish()]
+
+    assert _joined(page)[0] == "I"
+
+
+def test_looking_for_narrow_drop_caps_stays_within_the_budget() -> None:
+    """Telling a narrow drop cap from a label looks at the whole page, and each look is
+    charged to the page's budget (DROP_CAP_LOOKS lines a segment). Once it's spent, the
+    initials left are read where they stand, as before, so a page made of thousands of them
+    is still quick to read. No letter is lost."""
+    page = [
+        segment
+        for n in range(2_000)
+        for segment in _pieces(
+            {
+                name: (text, x + 1_000 * n, y + 1_000 * n, size)
+                for name, (text, x, y, size) in CLEAR_CAP.items()
+            }
+        )
+    ]
+
+    start = time.perf_counter()
+    joined = _joined(page)
+    elapsed = time.perf_counter() - start
+
+    assert 2_000 - DROP_CAP_LOOKS <= joined.count("I") < 2_000
+    assert elapsed < 5.0  # half a second or so
+    assert sorted("".join(joined)) == sorted(char.text for s in page for char in s.chars)
+
+
 @pytest.mark.parametrize(
     ("initial", "first_line"),
     [
@@ -4920,11 +5318,13 @@ def test_a_drop_cap_close_to_its_lines_joins_a_capitalized_rest_as_before(
     assert read_pdf(path).chapters[0].paragraphs == (initial + " ".join(lines),)
 
 
-def _set(text: str, x: float, size: float) -> list[_Char]:
-    """``text`` as characters half an em wide, from ``x``, a space before each word."""
-    width = 0.5 * size
+def _set(text: str, x: float, size: float, baseline: float = 500.0, em: float = 0.5) -> list[_Char]:
+    """``text`` as characters ``em`` ems wide, from ``x``, a space before each word."""
+    width = em * size
     return [
-        _Char(char, x + n * width, x + (n + 1) * width, 500.0, size, n > 0 and text[n - 1] == " ")
+        _Char(
+            char, x + n * width, x + (n + 1) * width, baseline, size, n > 0 and text[n - 1] == " "
+        )
         for n, char in enumerate(text)
         if char != " "
     ]
