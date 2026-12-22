@@ -141,7 +141,8 @@ class Line:
     """One line of text, drawn from ``(x, y)`` (its baseline) left to right, or turned
     ``angle`` degrees anticlockwise about that point (90: reading upwards). ``stretch`` makes
     it that many times as wide without making it taller, as OCR programs fit a word to its
-    picture."""
+    picture. ``slant`` leans its letters to the right by that much of their height, as programs
+    make an italic of a font that has none."""
 
     x: float
     y: float
@@ -149,6 +150,7 @@ class Line:
     angle: float = 0
     invisible: bool = False  # drawn in render mode 3, as OCR programs lay text over a scan
     stretch: float = 1.0
+    slant: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -660,8 +662,9 @@ def _content(page: PdfPage) -> bytes:
             round(math.sin(math.radians(turn)), 5),
         )
         across, up = cos * line.stretch, sin * line.stretch
+        lean, tall = line.slant * cos - sin, line.slant * sin + cos
         mode = "3 Tr " if line.invisible else ""  # invisible, as OCR programs draw text
-        parts = [f"BT {mode}{across} {up} {-sin} {cos} {x:.2f} {y:.2f} Tm".encode()]
+        parts = [f"BT {mode}{across} {up} {lean} {tall} {x:.2f} {y:.2f} Tm".encode()]
         for span in line.spans:
             parts.append(
                 f"/{_FONT_KEYS[span.font]} {span.size:.2f} Tf {span.rise:.2f} Ts ".encode()

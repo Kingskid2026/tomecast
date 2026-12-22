@@ -9457,6 +9457,20 @@ def test_letters_set_at_a_slant_on_a_straight_page_stay_out_of_its_text(tmp_path
     assert book.raw == straight.raw
 
 
+def test_letters_leaning_like_italics_are_upright(tmp_path: Path) -> None:
+    """Programs make an italic of a font that has none by leaning its letters over. The line
+    still runs straight across, so it's read, though PDFium's angle for it is 17 degrees."""
+    builder = PageBuilder()
+    builder.paragraph(SECTIONS[0], indent=0)
+    first, second = builder.page.lines
+    builder.page.lines = [first, replace(second, slant=0.3)]
+
+    book = read_pdf(build_pdf(tmp_path / "italic.pdf", [builder.page]))
+
+    assert _spoken(book) == " ".join(SECTIONS[0])
+    assert book.warnings == ()
+
+
 def test_a_visible_page_set_crooked_is_read(tmp_path: Path) -> None:
     """Some scans' text is drawn in ink, not over a picture. A page all of whose text is turned
     the same few degrees is a crooked page, whatever it's drawn in."""
