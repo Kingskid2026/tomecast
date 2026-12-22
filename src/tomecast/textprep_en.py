@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from fractions import Fraction
 from functools import cache
 from itertools import pairwise
@@ -80,7 +80,7 @@ def spoken_number(whole: str, fraction: str | None = None) -> str:
     point five". Leading zeros ("007") and huge numbers are read digit by digit."""
     digits = whole.replace(",", "")
     leading_zero = len(digits) > 1 and digits.startswith("0")
-    if leading_zero or int(digits) >= _MAX_CARDINAL:
+    if leading_zero or len(digits) >= len(str(_MAX_CARDINAL)):
         words = digit_words(digits)
     else:
         words = cardinal(int(digits))
@@ -566,7 +566,8 @@ def _times(text: str) -> str:
         if minute:
             spoken += " " + _minutes(minute)
         spoken += " " + (_AM if match["ap"].lower() == "a" else _PM)
-        return spoken + (_sentence_end_period(match.string, match.end()) if match["dot"] else "")
+        ending = _sentence_end_period(match.string, match.end()) if match["dot"] else ""
+        return _before_a_word(match, spoken + ending)
 
     def clock(hour: int, minute: int) -> str:
         if minute == 0:
@@ -760,7 +761,6 @@ _NOT_A_NOUN = frozenset(
     "be been are this that it".split()
 )
 _ARTICLE_BEFORE = re.compile(r"\b(?:a|an)\s+$", re.IGNORECASE)
-_WORD_AFTER = re.compile(r"\s+([a-z][a-z'\u2019-]*)")  # \u2019: a curly apostrophe
 
 
 def _describes_next_word(text: str, match: re.Match[str]) -> bool:
@@ -809,9 +809,9 @@ def _currency(text: str) -> str:
 
 def _percentages(text: str) -> str:
     def replace(match: re.Match[str]) -> str:
-        if match["lead"]:
-            return _point(match["lead"]) + " percent"
-        return spoken_number(match["whole"], match["frac"]) + " percent"
+        lead = match["lead"]
+        number = _point(lead) if lead else spoken_number(match["whole"], match["frac"])
+        return _before_a_word(match, f"{number} percent")
 
     return _PERCENT.sub(replace, text)
 
@@ -1384,9 +1384,34 @@ _TITLES = {
     "Pvt": "Private", "Maj": "Major", "Gov": "Governor", "Sen": "Senator",
     "Rep": "Representative", "Cmdr": "Commander", "Adm": "Admiral", "Supt": "Superintendent",
     "Fr": "Father", "Msgr": "Monsignor", "Mt": "Mount", "Ft": "Fort",
+    "Mme": "Madame", "Mmes": "Mesdames", "Mlle": "Mademoiselle", "Mlles": "Mesdemoiselles",
+    "Messrs": "Messieurs",
 }  # fmt: skip
 _ALWAYS_TITLES = frozenset({"Mr", "Mrs", "Ms", "Dr"})  # read as titles even before a lowercase word
-_TITLE = re.compile(rf"\b(?P<abbr>{'|'.join(_TITLES)}|{'|'.join(a.upper() for a in _TITLES)})\.")
+# French titles, which English books often write without a full stop ("Mme Bovary"). eSpeak
+# spells them out ("M M E Bovary", "Emle Dupont"). No English word is spelled like one, so they
+# are said in full wherever they stand, with a full stop or without one: before a name, before
+# a particle ("Mme. de Staël", "Mme. d'Aiguillon", "Mme. la marquise") or on their own ("the
+# Mme. said").
+_FRENCH_TITLES = frozenset({"Mme", "Mmes", "Mlle", "Mlles", "Messrs"})
+# "MME" in capitals is also a dose, in morphine milligram equivalents: "50 MME A DAY", "THE TOTAL
+# MME DOSE", "OVER 90 MME. PATIENTS". So it is "Madame" only with its full stop before a long word
+# in capitals, and not after a number ("MME. BOVARY"), or before a particle ("MME DE STA\u00cbL").
+_PARTICLE = r"(?:(?:DE|DU|DES|LA|LE|LES) |[DL]['\u2019])"
+_MADAMES_NAME = rf" {_PARTICLE}{{0,3}}[^\W\d_a-z]{{4}}"
+_TITLE = re.compile(
+    rf"\b(?P<abbr>{'|'.join(_TITLES)}"
+    rf"|{'|'.join(a.upper() for a in _TITLES if a not in ('Mme', 'Mmes'))}"
+    rf"|(?<!\d )MMES?(?=\.{_MADAMES_NAME}))\."
+)
+# Without a full stop: before a space or punctuation ("Mme Bovary", "Mme, said he"), or a
+# possessive's "s" ("Mme's hat"). In capitals only before a word in capitals, and "MME" only
+# before a particle.
+_FRENCH_TITLE_WITHOUT_STOP = re.compile(
+    rf"\b(?P<abbr>{'|'.join(sorted(_FRENCH_TITLES))})(?:(?![\w'\u2019.-])|(?=['\u2019]s\b))"
+    rf"|(?<!\d )\b(?P<capitals>MMES?(?= {_PARTICLE}[^\W\d_a-z])"
+    r"|(?:MLLES?|MESSRS)(?= [^\W\d_a-z]['\u2019.]?[^\W\d_a-z]))"
+)
 _STREETS = {"Ave": "Avenue", "Blvd": "Boulevard", "Rd": "Road", "Hwy": "Highway", "Ln": "Lane"}
 _STREET = re.compile(rf"\b(?P<abbr>{'|'.join(_STREETS)})\.")
 _SAINT = re.compile(r"\b(?P<abbr>St|ST)\.")
@@ -1465,8 +1490,20 @@ def _street_before_capital(match: re.Match[str], *, before_name_word: bool) -> s
     return None
 
 
+def _before_a_word(match: re.Match[str], spoken: str) -> str:
+    """``spoken``, what an abbreviation or a sign is said as, with a space after it where a letter
+    or a number comes right after: "Mr.Smith", "St.Paul", "approx.50", "5%of". Joined, the two
+    would be one word that the safety net doesn't know, and it would leave the whole sentence as
+    written."""
+    joined = spoken != match.group(0) and match.string[match.end() : match.end() + 1].isalnum()
+    return f"{spoken} " if joined else spoken
+
+
 def _titles(text: str) -> str:
     def replace(match: re.Match[str]) -> str:
+        return _before_a_word(match, title(match))
+
+    def title(match: re.Match[str]) -> str:
         abbr = match["abbr"]
         key = abbr.capitalize()
         following_capital = _after_is_capital(match.string, match.end())
@@ -1491,11 +1528,30 @@ def _titles(text: str) -> str:
                 # Without "the" or "my" before it, it is a title before a name, even one that
                 # starts sentences ("Dr. So-and-so", "Dr. Now").
                 return _match_case(abbr, "Doctor") + _sentence_end_period(match.string, match.end())
+        if key in _FRENCH_TITLES and (
+            not following_capital
+            or (
+                _word_before(match.string, match.start()) in _DOCTOR_DETERMINERS
+                and _sentence_opener_after(match.string, match.end())
+            )
+        ):
+            # "Mme. de Staël", "the Mme. said": said in full, and the full stop is kept where
+            # it also ends the sentence ("He bowed to the Mme.", "to the Mme. Then he left.").
+            ending = _sentence_end_period(match.string, match.end())
+            return _match_case(abbr, _TITLES[key]) + ending
         if key not in _ALWAYS_TITLES and not following_capital:
             return match.group(0)
         return _match_case(abbr, _TITLES[key])
 
-    return _TITLE.sub(replace, text)
+    def french(match: re.Match[str]) -> str:
+        if match["capitals"]:
+            return _TITLES[match["capitals"].capitalize()].upper()
+        return _TITLES[match["abbr"]]
+
+    text = _TITLE.sub(replace, text)
+    if "M" in text:
+        text = _FRENCH_TITLE_WITHOUT_STOP.sub(french, text)
+    return text
 
 
 def _streets_and_saints(text: str) -> str:
@@ -1523,9 +1579,9 @@ def _streets_and_saints(text: str) -> str:
             return match.group(0)
         return _SUFFIXES[key] + _sentence_end_period(match.string, match.end())
 
-    text = _SAINT.sub(saint_or_street, text)
-    text = _STREET.sub(street, text)
-    return _SUFFIX.sub(suffix, text)
+    text = _SAINT.sub(lambda match: _before_a_word(match, saint_or_street(match)), text)
+    text = _STREET.sub(lambda match: _before_a_word(match, street(match)), text)
+    return _SUFFIX.sub(lambda match: _before_a_word(match, suffix(match)), text)
 
 
 # (pattern, replacement, whether the abbreviation's period may end a sentence)
@@ -1568,7 +1624,8 @@ def _latin_and_references(text: str) -> str:
         def replace(match: re.Match[str], spoken: str = spoken, can_end: bool = can_end) -> str:
             if not match.group(0).endswith("."):
                 return spoken
-            return spoken + (_sentence_end_period(match.string, match.end()) if can_end else "")
+            ending = _sentence_end_period(match.string, match.end()) if can_end else ""
+            return _before_a_word(match, spoken + ending)
 
         text = pattern.sub(replace, text)
     return text
@@ -1590,11 +1647,252 @@ _FOOTNOTE_STAR = re.compile(
     rf"|(?<=[.,;:!?{re.escape(_CLOSERS)}])\*+(?=\s|$)"
     rf"|(?:^\s*|(?<=[.!?]\s)|(?<=[.!?][{re.escape(_CLOSERS)}]\s))\*+\s*(?=[^\W_])"
 )
+# Asterisks that stand for all of a name, after its title: "Mme. *** was there".
+_HIDDEN_NAME = re.compile(rf"\b(?P<title>{'|'.join(_TITLES.values())}) \*{{2,}}(?![\w*])")
+
+
+# A root sign before a bracket, which eSpeak doesn't say as a root: "\u221a(x + 1)" was
+# "square x plus one", "\u221b(x + 1)" "cube x plus one". The fourth root's sign it doesn't
+# say at all ("\u221c16" was "sixteen"). Before a number or a letter the other two are fine
+# ("\u221a2" is "square root two"). A small number before the sign, or one in brackets after it,
+# says which root it is ("\u00b3\u221a(8)", "\u221a[3](8)"): powers are words by now.
+_ROOT_SIGN = re.compile(
+    r"(?<![^\s(\[{=+\-\u2212\u00d7\u00b7/])(?P<raised>[\u00b2\u00b3\u2074-\u2079])\u221a\s?(?=[(\[{\w])"
+    r"|\u221a\[(?P<index>[2-9a-z])\](?=[({\w])"
+    r"|(?P<sign>[\u221a\u221b\u221c])\s?(?=[(\[{])|(?P<fourth>\u221c)\s?(?=[\w\u2212])"
+)
+_ROOT_WORDS = {
+    "\u221a": "square", "2": "square", "\u221b": "cube", "3": "cube",
+    "\u221c": "fourth", "4": "fourth",
+}  # fmt: skip
+_BEFORE_A_NOUN = frozenset({"the", "a", "an", "this", "its", "each", "every"})
+
+
+def _root(match: re.Match[str]) -> str:
+    index = unicodedata.normalize("NFKC", match[match.lastgroup or 0])
+    root = f"{_ROOT_WORDS[index]} root of " if index in _ROOT_WORDS else f"root {index} of "
+    before = match.string[match.start() - 1 : match.start()] if match.start() else ""
+    if before.isspace() and _word_before(match.string, match.start()) in _BEFORE_A_NOUN:
+        return root  # "take the \u221a(x + 1)"
+    if not before or before.isspace() or before in _OPENERS:
+        return f"the {root}" if index in _ROOT_WORDS else root  # "root n of x"
+    # Right after a number or a letter ("2\u221a(3)"): "two square root of three".
+    return f" {root}"
+
+
+# The hyperbolic functions. eSpeak reads "sinh" and "tanh" as "sin" and "tan", which are other
+# functions, and "csch" as "seesh". Only in lowercase: "Sinh" and "Tanh" are names too. "sinh" is
+# also a Lao skirt, and a Vietnamese word ("sinh t\u1ed1" is a fruit shake, "h\u1ecdc sinh" a
+# student), so the paragraph has to show that it means the function (_has_functions). Then every
+# name in it is said in full, so that no formula mixes two names for one thing. The others stay as
+# written on their own: eSpeak says "cosh" and "coth" as mathematicians do, and a "cosh" is also a
+# club, "sech" is dialect for "such", and "coth" may be a misprinted "cloth".
+_HYPERBOLIC_NAMES = {
+    "sinh": "sine", "cosh": "cosine", "tanh": "tangent", "sech": "secant",
+    "csch": "cosecant", "cosech": "cosecant", "coth": "cotangent",
+}  # fmt: skip
+_SAID_RIGHT_ALREADY = frozenset({"cosh", "sech", "coth", "cosech"})
+_NAMES = "|".join(_HYPERBOLIC_NAMES)
+# Raised digits are "\w" to a pattern, so "sinh\u00b2" has no "\b" after its "h". So are fractions
+# and plain digits, which a formula joins to the name: "3sinh x", "\u00bdsinh 2x", "2cosh\u00b2 x".
+# Only a letter joined to it makes it another word ("disinherit", "arcsinh x").
+_RAISED = "\u2070\u00b9\u00b2\u00b3\u2074-\u2079"
+_ONE_HALF_ETC = "\u00bc-\u00be\u2150-\u215e\u2189"
+_JOINED_NUMBER = rf"\d{_ONE_HALF_ETC}{_RAISED}"
+A_LETTER = rf"[^\W_{_JOINED_NUMBER}]"
+_HYPERBOLIC = re.compile(rf"(?<!{A_LETTER})(?P<name>{_NAMES})(?:(?P<power>[{_RAISED}]++)|(?!\w))")
+_FUNCTIONS = f"{_NAMES}|sin|cos|tan|cot|sec|csc|log|ln|exp"
+_LONG_WORD = rf"(?<!{A_LETTER})(?!(?:{_FUNCTIONS})\b){A_LETTER}{{3}}"
+# What a function takes, after a space or a minus. "sinh" may be Vietnamese there, whose accents are
+# gone by now, so none of these is a word of it: a number with a point, a fraction or a letter in
+# it ("sinh 2x", "sinh 1\u20442 u"), but no date, a letter on its own ("sinh x"), two that make no
+# word ("mx", "iy"), another function ("tanh cos 2x"), or a bracket of maths, and not of words or a
+# note's number ("sinh (2x + 1)", "tanh (x)", but not "sinh (to be born)", "(v.)" or "(12)").
+# "ka" and "qa" are no words of it either, and no word has a Greek letter ("tanh \u03baa").
+_NO_DATE = r"(?!\d{1,2}[-./]\d{1,2}[-./]\d)"
+_A_NUMBER_TAKEN = (
+    rf"{_NO_DATE}(?:\d*\.\d+|\d*\s?[{_ONE_HALF_ETC}]|\d+\u2044\d+|\d+(?=[a-z\u03b1-\u03c9]))"
+)
+_A_VARIABLE = r"[b-df-np-xz\u0391-\u03c9\u2206\u221e]"
+_TWO_VARIABLES = (
+    r"(?:(?![abhklmstuv]y\b)(?:[a-z\u03b1-\u03c9][xyz]|[b-df-hj-np-tv-z\u03b1-\u03c9]{2})"
+    r"|[kq]a|[\u0394\u2206\u03b1-\u03c9][A-Za-z])"
+)
+_AN_OPERATOR = r"[+\-\u2212\u00b1\u00d7\u00b7/\u2044^=\u221a-\u221c\u2202\u2206]"
+_IN_A_FORMULAS_BRACKET = (
+    rf"(?!(?<![A-Za-z])(?!(?:{_FUNCTIONS})\b)[A-Za-z]{{3}}|[A-Za-z]\.(?!\d))"
+    rf"(?:{_AN_OPERATOR}|[A-Za-z\u0391-\u03c9{_JOINED_NUMBER}\s.,*\u2032-\u2034\u2080-\u2089])"
+)
+_A_BRACKET_TAKEN = (
+    rf"[(\[{{]{{1,3}}(?:(?=[^()]{{0,40}}(?:{_AN_OPERATOR}|\d\s?[a-z\u0391-\u03c9]|\())"
+    rf"(?:{_IN_A_FORMULAS_BRACKET}|\((?:{_IN_A_FORMULAS_BRACKET}){{1,20}}\)){{2,40}}"
+    rf"|[f-hj-mo-uw-z\u0391-\u03c9][{_JOINED_NUMBER}\u2032-\u2034\u2080-\u2089]{{0,2}}"
+    rf"|{_TWO_VARIABLES}|\d*\.\d+|(?:{_FUNCTIONS})\s[A-Za-z\u0391-\u03c9])[)\]}}]"
+)
+_NOT_IN_A_WORD = rf"(?!{A_LETTER}|['\u2019]|[-\u2010\u2011]{A_LETTER}|\.\s?[a-z])"
+_VARIABLES = rf"(?:{_A_VARIABLE}|{_TWO_VARIABLES}){_NOT_IN_A_WORD}"
+_ARGUMENT = (
+    rf"(?:\s?\u2212\s?|\s)(?:{_A_NUMBER_TAKEN}|{_A_BRACKET_TAKEN}|{_VARIABLES}"
+    rf"|(?:{_FUNCTIONS})(?:[(^\u2212\u207b{_RAISED}]|\s(?:\(|{_A_NUMBER_TAKEN}|{_VARIABLES})))"
+)
+# Or a bracket or a power joined to its name ("sinh(2t)", "sinh^2 x", "tanh\u207b\u00b9 y", but not
+# a note's "[1]"), or a power in words.
+_TAKES_AN_ARGUMENT = re.compile(
+    rf"[({{^\u207b]|\[(?!\d+\])|[-\u2212]1(?!\d)|{_ARGUMENT}|\sof{_ARGUMENT}"
+    r"|\s(?:squared|cubed|to the power)\b"
+)
+# What it may take too, but Vietnamese may have there as well: a whole number ("sinh 2 con", had two
+# children), but no year, and any other letter ("sinh \u1edf Hu\u1ebf", born in Hue, "h\u1ecdc sinh
+# A", student A). It counts only with no word beside it but a small English one ("of sinh 2 is"),
+# or an exercise's verb before it ("Find sinh 2"). "ay", "ky" and the like ("h\u1ecdc sinh \u1ea5y",
+# that student) need an operator ("sinh ky = 0").
+_SMALL_WORDS = "and|as|at|by|for|from|if|in|is|of|on|or|so|than|that|the|then|to|when|where|with"
+_MAY_TAKE = re.compile(
+    rf"(?:\s?\u2212\s?|\s)(?:{_NO_DATE}(?!(?:1[5-9]|20)\d\d\b)\d+(?:/\d+)?(?![\w/]|[.,]\d)"
+    rf"|[aeoyA-HJ-Z]{_NOT_IN_A_WORD}|[abhklmstuv]y(?=\s?[=+\u2212\u00d7\u00b7^/]))"
+    rf"(?=\s?(?:[^\w\s]|$)|\s(?:{_SMALL_WORDS}|{_FUNCTIONS}|{_A_VARIABLE})\b)"
+)
+_NO_WORD_BEFORE = re.compile(
+    rf"(?:^|[^\w\s]\s?|\d\s?|(?<![^\W\d_])(?:{_SMALL_WORDS}|[A-HJ-Zb-z]"
+    r"|[Ff]ind|[Ee]valuate|[Cc]alculate|[Cc]ompute)\s)$"
+)
+# What shows that raised digits after a name are its power, and not a note's mark: a letter joined
+# to them ("sinh\u00b2x"), or an equation ("tanh\u00b2 + sech\u00b2 = 1").
+_AFTER_A_POWER = re.compile(r"[^\W\d_]|\s?[=+\u2212\u00d7\u00b7]")
+_A_FACTOR_BEFORE = re.compile(r"[=+\u2212\u00d7\u00b7]\s?[A-HJ-Zb-z]\s$")  # "y = m sinh mu"
+# Another function beside one shows what it is too ("tables of cos and tanh", "sin ax sinh ay",
+# "tanh-sinh quadrature").
+_BESIDE = (
+    r"(?:\s?[-,/&=+\u2212\u00d7\u00b7]\s?|,?\s(?:and|or)\s|\s(?:(?:less|greater) than\s){1,2})"
+    r"(?:the\s)?"
+)
+_BESIDE_A_FUNCTION = re.compile(
+    rf"\b(?P<other>{_FUNCTIONS}){_BESIDE}(?!(?P=other)\b)(?:{_NAMES})\b"
+    rf"|\b(?P<name>{_NAMES}){_BESIDE}(?!(?P=name)\b)(?:{_FUNCTIONS})\b"
+    rf"|\b(?:{_FUNCTIONS})\s\d{{0,2}}[a-z]?[b-df-hj-np-tv-z\u03b1-\u03c9]\s(?:{_NAMES})\b"
+)
+# In plain prose a name takes nothing ("the graph of sinh"). There a paragraph is about functions
+# with a word that means nothing else, or a formula ("e^x", "x\u00b3"), but not with the bare word
+# "function": "the sinh also functions as a belt".
+_ABOUT_FUNCTIONS = re.compile(
+    r"\b(?:hyperbolic|trigonometric|cosines?|inverse|(?:power|Taylor|Maclaurin) series)\b"
+    rf"|\bfunctions?,?\s(?:(?:called|named|like|such as|is|are)\s)?(?:{_NAMES})\b"
+    rf"|\b(?:{_NAMES})(?:\sfunction|-Gordon)\b"
+    rf"|\b(?:(?:graph|curve|slope|derivative|integral)s?\sof\s|arc[\s-])(?:{_NAMES})\b"
+    rf"|(?<!{A_LETTER})(?:e\^|[xyz][\^\u00b2\u00b3])"
+)
+# And there a word right beside a name shows that it is no function: one that may be Vietnamese,
+# whose words are one syllable ("h\u1ecdc sinh", "sinh vi\u00ean", "m\u00f9i tanh"), but for the
+# small English words of that shape, or one that comes before "than", which "tanh" may be a slip
+# for ("more tanh five").
+_A_SYLLABLE = (
+    rf"(?!(?:{_SMALL_WORDS}|a|an|be|but|can|deep|each|it|let|may|no|non|not|say|see|set|such|they"
+    rf"|too|via|{_FUNCTIONS})\b)(?:ngh?|[cgknpt]h|gi|qu|tr|[bcdghklmnprstvx\u0111])?"
+    r"[aeiouy\u00e0-\u00fd\u0103\u0129\u0169]{1,3}(?:ch|n[gh]|[cmnpt])?"
+)
+_ANOTHER_WORD_BEFORE = re.compile(
+    rf"(?<!{A_LETTER})(?:{_A_SYLLABLE}|more|less|rather|better|greater|longer|later|older|younger)"
+    r"[\s-]$",
+    re.IGNORECASE,
+)
+_ANOTHER_WORD_AFTER = re.compile(rf"[\s-]\(?{_A_SYLLABLE}(?!{A_LETTER}|-)", re.IGNORECASE)
+
+
+def _has_functions(text: str) -> bool:
+    """Whether the hyperbolic names in ``text`` are functions, and need saying. "sinh" and "tanh"
+    are if another of the names is in the paragraph, or a function stands beside one, or one takes
+    something ("sinh 2x"), or has a power or a factor in a formula ("tanh\u00b2 + 1", "y = m sinh
+    mu"). In plain prose they are if no word that they may belong to stands beside them, and
+    "sinh" only in a paragraph about functions. "tanh" needs none: it is no other word of an
+    English book, and those on neural networks are full of it ("the output of a tanh unit")."""
+    found = list(_HYPERBOLIC.finditer(text))
+    names = {match["name"] for match in found}
+    if names <= _SAID_RIGHT_ALREADY:
+        return False
+    if names - {"sinh", "tanh"} or _BESIDE_A_FUNCTION.search(text) is not None:
+        return True
+    if any(
+        _TAKES_AN_ARGUMENT.match(text, match.end()) is not None
+        or (
+            _MAY_TAKE.match(text, match.end()) is not None
+            and _NO_WORD_BEFORE.search(text, max(0, match.start() - 12), match.start()) is not None
+        )
+        or (match["power"] and _is_a_power(text, match.end()))
+        or _A_FACTOR_BEFORE.search(text, max(0, match.start() - 4), match.start()) is not None
+        for match in found
+    ):
+        return True
+    if any(
+        _ANOTHER_WORD_BEFORE.search(text, max(0, match.start() - 12), match.start()) is not None
+        or _ANOTHER_WORD_AFTER.match(text, match.end()) is not None
+        for match in found
+    ):
+        return False
+    return "tanh" in names or _ABOUT_FUNCTIONS.search(text) is not None
+
+
+def _is_a_power(text: str, end: int) -> bool:
+    """Whether the raised digits after a function's name, which end at ``end``, are its power
+    ("cosh\u00b2 x"), and not a note's mark ("struck with a cosh\u00b2 and")."""
+    return (
+        _TAKES_AN_ARGUMENT.match(text, end) is not None
+        or _MAY_TAKE.match(text, end) is not None
+        or _AFTER_A_POWER.match(text, end) is not None
+    )
+
+
+def _hyperbolic_functions(text: str) -> str:
+    """Hyperbolic functions in words: "sinh 2x" -> "hyperbolic sine 2x", "cosh\u00b2 x \u2212
+    sinh\u00b2 x" -> "hyperbolic cosine squared x \u2212 hyperbolic sine squared x". An early step,
+    so what they take is still as written."""
+
+    def replace(match: re.Match[str]) -> str:
+        before = match.string[match.start() - 1 : match.start()] if match.start() else ""
+        following = match.string[match.end() : match.end() + 1]
+        apart = " " if before.isalnum() or before in tuple(")]}") else ""  # "3sinh x"
+        power = (match["power"] or "").translate(_FROM_SUPERSCRIPT)
+        if power == "1":
+            raised = match["power"]  # a note's mark
+        else:
+            raised = f" {_power_words(power, minus=False)}" if power else ""
+        space = " " if following and (following in "([{" or following.isalnum()) else ""
+        return f"{apart}hyperbolic {_HYPERBOLIC_NAMES[match['name']]}{raised}{space}"
+
+    if "h" not in text or not _has_functions(text):
+        return text
+    return _HYPERBOLIC.sub(replace, text)
+
+
+# "nth", which eSpeak spells out ("N T H"): "the nth time" is "the enth time". Not "sev'nth",
+# and not "Nth" before a capitalised word, which may be "North" ("Nth Wales").
+_NTH = re.compile(r"(?<![\w'\u2019])(?P<n>[nN])th\b")
+# The words above said as other words, wherever they stand (BARE_ABBREVIATIONS).
+_MATHS_WORDS = frozenset({*_HYPERBOLIC_NAMES, "nth"})
+
+
+def _nth(match: re.Match[str]) -> str:
+    if match["n"] == "n":
+        return "enth"
+    end = match.end()
+    if match.string[end : end + 1] == ".":
+        end += 1  # "Nth. Shields"
+    if _after_is_capital(match.string, end):
+        return match.group(0)  # "Nth Wales": North, or a title in capitals
+    return "Enth"
+
+
+def _maths_words(text: str) -> str:
+    """Roots and "nth" in words (comparisons and hyperbolic functions are steps of their own)."""
+    if "\u221a" in text or "\u221b" in text or "\u221c" in text:
+        text = _ROOT_SIGN.sub(_root, text)
+    return _NTH.sub(_nth, text)
 
 
 def _symbols(text: str) -> str:
+    text = _maths_words(text)
     if "*" in text:  # the two patterns are slow to look for, and most paragraphs have none
         text = _EMPHASIS_STARS.sub(r"\g<words>", text)
+        text = _HIDDEN_NAME.sub(r"\g<title>", text)
         text = _FOOTNOTE_STAR.sub("", text)
     text = re.sub(r"(?<=\s)&(?=\s)", "and", text)
     if "~" in text:
@@ -1667,15 +1965,19 @@ _CITATION_WORDS = frozenset(
 # iv"). Not a lone "I", which may be the pronoun again ("In Part I am. I said so").
 _CITED = r"(?:\d|[ivxlcdm]+\b|(?!I\b)[IVXLCDM]+\b)"
 _CITED_NUMBER = re.compile(rf"\.?\s*{_CITED}")
+# A comparison, which is in words by the time numerals are read (_comparisons). It is no word
+# after a numeral, but a sign: "Stage I <3 cm" is "Stage one less than three centimetres".
+_COMPARED_WITH = r"(?:less|greater) than\b"
 # The lowercase words a numbered "I" can come before, as a regular expression: "of", a
-# listing word, or a citation and its number ("chapter 3", "sc. 2"). The no-word-lost check
-# (tomecast.textprep) doesn't take an "I" before them for the pronoun.
+# listing word, a citation and its number ("chapter 3", "sc. 2") or a comparison. The
+# no-word-lost check (tomecast.textprep) doesn't take an "I" before them for the pronoun.
 NUMBERED_I_BEFORE = (
     rf"(?:{'|'.join(sorted({'of', *_LISTING_WORDS}))})\b"
     rf"|(?:{'|'.join(sorted(_CITATION_WORDS))})\.?\s*{_CITED}"
-    rf"|[a-z]{{1,4}}\.\s*{_CITED}"
+    rf"|[a-z]{{1,4}}\.\s*{_CITED}|{_COMPARED_WITH}"
 )
-_WORD_AFTER = re.compile(r"\s+([^\W\d_]+)")
+# The word after a numeral, or after an amount of money (_describes_next_word).
+_WORD_AFTER = re.compile(rf"\s+(?!(?:(?:much|not) )?{_COMPARED_WITH})([^\W\d_]+)")
 # A hyphen into a word. A one-letter numeral joined to a word like this is a letter of that
 # word, not a number: "X-ray", "V-shaped", "T-shirt", a respelling "Book i-vahn".
 _HYPHEN_INTO_WORD = re.compile(r"[-\u2010\u2011][^\W\d_]")
@@ -2071,7 +2373,8 @@ _DATE_BEFORE = frozenset(
 )
 _UNIT_AFTER = re.compile(r"(?:\s+|-)(?P<word>[^\W\d_]+)(?P<dot>\.)?")
 _WORD_JUST_BEFORE = re.compile(r"(?<![^\W\d_])(?P<word>[^\W\d_]+)\.?,?\s+$")
-_OPERATOR_BEFORE = re.compile(r"[=+\u00d7\u00f7\u2212*]\s*$")  # = + times divide minus *
+# = + times divide minus *, and "<=" and ">=", which are words by now.
+_OPERATOR_BEFORE = re.compile(r"(?:[=+\u00d7\u00f7\u2212*]|\bor equal to)\s*$")
 _VULGAR = {
     "½": (1, 2), "⅓": (1, 3), "⅔": (2, 3), "¼": (1, 4), "¾": (3, 4),
     "⅕": (1, 5), "⅖": (2, 5), "⅗": (3, 5), "⅘": (4, 5), "⅙": (1, 6), "⅚": (5, 6),
@@ -2404,20 +2707,27 @@ def _fractions(text: str) -> str:
     return _FRACTION.sub(simple, text)
 
 
-_AFTER_A_CARET = re.compile(r"\^[-\u2212]?$")
+# After "^", a root as written or in words (_root), or a hyperbolic function, or in a function's
+# bracket ("cosh(3/2)"). Not "at the root of 9/11".
+_IN_A_FORMULA = re.compile(
+    r"(?:\^|[\u221a-\u221c]\s?|\b(?:square|cube|fourth) root of |\broot \w of "
+    r"|\bhyperbolic (?:co)?(?:sine|tangent|secant) )[(\[{]?[-\u2212]?$"
+    rf"|(?<!{A_LETTER})(?:{_FUNCTIONS})[(\[{{][-\u2212]?$"
+)
 
 
 def _slashed_numbers(text: str) -> str:
     """12/25 and 12/25/2020 are dates (month first); any other ``a/b`` says "a slash b", and
-    so does one after "^" or "^-" ("p^3/27", p cubed over 27; "x^-3/2")."""
+    so does one in a power ("p^3/27", p cubed over 27; "x^-3/2", "x^(3/2)"), under a root
+    ("\u221a3/2", "\u221a(3/2)") or after a hyperbolic function ("sinh(3/2)")."""
 
     def replace(match: re.Match[str]) -> str:
         first, second, third = match["a"], match["b"], match["c"]
         month, day = int(first), int(second)
-        before = match.string[max(0, match.start() - 2) : match.start()]
-        exponent = _AFTER_A_CARET.search(before) is not None
+        before = match.string[max(0, match.start() - 24) : match.start()]
+        in_a_formula = _IN_A_FORMULA.search(before) is not None
         is_date = (
-            not exponent
+            not in_a_formula
             and len(first) <= 2
             and len(second) <= 2
             and 1 <= month <= 12
@@ -2788,6 +3098,10 @@ def _can_be_raised(text: str, start: int, digits: str, *, caret: bool, minus: bo
     return not (previous.isdecimal() and before in "sd")  # "1990s¹", "the 2d¹"
 
 
+# A hyperbolic function that stays as written (_has_functions), whose power is still said.
+_A_NAME_BEFORE = re.compile(rf"(?<!{A_LETTER})(?:{'|'.join(sorted(_SAID_RIGHT_ALREADY))})$")
+
+
 def _power_words(digits: str, minus: bool) -> str:
     """ "2" -> "squared", "3" -> "cubed", "6" -> "to the power of six"."""
     if not minus and digits == "2":
@@ -2803,11 +3117,17 @@ def _powers(text: str) -> str:
     here, so no later rule reads its number as a date, a fraction or part of a range."""
     if _A_POWER.search(text) is None:
         return text  # most paragraphs
+    text = _UNIT_POWER.sub(_unit_power, text)
 
     def replace(match: re.Match[str], caret: bool) -> str:
         minus = match["minus"] is not None
         digits = match["n"].translate(_FROM_SUPERSCRIPT)
-        if not _can_be_raised(match.string, match.start(), digits, caret=caret, minus=minus):
+        text, start = match.string, match.start()
+        if not _can_be_raised(text, start, digits, caret=caret, minus=minus) and (
+            digits == "1"
+            or _A_NAME_BEFORE.search(text, max(0, start - 7), start) is None
+            or not _is_a_power(text, match.end())
+        ):
             return match.group(0)
         following = match.string[match.end() : match.end() + 1]
         space = " " if following.isalnum() or (following and following in _OPENERS) else ""
@@ -2849,8 +3169,8 @@ def _enclosed_numbers(text: str) -> str:
 # Unit abbreviations said in full after a number: abbreviation -> (one, more than one). "in"
 # only with its full stop ("5 in.") or before a power ("40 in²"), since in "5 in the house" it
 # is the word "in". "mi" likewise ("3 mi.", "3 mi²"), and "m" only before a power ("5 m³"),
-# since "5 m" may be minutes or millions too, and only with a space before it and no sign
-# after the power, since "2m² + 3m" and "9 m² = 81" are algebra. "st." is
+# since "5 m" may be minutes or millions too, and not where it is a letter in algebra, as in
+# "2m² + 3m" and "9 m² = 81" (_m_is_a_letter). "st." is
 # stone ("9 st. 4 lb."), only with a space and its full stop, since "1st." is an ordinal.
 _UNITS = {
     "ft": ("foot", "feet"), "in": ("inch", "inches"), "yd": ("yard", "yards"),
@@ -2870,12 +3190,175 @@ _UNITS = {
 _UNIT_NAMES = "|".join(re.escape(unit) for unit in sorted(_UNITS, key=len, reverse=True))
 _ABBREVIATED_UNIT_AFTER = re.compile(rf"\s?(?P<unit>{_UNIT_NAMES})(?P<dot>\.?)(?![\w/])")
 _FRACTION_CHARACTERS = "".join(_VULGAR)
-# "5", "1,250", "2.5", "1½", "1 1/2", "½" and "3/4", with the unit after it.
-_AMOUNT_AND_UNIT = re.compile(
+# "5", "1,250", "2.5", "1½", "1 1/2", "½" and "3/4": an amount, before a unit.
+_AMOUNT = (
     rf"(?<![\w.,/])(?P<amount>(?P<whole>{_NUMBER})(?:\.\d+)?"
     rf"(?:[\s-]?(?:[{_FRACTION_CHARACTERS}]|\d+/\d+))?|[{_FRACTION_CHARACTERS}]|\d+/\d+)"
-    + _ABBREVIATED_UNIT_AFTER.pattern
 )
+_AMOUNT_AND_UNIT = re.compile(_AMOUNT + _ABBREVIATED_UNIT_AFTER.pattern)
+
+
+# Units of length that are squared or cubed for an area or a volume: "5 cm\u00b3", "12
+# m\u00b2", "6 in.\u00b2", "5 cm^2". eSpeak spells them out ("five C M three"), and "m" is
+# "metres" only here, since "5 m" on its own may be minutes or a million. "in" may have its
+# full stop or not: before a power it is no word.
+_LENGTH_UNITS = {
+    unit: _UNITS[unit] for unit in ("cm", "mm", "km", "in", "ft", "yd", "yds", "m", "mi")
+}
+_LENGTH_UNIT_NAMES = "|".join(sorted(_LENGTH_UNITS, key=len, reverse=True))
+_UNIT_POWER = re.compile(
+    rf"{_AMOUNT}\s?(?P<unit>{_LENGTH_UNIT_NAMES})\.?"
+    r"(?:\^(?P<caret>[23])|(?P<raised>[\u00b2\u00b3]))(?![\d\u00b2\u00b3\u00b9\u2070-\u207b/\u2044]|[.,]\d)"
+)
+_SQUARE = {"2": "squared", "3": "cubed", "\u00b2": "squared", "\u00b3": "cubed"}
+# "sq." before a unit of length: "3 sq. ft." is "three square feet", "per sq. mi." "per square
+# mile", and so is "1,200 sqft" in one word (_SQUARED_IN_ONE_WORD). eSpeak spells out "sq" ("S
+# Q").
+_SQUARE_UNIT = re.compile(
+    rf"(?:{_AMOUNT}\s?)?(?<!{A_LETTER})sq(?P<sq_dot>\.)?\s?(?P<unit>{_LENGTH_UNIT_NAMES})"
+    r"(?P<dot>\.?)(?![\w/\u00b2\u00b3^])"
+)
+# "sq." before a unit written in full: "5 sq. miles" is "5 square miles". Only "sq" goes.
+_SQ_BEFORE_A_UNIT = re.compile(
+    rf"(?<!{A_LETTER})sq(?:\.\s?|\s)(?=(?:inch(?:es)?|f(?:oo|ee)t|yards?|miles?|"
+    r"(?:centi|milli|kilo)?met(?:re|er)s?|leagues?|rods?|perch(?:es)?|chains?)\b)"
+)
+# "sqft", "sqm" and the like. No English word is spelled like one, so the safety net lets them go
+# wherever they stand, as it does "sq".
+_SQUARED_IN_ONE_WORD = frozenset(f"sq{unit}" for unit in _LENGTH_UNITS)
+# Words after which "sq. ft." with no amount is one unit: "per sq. ft.", "a sq. mi.".
+_ONE_UNIT_AFTER = frozenset({"per", "a", "each", "every"})
+
+
+def _one_unit(match: re.Match[str]) -> bool:
+    """Whether the amount before a unit is one, or a fraction of one, or describes the word
+    after it ("a 12 in. ruler"), so the unit is said in the singular."""
+    start = match.start()
+    return (
+        match["amount"] == "1"
+        or match["whole"] is None
+        or _A_BEFORE_AMOUNT.search(match.string, max(0, start - 60), start) is not None
+    )
+
+
+# Signs of a formula, where an "m" joined to a number is a variable ("2m\u00b2 + 3m", "(4m\u00b2)").
+_FORMULA_SIGNS = frozenset("+-\u2212=\u00d7\u00b7*/^()[]<>\u2264\u2265")
+
+
+def _in_a_formula(text: str, start: int, end: int) -> bool:
+    """Whether a formula's signs stand next to ``text[start:end]``, past spaces, on either
+    side."""
+    before = text[max(0, start - 3) : start].strip()[-1:]
+    after = text[end : end + 3].strip()[:1]
+    return bool(before and before in _FORMULA_SIGNS) or bool(after and after in _FORMULA_SIGNS)
+
+
+# An "m" after a number with no power, in a formula: the "4 m +" of "2 m^2 - 4 m + 4".
+_BARE_M = re.compile(r"\d\s?m(?![\w^\u00b2\u00b3.])\s*[-+\u2212=\u00d7\u00b7*/)]")
+# A sign after a power: "m" before it is a letter in algebra ("9 m² = 81", "4 m² - 1"). "<" and
+# ">" are words by then (_comparisons), which are a sign only before a number, a letter on its
+# own or a bracket: "9 m² less than 10", not "9 m² less than the first".
+_SIGN_AFTER = re.compile(
+    r"\s*[-+=<>*/\u00d7\u00f7\u2212\u2264\u2265\u2260]"
+    r"|\s*(?:less|greater) than (?:or equal to )?"
+    r"(?:[-\u2212]?[\d.(\[{]|(?![aAI]\b)[^\W\d_](?![\w'\u2019]))"
+)
+# A sign before the amount: "+ 3 m²" in "2 m² + 3 m²" is algebra too. Not a hyphen or a dash,
+# which join a range ("10-12 m²") or set off words. "<" and ">" in words count only after a
+# letter on its own, a bracket or a power: "n less than 3 m²", not "a floor of less than 3 m²".
+_SIGN_BEFORE = re.compile(
+    r"(?:[+=<>*/\u00d7\u00f7\u2212\u2264\u2265\u2260]"
+    r"|(?:(?<![^\W\d_'\u2019])(?![aAI]\b)[^\W\d_]|[)\]}\u00b2\u00b3]|\^[23]|squared|cubed)"
+    r" (?:less|greater) than(?: or equal to)?)\s*$"
+)
+
+
+def _m_is_a_letter(match: re.Match[str], start: int, end: int) -> bool:
+    """Whether the "m" of ``match``, whose amount starts at ``start`` and whose power ends at
+    ``end``, is a letter in algebra and not metres. It is with a sign after the power ("9 m² =
+    81") or before the amount, so both powers in "2 m² + 3 m²" read alike. So it is beside a
+    bracket or another sign of a formula, when it is joined to its number ("(4m²)") or there is
+    an "m" with no power near it too. With a full stop it is always metres ("3 m.² = ...")."""
+    text = match.string
+    if text[match.end("unit")] == ".":
+        return False
+    if (
+        _SIGN_AFTER.match(text, end) is not None
+        or _SIGN_BEFORE.search(text, max(0, start - 40), start) is not None
+    ):
+        return True
+    joined = not text[match.start("unit") - 1].isspace()
+    if not _in_a_formula(text, start, end):
+        return False
+    # Capped, so a long run of "(2 m²)" takes linear time.
+    return joined or _BARE_M.search(text, max(0, start - 200), end + 200) is not None
+
+
+# A year, which a unit's power can't follow: "in 1905 in² the morning" is a year and its
+# footnote marker, which the PDF reader kept as a power.
+_A_YEAR = re.compile(r"1\d{3}|20\d{2}")
+# The words that show it before superscript digits ("in 1859 in\u00b3"), which no rule says if
+# they are left: fewer than _YEAR_BEFORE, so "by 1500 in\u00b2" keeps its power.
+_YEAR_BEFORE_A_RAISED_NUMBER = frozenset({"in", "since", "until", "till", "circa"})
+
+
+def _is_a_year(text: str, amount: str, start: int, words: frozenset[str] = _YEAR_BEFORE) -> bool:
+    """Whether ``amount``, which starts at ``start``, is a year after "in", "by" and the like."""
+    return _A_YEAR.fullmatch(amount) is not None and _word_before(text, start) in words
+
+
+# Money before an amount, where "m" is millions ("£2m\u00b2") and "in" is the word.
+_MONEY_SIGNS = frozenset("$\u00a3\u20ac\u00a5")
+
+
+def _unit_power(match: re.Match[str]) -> str:
+    """ "5 cm\u00b3" -> "5 centimetres cubed", "12 m\u00b2" -> "12 metres squared"."""
+    text = match.string
+    if match["unit"] in ("m", "in") and text[match.start() - 1 : match.start()] in _MONEY_SIGNS:
+        return match.group(0)  # "£2m\u00b2": millions, which _currency says
+    if match["unit"] == "m" and _m_is_a_letter(match, match.start(), match.end()):
+        return match.group(0)  # "2m\u00b2 + 3m": the power rule says "m squared"
+    years = _YEAR_BEFORE_A_RAISED_NUMBER if match["raised"] else _YEAR_BEFORE
+    if (
+        match["unit"] == "in"
+        and text[match.end("unit")] != "."
+        and (
+            (match["raised"] and _after_is_capital(text, match.end()))
+            or _is_a_year(text, match["amount"], match.start(), years)
+        )
+    ):
+        # "born in 1859 in\u00b3 London", "in 1859 in\u00b3 a small town": the word "in" and a
+        # note's mark.
+        return match.group(0)
+    one, many = _LENGTH_UNITS[match["unit"]]
+    power = _SQUARE[match["caret"] or match["raised"]]
+    following = match.string[match.end() : match.end() + 1]
+    space = " " if following.isalnum() or (following and following in _OPENERS) else ""
+    return f"{match['amount']} {one if _one_unit(match) else many} {power}{space}"
+
+
+def _unit_in_after_sq(text: str, end: int) -> bool:
+    """Whether an "in" after "sq" with no full stop, which ends at ``end``, is inches: only
+    before punctuation or the end ("100 sq in, or"), never before a space and a word. "sq."
+    is also "sequens" ("p. 120 sq. in the second edition"), and then "in" is the word."""
+    following = text[end : end + 1]
+    return not following or not (following.isspace() or following.isalnum())
+
+
+def _square_unit(match: re.Match[str]) -> str:
+    """ "3 sq. ft." -> "3 square feet", "per sq. mi." -> "per square mile"."""
+    in_as_a_word = not _unit_in_after_sq(match.string, match.end())
+    in_as_a_word &= not match.string[match.start("unit") - 1].isalpha()  # "100 sqin of tin"
+    if match["unit"] == "in" and not match["dot"] and in_as_a_word:
+        return match.group(0)  # "p. 120 sq. in the second edition": "sq." is sequens
+    one, many = _LENGTH_UNITS[match["unit"]]
+    if match["amount"] is not None:
+        singular = _one_unit(match)
+        spoken = f"{match['amount']} square {one if singular else many}"
+    else:
+        singular = _word_before(match.string, match.start()) in _ONE_UNIT_AFTER
+        spoken = f"square {one if singular else many}"
+    return spoken + (_sentence_end_period(match.string, match.end()) if match["dot"] else "")
 
 
 # "21 st." or "1 st." is an ordinal with a space in it (as scanned books have), not stone.
@@ -2888,14 +3371,6 @@ _TAKES_ST = re.compile(r"(?<!1)1$")
 
 # A power after a unit, as _powers says it: "40 in²" is "40 in squared" by then.
 _POWER_AFTER_UNIT = re.compile(r" (?:squared|cubed)\b")
-# A sign after a power: "m" before it is a letter in algebra ("9 m² = 81", "4 m² - 1").
-_SIGN_AFTER = re.compile(r"\s*[-+=<>*/\u00d7\u00f7\u2212\u2264\u2265\u2260]")
-# A sign before the amount: "+ 3 m²" in "2 m² + 3 m²" is algebra too. Not a hyphen or a dash,
-# which join a range ("10-12 m²") or set off words.
-_SIGN_BEFORE = re.compile(r"[+=<>*/\u00d7\u00f7\u2212\u2264\u2265\u2260]\s*$")
-# A year, which a unit's power can't follow: "in 1905 in² the morning" is a year and its
-# footnote marker, which the PDF reader kept as a power.
-_A_YEAR = re.compile(r"1\d{3}|20\d{2}")
 
 
 def _is_unit(match: re.Match[str], amount: str, start: int) -> bool:
@@ -2904,11 +3379,11 @@ def _is_unit(match: re.Match[str], amount: str, start: int) -> bool:
     False for "in" written without its full stop: that is the word "in". "st" is stone
     after a space and with its full stop ("9 st."), or before a number of pounds ("9 st 4
     lbs", "12st 7lb"), and never after a number that takes "st" ("21 st.", "the 1st 4 lbs").
-    "in" and "mi" need their full stop or a power after them, and "m" a power (_powers has
-    said it already: "40 in squared"), a space before it and no sign after the power
-    ("2m^2 + 3m" and "9 m^2 = 81" are algebra). Not after a year that follows "in", "by" and
-    the like ("in 1905 in^2 the morning"). Nor "m" after a sign before the amount, so both
-    powers in "2 m^2 + 3 m^2" read alike."""
+    "in" and "mi" need their full stop or a power after them, and "m" a power, a space before
+    it and no sign of algebra beside it (_m_is_a_letter). _unit_power has said the powers it
+    reads, so what is left here is one written in words ("40 in squared") or one it left alone,
+    which stays so. Not after a year that follows "in", "by" and the like ("in 1905 in^2 the
+    morning")."""
     unit = match["unit"]
     if unit in ("in", "mi", "m"):
         power = _POWER_AFTER_UNIT.match(match.string, match.end())
@@ -2916,14 +3391,10 @@ def _is_unit(match: re.Match[str], amount: str, start: int) -> bool:
             return unit != "m" and bool(match["dot"])
         if unit == "m" and (
             not match.string[match.start("unit") - 1].isspace()
-            or _SIGN_AFTER.match(match.string, power.end()) is not None
-            or _SIGN_BEFORE.search(match.string, max(0, start - 3), start) is not None
+            or _m_is_a_letter(match, start, power.end())
         ):
             return False
-        return not (
-            _A_YEAR.fullmatch(amount) is not None
-            and _word_before(match.string, start) in _YEAR_BEFORE
-        )
+        return not _is_a_year(match.string, amount, start)
     if unit == "st":
         start = match.start("unit")
         before = match.string[max(0, start - 3) : start]
@@ -2954,6 +3425,9 @@ _AMOUNT_START = re.compile(rf"[\d{_FRACTION_CHARACTERS}]")
 
 def _units(text: str) -> str:
     """ "5 ft. 10 in." -> "5 feet 10 inches": the number is said by the steps after this one."""
+    if "sq" in text:
+        text = _SQUARE_UNIT.sub(_square_unit, text)
+        text = _SQ_BEFORE_A_UNIT.sub("square ", text)
     if _AMOUNT_START.search(text) is None:
         return text  # no amount, so no unit: most paragraphs
 
@@ -2965,20 +3439,425 @@ def _units(text: str) -> str:
         one, many = _UNITS[match["unit"]]
         # One, or a fraction of one: "1 lb.", "½ lb." ("one half pound") and "3/4 lb.". Or
         # after "a": "a 12 in. ruler".
-        start = match.start()
-        singular = (
-            match["amount"] == "1"
-            or match["whole"] is None
-            or _A_BEFORE_AMOUNT.search(match.string, max(0, start - 60), start) is not None
-        )
-        spoken = f"{match['amount']} {one if singular else many}"
+        spoken = f"{match['amount']} {one if _one_unit(match) else many}"
         return spoken + (_sentence_end_period(match.string, match.end()) if match["dot"] else "")
 
     return _AMOUNT_AND_UNIT.sub(replace, text)
 
 
+# --- Comparisons ----------------------------------------------------------------------------
+#
+# eSpeak says nothing for "<" and ">": "x > 5" was "x five", and "children aged <3 years" lost the
+# word that says which side of three they are on. But books and letters write the same two signs
+# for other things too: the mark before a quoted line, a step on a menu, a prompt, a tag, a link's
+# arrow. That list has no end, and "greater than" in the middle of any of them garbles a sentence
+# that silence leaves whole. What a comparison has, and they don't, is an amount. So a sign is said
+# only with a number right after it, or a formula's letters beside it (_compares), and not where
+# one of those other things stands by a number (_brackets, _quote_marks, _is_a_step, _is_a_heart).
+# Between two words, or beside nothing, it stays as written, and as silent as eSpeak leaves it: a
+# sentence of words alone never gains a "greater than".
+#
+# The other comparison signs mean nothing else, so they are always said: eSpeak says only "less"
+# for "\u2264" after a bracket ("(\u22645 mg)"), and nothing for "\u2a7d" or "\u226f".
+_COMPARISON_WORDS = {
+    "<": "less than", ">": "greater than",
+    **dict.fromkeys(("<=", "=<", "\u2264", "\u2266", "\u2a7d"), "less than or equal to"),
+    **dict.fromkeys((">=", "\u2265", "\u2267", "\u2a7e"), "greater than or equal to"),
+    "\u226e": "not less than", "\u226f": "not greater than",
+    "\u2270": "not less than or equal to", "\u2271": "not greater than or equal to",
+    "\u2272": "less than or about", "\u2273": "greater than or about",
+    "\u226a": "much less than", "\u226b": "much greater than",
+}  # fmt: skip
+# The signs that mean nothing else. The sentence starts know them too (tomecast.textprep).
+COMPARISON_SIGNS = "\u2264\u2266\u2a7d\u2265\u2267\u2a7e\u226e\u226f\u2270\u2271\u2272\u2273"
+_ALWAYS_SAID = frozenset({*COMPARISON_SIGNS, "<=", ">="})
+# A sign that isn't part of an arrow ("->", "<-", "=>", "<=>"), of a longer sign ("<<", ">>>",
+# "<>") or of a tag ("</b>"), nor the "d" of a scanned "an<l". "<-" right before a number is
+# "less than minus" ("<-20 \u00b0C"), and ">" between a dash and a number may end a range
+# ("<1\u2013>10 cm").
+_ANY_DASH = r"\-\u2010-\u2015\u2212"
+_NO_NUMBER_NEXT = rf"(?![$\u00a3\u20ac\u00a5]?\.?[{_JOINED_NUMBER}])"
+_COMPARISON = re.compile(
+    rf"[{COMPARISON_SIGNS}\u226a\u226b]"
+    rf"|(?<![<>=])(?:<=|=<|<(?![!?/]|(?<=[a-z]{{2}}<)l|[{_ANY_DASH}]{_NO_NUMBER_NEXT}))(?![<>=])"
+    rf"|(?<![<>=~{_ANY_DASH}])>=?(?![<>=]|[{_ANY_DASH}](?![\w$\u00a3\u20ac\u00a5.(]))"
+    rf"|(?<=\w[{_ANY_DASH}])>(?=\d)"
+)
+# "p\uff1c0.05", as journals set in East Asia print it.
+_WIDE_SIGNS = str.maketrans("\uff1c\uff1e\ufe64\ufe65", "<><>")
+
+# A number right after a sign, past a sign drawn twice ("sinh u > > tanh u") and an opening bracket
+# or quotation mark: "5", ".05", "-2", "\u2212 2", "$5", "\u00bd", "(5", "~5", "\u221a2", and the
+# numeral of "class >II". Not a name that starts with one ("Settings > 3D view", "Security >
+# 2-Step Verification").
+_AGAIN = r"[\s<>]{0,4}[(\[{\"'\u201c\u2018*_]{0,3}"
+_AN_AMOUNT = (
+    r"(?:(?:-(?=\S)|\u2013(?=\d)|[+\u2212\u00b1~\u2248\u221a\u221b\u221c])\s?){0,3}"
+    rf"(?:[A-Z]{{0,3}}[$\u00a3\u20ac\u00a5]\s?)?-?\.?(?!(?:[234]-?D|2FA|2-Step)\b)[{_JOINED_NUMBER}]"
+)
+_NUMERAL = r"(?:I{2,3}|IV|VI{1,3}|IX|XI{1,3})(?![\w'\u2019]|\.\s)"
+_NUMBER_AFTER = re.compile(rf"{_AGAIN}(?:{_AN_AMOUNT}|{_NUMERAL})")
+# What only a formula starts with: a letter with a number, a prime or a power ("k2", "x\u00b2"),
+# with a minus or a root ("\u2212x"), or in bars ("|b|"), a Greek one, "\u2206", "\u221e", or a
+# function of something ("P(r)", "sin x").
+_GREEK = "\u0391-\u03a9\u03b1-\u03c9\u03d1\u03d5\u03d6\u03f1\u03f5"
+_RAISED_OR_PRIMED = rf"{_RAISED}\u2080-\u2089\u2032-\u2034"
+_FORMULA_AFTER = re.compile(
+    rf"{_AGAIN}(?:-?(?:[a-z][\d{_RAISED_OR_PRIMED}]|[B-HJ-NP-Z][{_RAISED_OR_PRIMED}]|[{_GREEK}])"
+    rf"(?![-'\u2019\u2010\u2011]?{A_LETTER})"
+    rf"|(?:[\u2212\u00b1\u221a-\u221c]\s?|-)[B-HJ-Zb-z](?!{A_LETTER}|['\u2019])"
+    rf"|\|[^\s|](?:(?!{_LONG_WORD})[^|]){{0,30}}\||[\u2206\u221e]"
+    rf"|[B-Zb-z{_GREEK}]\((?:(?!{A_LETTER}{{2}})[^()]){{1,30}}\)"
+    rf"|(?:{_FUNCTIONS}|max|min)(?:[(^{_RAISED}]|\s(?![aAI]\b){A_LETTER}\b))"
+)
+# A letter on its own after a sign ("x < n"), no part of a word or an initial ("x-ray", "p. 45").
+_LETTER_AFTER = re.compile(
+    rf"{_AGAIN}(?P<letter>[A-Za-z])\d{{0,2}}"
+    rf"(?!{A_LETTER}|['\u2019]{A_LETTER}|[-\u2010\u2011]{A_LETTER}{{2}}|\.\s?(?:{A_LETTER}\b|\d))"
+)
+# What shows that such a letter is a formula's, and not the word "a" or "I", or the "b)" or "X" that
+# starts a quoted line: an operator, or punctuation, "and", "or" or "then".
+_OPERATOR_NEXT = re.compile(r"\s*[=+\u2212\u00d7\u00b7^<>\u2264\u2265]|\s-\s?\d")
+_STANDS_ALONE = re.compile(
+    rf"{_OPERATOR_NEXT.pattern}|[(]|-[\d(]|\s*(?:$|[,;:?!|\]}}]|\.\s*$)|\s(?:and|or|then)\b"
+    r"|\)(?!\s(?!(?:and|or|then|is|are)\b)[^\W_])"
+)
+# An amount before a sign: a number, or a letter on its own.
+_AMOUNT_BEFORE = re.compile(rf"(?:[{_JOINED_NUMBER}%]|(?<!{A_LETTER})[A-Za-z])[\"'\u201d\u2019]?$")
+
+
+def _is_a_letter_after(text: str, start: int, end: int, before: str) -> bool:
+    """Whether a formula's letter comes right after the sign at ``text[start:end]``, which
+    ``before`` comes before."""
+    after = _LETTER_AFTER.match(text, end)
+    if after is None:
+        return False
+    letter, amount_before = after["letter"], _AMOUNT_BEFORE.search(before) is not None
+    # After a word, ">" may mark a quoted line, which may start with a letter too: "> b) the next".
+    in_doubt = letter in "aiouAIO" or (text[start:end] == ">" and not amount_before)
+    if in_doubt and not amount_before and (letter in "iou" or letter.isupper()):
+        return _OPERATOR_NEXT.match(text, after.end()) is not None  # "> I, for one, do"
+    return not in_doubt or _STANDS_ALONE.match(text, after.end()) is not None
+
+
+# Before a sign, past the same marks: anything a letter after it can be compared with.
+_PASSED_OVER = "<> \u00a0\n\t\x1f*_"
+_NEAR = 60  # how far back a formula is looked for
+_SOMETHING_BEFORE = re.compile(
+    rf"(?:[^\W_]|[)\]}}|%\u00b0\u2206\u221e'\"\u2019\u201d\u2032-\u2034\u00b7\u2026(\[{{]|\.{{3}}"
+    rf"|(?<!{A_LETTER}){A_LETTER}!)$"
+)
+# The end of a formula, which a sign compares whatever comes after it ("x > the mean"): a small
+# letter that is no word, a letter with a power or a prime, a power, a function's or a formula's
+# bracket ("f(x)", "(a + b)"), "|z|", "\u2206", and the dots of a chain ("a < b < ... < l").
+_IN_BRACKETS = rf"(?:(?!{_LONG_WORD})[^()|])"
+_FORMULA_BEFORE = re.compile(
+    rf"(?:(?:(?<![\w'\u2019.&/@\\{_ANY_DASH}])|(?<=\d)(?=[nxyz]))"
+    r"[b-hj-np-tv-z\u03b1-\u03c9\u03d1\u03d5\u03d6]\d{0,3}"
+    rf"|(?<![^\W\d])[A-Za-z{_GREEK}]\d{{0,2}}[{_RAISED_OR_PRIMED}]{{1,4}}"
+    rf"|[\w)\]}}]\^(?:-?\w{{1,6}}|[({{][^(){{}}]{{1,12}}[)}}])"
+    rf"|(?<!{A_LETTER}){A_LETTER}[\d{_RAISED_OR_PRIMED}]{{0,2}}\({_IN_BRACKETS}{{1,30}}\)"
+    rf"|\((?=[^()]*[+=\u2212\u00d7\u00b7^]){_IN_BRACKETS}{{3,40}}\)"
+    rf"|\|(?=\S)(?:(?!{_LONG_WORD})[^|]){{1,30}}(?<=\S)\||[\u0394\u2206][A-Za-z{_GREEK}]?|\u221e"
+    r"|\u00b7\s?\u00b7|[<>]\s?(?:\.{3}|\. \. \.|\u2026))$"
+)
+_IS = re.compile(r"\s(?:is|are|was|were|be)$")  # "BC is > BH"
+# What compares only together: two lines or two functions ("BG + GH > BH", "cosh > sinh"), a
+# capital letter and its symbol ("T > Tc"), and one that a sentence brings in and a small word ("if
+# T > room temperature"). Not a label's and a word ("Appendix B > see below").
+_ONLY_TOGETHER = (
+    (
+        re.compile(rf"(?<![^\W_])(?:[A-Z]{{2}}|{_NAMES})$"),
+        re.compile(rf"{_AGAIN}(?:[A-Z]{{2}}|{_NAMES})(?![^\W_]|['\u2019-])"),
+    ),
+    (
+        re.compile(r"(?<![\w'\u2019.&/-])[B-HJ-NP-Z]$"),
+        re.compile(rf"\s?[B-HJ-NP-Z][b-df-hj-np-tv-z](?!{A_LETTER}|\.)"),
+    ),
+    (
+        re.compile(
+            r"(?:[,;:(=]\s?|\b(?:if|when|where|while|since|then|that|for|at|and|or|with)\s)"
+            r"[B-HJ-NP-Z]$"
+        ),
+        re.compile(rf"\s?[a-z]{A_LETTER}"),
+    ),
+)
+# A chain whose middle is words or dots: "0 < BMI < 20", "1 < ... < n". Its other sign has an
+# amount after it.
+_REST_OF_A_CHAIN = re.compile(
+    rf"\s?(?:(?:{A_LETTER}[\w'\u2019%/-]{{0,20}}\s?){{1,3}}"
+    r"|(?:\u00b7\s?\u00b7\s?\u00b7|\u2026|\.{3}|\. \. \.)\s?,?\s?)(?P<sign>[<>])=?\s?"
+    rf"(?:{_AN_AMOUNT}|[B-HJ-NP-Zb-hj-np-tv-z{_GREEK}](?!{A_LETTER}))"
+)
+# A sound in a history of words, where ">" is "became": "*p > f, *t > th".
+_A_SOUND = re.compile(r"(?<![\w*])\*[^\W\d_AIa][hw\u02b0\u02b7]?(?![\w*])")
+_ENDS_WITH_A_DASH = re.compile(rf"[{_ANY_DASH}]$")
+_A_LIMIT_AND_A_DASH = re.compile(rf"<\s?\.?\d[\d.,]*\s?(?:{A_LETTER}{{1,3}}\s?)?[{_ANY_DASH}]$")
+
+
+def _compares(text: str, start: int, end: int) -> bool:
+    """Whether the sign at ``text[start:end]`` has an amount beside it to compare, if it isn't one
+    of the other things that may stand by an amount (_comparisons)."""
+    sign, near = text[start:end], text[max(0, start - _NEAR) : start]
+    if sign == ">" and _ENDS_WITH_A_DASH.search(near) is not None:
+        return _A_LIMIT_AND_A_DASH.search(near) is not None  # not an arrow, "5->10"
+    before = _IS.sub("", near.rstrip(_PASSED_OVER)).rstrip(_PASSED_OVER)
+    something = _SOMETHING_BEFORE.search(before) is not None
+    if _NUMBER_AFTER.match(text, end) is not None:
+        return something or sign in ("<", ">")
+    if _A_SOUND.search(text, max(0, start - _NEAR), end + 5) is not None:
+        return False
+    if _FORMULA_BEFORE.search(before) is not None:
+        return True
+    if something and (
+        _FORMULA_AFTER.match(text, end) is not None
+        or _is_a_letter_after(text, start, end, before)
+        or any(left.search(before) and right.match(text, end) for left, right in _ONLY_TOGETHER)
+    ):
+        return True
+    chain = _REST_OF_A_CHAIN.match(text, end)
+    return chain is not None and chain["sign"] == sign and bool(_AMOUNT_BEFORE.search(before))
+
+
+# The other things a sign may be beside an amount. First, angle brackets: "<" with no space after
+# it and a ">" with none before it.
+_ANGLE_BRACKETS = re.compile(rf"<(?P<inside>[^<>\s=](?:[^<>]{{0,500}}[^<>\s(\[{{={_ANY_DASH}])?)>")
+# What they hold whatever stands around them: a tag, with any attributes ("<b>bold</b>", "<font
+# size=2>5"), an address, or a number or a list of them ("<12>", "Sep<11>2014", "<1, 2, 3>").
+_IN_ANGLE_BRACKETS = re.compile(
+    rf"/?{A_LETTER}[\w:.-]*(?:\s+[\w:.-]+\s*=.*)?\s*/?|(?:https?:|www\.|mailto:)\S+"
+    r"|[\w.+-]{1,40}@\S*|[-\u2212]?\d[\d. ]*(?:,\s?[-\u2212]?\d[\d. ]*)*",
+    re.DOTALL,
+)
+_TYPES = re.compile(r"\w+(?:\s?,\s?\w+)+")  # "Map<Text, Page> m"
+_NUMBER_IN_SPACES = re.compile(r"(?<!\S)<\s\d[\d., ]{0,40}\s>(?!\S)")  # "page < 5 > of ten"
+_GUILLEMETS = re.compile(r"\u226a[^\u226a\u226b]{1,500}\u226b")  # "\u226a14 juillet\u226b"
+_JOINED_BY_AND = re.compile(r"\s(?:and|or)\s")
+
+
+def _are_angle_brackets(match: re.Match[str]) -> bool:
+    """Whether a match of _ANGLE_BRACKETS is something in brackets ("<your name>", "<5 March
+    1999>"), and not two comparisons ("x<5 and y>3", "sizes <5 cm and depths> 7")."""
+    text, end, inside = match.string, match.end(), match["inside"]
+    if _IN_ANGLE_BRACKETS.fullmatch(inside) is not None:
+        return True
+    before, after = text[max(0, match.start() - _NEAR) : match.start()], text[end : end + 1]
+    number_after = _NUMBER_AFTER.match(text, end) is not None
+    if after.isalnum() or (number_after and not after.isspace()):
+        return False
+    if before[-1:].isalnum() or _FORMULA_BEFORE.search(before) is not None:
+        return _TYPES.fullmatch(inside) is not None and before[-2:].isalpha() and not number_after
+    if _NUMBER_AFTER.match(inside) is None:
+        return True
+    return len(inside) <= 60 and not number_after and _JOINED_BY_AND.search(inside) is None
+
+
+def _brackets(text: str) -> Iterator[int]:
+    """Where the signs of ``text`` that are angle brackets or guillemets stand."""
+    pairs = [match for match in _ANGLE_BRACKETS.finditer(text) if _are_angle_brackets(match)]
+    for match in _NUMBER_IN_SPACES.finditer(text):
+        if _NUMBER_AFTER.match(text, match.end()) is None:
+            pairs.append(match)
+    for match in _GUILLEMETS.finditer(text):
+        before = text[max(0, match.start() - 4) : match.start()].rstrip()
+        if _AMOUNT_BEFORE.search(before) is None:
+            pairs.append(match)
+    for pair in pairs:
+        yield pair.start()
+        yield pair.end() - 1
+
+
+# A ">" that marks a quoted line, as plain-text letters start each one. The TXT reader takes the
+# marks off, where it still sees the lines; another reader joins them ("> the ship had > 5 men
+# aboard"). A paragraph has them if it starts with a mark and a letter, where nothing stands before
+# the sign to compare. Or if it starts, or goes on after a sentence or a colon, with a mark and a
+# word, or the number of a verse or a list and a capital ("> 3:16 For God"). Or, but not
+# after a colon, with a mark, a count and a sentence ("> 5 men were lost.", but the limits "> 65
+# years" and "> 90% of them recovered."). Or if any comes after "he wrote:".
+_CLOSING, _OPENING = re.escape(_CLOSERS), re.escape(_OPENERS)
+_AFTER_A_SENTENCE = rf"(?:^\s*|(?:(?<=\w\w)|(?<=[{_CLOSING}]))[.!?][{_CLOSING}]*\s)"
+_MARKS = r"(?:>\s?)*>(?P<space>\s?)"
+_QUOTED_LINES = (
+    re.compile(rf"^\s*{_MARKS}[{_OPENING}]*{A_LETTER}"),
+    re.compile(
+        rf"(?:{_AFTER_A_SENTENCE}|:\s){_MARKS}"
+        r"(?:(?:\d{1,3}:\d{1,3}|[(\[]?(?:\d{1,4}|[a-z])[.)\]])\s+"
+        rf"(?=[{_OPENING}]*[A-Z]))?[{_OPENING}]*(?:{A_LETTER}['\u2019-]?{A_LETTER}|[AIOa]\b)"
+    ),
+    re.compile(
+        rf"{_AFTER_A_SENTENCE}{_MARKS}(?<=\s)"
+        r"[$\u00a3\u20ac]?\d[^\s%]*+(?!\s?%)(?:\s[^\s.!?]+){3}[^.!?]*[.!?]"
+    ),
+    re.compile(
+        r"\b(?:wrote|writes|said|says|asked|asks|replied|replies|answered|answers|added|adds)"
+        rf"\s?:\s{_MARKS}"
+    ),
+)
+_A_LINES_MARK = re.compile(r"(?<![^\s>])>")
+_MEASURE_BEFORE = re.compile(rf"(?<!{A_LETTER})[A-Z]{{2,4}}\s?$")  # "BMI > 30"
+
+
+def _quote_marks(text: str) -> Iterator[int]:
+    """Where the marks of quoted lines stand in ``text``, if it has any: each ">" with a space
+    before it that is written like the ones that show it, with or without a space after it. Not
+    one between a formula or a measure and an amount ("> If x > 5 then", "> men with BMI > 30")."""
+    spaced = {mark["space"] != "" for lines in _QUOTED_LINES for mark in lines.finditer(text)}
+    if not spaced:
+        return
+    for start in (mark.start() for mark in _A_LINES_MARK.finditer(text)):
+        end, before = start + 1, text[max(0, start - _NEAR) : start].rstrip()
+        measured = _FORMULA_BEFORE.search(before) or _MEASURE_BEFORE.search(before)
+        compares = measured is not None and (
+            _NUMBER_AFTER.match(text, end) is not None
+            or _FORMULA_AFTER.match(text, end) is not None
+            or _is_a_letter_after(text, start, end, "")
+        )
+        if text[end : end + 1].isspace() in spaced and not compares:
+            yield start
+
+
+# A step on a menu or a page's path, which may be a number after another step ("View > Zoom >
+# 200%") or before one ("Home > 2024 > March").
+_ENDS_A_STEP = r"(?:\u2026|\.{3})?[\"'\u201d\u2019]?\s?"
+_AFTER_A_STEP = re.compile(
+    rf"{A_LETTER}{{2}}{_ENDS_A_STEP}>\s?[\"'\u201c\u2018]?[A-Z][\w-]+(?:\s[A-Z][\w'\u2019-]*){{0,3}}"
+    rf"{_ENDS_A_STEP}$"
+)
+_A_WORD_BEFORE = re.compile(rf"{A_LETTER}{{2}}{_ENDS_A_STEP}$")
+_A_NUMBER_AND_A_STEP = re.compile(r"\s?\d{1,4}\s?>\s?[\"'\u201c\u2018]?[A-Z][a-z]")
+
+
+def _is_a_step(text: str, start: int, end: int) -> bool:
+    """Whether the ">" at ``text[start:end]`` leads to a number that is a step on a menu."""
+    before = text[max(0, start - 80) : start]
+    return _AFTER_A_STEP.search(before) is not None or (
+        _A_WORD_BEFORE.search(before) is not None
+        and _A_NUMBER_AND_A_STEP.match(text, end) is not None
+    )
+
+
+# "<3" is a heart only where no limit can stand: between "I", "we" or "they" and what they love
+# ("I <3 you", "We <3 London"), or after "love you" and the like with nothing after it. Anywhere
+# else it is "less than three" ("aged <3 years", "pH <3", "(<3)"), and so it is after a
+# numeral ("Stage I <3 CM").
+_WHO_LOVES = re.compile(r"(?<![\w'\u2019])(?:I|[Ww]e|[Tt]hey)\s?$")
+_NUMERAL_I_BEFORE = re.compile(rf"\b(?i:{_CARDINAL_KEYWORDS})\s+I\s?$")
+_WHAT_THEY_LOVE = re.compile(
+    r"3+\s[A-Z][\w.]|\s?3+\s(?:you|u|ya|it|this|that|them|him|her|my|your|our)\b"
+)
+_LOVE_BEFORE = re.compile(
+    r"(?<![\w'\u2019])(?:[Yy]ou|[Yy]a|[Ll]oves?|[Ll]uv|[Xx][Oo](?:[Xx][Oo])?|[Hh]ugs|[Kk]isses"
+    r"|[Tt]hanks|[Gg]ood ?(?:night|bye)|[Bb]ye|him|her|me)[!.,]*\s?(?:<3+\s?){0,5}$"
+)
+_NOTHING_AFTER_THE_HEART = re.compile(r"\s?3+(?:\s?<3+)*\s*(?:$|[.,;:!?)\]\"'\u201d\u2019])(?!\d)")
+
+
+def _is_a_heart(text: str, start: int, end: int) -> bool:
+    """Whether the "<" and the "3" after it are a heart ("I <3 you", "Love you <3")."""
+    if _WHO_LOVES.search(text, max(0, start - 8), start) is not None:
+        numeral = _NUMERAL_I_BEFORE.search(text, max(0, start - 20), start)
+        if numeral is not None and not _after_determiner(text, numeral.start()):
+            return False  # "Stage I <3 CM", but "Every Day I <3 You"
+        return _WHAT_THEY_LOVE.match(text, end) is not None
+    if _LOVE_BEFORE.search(text, max(0, start - 40), start) is None:
+        return False
+    joined = text[start - 1].isalpha() and text[end : end + 1] == "3"  # "you<3 and"
+    return joined or _NOTHING_AFTER_THE_HEART.match(text, end) is not None
+
+
+_MAY_TOUCH_BEFORE = re.compile(r"(?:^|\s|[(\[{\u201c\u2018\u00ab]|(?<![\w.])[\"'])$")
+_MAY_TOUCH_AFTER = re.compile(r"$|\s|[.,;:!?)\]}\u201d\u2019\u00bb\"'](?!\w)")
+
+
+# A fraction beside a sign, which the later rules would read as a date: "x > 3/2", "5/12 < x". Not
+# one with a unit after it or a whole number before it, which is no date to them ("> 5/16 in.",
+# "> 5/16\"", "1-1/2 < x").
+_LIKE_A_DATE = r"(?<![\w/.$])(?<!\d[\s-])(?:[1-9]|1[0-2])(?P<slash>/)(?:[1-9]|[12]\d|3[01])"
+_FRACTION_BEFORE_A_SIGN = re.compile(rf"{_LIKE_A_DATE}[)\]}}]?\s?$")
+_FRACTION_AFTER_A_SIGN = re.compile(
+    rf"\s?[(\[{{\-\u2212]{{0,2}}{_LIKE_A_DATE}(?![\w/]|\.\d|\s?[\"'\u2032\u2033])"
+)
+_DATE_BEFORE_A_SIGN = _DATE_BEFORE - {"since"}  # "on 3/2 < 10 men came", but "since 3/2 > 1"
+# A minus before a fraction, which the number rules don't see: "x > -1/2", "y < -2\u00bd".
+_MINUS_A_FRACTION = re.compile(rf"\s?[-\u2212](?=(?:\d+[\s-])?\d+/\d|\d*\s?[{_VULGAR_CHARACTERS}])")
+
+
+def _slashes_beside(text: str, start: int, end: int) -> Iterator[int]:
+    """Where the slash of a fraction that looks like a date stands, before and after the sign at
+    ``start``."""
+    before = _FRACTION_BEFORE_A_SIGN.search(text, max(0, start - 8), start)
+    if (
+        before is not None
+        and _word_before(text, before.start()).lower() not in _DATE_BEFORE_A_SIGN
+        and _IN_A_FORMULA.search(text, max(0, before.start() - 3), before.start()) is None
+    ):
+        yield before.start("slash")
+    after = _FRACTION_AFTER_A_SIGN.match(text, end)
+    if after is not None:
+        unit = _UNIT_AFTER.match(text, after.end())
+        word = "" if unit is None else unit["word"].lower()
+        if word not in _FRACTION_UNITS and not (unit and word == "in" and unit["dot"]):
+            yield after.start("slash")
+
+
+def _comparisons(text: str) -> str:
+    """Comparisons in words: "x > 5" -> "x greater than 5". The first step, so what stands on
+    each side is still as written: "x\u00b2 < 4" and "x > $5", not "x squared" and "5 dollars"."""
+    signs = text.translate(_WIDE_SIGNS)
+    if _COMPARISON.search(signs) is None:
+        return text  # most paragraphs
+    others = frozenset((*_brackets(signs), *_quote_marks(signs)))
+
+    def is_said(match: re.Match[str]) -> bool:
+        sign, start, end = match.group(), match.start(), match.end()
+        if sign in _ALWAYS_SAID:
+            return True
+        if start in others or end - 1 in others:
+            return False
+        if (sign == "<" and _is_a_heart(signs, start, end)) or (
+            sign == ">" and _is_a_step(signs, start, end)
+        ):
+            return False
+        return _compares(signs, start, end)
+
+    said = [match for match in _COMPARISON.finditer(signs) if is_said(match)]
+    # With the fraction slash, no later rule takes a fraction for a date.
+    slashes = {at for sign in said for at in _slashes_beside(text, sign.start(), sign.end())}
+    written = "".join("\u2044" if at in slashes else char for at, char in enumerate(text))
+    pieces, cursor = [], 0
+    for sign in said:
+        start, end = sign.span()
+        # A space where a word or a mark touches the sign: "x<5", "p <.05", "5'<6'", but not
+        # after an opening mark or before a closing one: "(<5)", "\u201c<5 mg\u201d".
+        lead = "" if _MAY_TOUCH_BEFORE.search(text, max(0, start - 2), start) is not None else " "
+        gap = "" if _MAY_TOUCH_AFTER.match(text, end) is not None else " "
+        minus = _MINUS_A_FRACTION.match(text, end)
+        if minus is not None:
+            gap, end = " minus ", minus.end()
+        pieces += [written[cursor:start], lead, _COMPARISON_WORDS[sign.group()], gap]
+        cursor = end
+    return "".join([*pieces, written[cursor:]])
+
+
+# A number of a thousand digits or more ("\u03c0 to 5,000 places"), which is said digit by digit as
+# every very long one is, but before any rule reads it: Python won't turn more than 4,300 digits
+# into a number, and that stopped the whole book.
+_HUGE_NUMBER = re.compile(r"(?:(?P<point>(?<=\d)\.)|(?<!\d)(?<!\d,))(?P<digits>\d(?:,?\d){999,})")
+
+
+def _huge_numbers(text: str) -> str:
+    def digits(match: re.Match[str]) -> str:
+        spoken = ("point " if match["point"] else "") + digit_words(match["digits"])
+        return _apart(match.string, match.start(), match.end(), spoken)
+
+    return _HUGE_NUMBER.sub(digits, text)
+
+
 _STEPS: tuple[Callable[[str], str], ...] = (
-    _powers,  # first, so no other rule reads an exponent's number as something else
+    _huge_numbers,
+    _comparisons,  # early, while each side of the sign is as written: "x\u00b2 < 4", "p < 5%"
+    _hyperbolic_functions,  # before the numbers, while what they take is: "sinh 1\u20442 u"
+    _powers,  # before the rest, so none reads an exponent's number as something else
     _section_numeral,  # before "A.D." and the like become words: "IV. A.D. 476"
     _fraction_slashes,
     _grouped_numbers,
@@ -3029,7 +3908,8 @@ CONSUMED_WORDS = EXPANDED_ABBREVIATIONS | frozenset(
         "nd", "rd", "th", "e", "g", "i", "et", "al", "n", "b", "a", "k", "d", "m", "am", "pm",
         "ad", "bc", "ce", "bce", "s", "nds", "rds", "ths", "l", "bn", "mn", "mm", "tn", "h",
     }
-    | {unit for unit in _UNITS if unit.isalpha()}
+    | {unit for unit in (*_UNITS, "sq", *_SQUARED_IN_ONE_WORD) if unit.isalpha()}
+    | _MATHS_WORDS
 )  # fmt: skip
 
 # The consumed words the rules above also say in full without a full stop, where no number
@@ -3039,7 +3919,9 @@ CONSUMED_WORDS = EXPANDED_ABBREVIATIONS | frozenset(
 BARE_ABBREVIATIONS = frozenset(
     {a.lower() for a in _MONTH_ABBREVIATIONS}
     | {keyword for keyword in _KEYWORD_EXPANSIONS if keyword.isalpha()}
-    | {"vs"}
+    | {"vs", "sq", *_SQUARED_IN_ONE_WORD}
+    | {title.lower() for title in _FRENCH_TITLES}
+    | _MATHS_WORDS
 )
 
 

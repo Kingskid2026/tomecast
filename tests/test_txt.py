@@ -1,5 +1,6 @@
 """Tests for the plain-text reader. Every file is built here from public-domain text."""
 
+import time
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -2926,6 +2927,194 @@ def test_a_file_too_large_to_read_safely_is_refused(
 
     with pytest.raises(InvalidEbookError, match="too large"):
         read_txt(_write(tmp_path, "word " * 1_000))
+
+
+# A quoted block, as plain-text letters write one (written for these tests). Its lines go on with
+# numbers, brackets and "a" too, and hold a comparison of their own.
+QUOTED_LINES = [
+    "I have thought about it, and there are only two things that I would say. The ship had",
+    "5 men aboard when she sailed in 1859, but the dose was > 5 mg for",
+    "3 days (as I wrote to you), and nobody saw",
+    "a light on the shore. If x > 2 or BMI > 30,",
+    "",
+    "write to me. She was lost at",
+    "10 o'clock.",
+]
+
+
+def _read_and_said(tmp_path: Path, paragraph: str) -> tuple[tuple[str, ...], str]:
+    """The paragraphs of a book that holds ``paragraph``, and all that is said of it."""
+    text = (
+        f"The Quoted Test\n\nCHAPTER I.\n\nIt was a cold night.\n\n{paragraph}\n\nThe end came.\n"
+    )
+    book = clean(read_txt(_write(tmp_path, text))).book
+    said = [chunk.text for chapter in plan_chunks(book, 400) for chunk in chapter]
+    return tuple(p for chapter in book.chapters for p in chapter.paragraphs), " ".join(said)
+
+
+@pytest.mark.parametrize("intro", ["", "He wrote this to her:\n", "He wrote this to her\n"])
+@pytest.mark.parametrize("mark", ["> ", ">", " > ", "> > ", ">> ", ">>"])
+def test_a_quoted_block_is_read_like_the_same_lines_without_their_marks(
+    tmp_path: Path, mark: str, intro: str
+) -> None:
+    quoted = "\n".join(mark + line for line in QUOTED_LINES)
+    plain = "\n".join(line for line in QUOTED_LINES if line)
+    paragraphs, said = _read_and_said(tmp_path, intro + quoted)
+    assert (paragraphs, said) == _read_and_said(tmp_path, intro + plain)
+    # Every word is there, and only the comparisons are said as one.
+    assert " ".join(plain.split()) in " ".join(paragraphs)
+    assert said.count("greater than") == 3
+    assert "The ship had five men aboard when she sailed in eighteen fifty-nine" in said
+    assert "the dose was greater than five milligrams for three days (as I wrote" in said
+
+
+@pytest.mark.parametrize(
+    ("quoted", "read"),
+    [
+        (
+            "> > Are you well?\n> > I am not.\n> Nor am I.\n> Write soon.\nHe did not.",
+            "Are you well? I am not. Nor am I. Write soon. He did not.",
+        ),
+        # One line of a quote in a quote, before, between and after lines of the outer one.
+        (
+            "On 4 May 2020, Tom Smith wrote:\n> The ship sails at noon, and we have to be there.\n"
+            ">> I know that well.\n> Then come.",
+            "On 4 May 2020, Tom Smith wrote: The ship sails at noon, and we have to be there. "
+            "I know that well. Then come.",
+        ),
+        (
+            "Tom said:\n>>> Will you come to the harbour?\n>> No, I will not.\n> Why not?\nI said.",
+            "Tom said: Will you come to the harbour? No, I will not. Why not? I said.",
+        ),
+        (
+            "> I think so.\n > > 5 men were lost.\n >  > Really?",
+            "I think so. 5 men were lost. Really?",
+        ),
+    ],
+)
+def test_a_quote_in_a_quote_loses_all_its_marks(tmp_path: Path, quoted: str, read: str) -> None:
+    paragraphs, said = _read_and_said(tmp_path, quoted)
+    assert read in paragraphs
+    assert "greater than" not in said.casefold()
+
+
+@pytest.mark.parametrize("mark", ["> ", ">", ">> ", ">>", "> > ", " > "])
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Will you come to the harbour?", "will you come?", "I'm well.", "I will.", "A ship came.",
+        "\u201cYes,\u201d he said.", "O'Brien came.", "- and one more thing", "1. The ship sailed.",
+        "[3] See the note.", "3:16 For God so loved the world.", "*Really*?",
+    ],
+)  # fmt: skip
+def test_one_quoted_line_loses_its_mark(tmp_path: Path, line: str, mark: str) -> None:
+    """The commonest reply quotes one line, and answers it: its mark was said "greater than"."""
+    for before in ("On 4 May 2020, Tom Smith wrote:", "Dear Anna,", "It rained.", "we saw"):
+        paragraphs, said = _read_and_said(tmp_path, f"{before}\n{mark}{line}\nYes, I will.")
+        assert (paragraphs, said) == _read_and_said(tmp_path, f"{before}\n{line}\nYes, I will.")
+        assert "greater than" not in said.casefold()
+
+
+def test_a_quoted_list_loses_its_marks(tmp_path: Path) -> None:
+    paragraphs, said = _read_and_said(
+        tmp_path, "> 1. The ship sailed.\n> 2. She was lost.\n> (a) At sea.\n> 14 men died."
+    )
+    assert "1. The ship sailed. 2. She was lost. (a) At sea. 14 men died." in paragraphs
+    assert "greater than" not in said
+
+
+def test_quoted_formulas_lose_their_marks(tmp_path: Path) -> None:
+    """Nothing stands before the first mark for it to compare, so it is one, and so is the next."""
+    paragraphs, said = _read_and_said(tmp_path, "> x < 5\n> y > 3")
+    assert "x < 5 y > 3" in paragraphs
+    assert "x less than five y greater than three" in said.casefold()
+
+
+@pytest.mark.parametrize(
+    ("quoted", "read", "spoken"),
+    [
+        (
+            "> 36:29 And they were coupled beneath, and coupled together at the head\n"
+            "> 2 by 2, to one ring.",
+            "36:29 And they were coupled beneath, and coupled together at the head 2 by 2, to one "
+            "ring.",
+            "coupled together at the head two by two, to one ring.",
+        ),
+        (
+            "> 5 men were lost at sea in the great storm of that year, and\n> nobody knew them.",
+            "5 men were lost at sea in the great storm of that year, and nobody knew them.",
+            "Five men were lost at sea in the great storm of that year, and nobody knew them.",
+        ),
+    ],
+)
+def test_a_quoted_block_that_starts_with_a_number_loses_its_marks(
+    tmp_path: Path, quoted: str, read: str, spoken: str
+) -> None:
+    """It may be a verse's number or a count: another line goes on with a word."""
+    paragraphs, said = _read_and_said(tmp_path, quoted)
+    assert read in paragraphs
+    assert spoken.casefold() in said.casefold()
+    assert "greater than" not in said.casefold()
+
+
+@pytest.mark.parametrize(
+    ("lines", "read", "spoken"),
+    [
+        # A list of limits: each sign means something.
+        (
+            "> 65 years\n> 75 years\n> 85 years",
+            "> 65 years > 75 years > 85 years",
+            "Greater than sixty-five years greater than seventy-five years greater than "
+            "eighty-five years",
+        ),
+        ("> 65 years", "> 65 years", "Greater than sixty-five years"),
+        # A comparison that the line's end cut in two, once and twice.
+        (
+            "The valve opens when it is\n> 5 atm, as before.",
+            "The valve opens when it is > 5 atm, as before.",
+            "The valve opens when it is greater than five atm, as before.",
+        ),
+        (
+            "patients with a BMI of\n> 30 and a weight of\n> 90 kg were not",
+            "patients with a BMI of > 30 and a weight of > 90 kg were not",
+            "patients with a BMI of greater than thirty and a weight of greater than ninety "
+            "kilograms were not",
+        ),
+        # Not marks: an arrow, a tag and a line that only ends with one.
+        ("->one\n->two", "->one ->two", "->one ->two"),
+        ("<b>one</b>\n<i>two</i>", "<b>one</b> <i>two</i>", "<b>one</b> <i>two</i>"),
+    ],
+)
+def test_a_sign_that_is_no_quote_mark_stays(
+    tmp_path: Path, lines: str, read: str, spoken: str
+) -> None:
+    paragraphs, said = _read_and_said(tmp_path, lines)
+    assert read in paragraphs
+    assert spoken.casefold() in said.casefold()
+
+
+def test_a_long_quoted_block_is_read_in_time_that_grows_with_its_length(tmp_path: Path) -> None:
+    line = "> and the ship went on to the north with all her men\n"
+    started = time.perf_counter()
+    paragraphs, _ = _read_and_said(tmp_path, line * 20_000)
+    assert time.perf_counter() - started < 20
+    assert max(map(len, paragraphs)) == 20_000 * (len(line) - 2) - 1
+    assert not any(">" in paragraph for paragraph in paragraphs)
+
+
+@pytest.mark.parametrize(
+    "line",
+    ['"' * 200_000, "1. " + "(" * 200_000, "3:16" + " " * 200_000, ">" * 200_000, "> " * 100_000],
+)
+def test_a_quoted_line_of_marks_is_read_in_time_that_grows_with_its_length(
+    tmp_path: Path, line: str
+) -> None:
+    # Whether a quoted line starts with a word is seen in one pass, however long its marks run.
+    text = f"The Quoted Test\n\nCHAPTER I.\n\nIt was cold.\n\n> {line}\n> {line}\n\nThe end.\n"
+    book = _write(tmp_path, text)
+    started = time.perf_counter()
+    read_txt(book)
+    assert time.perf_counter() - started < 10
 
 
 def test_a_paragraph_of_tens_of_thousands_of_lines_is_joined(tmp_path: Path) -> None:

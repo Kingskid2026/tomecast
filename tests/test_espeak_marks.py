@@ -306,10 +306,10 @@ def test_each_symbol_written_for_the_ocr_models_latex_is_spoken(
         # The fourth review: a root next to a bracket was "square" ("√(x+1)" "square x plus
         # one"), "<" and ">" were silent, and a prime in a math font after "\\alpha" or a
         # subscript was an apostrophe, also silent.
-        ("\\(\\sqrt{x+1}\\)", "skwˈɛɹ ɹˈuːt ˈɛks plˈʌs wˌʌn"),
+        ("\\(\\sqrt{x+1}\\)", "ðə skwˈɛɹ ɹˈuːt ʌv ˈɛks plˈʌs wˌʌn"),
         ("\\(\\frac{1}{\\sqrt{a}}\\)", "wˈʌn slˈæʃ skwˈɛɹ ɹˈuːt ɐ"),
-        ("\\(\\sqrt[3]{x+1}\\)", "kjˈuːb ɹˈuːt ˈɛks plˈʌs wˌʌn"),
-        ("\\( x = \\sqrt{-p} \\)", "skwˈɛɹ ɹˈuːt mˈaɪnəs pˈiː"),
+        ("\\(\\sqrt[3]{x+1}\\)", "ðə kjˈuːb ɹˈuːt ʌv ˈɛks plˈʌs wˌʌn"),
+        ("\\( x = \\sqrt{-p} \\)", "ðə skwˈɛɹ ɹˈuːt ʌv mˈaɪnəs pˈiː"),
         ("\\(x = \\pm 2\\)", "plˈʌs ɔːɹ mˈaɪnəs tˈuː"),
         ("\\(ac > b^2\\)", "ˌeɪsˈiː ɡɹˈeɪɾɚ ðɐn bˈiː skwˈɛɹd"),
         ("\\(ac < b^2\\)", "ˌeɪsˈiː lˈɛs ðɐn bˈiː skwˈɛɹd"),
@@ -437,7 +437,7 @@ def test_a_raised_number_in_prose_is_never_said_as_a_power_it_is_not(
             "fˈɔːɹtiːn wˈʌn mˈaɪnəs nˈaɪn twˈɛntifˈɔːɹ mˈaɪnəs twˈɛntiθɹˈiː fˈɪftiːn mˈaɪnəs "
             "wˈʌn sˈɪks mˈaɪnəs sˈɪks fˈaɪv zˈiəɹoʊ mˈaɪnəs θɹˈiː ˈeɪtiːn mˈaɪnəs ˈeɪtiːn θɹˈiː",
         ),
-        ("if \\(\\rho \\geqq P\\)", "ɡɹˈeɪɾɚɹ ɔːɹ ˈiːkwəl tə pˈiː"),
+        ("if \\(\\rho \\geqq P\\)", "ɡɹˈeɪɾɚ ðɐn ɔːɹ ˈiːkwəl tə pˈiː"),
         ("The optimum \\(x^{*}\\) is", "ˈɛks ˈæstɚɹˌɪsk ɪz"),
         ("the value x\\(^{-1}\\) here", "ˈɛks mˈaɪnəs wˈʌn hˈɪɹ"),
     ],

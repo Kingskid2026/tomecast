@@ -1,6 +1,6 @@
 import re
 import time
-from itertools import pairwise
+from itertools import cycle, pairwise, product
 from pathlib import Path
 
 import pytest
@@ -23,6 +23,10 @@ from tomecast.textprep import (
     words_lost,
 )
 from tomecast.textprep_en import (
+    _LENGTH_UNITS,
+    _STREETS,
+    _SUFFIXES,
+    _TITLES,
     NOT_SENTENCE_ENDS,
     EnglishRules,
     cardinal,
@@ -406,7 +410,7 @@ def test_mixed_fractions_written_with_a_hyphen(written: str, spoken: str) -> Non
         # ...but not an inverse cosine, an exponent, money, a number grouped with spaces, or
         # before a letter the fraction is stuck to.
         ("cos\u22121 11\u204416", "cos\u2212one eleven sixteenths"),
-        ("sinh^2 1\u20442u", "sinh squared one half u"),
+        ("sinh^2 1\u20442u", "hyperbolic sine squared one half u"),
         ("$3 1\u20442", "three dollars one half"),
         ("10 000 1\u20442", "ten thousand one half"),
         ("dx 27 1\u20442x^3 + 1\u20444x^6.", "dx twenty-seven one half x cubed + one quarter x "
@@ -457,7 +461,8 @@ def _prepared_and_kept(written: str) -> str:
     [
         ("Let x^2 be large.", "Let x squared be large."),
         ("It covers 10^6 square inches.", "It covers ten to the power of six square inches."),
-        ("cos^2 u + sinh^3 u and f^2(x)", "cos squared u + sinh cubed u and f squared (x)"),
+        ("cos^2 u + sinh^3 u and f^2(x)", "cos squared u + hyperbolic sine cubed u and f "
+         "squared (x)"),
         ("(x + iy)^4 and (x − x^2)^1 dx", "(x + iy) to the power of four and (x − x "
          "squared) to the power of one dx"),
         ("For h = 2^0, 2^1, 2^10", "For h = two to the power of zero, two to the power of one, "
@@ -1414,6 +1419,23 @@ def test_every_word_around_a_date_is_said_once() -> None:
         "Years: " + " ".join(f"the {n % 1000 + 1000} election of" for n in range(10_000)),
         "Pages: " + " ".join(f"Copyright, {n % 1000 + 1000} Zest," for n in range(10_000)),
         "Versions: " + " ".join(f"{n % 9}.{n % 7}.{n % 5}" for n in range(10_000)),
+        # Comparisons, roots, hyperbolic functions, squared units and French titles.
+        "Maths: "
+        + " ".join(f"x > {n} and y<{n} <- a >> b; \u221a(x) cosh x" for n in range(3_000)),
+        "Signs: " + "<" * 20_000 + " 5 " + ">" * 20_000 + " x" + " <" * 10_000,
+        "Chained signs: " + "1<" * 40_000 + "1",
+        "Areas: " + " ".join(f"{n} m\u00b2, {n} sq. ft. and {n} in.\u00b3," for n in range(3_000)),
+        "Areas in brackets: " + "(2 m\u00b2) " * 10_000,
+        "Titles: " + " ".join(f"Mme. Roland and Mlle Dupont {n}," for n in range(3_000)),
+        "Hearts and words: " + "I < 3 " * 20_000 + "no divisor > 1 " * 10_000,
+        "Chains and hyperbolic functions: " + "k > \u00b7 > kt, BC is > BH, a cosh (" * 5_000,
+        "> Quoted: " + "had > 5 men (< 3 mg) <1, 2, > a x<y " * 5_000,
+        "Open brackets: " + "x <a b" * 15_000 + "aged<1 2 " * 5_000,
+        "Raised functions: " + "cosh\u00b2 mx sinh\u00b2 x " * 5_000 + "cosh\u00b2 ab " * 5_000,
+        "Signs that aren't comparisons: " + "View > Zoom > 5 < a b Love <3 <3 << a. > The " * 5_000,
+        "Misread and typed ones: " + "an<l >.< go to Mail > <<a b> ver> much C:\\a>b " * 5_000,
+        ">" * 20_000 + " 5 " + ("< " + "a" * 400 + "1 > ") * 100 + "< and so on 1 > " * 1_000,
+        "Stars, titles and a long number: " + "Mr.Smith met Mme. *** " * 5_000 + "7" * 50_000,
     ],
     ids=[
         "commas",
@@ -1439,6 +1461,21 @@ def test_every_word_around_a_date_is_said_once() -> None:
         "years",
         "title-page years",
         "dotted numbers",
+        "comparisons and roots",
+        "runs of signs",
+        "chained signs",
+        "squared units",
+        "squared units in brackets",
+        "french titles",
+        "hearts and words",
+        "chains and hyperbolic functions",
+        "quoted signs",
+        "open angle brackets",
+        "raised hyperbolic functions",
+        "signs that compare nothing",
+        "misread letters, faces and prompts",
+        "long words in brackets",
+        "stars, titles and a long number",
     ],
 )
 def test_a_long_paragraph_is_prepared_in_time_that_grows_with_its_length(paragraph: str) -> None:
@@ -2544,6 +2581,1035 @@ def test_a_plain_text_books_footnote_markers_are_not_voiced(tmp_path: Path) -> N
         assert words_lost(paragraph, say(paragraph), english.consumed_words) == []
 
 
+# --- French titles, maths words and squared units ----------------------------------------------
+
+# Each was garbled or silent on main with Tomecast's eSpeak: "Mme." was "M M E", "x > 5" was
+# "x five", "sinh x" was "sin x", "5 cm³" was "five C M three" and "3 sq. ft." "three S Q F T".
+_TITLES_MATHS_AND_UNITS = [
+    # French titles before a name, with a full stop or without one.
+    ("He met Mme. Sofronie.", "He met Madame Sofronie."),
+    ("Messrs. Smith and Mlle. Dupont", "Messieurs Smith and Mademoiselle Dupont"),
+    ("Mmes. Roland and Vernet", "Mesdames Roland and Vernet"),
+    ("the Mlles. Bennet", "the Mesdemoiselles Bennet"),
+    ("Mme Bovary and Mlle Reuss", "Madame Bovary and Mademoiselle Reuss"),
+    ("MME. BOVARY", "MADAME BOVARY"),
+    # Before a particle, as English translations of French novels have them, and on their
+    # own: "Madame" never loses a word, and "M M E" always garbles.
+    ("Mme. de Staël wrote.", "Madame de Staël wrote."),
+    ("To Mme. de Chevreuse.", "To Madame de Chevreuse."),
+    ("Mlle. de Scudéry and Mme. d\u2019Aiguillon", "Mademoiselle de Scudéry and Madame "
+     "d\u2019Aiguillon"),
+    ("Mme. d'Épinay and Mme. la marquise", "Madame d'Épinay and Madame la marquise"),
+    ("Messrs. de Montmorency", "Messieurs de Montmorency"),
+    ("Mme de Staël", "Madame de Staël"),
+    ("the Mme. said", "the Madame said"),
+    ("the Mme said", "the Madame said"),
+    ("He bowed to the Mme.", "He bowed to the Madame."),  # its full stop ends the sentence
+    ("\u201cMme.,\u201d he said", "\u201cMadame,\u201d he said"),
+    ("Mr. and Mrs. Jones", "Mister and Missus Jones"),  # as before
+    # Comparisons between operands.
+    ("x > 5 and y < 3", "x greater than five and y less than three"),
+    ("if x<5 then", "if x less than five then"),
+    ("a <= b and c >= d", "a less than or equal to b and c greater than or equal to d"),
+    ("(a + b) > c", "(a + b) greater than c"),
+    ("x < \u22122 or x>-1", "x less than minus two or x greater than minus one"),
+    ("if 2x > 3y", "if two x greater than three y"),
+    # A minus with a hyphen and a decimal with no leading zero, on either sign.
+    ("x > -1 and x < -2", "x greater than minus one and x less than minus two"),
+    ("(p < .05) and (p > .5)", "(p less than point zero five) and (p greater than point five)"),
+    # A function's name on the right: the second sign of a chain.
+    ("sinh u > u > tanh u.", "hyperbolic sine u greater than u greater than hyperbolic tangent "
+     "u."),
+    # A sign right before a number, with no operand before it.
+    ("a dose of <5 mg", "a dose of less than five milligrams"),
+    ("temperature >30 degrees (>30)", "temperature greater than thirty degrees (greater than "
+     "thirty)"),
+    ("the <=5 mg dose", "the less than or equal to five milligrams dose"),
+    # Roots before a bracket, and the fourth root, which eSpeak doesn't say.
+    ("\u221a(x + 1)", "the square root of (x + one)"),
+    ("\u221b(x + 1)", "the cube root of (x + one)"),
+    ("\u221c16", "the fourth root of sixteen"),
+    ("so 2\u221a(3)", "so two square root of (three)"),
+    # Hyperbolic functions and "nth".
+    ("sinh x and tanh x", "hyperbolic sine x and hyperbolic tangent x"),
+    ("sech x, csch x, cosech x and coth x", "hyperbolic secant x, hyperbolic cosecant x, "
+     "hyperbolic cosecant x and hyperbolic cotangent x"),
+    ("sinh x and cosh(2t)", "hyperbolic sine x and hyperbolic cosine (two t)"),
+    ("sinh^2 x + cosh^2 x", "hyperbolic sine squared x + hyperbolic cosine squared x"),
+    ("the nth time, to the Nth degree", "the enth time, to the Enth degree"),
+    ("tanh x\u2032 and sech o", "hyperbolic tangent x prime and hyperbolic secant o"),
+    # A unit of length before a power, and "sq." before one.
+    ("5 cm\u00b3 of water", "five centimetres cubed of water"),
+    ("an area of 12 m\u00b2", "an area of twelve metres squared"),
+    ("6 in.\u00b2 of board", "six inches squared of board"),
+    ("1 m\u00b3 and 3 mm\u00b3", "one metre cubed and three millimetres cubed"),
+    ("10 km\u00b2 of forest.", "ten kilometres squared of forest."),
+    ("5 ft\u00b2, 2 yd\u00b2 and 4 mi\u00b2", "five feet squared, two yards squared and four "
+     "miles squared"),
+    ("the 10 m^2 plot", "the ten metres squared plot"),
+    ("a 12m\u00b2 room", "a twelve metre squared room"),
+    ("5 cm^2 of cloth", "five centimetres squared of cloth"),  # as before
+    ("3 sq. ft.", "three square feet."),
+    ("3 sq. ft. of it", "three square feet of it"),
+    ("100 sq ft and 5 sq. m of land", "one hundred square feet and five square metres of land"),
+    ("1 sq. mi.", "one square mile."),
+    ("100 sq in, or 3 sq. in. of it", "one hundred square inches, or three square inches of it"),
+    ("at $5 per sq. ft. and a sq. mi. of land", "at five dollars per square foot and a square "
+     "mile of land"),
+    # Operands the comparison rule once missed: a raised power, a fraction, a sign that stands
+    # for an operand, capitals, a word before a number, and a root or currency sign after.
+    ("if x\u00b2 < 4 then", "if x squared less than four then"),
+    ("a\u00b2 + b\u00b2 > c\u00b2", "a squared + b squared greater than c squared"),
+    ("that is, p\u00b2 > 4r", "that is, p squared greater than four r"),
+    ("if q\u00b2 < 4l\u00b3", "if q squared less than four l cubed"),
+    ("3 1\u20444 < \u03c0", "three and one quarter less than \u03c0"),
+    ("x > \u00bd", "x greater than one half"),
+    ("if \u2206 < 0, there are", "if \u2206 less than zero, there are"),
+    ("|f(z)| > P", "|f(z)| greater than P"),
+    ("ac > b\u00b2", "ac greater than b squared"),
+    ("BG + GH > BH", "BG + GH greater than BH"),
+    ("AE : AG > 12 : 5", "AE : AG greater than twelve : five"),
+    ("no divisor > 1 in common", "no divisor greater than one in common"),
+    ("a positive integer < n", "a positive integer less than n"),
+    ("has no root > 4", "has no root greater than four"),
+    ("x < \u221a2", "x less than \u221atwo"),
+    ("the price < $5 here", "the price less than five dollars here"),
+    ("x > $5 here", "x greater than five dollars here"),
+    ("30\u00b0 > 20\u00b0", "thirty\u00b0 greater than twenty\u00b0"),
+    # Operands that an earlier rule once turned into words before the comparison rule ran.
+    ("p < 5% here", "p less than five percent here"),
+    ("(example: >10% cover = 1, <10% cover = 0)", "(example: greater than ten percent cover = "
+     "one, less than ten percent cover = zero)"),
+    ("if x\u00b2 + y\u00b2 < 1 the point is inside", "if x squared + y squared less than one "
+     "the point is inside"),
+    ("when n\u00b2 > 100", "when n squared greater than one hundred"),
+    (">90% of them", "greater than ninety percent of them"),
+    # "<3" before a measure, and a spaced "I < 3" before maths, aren't hearts.
+    ("a dose of <3 mg daily", "a dose of less than three milligrams daily"),
+    ("in <3% of cases", "in less than three percent of cases"),
+    ("I < 3 and x > 2", "I less than three and x greater than two"),
+    # Hyperbolic functions before a short bracket after a space, and before two letters
+    # where another function shows it is maths.
+    ("sinh (2t) and tanh (x)", "hyperbolic sine (two t) and hyperbolic tangent (x)"),
+    ("A cosh mx + B sinh mx", "A hyperbolic cosine mx + B hyperbolic sine mx"),
+    ("gd v = cosh (sec v) = sinh (tan v)", "gd v = hyperbolic cosine (sec v) = hyperbolic sine "
+     "(tan v)"),
+    ("= 2 cosh (2u + \u2206u) sinh \u2206u", "= two hyperbolic cosine (two u + \u2206u) "
+     "hyperbolic sine \u2206u"),
+    # A chain through dots, and letters after a sign with no space.
+    ("where k1 > k2 > \u00b7 \u00b7 \u00b7 > kt", "where k1 greater than k2 greater than "
+     "\u00b7 \u00b7 \u00b7 greater than kt"),
+    ("if a < b < c \u00b7 \u00b7 \u00b7 < l, and", "if a less than b less than c \u00b7 \u00b7 "
+     "\u00b7 less than l, and"),
+    ("the real roots > a or more", "the real roots greater than a or more"),
+    ("x<a and i>j", "x less than a and i greater than j"),
+    ("therefore BC is > BH.", "therefore BC is greater than BH."),
+    ("|f(z)| > \u03c1n(1 \u2212 p)", "|f(z)| greater than \u03c1n(one \u2212 p)"),
+    # A French title before punctuation, and "sq." before a unit written in full.
+    ("Mme, said he.", "Madame, said he."),
+    ("\u201cMme!\u201d he cried.", "\u201cMadame!\u201d he cried."),
+    ("5 sq. miles of land and 100 sq feet", "five square miles of land and one hundred square "
+     "feet"),
+    ("an area of 1500 in\u00b2 of board", "an area of one thousand five hundred inches squared "
+     "of board"),
+    # "by" shows a year before "in^2", but superscript digits left there would be silent.
+    ("cut by 1500 in\u00b2 of tin", "cut by one thousand five hundred inches squared of tin"),
+    # "m" is metres after "less than" in prose, and always with a full stop.
+    ("a floor of less than 12 m\u00b2 or area > 5 m^2", "a floor of less than twelve metres "
+     "squared or area greater than five metres squared"),
+    ("3 m.\u00b2 + 2 m.^2", "three metres squared + two metres squared"),
+    # A chain with no spaces around a letter: once only its first sign was said.
+    ("if 0<x<1 then", "if zero less than x less than one then"),
+    ("for 0<p<1 we have a<b<c", "for zero less than p less than one we have a less than b less "
+     "than c"),
+    ("if 1>x>0 then x>y>z", "if one greater than x greater than zero then x greater than y "
+     "greater than z"),
+    ("-1<x<1 and 0<r<=1", "minus one less than x less than one and zero less than r less than or "
+     "equal to one"),
+    ("(0<\u03b8<\u03c0) or 2<n<10", "(zero less than \u03b8 less than \u03c0) or two less than n "
+     "less than ten"),
+    ("0 < x < 1, 0<x <1 and 0< x<1", "zero less than x less than one, zero less than x less than "
+     "one and zero less than x less than one"),
+    # A space before the number, where nothing stands before the sign.
+    ("mild (< 10 mg) or severe (> 20 mg)", "mild (less than ten milligrams) or severe (greater "
+     "than twenty milligrams)"),
+    ("(< 5%), [< 5 mg] and ( > 5 )", "(less than five percent), [less than five milligrams] and "
+     "( greater than five )"),
+    ("Age: < 18", "Age: less than eighteen"),
+    ("Age: > 65", "Age: greater than sixty-five"),
+    ("small, < 5 cm; large, > 9 cm", "small, less than five centimetres; large, greater than "
+     "nine centimetres"),
+    ("< 18", "less than eighteen"),  # a table's cells
+    ("> 65", "greater than sixty-five"),
+    ("< 3", "less than three"),
+    ("> 65 years", "greater than sixty-five years"),
+    ("> 5%", "greater than five percent"),
+    ("2-<6 years", "two- less than six years"),
+    # A space on one side only, and a word or a name that touches the sign.
+    ("x< 5 and x <y and x >-1", "x less than five and x less than y and x greater than minus one"),
+    ("aged<18 and pH<7", "aged less than eighteen and pH less than seven"),
+    ("aged<18 and pH>7", "aged less than eighteen and pH greater than seven"),
+    # A word on the right of what is clearly a formula.
+    ("if b\u00b2 < ac then", "if b squared less than ac then"),
+    ("if x > the mean and n > max(a, b)", "if x greater than the mean and n greater than max(a, "
+     "b)"),
+    # A quoted line's maths is still said: a formula stands before the sign.
+    ("> If x > 5 then b\u00b2 > 4", "> If x greater than five then b squared greater than four"),
+    # Raised digits after a hyperbolic function.
+    ("cosh\u00b2 x \u2212 sinh\u00b2 x = 1", "hyperbolic cosine squared x \u2212 hyperbolic sine "
+     "squared x = one"),
+    ("tanh\u00b3 x and sinh\u2074(x)", "hyperbolic tangent cubed x and hyperbolic sine to the "
+     "power of four (x)"),
+    ("sech\u00b2 x and tanh\u00b2x", "hyperbolic secant squared x and hyperbolic tangent squared "
+     "x"),
+    ("A cosh\u00b2 mx + B sinh\u00b2 mx", "A hyperbolic cosine squared mx + B hyperbolic sine "
+     "squared mx"),
+    # French titles in capitals, a possessive, and one that ends its sentence.
+    ("MME. BOVARY and MESSRS SMITH AND CO", "MADAME BOVARY and MESSIEURS SMITH AND CO"),
+    ("MME DE STAEL, MLLE LEE", "MADAME DE STAEL, MADEMOISELLE LEE"),
+    ("MME D\u2019AGOULT and MMES DE LA TOUR", "MADAME D\u2019AGOULT and MESDAMES DE LA TOUR"),
+    ("Mme\u2019s hat and Mlle's glove", "Madame\u2019s hat and Mademoiselle's glove"),
+    ("He bowed to the Mme. Then he left.", "He bowed to the Madame. Then he left."),
+    ("MME. DE LA TOUR and MMES. ROLAND", "MADAME DE LA TOUR and MESDAMES ROLAND"),
+    # A name that stars hide goes as on main, now after the title said in full.
+    ("Mme. *** was there.", "Madame was there."),
+    ("Mlle. *** said to Mr. ***, who", "Mademoiselle said to Mister, who"),
+    # A function with a number, a fraction, a power or a bracket joined to its front.
+    ("sinh 3x = 3sinh x + 4sinh\u00b3 x", "hyperbolic sine three x = three hyperbolic sine x + "
+     "four hyperbolic sine cubed x"),
+    ("sinh 2x = 2sinh x cosh x", "hyperbolic sine two x = two hyperbolic sine x hyperbolic "
+     "cosine x"),
+    ("2sinh(x) and 2cosh x", "two hyperbolic sine (x) and two hyperbolic cosine x"),
+    ("\u00bdsinh 2x and x\u00b2sinh x", "one half hyperbolic sine two x and x squared hyperbolic "
+     "sine x"),
+    ("2cosh\u00b2 (x + 1) and (a + b)tanh x", "two hyperbolic cosine squared (x + one) and (a + b) "
+     "hyperbolic tangent x"),
+    # Beside another of the functions "cosh" and "sech" are never the club or "such".
+    ("(Use tables of cos, sin, cosh, sinh.)", "(Use tables of cos, sin, hyperbolic cosine, "
+     "hyperbolic sine.)"),
+    ("tanh\u00b2 + sech\u00b2 = 1", "hyperbolic tangent squared + hyperbolic secant squared = one"),
+    # "sinh" is a Vietnamese word and a Lao skirt too, so something has to show that it is the
+    # function: what it takes, a power, a factor in a formula, another function, or what its
+    # paragraph is about.
+    ("the sinh function", "the hyperbolic sine function"),
+    ("tables of sinh and tanh", "tables of hyperbolic sine and hyperbolic tangent"),
+    ("the functions sinh and arctan", "the functions hyperbolic sine and arctan"),
+    ("a tanh layer after the sigmoid", "a hyperbolic tangent layer after the sigmoid"),
+    ("sinh and its inverse", "hyperbolic sine and its inverse"),
+    ("a tanh nonlinearity", "a hyperbolic tangent nonlinearity"),
+    ("The graph of sinh is steep.", "The graph of hyperbolic sine is steep."),
+    ("The power series of sinh has odd powers.", "The power series of hyperbolic sine has odd "
+     "powers."),
+    ("Here sinh is half of e^x \u2212 e^\u2212x.", "Here hyperbolic sine is half of e^x \u2212 "
+     "e^\u2212x."),
+    ("the tanh-sinh rule, the sinh-Gordon equation", "the hyperbolic tangent-hyperbolic sine rule, "
+     "the hyperbolic sine-Gordon equation"),
+    ("Find sinh 2 to four places.", "Find hyperbolic sine two to four places."),
+    ("a wave of speed tanh ka", "a wave of speed hyperbolic tangent ka"),
+    ("the current is sinh \u03baa", "the current is hyperbolic sine \u03baa"),
+    ("3sinh (2x + 1)", "three hyperbolic sine (two x + one)"),
+    ("the sinh of x, and y = tanh mx", "the hyperbolic sine of x, and y = hyperbolic tangent mx"),
+    ("sinh 2, sinh \u22121 and tanh \u03b8", "hyperbolic sine two, hyperbolic sine minus one and "
+     "hyperbolic tangent \u03b8"),
+    ("so sinh a = cosh a", "so hyperbolic sine a = hyperbolic cosine a"),
+    ("sinh to the power of three", "hyperbolic sine to the power of three"),
+    # What they take is as written when the rule runs: a fraction the PDF reader writes was once
+    # "one half" by then. (These are lines of McMahon's "Hyperbolic Functions".)
+    ("1 + tanh 1\u20442 u", "one + hyperbolic tangent one half u"),
+    ("y = mx + B sinh nx,", "y = mx + B hyperbolic sine nx,"),
+    ("sinh iy = iy + (iy)^3", "hyperbolic sine iy = iy + (iy) cubed"),
+    ("deflection = m(l \u2212 tanh nl)", "deflection = m(l \u2212 hyperbolic tangent nl)"),
+    ("tanh \u221e = 1", "hyperbolic tangent \u221e = one"),
+    ("x = \u2212 tanh cos 2x", "x = \u2212 hyperbolic tangent cos two x"),
+    ("= m sinh mu.", "= m hyperbolic sine mu."),
+    # Letters that are Vietnamese words too, where a formula goes on or another function stands.
+    ("sinh ky = 0", "hyperbolic sine ky = zero"),
+    ("it varies as sin ax sinh ay.", "it varies as sin ax hyperbolic sine ay."),
+    ("so X = A sinh ky.", "so X = A hyperbolic sine ky."),
+    ("then b = sinh a.", "then b = hyperbolic sine a."),
+    ("where sinh 2 is 3.627", "where hyperbolic sine two is three point six two seven"),
+    ("given by W = H sinh , in which", "given by W = H hyperbolic sine , in which"),
+    ("(Find sinh\u22121 in the tables for sinh.)", "(Find hyperbolic sine\u2212one in the tables "
+     "for hyperbolic sine.)"),
+    ("sinh\u00b2x, or tanh (2\u03c0ft)", "hyperbolic sine squared x, or hyperbolic tangent (two "
+     "\u03c0ft)"),
+    ("tanh ((x \u2212 1)a), sinh (x\u00b2)", "hyperbolic tangent ((x \u2212 one)a), hyperbolic "
+     "sine (x squared)"),
+    # The names eSpeak says right need none beside "sinh" or "tanh". On their own they stay as
+    # written, but a power is still said.
+    ("the sinh and the cosh", "the hyperbolic sine and the hyperbolic cosine"),
+    ("cosh\u00b2 x and sech\u00b3(2t)", "cosh squared x and sech cubed (two t)"),
+    ("coth\u00b2x \u2212 1, cosh^2 x", "coth squared x \u2212 one, cosh squared x"),
+    # A root after "the" or "a" has no second "the". After "that" it does: "so that √(x)" is.
+    ("take the \u221a(x + 1) or a \u221a(y)", "take the square root of (x + one) or a square root "
+     "of (y)"),
+    ("so that \u221a(x) is odd", "so that the square root of (x) is odd"),
+    # A number under a root and one after a slash are no date.
+    ("sin x = \u221a2/2, cos x = \u221a3/2", "sin x = \u221atwo slash two, cos x = \u221athree "
+     "slash two"),
+    ("2\u221a3/3 or \u221a 5/5", "two\u221athree slash three or \u221a five slash five"),
+    ("\u221a(3/2) and \u221c3/2", "the square root of (three slash two) and the fourth root of "
+     "three slash two"),
+    ("x^(3/2), \u221a[5](3/2), sinh(3/2)", "x^(three slash two), root five of (three slash two), "
+     "hyperbolic sine (three slash two)"),
+    ("cosh(3/2) and cos(3/2)", "cosh(three slash two) and cos(three slash two)"),
+    # Which root it is may be raised before the sign, or in brackets after it.
+    ("\u00b3\u221a(8), a \u00b3\u221a8, \u2075\u221ax", "the cube root of (eight), a cube root of "
+     "eight, root five of x"),
+    ("\u221a[3](8), \u221a[n]{x} or \u221a[5]", "the cube root of (eight), root n of {x} or the "
+     "square root of [five]"),
+    ("x\u00b2\u221a(y) at sea.\u00b3\u221a2", "x squared square root of (y) at "
+     "sea.\u00b3\u221atwo"),
+    # "sqft" and the like in one word.
+    ("a 1,200 sqft flat, or 100 sqm", "a one thousand two hundred square foot flat, or one hundred "
+     "square metres"),
+    ("$5 per sqft and 100 sqin of tin", "five dollars per square foot and one hundred square "
+     "inches of tin"),
+    # After a fraction with no space, as "2\u00bdft" is.
+    ("a 2\u00bdsq ft tile, \u00bdsqm, 2\u00bdsq. miles", "a two and a half square foot tile, one "
+     "half square metre, two and a half square miles"),
+]  # fmt: skip
+
+# The same symbols and words where they are something else: left as they are, but for their
+# numbers, which are said as before.
+_NOT_TITLES_MATHS_OR_UNITS = [
+    # Dates, after words that a formula has too.
+    ("at the root of 9/11", "at the root of September eleventh"),
+    ("greater than 9/11", "greater than September eleventh"),
+    ("> quoted line", "> quoted line"),
+    ("a <- b and a -> b", "a <- b and a -> b"),
+    ("a => b, a <=> b and x <> y", "a => b, a <=> b and x <> y"),
+    ("I <3 you", "I <three you"),  # a heart, its spaces unlike a comparison's
+    ("I<3 you", "I<three you"),
+    ("<b>bold</b> and <i>x</i>", "<b>bold</b> and <i>x</i>"),
+    ("File > Open", "File > Open"),
+    ("struck him with a cosh.", "struck him with a cosh."),
+    # Dialect "such" in Dickens and Twain, and an elided "seventh".
+    (
+        "at sech a time, betwixt two sech, sech poor lambs",
+        "at sech a time, betwixt two sech, sech poor lambs",
+    ),
+    ("Beyond the sev\u2019nth, and the sev'nth", "Beyond the sev\u2019nth, and the sev'nth"),
+    # Angle brackets in one run of text: a stamp in a scanned report, a tag.
+    ("VerDate Sep<11>2014 15:47", "VerDate Sep<eleven>two thousand fourteen fifteen forty-seven"),
+    ("x<y>z", "x<y>z"),
+    ("VerDate Sep<1 1>2014", "VerDate Sep<one one>two thousand fourteen"),
+    ("a cosh and a knife", "a cosh and a knife"),
+    ("a cosh I had", "a cosh I had"),
+    ("a cosh (truncheon) in his coat", "a cosh (truncheon) in his coat"),
+    ("a cosh (blackjack) or a cosh [club]", "a cosh (blackjack) or a cosh [club]"),
+    ("a cosh to the head", "a cosh to the head"),
+    ("a cosh 2 feet long", "a cosh two feet long"),
+    ("a cosh = a club", "a cosh = a club"),
+    ("cosh x = 1 and sech(2t)", "cosh x = one and sech(two t)"),
+    ("the coth was laid for 5", "the coth was laid for five"),  # a misprinted "cloth"
+    # Vietnamese: a fruit shake, a student, birth, medical hygiene, and "smelly".
+    ("a sinh to bo (avocado shake) at 5", "a sinh to bo (avocado shake) at five"),
+    ("The word hoc sinh means student.", "The word hoc sinh means student."),
+    ("the sinh vien and ve sinh", "the sinh vien and ve sinh"),
+    ("hoc sinh nu = a schoolgirl", "hoc sinh nu = a schoolgirl"),
+    ("a fruit shake = sinh to, 2 of them", "a fruit shake = sinh to, two of them"),
+    (
+        "sinh (to be born), sinh (v.) and sinh (12)",
+        "sinh (to be born), sinh (v.) and sinh (twelve)",
+    ),
+    ("sinh (\u751f), sinh [1] and sinh[2]", "sinh (\u751f), sinh [one] and sinh[two]"),
+    ("sinh o Hue, sinh 2 con, ve sinh y te", "sinh o Hue, sinh two con, ve sinh y te"),
+    ("hoc sinh ay, ve sinh ky, sinh 2 be", "hoc sinh ay, ve sinh ky, sinh two be"),
+    ("hoc sinh tan o truong, sinh y khoa", "hoc sinh tan o truong, sinh y khoa"),
+    (
+        "Anh (sinh 1945) and Lan, sinh 12/5/1945",
+        "Anh (sinh one thousand nine hundred forty-five) and Lan, sinh December fifth, "
+        "nineteen forty-five",
+    ),
+    ("mui tanh, a fishy smell", "mui tanh, a fishy smell"),
+    # A Lao skirt, and a slip for "than".
+    ("Lao women wear a silk sinh.", "Lao women wear a silk sinh."),
+    ("The sinh also functions as a belt.", "The sinh also functions as a belt."),
+    (
+        "It is an integral part of it, like the sinh.",
+        "It is an integral part of it, like the sinh.",
+    ),
+    ("a sinh 2 metres long (a tan sinh)", "a sinh two metres long (a tan sinh)"),
+    ("no more tanh five men, rather tanh wait", "no more tanh five men, rather tanh wait"),
+    ("Sinh Nguyen and Tanh", "Sinh Nguyen and Tanh"),
+    ("5 m away", "five m away"),  # minutes, a million or metres: eSpeak's "M"
+    ("so 2m\u00b2 + 3m = 0", "so two m squared + three m = zero"),  # a variable in a formula
+    ("(4m\u00b2)", "(four m squared)"),
+    # "sq." is also "sequens" in scholarly books: "in" before a word is the word.
+    (
+        "See p. 120 sq. in the second edition.",
+        "See page one hundred twenty sq. in the second edition.",
+    ),
+    ("Cf. sq. in the notes.", "Cf. sq. in the notes."),
+    ("100 sq in of board", "one hundred sq in of board"),
+    # A note's mark after the word "in", which a year comes before.
+    ("He was born in 1859 in\u00b3 London.", "He was born in eighteen fifty-nine in\u00b3 London."),
+    # Dialect elisions after "sech" and "cosh", and "Nth" for North.
+    ("I never see sech o' them", "I never see sech o' them"),
+    ("a cosh o\u2019 lead", "a cosh o\u2019 lead"),
+    ("Nth Wales and Nth Yorkshire", "Nth Wales and Nth Yorkshire"),
+    ("\u221a2 and \u221a\u22122", "\u221atwo and \u221aminus two"),  # eSpeak says "square root"
+    ("the sq. of it", "the sq. of it"),
+    # A menu path with capitals, a spaced heart, and a stamp glued to a word.
+    ("Home > FAQ", "Home > FAQ"),
+    ("I < 3 you", "I < three you"),
+    # "cosh" and "sech" in prose before a bracket with spaces in it, and before "o" and a word.
+    ("a cosh (a club) in his hand", "a cosh (a club) in his hand"),
+    ("at sech (as I said) a time", "at sech (as I said) a time"),
+    ("at sech o them", "at sech o them"),
+    ("He lived at Nth. Shields.", "He lived at Nth. Shields."),  # North
+    # "in" and a note's mark after a year, before a lowercase word too.
+    (
+        "born in 1859 in\u00b3 a small town",
+        "born in eighteen fifty-nine in\u00b3 a small town",
+    ),
+    # A spaced "m" in a formula that has a bare "m" too: a variable.
+    ("x = 2 m^2 - 4 m + 4", "x = two m squared - four m + four"),
+    # ...and so it is next to a comparison, whose sign is words by then.
+    (
+        "9 m^2 > 8 and 9m\u00b2 < n",
+        "nine m squared greater than eight and nine m squared less than n",
+    ),
+    ("if n\u00b2 > 3 m\u00b2 then", "if n squared greater than three m squared then"),
+    (
+        "12 m\u00b2 + 3 m\u00b2 = 15 m\u00b2",
+        "twelve m squared + three m squared = fifteen m squared",
+    ),
+    # After money, "m" is millions and "in" the word.
+    ("It cost \u00a32m\u00b2 more", "It cost two million pounds squared more"),
+    ("He paid \u00a33 in^2 the end", "He paid three pounds in squared the end"),
+    ("See p. 45 sq. The end.", "See page forty-five sq. The end."),
+    # Angle brackets with spaces in them, and a page number between arrows.
+    ("the vector <1, 2, 3> is long", "the vector <one, two, three> is long"),
+    (
+        "on <5 March 1999> he wrote",
+        "on <the fifth of March, nineteen ninety-nine> he wrote",
+    ),
+    ("page < 5 > of ten", "page < five > of ten"),
+    ("<font size=2> 5 men <b class=y>z", "<font size=two> five men <b class=y>z"),
+    # Menu paths with a number.
+    ("Home > 2024 > March", "Home > two thousand twenty-four > March"),
+    ("Settings > 3D view", "Settings > three D view"),
+    (
+        "Security > 2-Step Verification, Insert > 3-D Models",
+        "Security > two-Step Verification, Insert > three-D Models",
+    ),
+    ("you<3 and Love you! < 3", "you<three and Love you! < three"),
+    ("The Magi | < The Four Million | Home", "The Magi | < The Four Million | Home"),
+    # A club and a note's mark, and an acronym.
+    ("struck with a cosh\u00b2 and", "struck with a cosh\u00b2 and"),
+    ("50 MME DAILY and the MME IN use", "fifty MME DAILY and the MME IN use"),
+    # The acronym (a dose in morphine milligram equivalents) at the end of a sentence.
+    ("The dose was 50 MME.", "The dose was fifty MME."),
+    ("not over 90 MME. Patients at risk", "not over ninety MME. Patients at risk"),
+    ("the average daily MME. We found", "the average daily MME. We found"),
+    ("OVER 90 MME. PATIENTS AT RISK", "OVER ninety MME. PATIENTS AT RISK"),
+    ("CALCULATING THE TOTAL MME DOSE", "CALCULATING THE TOTAL MME DOSE"),
+    ("HIGH MME DOSES RAISE THE RISK", "HIGH MME DOSES RAISE THE RISK"),
+    ("MME CONVERSION FACTORS", "MME CONVERSION FACTORS"),
+    ("DAILY MME THRESHOLDS", "DAILY MME THRESHOLDS"),
+    # Words that only hold a function's name.
+    ("they disinherit 3 of them", "they disinherit three of them"),
+    ("arcsinh x", "arcsinh x"),
+    ("5 sqmiles", "five sqmiles"),
+]
+
+
+@pytest.mark.parametrize(("written", "spoken"), _TITLES_MATHS_AND_UNITS)
+def test_french_titles_maths_words_and_squared_units_are_said_in_words(
+    written: str, spoken: str
+) -> None:
+    assert _prepared_and_kept(written) == spoken
+
+
+@pytest.mark.parametrize(("written", "spoken"), _NOT_TITLES_MATHS_OR_UNITS)
+def test_the_same_symbols_and_words_elsewhere_are_left_as_written(
+    written: str, spoken: str
+) -> None:
+    assert _prepared_and_kept(written) == spoken
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        (
+            "We drank sinh t\u1ed1, a fruit shake, by the lake every morning.",
+            "We drank sinh to, a fruit shake, by the lake every morning.",
+        ),
+        ("The word h\u1ecdc sinh means student.", "The word hoc sinh means student."),
+        (
+            "M\u00f9i c\u00e1 tanh means it smells of fish.",
+            "M\u00f9i c\u00e1 tanh means it smells of fish.",
+        ),
+    ],
+)
+def test_vietnamese_words_spelled_like_a_function_stay(written: str, spoken: str) -> None:
+    """Their accents, which would tell them apart, are gone before the rules read them."""
+    assert TextPrep.for_language("en").body(written) == spoken
+
+
+@pytest.mark.parametrize("name", ["sinh", "tanh"])
+def test_no_vietnamese_word_or_number_beside_sinh_makes_it_a_function(name: str) -> None:
+    """Words that stand before and after it ("học sinh", student, "vệ sinh", hygiene, "sinh tố",
+    fruit shake, "học sinh ấy", that student), a count, a year, a date and a student's letter."""
+    prep = TextPrep.for_language("en")
+    before = ["học", "vệ", "thí", "nữ", "phát", "hy", "ký", "kháng"]
+    after = [
+        "tố", "viên", "nhật", "ra", "ở Huế", "tử", "lý", "hoạt", "y tế", "y khoa", "ấy", "kỹ",
+        "2 con", "2 bé", "5", "1945", "2/9/1945", "A", "B và C", "ạ", "e thẹn", "tan học",
+    ]  # fmt: skip
+    for one, other in product(before, after):
+        for text in (
+            f"The words {one} {name} {other}, in his notes.",
+            f"She wrote {one} {name} {other}.",
+            f"{one} {name}, {name} {after[0]}, {one} {name} {other}",
+            f"{other} {one} {name}",
+        ):
+            assert "hyperbolic" not in prep.body(text), text
+
+
+def test_tanh_is_the_function_in_plain_prose_too() -> None:
+    """Books on neural networks write "a tanh unit" and "we use tanh" with no formula near it, and
+    eSpeak says "tan" there. No other word of an English book is spelled so."""
+    prep = TextPrep.for_language("en")
+    before = [
+        "A", "The", "We use", "With", "Because", "the slope of", "From", "a hard", "and", "than",
+        "Here,", "(", "a two-layer", "either", "apply", "In", "two deep", "Non-linear",
+    ]  # fmt: skip
+    after = [
+        "unit", "units saturate", "is flat", "has", "to it", "in it", "or ReLU", ".", ", say,", ")",
+        "function", "then", "on top", "can", "maps it", "at zero", "networks", "squashes it",
+        "non-linearity", "mean-field result",
+    ]  # fmt: skip
+    for one, other in product(before, after):
+        gap = "" if other[0] in ".,)" else " "
+        text = f"{one} tanh{gap}{other}"
+        said = prep.body(text)
+        assert said.count("hyperbolic tangent") == 1, text
+        assert "tanh" not in said, text
+
+
+# A comparison sign beside an amount, in all the ways books write one: "children aged <3 years"
+# was heard as "aged three years".
+_SIGNS_SAID = [
+    # "<3" is a heart only where no limit can stand.
+    ("Children aged <3 years stayed with those aged <4 years.", "Children aged less than three "
+     "years stayed with those aged less than four years."),
+    ("x <3 and y <4", "x less than three and y less than four"),
+    ("with <3 or >5 cases", "with less than three or greater than five cases"),
+    ("(<3 days), for <3 months, a wait of <3 minutes", "(less than three days), for less than "
+     "three months, a wait of less than three minutes"),
+    ("pH <3, <3\u00b0C and <3 miles", "pH less than three, less than three\u00b0C and less than "
+     "three miles"),
+    ("<3 weeks, <3 mL and <3%", "less than three weeks, less than three mL and less than three "
+     "percent"),
+    ("if x <3 then n <3", "if x less than three then n less than three"),
+    ("I <3 you (<3)", "I <three you (less than three)"),
+    # Nor is ">3" one.
+    ("patients who had >3 drinks a day (>3 years)", "patients who had greater than three drinks "
+     "a day (greater than three years)"),
+    ("ages >3 and <5, x >3, BMI >3", "ages greater than three and less than five, x greater than "
+     "three, BMI greater than three"),
+    (">3 people came", "greater than three people came"),
+    (">3/4 of them", "greater than three quarters of them"),
+    # Fractions, a minus, a quotation mark, units with a full stop, primes and a factorial.
+    ("a gap of <\u00bd inch (> \u00bd in.)", "a gap of less than one half inch (greater than one "
+     "half inch.)"),
+    ("at >-20 \u00b0C and <-20 \u00b0C", "at greater than minus twenty \u00b0C and less than minus "
+     "twenty \u00b0C"),
+    ("x<-2", "x less than minus two"),
+    ("x <-\u00bd and y > -2 1/2", "x less than minus one half and y greater than minus two and a "
+     "half"),
+    # A fraction beside a sign is no date.
+    ("x > 3/2, 5/12 < y", "x greater than three halves, five twelfths less than y"),
+    ("since 3/2 > 1 and (x > -3/2)", "since three halves greater than one and (x greater than "
+     "minus three halves)"),
+    ("x <= 5/12, y \u2265 13/45", "x less than or equal to five twelfths, y greater than or equal "
+     "to thirteen forty-fifths"),
+    ("\u03c0^2/6 > 1, \u221a3/2 < 1", "\u03c0^two slash six greater than one, \u221athree slash "
+     "two less than one"),
+    ("on 3/2 < 10 men, > 3/16 in.", "on March second less than ten men, greater than three "
+     "sixteenths inch."),
+    ("a depth of 1-1/2 > 1-1/4 in., y > -2-1/2", "a depth of one and a half greater than one and "
+     "one quarter inches, y greater than minus two and a half"),
+    (">\u00bd in. and (<\u00bc)", "greater than one half inch and (less than one quarter)"),
+    ("the \u201c<5 mg\u201d dose", "the \u201cless than five milligrams\u201d dose"),
+    ("5 ft. > 4 ft.", "five feet greater than four feet."),
+    ("5\" > 4\" and 5'<6'", "five\" greater than four\" and five' less than six'"),
+    ("n! > 2^n", "n! greater than two^n"),
+    ("a price <\u00a35 or <$.50", "a price less than five pounds or less than fifty cents"),
+    ("BMI > *30*, aged<18; pH>-2, pH> 7", "BMI greater than thirty, aged less than eighteen; pH "
+     "greater than minus two, pH greater than seven"),
+    ("Stage I <3 CM, Type I <3 Years", "Stage one less than three CM, Type one less than three "
+     "Years"),
+    ("Am I not <3 years older?", "Am I not less than three years older?"),
+    ("> 30) were ill, > 3:1", "greater than thirty) were ill, greater than three:one"),
+    # A percentage that starts a sentence is a limit, where a count may start a quoted line.
+    ("The rate fell. > 90% of the men recovered.", "The rate fell. Greater than ninety percent "
+     "of the men recovered."),
+    ("> 90 % of the men went home.", "greater than ninety percent of the men went home."),
+    # Two limits with a dash between them, where "->" is no arrow.
+    ("shells of <1\u2013>10 cm", "shells of less than one\u2013 greater than ten centimetres"),
+    ("<1 cm\u2014>10 cm, 2\u2013<5 years", "less than one centimetre\u2014 greater than ten "
+     "centimetres, two\u2013 less than five years"),
+    # Two limits that might be a pair of angle brackets.
+    ("the rate < 5, x > cost", "the rate less than five, x greater than cost"),
+    ("p\uff1c0.05", "p less than zero point zero five"),
+    # The letters of a formula: on both sides, or before the sign, whatever comes after it.
+    ("x < y and A > B", "x less than y and A greater than B"),
+    ("B > A, so is A > a?", "B greater than A, so is A greater than a?"),
+    ("if i > n, u<v and x' > y'", "if i greater than n, u less than v and x' greater than y'"),
+    ("if x<infinity, x> the mean", "if x less than infinity, x greater than the mean"),
+    ("f(x) > , x \u2212 1", "f(x) greater than , x \u2212 one"),
+    ("if k < .", "if k less than ."),
+    ("if T > room temperature", "if T greater than room temperature"),
+    ("T > Tc, T<Tc and E>Eg", "T greater than Tc, T less than Tc and E greater than Eg"),
+    ("hence sinh > > tanh.", "hence hyperbolic sine greater than greater than hyperbolic "
+     "tangent."),
+    # After a word, a letter that shows it is a formula's: "integer < n. By De Moivre's theorem".
+    ("an integer < n. By that,", "an integer less than n. By that,"),
+    ("the value > k, or > x\u00b2", "the value greater than k, or greater than x squared"),
+    ("an energy > E - 5, a slope > \u2212x", "an energy greater than E - five, a slope greater "
+     "than \u2212x"),
+    # A chain through a word.
+    ("18.5 < BMI < 25", "eighteen point five less than BMI less than twenty-five"),
+    ("0<temperature<100 and 1 < ... < n", "zero less than temperature less than one hundred and "
+     "one less than ... less than n"),
+    # The other comparison signs, which mean nothing else: eSpeak drops "or equal to" after a
+    # bracket, and says nothing for most of them.
+    ("(\u22645 mg) and (\u226530)", "(less than or equal to five milligrams) and (greater than or "
+     "equal to thirty)"),
+    ("pressure \u2265 normal, <= the limit", "pressure greater than or equal to normal, less than "
+     "or equal to the limit"),
+    ("x =< 5, x \u2a7d y and y \u2267 z", "x less than or equal to five, x less than or equal to "
+     "y and y greater than or equal to z"),
+    ("cosh u \u226e 1, sech u \u226f 1", "cosh u not less than one, sech u not greater than one"),
+    ("x \u2272 5 and y \u2273 6", "x less than or about five and y greater than or about six"),
+    ("v \u226a c, 5 m \u226a 50 m, k \u226b 1", "v much less than c, five m much less than fifty "
+     "m, k much greater than one"),
+]  # fmt: skip
+
+# Where no amount stands beside "<" or ">", and in the other things they are, both stay as
+# written but for their numbers, and silent as before.
+_SIGNS_THAT_COMPARE_NOTHING = [
+    # Between words, or beside nothing: no rule can tell these from a mark.
+    ("systolic pressure > normal was seen", "systolic pressure > normal was seen"),
+    ("if price<cost, China > India", "if price<cost, China > India"),
+    ("Group 1 > Group 2, 10 mg> normal", "Group one > Group two, ten milligrams> normal"),
+    ("(>ULN), <LOD or aged<eighteen", "(>ULN), <LOD or aged<eighteen"),
+    ("the signs <, > and =", "the signs <, > and ="),
+    ("with < and >, or the '<' key", "with < and >, or the '<' key"),
+    # Quote marks. The TXT reader takes them off; another reader may not.
+    (">quoted line", ">quoted line"),
+    ("> > Dear Anna, > > I am well.", "> > Dear Anna, > > I am well."),
+    ("He wrote: > Dear Anna, > I am well.", "He wrote: > Dear Anna, > I am well."),
+    ("> the ship had > 5 men aboard", "> the ship had > five men aboard"),
+    ("> x = 5 > y = 3", "> x = five > y = three"),
+    ("> 3:16 For God so loved > the world", "> three sixteen For God so loved > the world"),
+    ("> 1. The ship sailed.", "> one. The ship sailed."),
+    # One quoted line and its answer, in a letter that quotes only that.
+    ("Tom Smith wrote: > Will you come? Yes.", "Tom Smith wrote: > Will you come? Yes."),
+    ("Tom Smith wrote: > will you come? Yes.", "Tom Smith wrote: > will you come? Yes."),
+    ("Are you sure? > Yes, I am.", "Are you sure? > Yes, I am."),
+    ("Are you sure? >I'm sure. >Are you?", "Are you sure? >I'm sure. >Are you?"),
+    ("He wrote: >> I think so.", "He wrote: >> I think so."),
+    ("we have to be there. >> I know. > Then come.", "we have to be there. >> I know. > Then "
+     "come."),
+    ("Tom said: > 5 men were lost. When?", "Tom said: > five men were lost. When?"),
+    ("Is it true? > 5 men were lost. When?", "Is it true? > five men were lost. When?"),
+    # A quoted line that goes on, or starts, with a letter.
+    ("we saw > X marks the spot", "we saw > X marks the spot"),
+    ("said to me > I, for one, think so", "said to me > I, for one, think so"),
+    ("he said > b) the second", "he said > b) the second"),
+    ("they saw > a light, or > a (small) ship", "they saw > a light, or > a (small) ship"),
+    ("a small \u201ct\u201d > woven in", "a small \u201ct\u201d > woven in"),
+    # What a player types in an old game, and what a computer's prompt shows.
+    (
+        "You are in a dark room. > open mailbox Opening it reveals a leaflet. > read leaflet",
+        "You are in a dark room. > open mailbox Opening it reveals a leaflet. > read leaflet",
+    ),
+    ("mysql> SELECT 5; idle-test> help", "mysql> SELECT five; idle-test> help"),
+    ("SQL> SELECT 5", "SQL> SELECT five"),
+    ("type C:\\>dir or C:\\DOS>dir", "type C:\\>dir or C:\\DOS>dir"),
+    # Steps on a menu or of a web page's path.
+    ("Settings > Wi-Fi > 5", "Settings > Wi-Fi > five"),
+    ("View > Zoom > 200%", "View > Zoom > two hundred percent"),
+    ("Settings > [your name] > iCloud", "Settings > [your name] > iCloud"),
+    ("Choose Image > Adjust, then Layer > Fill", "Choose Image > Adjust, then Layer > Fill"),
+    ("Filter > Blur\u2026 > More", "Filter > Blur\u2026 > More"),
+    ("Pick Open... > Mail in the menu", "Pick Open... > Mail in the menu"),
+    ("right-click > Mail... > Send", "right-click > Mail... > Send"),
+    ("On the Insert tab > Table", "On the Insert tab > Table"),
+    ("In the main menu, Mail > Add", "In the main menu, Mail > Add"),
+    ("Chapter 1 > Section 2", "Chapter one > Section two"),
+    ("Appendix B > see below", "Appendix B > see below"),
+    ("Q > what did you do?", "Q > what did you do?"),
+    # Hearts.
+    ("We <3 London, and Every Day I <3 You", "We <three London, and Every Day I <three You"),
+    ("Love you <3 <3", "Love you <three <three"),
+    ("Stop it >.< and he left >:(", "Stop it >.< and he left >:("),
+    # The arrow of a link.
+    ("Next >", "Next >"),
+    ("Chapter 5 >", "Chapter five >"),
+    ("| < Back | Next > | Home", "| < Back | Next > | Home"),
+    # Angle brackets, whole and half.
+    ("Dear <your name>, see <http://x.org/a?b=c>.", "Dear <your name>, see <http://x.org/a?b=c>."),
+    ("press < Enter > now, name=<your name>", "press < Enter > now, name=<your name>"),
+    ("< see below >", "< see below >"),
+    ("see <http://x.org for more", "see <http://x.org for more"),
+    ("write to <anna@x.org or", "write to <anna@x.org or"),
+    ("<anna@x.org> 5 times", "<anna@x.org> five times"),
+    ("Map<Text, Page> m = new Map<Text, Page>()", "Map<Text, Page> m = new Map<Text, Page>()"),
+    ("on page <12> 5 men", "on page <twelve> five men"),
+    ("it was so >From the start", "it was so >From the start"),  # a mail program's
+    # Letters that a scanner misread: "day", "and", "under", "&" and "very".
+    ("the next <lay an<l un<ler it", "the next <lay an<l un<ler it"),
+    ("Harper <fc Brothers, Smith <\u00a3 Co.", "Harper <fc Brothers, Smith <\u00a3 Co."),
+    ("it was ver> much so", "it was ver> much so"),
+    # A sound that became another, in a history of words.
+    ("so *p > f, *t > th and *k > h", "so *p > f, *t > th and *k > h"),
+    # Longer signs, arrows and guillemets, and a program's escape codes.
+    ("x <- 5 and x <<< 5", "x <- five and x <<< five"),
+    (r"the text '\x07<\x02>' or '\n<The'", r"the text '\x07<\x02>' or '\n<The'"),
+    ("the value <\u2014 see here, 5->10", "the value <\u2014 see here, five->ten"),
+    ("Home >> News, n >> 1", "Home >> News, n >> one"),
+    ("<<Bonjour>> and \u226aBonjour\u226b", "<<Bonjour>> and \u226aBonjour\u226b"),
+    ("said \u226a Yes \u226b: \u226aAnna", "said \u226a Yes \u226b: \u226aAnna"),
+    ("le <<14 juillet>> 1789", "le <<fourteen juillet>> one thousand seven hundred eighty-nine"),
+    ("le \u226a14 juillet\u226b dit", "le \u226afourteen juillet\u226b dit"),
+    ("cout << 5", "cout << five"),
+]  # fmt: skip
+
+
+@pytest.mark.parametrize(("written", "spoken"), _SIGNS_SAID)
+def test_a_comparison_sign_beside_an_amount_is_said(written: str, spoken: str) -> None:
+    assert _prepared_and_kept(written) == spoken
+
+
+@pytest.mark.parametrize(("written", "spoken"), _SIGNS_THAT_COMPARE_NOTHING)
+def test_a_sign_that_compares_nothing_stays_as_written(written: str, spoken: str) -> None:
+    assert _prepared_and_kept(written) == spoken
+
+
+_SAID_AS = {
+    "<": "less than", ">": "greater than", "<=": "less than or equal to",
+    ">=": "greater than or equal to", "\u2264": "less than or equal to",
+    "\u2265": "greater than or equal to", "\uff1c": "less than",
+}  # fmt: skip
+_BEFORE_A_SIGN = [
+    "", "(", "[", "\u201c", "aged ", "aged", "x ", "x", "BMI ", "pH ", "of ", "I ", "5 ", "5% ",
+    "5\" ", "(a + b) ", "x\u00b2 ", "n! ", "|x| ", "\u2206 ", "none, ", "mild; ", "Age: ",
+    "fell \u2014 ", "The dose was high. ", "men > women and x ", "File > Open and x ",
+]  # fmt: skip
+_NUMBERS_AFTER_A_SIGN = [
+    "3", "3 years", "3 mL", "3%", "3\u00b0C", "3, or more", "3 and", "30", "0.05", ".05", "-2",
+    "\u22122 \u00b0C", "$5", "\u00a35", "\u00bd inch", "3/4 of it", "10,000 men", "\u221a2",
+    "(5 + x)", "~5",
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("sign", _SAID_AS)
+def test_no_sign_before_a_number_is_silent(sign: str) -> None:
+    """Every way of writing a limit, after everything that may stand before one: the sign is said
+    once, and its number read as it is after any other sign."""
+    for before in _BEFORE_A_SIGN:
+        for after in _NUMBERS_AFTER_A_SIGN:
+            for space in ("", " "):
+                written = f"{before}{sign}{space}{after}"
+                if before == "I " and after.startswith("3") and sign == "<":
+                    continue  # it may be a heart
+                spoken = _prepared_and_kept(written)
+                said = spoken.casefold().removeprefix(say(before.strip()).casefold())
+                assert said.count(_SAID_AS[sign]) == 1, (written, spoken)
+                if "3" in after:  # nothing is special about a three
+                    other = _prepared_and_kept(written.replace("3", "4"))
+                    three = re.sub("three|third|thirty", "#", spoken, flags=re.IGNORECASE)
+                    four = re.sub("four|quarter|forty", "#", other, flags=re.IGNORECASE)
+                    assert "3/4" in after or three == four, (written, spoken, other)
+
+
+@pytest.mark.parametrize(
+    "formula",
+    [
+        "x", "n", "k2", "if 2x", "x\u00b2", "x^2", "P\u2032", "x\u2081", "f(x)", "P(r)", "(a + b)",
+        "|z|", "|f(z)|", "\u03c0", "\u2206", "\u221e", "a + b", "sin x", "x, y",
+    ],
+)  # fmt: skip
+def test_no_sign_after_a_formula_is_silent(formula: str) -> None:
+    """A formula stands before no quoted line and no step on a menu, so whatever comes after the
+    sign is what it is compared with."""
+    alone = _prepared_and_kept(formula)
+    for sign, words in _SAID_AS.items():
+        for after in ("the mean", "normal", "Boston", "I", "a", "y", "|b|", "AB", "", "."):
+            for before, space in ((" ", " "), ("", ""), (" ", ""), ("", " ")):
+                spoken = _prepared_and_kept(f"{formula}{before}{sign}{space}{after}")
+                assert spoken.strip(" .").startswith(f"{alone} {words}"), (formula, after, spoken)
+                assert spoken.strip(" .").endswith(after.strip(".")), (formula, after, spoken)
+
+
+# Prose with no number and no formula in it (written for this test): capitals, a letter that is a
+# word, quotation marks, a dash, a list, a question and the end of a sentence.
+_PROSE = [
+    "On Monday, Anna Smith wrote: Will you come to the harbour? Yes, I will, said Tom.",
+    "I, for one, think so; and a ship (a small one) is there. Nobody saw it, or a light.",
+    "\u201cWhere is it?\u201d she asked. \u2018By the sea,\u2019 he said \u2013 but not O my son, "
+    "nor I.",
+    "Open the File menu, then Edit: Copy Page, Paste... and Send! It isn't well-known that I'm "
+    "O'Brien",
+    "so he went to New York and to Los Angeles, as A Tale of the City says, i am sure",
+]
+
+
+@pytest.mark.parametrize("sign", ["<", ">", ">>", "<<", "> >", "\u226a", "\u226b", "\uff1e", "=<"])
+@pytest.mark.parametrize("prose", _PROSE)
+def test_prose_with_no_amount_in_it_never_gains_a_comparison(prose: str, sign: str) -> None:
+    """Whatever a sign is doing between two words, it is no comparison that a rule can know: a
+    quoted line's mark, a menu's step, a prompt, a scanner's noise. It stays, in every place and
+    with any spacing, and so does everything around it."""
+    words = prose.split(" ")
+    for at in range(len(words) + 1):
+        before, after = " ".join(words[:at]), " ".join(words[at:])
+        for joined in (f" {sign} ", f" {sign}", f"{sign} ", sign):
+            written = f"{before}{joined}{after}".strip()
+            assert TextPrep.for_language("en").body(written) == written
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        "5", "1,250", "10 000", "2.5", ".05", "-5", "\u00bd", "1 1/2", "3/4", "1/16",
+        "5%", "5-10", "$5", "\u00a35.50", "$5 million", "\u00a33 10s.", "5 ft.", "5 ft. 6 in.",
+        "5 cm", "50 km/h", "6 in\u00b2", "5 cm\u00b3", "3 sq. ft.", "1,200 sqft", "No. 5", "p. 5",
+        "vol. ii", "Part I", "Part V", "Act III", "Stage I", "World War I", "Day I", "Sonnet V",
+        "Exercise X", "Henry VIII", "George V", "the 1990s", "4 May", "May 4, 1905", "1905",
+        "A.D. 5", "44 B.C.", "5 p.m.", "8:45", "Mr. Smith", "Mme. Bovary", "St. Paul",
+        "Baker St.", "Smith Jr.", "x\u00b2", "10^6", "\u221a2", "\u221a(x)", "\u221a3/2",
+        "3sinh x", "cosh 2x", "the nth", "1st", "\u00b15", "5 \u00b0C",
+        "1-1/2", "2-3/4", "2\u00bd", "2/3rds", "7/16 in.", "1/100", "$1 1/2", "$1.5m", "$5-10",
+        "\u00a31 2s. 3d.", "5p", "5 & 6", "5 \u00d7 6", "5x7", "the '90s", "5th Ave.", "pp. 5-10",
+        "Fig. 5", "John 3:16", "5:30 a.m.", "17:30", "5'10\"", "45\u00b0N", "H\u2082O",
+        "10\u207b\u00b3", "9.8 m/s\u00b2", "1 kg/m\u00b3", "5 mg/dL", "5 lbs.", "Dr. Smith",
+        "J. Smith", "et al.", "Jan. 5, 1905", "1905-06", "55 BC", "Louis XIV", "Chapter IV",
+        "Type I", "Phase II", "\u2248 5", "5 \u2212 5", "a/b", "he/she", "x \u2212 1", "2x\u00b2",
+        "n!", "B12", "COVID-19", "AT&T", "1.2.3", "5\u201310", "(5)", "\u201c5\u201d", "e^x",
+        "x^(1/2)", "\u221c16", "\u00b3\u221a(8)", "tanh(x)", "five-sixths", "the mean",
+    ],
+)  # fmt: skip
+def test_a_sign_changes_nothing_in_what_stands_beside_it(written: str) -> None:
+    """Signs are words before the other rules run, and those rules read the words around them:
+    "Stage I <3 cm" was once "Stage I less than", with the pronoun, and not "Stage one"."""
+    alone = _prepared_and_kept(written)
+    for sign, words in _SAID_AS.items():
+        left = _prepared_and_kept(f"{written} {sign} 5")
+        assert left == f"{alone.removesuffix('.')} {words} five"
+        assert _prepared_and_kept(f"x {sign} {written}") == f"x {words} {alone}"
+
+
+@pytest.mark.parametrize("space", [("", ""), (" ", " "), (" ", ""), ("", " ")])
+def test_two_comparisons_are_not_taken_for_a_pair_of_brackets(space: tuple[str, str]) -> None:
+    """Two limits have a "<" and a later ">", as "<your name>" does: "aged<5; pH>-2". Both signs
+    are said, whatever they compare, where both are spaced alike."""
+    before, after = space
+    limits = ("5", "-2", "\u00bd", "$5", "10 mg", "\u221a2")
+    joined_by = cycle((" and ", "; ", ") and (", ", "))
+    for first, limit, second, other in product(
+        ("x", "aged", "10 mg", "none,"), limits, ("pH", "BMI", "of", "f(x)"), limits
+    ):
+        one = f"{first}{before}<{after}{limit}"
+        two = f"{second}{before}>{after}{other}"
+        spoken = _prepared_and_kept(f"The {one}{next(joined_by)}{two} were seen.")
+        assert (spoken.count("less than"), spoken.count("greater than")) == (1, 1), spoken
+
+
+@pytest.mark.parametrize("mark", ["> ", ">"])
+@pytest.mark.parametrize("before", ["", "He wrote this to her: ", "It was late. "])
+def test_a_quoted_blocks_marks_are_not_said_as_greater_than(before: str, mark: str) -> None:
+    """The TXT reader takes these marks off (tests/test_txt.py). Another reader joins the lines
+    with their marks, which then stand after words, numbers and brackets, before numbers and "a"
+    too, and text prep knows such a paragraph. (Written for this test.)"""
+    lines = [
+        "I have thought about it and there are only two things that I would say, and",
+        "a few that I would not. The first is that the ship had",
+        "5 men aboard when she sailed in 1859",
+        "3 days late (see above)",
+        "2 of them ill, and the second is that nobody saw",
+        "a light on the shore that evening.",
+    ]
+    joined = _prepared_and_kept(before + " ".join(mark + line for line in lines))
+    assert "than" not in joined
+    assert joined.count(">") == len(lines)
+    assert " ".join(joined.replace(">", " ").split()) == say(before + " ".join(lines))
+
+
+@pytest.mark.parametrize(
+    ("written", "sentences"),
+    [
+        (
+            "The rate fell. >90% of them left.",
+            ["The rate fell.", "Greater than ninety percent of them left."],
+        ),
+        (
+            "The rate fell. < 90% of them left.",
+            ["The rate fell.", "Less than ninety percent of them left."],
+        ),
+        (
+            "He left. \u221a(x) is odd.",
+            ["He left.", "The square root of (x) is odd."],
+        ),
+        ("He left. \u221c16 is two.", ["He left.", "The fourth root of sixteen is two."]),
+        ("He left. \u22655 men came.", ["He left.", "Greater than or equal to five men came."]),
+        ("It fell. >\u00bd of it went.", ["It fell.", "Greater than one half of it went."]),
+        # A factorial, which ends no sentence.
+        ("Here n! > 2^n always.", ["Here n! greater than two^n always."]),
+        # As written, so its letter keeps its case.
+        ("He left. \u221ax is odd.", ["He left.", "\u221ax is odd."]),
+    ],
+)
+def test_a_sentence_that_starts_with_a_maths_sign_is_still_its_own(
+    written: str, sentences: list[str]
+) -> None:
+    assert split_sentences(TextPrep.for_language("en").body(written)) == sentences
+
+
+@pytest.mark.parametrize("function", ["sinh", "tanh", "csch"])
+def test_a_hyperbolic_function_is_said_after_whatever_is_joined_to_it(function: str) -> None:
+    """In "3sinh x" the function was once left to eSpeak, which says "sin"."""
+    name = say(f"{function} x").removesuffix(" x")
+    assert name.startswith("hyperbolic ")
+    for before in ("3", "2.5", "\u00bd", "x\u00b2", "(a + b)", "[2]", "3 ", "= ", "x = 3"):
+        for after in (" x", "(x)", " 2x", "\u00b2 x", "^2 x", " (2x + 1)"):
+            spoken = _prepared_and_kept(f"{before}{function}{after}")
+            assert function not in spoken, (before, after, spoken)
+            assert f" {name} " in f" {spoken}", (before, after, spoken)
+
+
+@pytest.mark.parametrize(
+    "abbreviation",
+    [*_TITLES, "MR", "DR", *_STREETS, "St", *_SUFFIXES, "e.g", "i.e", "etc", "cf", "approx"],
+)
+def test_an_abbreviation_joined_to_the_next_word_keeps_its_sentence_prepared(
+    abbreviation: str,
+) -> None:
+    """ "Mr.Smith" was once said as one word, "MisterSmith". The safety net took "Smith" for
+    lost, so the sentence's numbers and money were left as written too."""
+    for word in ("Bovary", "and", "50"):
+        spoken = _prepared_and_kept(f"In 1905 the {abbreviation}.{word} paid $5.")
+        assert spoken.startswith("In nineteen oh five the "), spoken
+        assert spoken.endswith(" paid five dollars."), spoken
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        ("50%of", "fifty percent of"),
+        ("3.5 %of", "three point five percent of"),
+        (".5%of", "point five percent of"),
+        ("10 a.m.of", "ten eh em of"),
+        ("9.30 p.m.of", "nine thirty pee em of"),
+    ],
+)
+def test_a_percent_sign_or_a_time_joined_to_the_next_word_keeps_its_sentence_prepared(
+    written: str, spoken: str
+) -> None:
+    prepared = _prepared_and_kept(f"In 1905 the {written} it cost $5.")
+    assert prepared == f"In nineteen oh five the {spoken} it cost five dollars."
+
+
+@pytest.mark.parametrize("unit", _LENGTH_UNITS)
+def test_a_square_unit_in_one_word_keeps_its_sentence_prepared(unit: str) -> None:
+    one, many = _LENGTH_UNITS[unit]
+    for written, spoken in (
+        (f"In 1905 it cost $5 for 1,200 sq{unit} here.", f"one thousand two hundred square {many}"),
+        (f"In 1905 it was $5 per sq{unit} there.", f"five dollars per square {one} there."),
+        (f"In 1905 it was 1 sq{unit}.", f"it was one square {one}."),
+    ):
+        prepared = _prepared_and_kept(written)
+        assert prepared.startswith("In nineteen oh five it ")
+        assert spoken in prepared
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        "Pi is {}.",
+        "Pi is 3.{} and so on.",
+        "{} men came.",
+        "[{}]",
+        "It cost ${} in all, and 5{}% of it.",
+        "In {} A.D. it was {} ft. long.",
+        "No. {}, x{}y and the {}th",
+        "a,{} long, and 5,x,{}",
+    ],
+)
+def test_a_number_of_thousands_of_digits_is_said_digit_by_digit(written: str) -> None:
+    """Python makes no number of more than 4,300 digits, which stopped the whole book."""
+    digits = "3141592653" * 500
+    times = written.count("{}")
+    for number in (digits, f"{int(digits[:3000]):,}" + digits[:2000]):
+        prepared = _prepared_and_kept(written.replace("{}", number))
+        assert digit_words(digits) in prepared
+        assert prepared.count("nine") >= 500 * times
+        assert not any(character.isdigit() for character in prepared)
+    prep = TextPrep.for_language("en")
+    for by_number in (False, True):
+        chapters = _titled(digits, f"{digits}.", "3")
+        assert titled_by_number(chapters) is False or by_number
+        title = prep.chapter(chapters[0], by_number=by_number)[0]
+        assert title.casefold() == digit_words(digits)
+    # So is a power of as many raised digits.
+    raised = digits.translate(str.maketrans("0123456789", "\u2070\u00b9\u00b2\u00b3\u2074\u2075"
+                                            "\u2076\u2077\u2078\u2079"))  # fmt: skip
+    assert say(f"2{raised} men") == f"two to the power of {digit_words(digits)} men"
+    assert say(f"x\u207b{raised}") == f"x to the power of minus {digit_words(digits)}"
+
+
+@pytest.mark.parametrize("written", [case[0] for case in _TITLES_MATHS_AND_UNITS])
+def test_no_word_is_lost_from_french_titles_maths_words_or_squared_units(written: str) -> None:
+    prepared = say(written)
+    assert words_lost(written, prepared, english.consumed_words, english.bare_abbreviations) == []
+    assert TextPrep.for_language("en").body(written) == prepared  # the safety net kept it all
+
+
+@pytest.mark.parametrize(
+    ("written", "garbled"),
+    [
+        # "sq." as "sequens": a rule that read "in" there as inches would lose the word.
+        ("See p. 120 sq. in the second edition.", "See page one hundred twenty square inches "
+         "the second edition."),
+        ("Cf. sq. in the notes.", "Cf. square inches the notes."),
+    ],
+)  # fmt: skip
+def test_the_safety_net_counts_the_word_in_after_sq(written: str, garbled: str) -> None:
+    assert words_lost(written, garbled, english.consumed_words, english.bare_abbreviations) == [
+        "in"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("written", "garbled", "lost"),
+    [
+        ("p. 45 sq. a long way", "p. 45 sq. long way", ["a"]),
+        ("p. 45 sq. no doubt", "p. 45 sq. doubt", ["no"]),
+    ],
+)
+def test_the_safety_net_counts_other_words_after_sq(
+    written: str, garbled: str, lost: list[str]
+) -> None:
+    """Only a unit of length may go after "sq": "sq." (sequens) comes before ordinary words."""
+    assert words_lost(written, garbled, english.consumed_words, english.bare_abbreviations) == lost
+
+
+def test_the_safety_nets_squared_units_match_the_rules() -> None:
+    assert frozenset(_LENGTH_UNITS) == textprep.SQUARED_UNITS
+
+
+def test_the_safety_net_lets_inches_after_sq_go() -> None:
+    written = "100 sq in, or 3 sq. in. of it"
+    spoken = "one hundred square inches, or three square inches of it"
+    assert words_lost(written, spoken, english.consumed_words, english.bare_abbreviations) == []
+
+
 # --- Roman numerals ---------------------------------------------------------------------------
 
 
@@ -3235,13 +4301,16 @@ SAMPLE_PARAGRAPHS = [
     "Then Dr. A. B. Smith came to the Hotel St. Louis at 4.20 metres, a *very* good 12 pt. font.",
     "the Rue M***** on Wall St. Journal day, at 8.45 sharp, I saw the Dr. He was **kind**.",
     "Flour sold at 5.25 to 5.50 per barrel; we met at 8.45-9.30, and a 12 in. ruler weighs 9 st.",
+    # French titles, comparisons, roots, hyperbolic functions and squared units.
+    "Mme. Roland and Messrs. Smith met Mlle Dupont; if x > 5 and y<3, then sinh x, the nth one.",
+    "It held 5 cm\u00b3, or 12 m\u00b2, or 6 in.\u00b2, or 3 sq. ft. of it; \u221a(x + 1) > 2.",
 ]
 
 
 @pytest.mark.parametrize("paragraph", SAMPLE_PARAGRAPHS)
 def test_prep_never_drops_a_word(paragraph: str) -> None:
     prepared = TextPrep.for_language("en").body(paragraph)
-    assert words_lost(paragraph, prepared, english.consumed_words) == []
+    assert words_lost(paragraph, prepared, english.consumed_words, english.bare_abbreviations) == []
     if any(c.isalnum() for c in paragraph):
         assert any(c.isalnum() for c in prepared)
 
@@ -3253,7 +4322,7 @@ def test_every_input_word_is_in_the_output_or_has_a_known_expansion(paragraph: s
         "dr", "mr", "mrs", "ms", "st", "jr", "sr", "e", "g", "i", "etc", "vs", "approx", "fig",
         "p", "pp", "no", "nos", "ch", "a", "m", "d", "b", "c", "th", "nd", "rd", "s", "x",
         "km", "ave", "et", "al", "cf", "vol", "chap", "rds", "ths", "l", "bn", "k", "mm", "ft",
-        "in", "oz", "lb", "mph", "pt",
+        "in", "oz", "lb", "mph", "pt", "mme", "messrs", "mlle", "sinh", "nth", "cm", "sq",
     }  # fmt: skip
     prepared_words = set("".join(c if c.isalpha() else " " for c in say(paragraph)).lower().split())
     for word in "".join(c if c.isalpha() else " " for c in paragraph).split():
@@ -3741,7 +4810,8 @@ def test_sentence_starts_only_change_case_and_only_split_after_a_clear_end() -> 
         text = " ".join(split_sentences(prepared))
         for end in ends - reference_ends:
             assert _CLEAR_END.search(text[:end]), (written, text[:end])
-        assert words_lost(written, prepared, english.consumed_words) == [], written
+        lost = words_lost(written, prepared, english.consumed_words, english.bare_abbreviations)
+        assert lost == [], written
         chunk_paragraphs(0, [prepared], 60)  # raises if a chunk loses a character
 
 

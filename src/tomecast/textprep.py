@@ -59,6 +59,8 @@ from tomecast.language import normalize_language
 from tomecast.marks import folded, hyphens_spaced, normalised, speakable
 from tomecast.pronunciations import Pronunciations
 from tomecast.textprep_en import (
+    A_LETTER,
+    COMPARISON_SIGNS,
     CONSUMED_WORDS,
     NOT_SENTENCE_ENDS,
     NUMBERED_I_BEFORE,
@@ -132,7 +134,7 @@ _JOINED_LETTER = re.compile(r"(?<![^\W\d_'\u2019])[^\W\d_](?=[-\u2010\u2011][^\W
 # A title that is one letter, as a dictionary's sections are: "C", "Q.".
 _LETTER_TITLE = re.compile(r"\s*([^\W\d_])\.?\s*")
 # A title that is only a number, as a hymnal's or a book of poems' sections are: "998", "12.".
-_NUMBER_TITLE = re.compile(r"\s*(\d+)\.?\s*")
+_NUMBER_TITLE = re.compile(r"\s*(\d{1,15})\.?\s*")
 
 
 def _words(text: str) -> list[str]:
@@ -203,6 +205,11 @@ _WORD_RUN = re.compile(r"[^\W\d_]+")
 _AFTER_A_NUMBER = re.compile(
     r"[\d\u00bc-\u00be\u2150-\u215e\u2189]['\u2019]?[ \u00a0]?(?:[^\W\d_]+/)?$"
 )
+# Right after "sq", where the rules read a unit of length as "square ...": "100 sq ft", "per
+# sq m". Only those units may go there ("p. 45 sq. a long way" keeps its "a"): the names of
+# textprep_en._LENGTH_UNITS, which a test keeps in step.
+_AFTER_SQ = re.compile(rf"(?<!{A_LETTER})sq\.?[ \u00a0]?$")
+SQUARED_UNITS = frozenset({"cm", "mm", "km", "in", "ft", "yd", "yds", "m", "mi"})
 # The rest of an abbreviation whose full stop comes a word later: the "al." of "et al.".
 _WORD_AND_FULL_STOP = re.compile(r"\s+([^\W\d_]+)\.")
 
@@ -233,6 +240,12 @@ def _may_go(text: str, start: int, end: int, consumed: frozenset[str]) -> bool:
         return True
     if _AFTER_A_NUMBER.search(text, max(0, start - 12), start) is not None:
         return True
+    word = text[start:end].lower()
+    if word in SQUARED_UNITS and _AFTER_SQ.search(text, max(0, start - 4), start) is not None:
+        # A unit after "sq". "sq." is also "sequens" ("p. 120 sq. in the"), so the word "in"
+        # may go there only before punctuation or the end, as the rule reads it.
+        following = text[end : end + 1]
+        return word != "in" or not (following.isspace() or following.isalnum())
     later = _WORD_AND_FULL_STOP.match(text, end)
     return later is not None and later.group(1).lower() in consumed
 
@@ -445,6 +458,15 @@ _SENTENCE_GAP = re.compile(
 # What may come between a sentence end and the number or word it starts with: opening quotes
 # and brackets, and signs the rules say as words ("-5", "$5", "~5", "#5", "'70s").
 _LEADING = _OPENERS + "-\u2212+~\u00b1\u2248$\u00a3\u20ac\u00a5#\u00a7\u2019"
+# A comparison sign before a number, and a root sign the rules say as words: each starts a
+# sentence as a number does. Not a root sign before a letter ("\u221ax"), which stays as written.
+_SIGN_THEN_ITS_NUMBER = re.compile(
+    rf"(?P<comparison>(?:[<>]=?|=<|[{COMPARISON_SIGNS}]) ?"
+    r"[-+\u2212~\u00b1\u2248$\u00a3\u20ac\u00a5]*\.?(?=[\d\u00bc-\u00be\u2150-\u215e]))"
+    r"|(?P<root>[\u221a\u221b] ?[(\[{]|\u221c ?[(\[{]?)"
+)
+# A letter's factorial, which a comparison after it goes on from: "n! > 2^n" is one sentence.
+_FACTORIAL = re.compile(r"(?<![^\W\d_])[^\W\d_]!$")
 _MARKED = re.compile(rf"{_SENTENCE_START}( *[^\w\s]*)([a-z]?)")
 # Three or more lowercase letters with a vowel ("y" counts after the first letter): "left",
 # "fly". Not "vv", "lbs" or "hrs".
@@ -496,8 +518,16 @@ def _mark_sentence_starts(text: str) -> str:
         index = match.end()
         while index < len(text) and text[index] in _LEADING:
             index += 1
+        sign = _SIGN_THEN_ITS_NUMBER.match(text, index)
+        if sign is not None:
+            index = sign.end()  # ">90% of them left", "\u221a(x) is odd"
+            before = text[max(0, match.start() - 2) : match.end("marks")]
+            if sign["comparison"] and _FACTORIAL.search(before) is not None:
+                continue
         first = text[index : index + 1]
-        if not first.isalnum() or first.islower() or not _clearly_ends_sentence(text, match):
+        if not first.isalnum() or (first.islower() and (sign is None or not sign["root"])):
+            continue
+        if not _clearly_ends_sentence(text, match):
             continue
         space = match.start() + len(match["marks"]) + len(match["closers"])
         pieces += [text[cursor:space], _SENTENCE_START]
