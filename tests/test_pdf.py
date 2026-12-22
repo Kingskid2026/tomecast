@@ -27,7 +27,6 @@ from pdf_factory import (
     SAMPLE_AUTHOR,
     SAMPLE_CHAPTERS,
     SAMPLE_TITLE,
-    TYPESET_FONTS,
     Bookmark,
     Line,
     PageBuilder,
@@ -8344,7 +8343,7 @@ def _char_texts(path: Path) -> list[str]:
 
 
 # Not in the icon font, where U+F001 and U+F002 are icons.
-@pytest.mark.parametrize("font", [font for font in TYPESET_FONTS if font != "typeset-icons"])
+@pytest.mark.parametrize("font", ["typeset", "typeset-forms", "typeset-private"])
 def test_words_with_ligatures_read_whole(tmp_path: Path, font: str) -> None:
     """PDFium hands a ligature glyph over as one character per letter, each with the whole
     glyph's box; that overlap must not cut the word ("f inite"). The spaces around the
