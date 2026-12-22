@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from epub_factory import NavPoint, Page, build_epub
 from fake_engine import write_fake_server
+from fake_speech import write_speech
 
 from tomecast import listen_back, spoken_check, voices
 from tomecast.audio import wav_info, write_silence
@@ -508,7 +509,7 @@ def _chunks(tmp_path: Path, *rates: int) -> Path:
     workdir = tmp_path / "work"
     (workdir / "chunks").mkdir(parents=True)
     for number, rate in enumerate(rates):
-        write_silence(workdir / "chunks" / f"c{number}.wav", 0.1, rate)
+        write_speech(workdir / "chunks" / f"c{number}.wav", "Hello.", rate)
     return workdir
 
 
@@ -519,3 +520,23 @@ def test_only_kokoros_own_pieces_say_it_took_over(tmp_path: Path) -> None:
     (premium / "chunks" / "broken.wav").write_bytes(b"RIFF")  # left for convert to judge
     assert not ming.kokoro_took_over(premium)
     assert ming.kokoro_took_over(_chunks(tmp_path / "b", 44_100, 24_000))
+
+
+def test_only_kokoros_pieces_say_it_started_the_book(tmp_path: Path) -> None:
+    kokoro = _chunks(tmp_path / "a", 24_000, 24_000)
+    assert ming.kokoro_started(kokoro) and not ming.kokoro_took_over(kokoro)
+    assert not ming.kokoro_started(tmp_path / "nothing yet")
+    assert not ming.kokoro_started(_chunks(tmp_path / "b", 44_100, 24_000))
+    assert not ming.kokoro_started(_chunks(tmp_path / "c", 44_100))
+
+
+def test_a_scene_breaks_silence_is_no_voices(tmp_path: Path) -> None:
+    kokoro = _chunks(tmp_path / "a", 24_000, 24_000)
+    write_silence(kokoro / "chunks" / "break.wav", 0.8, 44_100)
+    assert ming.kokoro_started(kokoro) and not ming.kokoro_took_over(kokoro)
+    mixed = _chunks(tmp_path / "b", 44_100, 24_000)
+    write_silence(mixed / "chunks" / "break.wav", 0.8, 24_000)
+    assert ming.kokoro_took_over(mixed) and not ming.kokoro_started(mixed)
+    only = _chunks(tmp_path / "c")
+    write_silence(only / "chunks" / "break.wav", 0.8, 24_000)
+    assert not ming.kokoro_started(only) and not ming.kokoro_took_over(only)

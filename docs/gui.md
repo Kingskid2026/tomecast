@@ -309,7 +309,7 @@ The jobs sent to the worker carry `use_gpu` (`useGpu` and `gpuAvailable`). The e
 
 Such a run doesn't prove the engine build (it's a CPU-fallback run; `Engine.proves()` leaves it out, and eSpeak NG is still proven), and a failure after it never rolls a build back: other programs used up the memory, not the build.
 
-**The card lost** (`VK_ERROR_DEVICE_LOST`, #53) partway through a book works the same way, with `Engine.device_lost` set instead of `out_of_memory`, and the banner says *"The graphics card stopped working, so Tomecast carried on with the same voice on the CPU (slower)."* Lost as the engine starts, it's the general "didn't work" note, on the done screen only (`deviceChosen("")`, no banner), though a failure after it still never rolls a build back.
+**The card lost** (`VK_ERROR_DEVICE_LOST`, #53) partway through a book works the same way, with `Engine.device_lost` set instead of `out_of_memory`, and the banner says *"The graphics card stopped working, so Tomecast carried on with the same voice on the CPU (slower)."* A card that hangs on a piece (it ran out of time there twice) is treated the same. Lost as the engine starts, it's the general "didn't work" note, on the done screen only (`deviceChosen("")`, no banner), though a failure after it still never rolls a build back.
 
 **A crash restart that comes back off the card** partway through a book (the engine crashed, and its restart reported another backend or wouldn't start on the card again, architecture §5) also carries on on the CPU, with `Engine.fell_back` set but neither `out_of_memory` nor `device_lost`. The banner says *"The graphics card didn't work, so Tomecast used the CPU."* The run doesn't prove the engine build, but a failure after it can still roll an unproven build back.
 

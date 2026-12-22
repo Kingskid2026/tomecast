@@ -18,7 +18,7 @@ from fake_engine import write_fake_server
 
 from tomecast import speed
 from tomecast.audio import wav_info
-from tomecast.book import Book
+from tomecast.book import Book, Chapter
 from tomecast.chunking import Chunk
 from tomecast.convert import (
     ConversionCancelled,
@@ -422,28 +422,217 @@ def test_a_book_kokoro_took_over_finishes_in_kokoro_when_started_again(
     assert _sample_rate(output) == 44_100
 
 
-def test_a_book_kokoro_took_over_from_the_start_finishes_in_kokoro_too(
-    tmp_path: Path, fake_server: Path, book: Book, monkeypatch: pytest.MonkeyPatch
+def _start_in_kokoro(
+    tmp_path: Path, script: Path, book: Book, workdir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A first run where the premium voice never voiced anything: it won't start on the card, so
+    Kokoro reads from the first piece, and the run is stopped after four."""
     monkeypatch.setenv("FAKE_ONLY_MODEL", "ming")
     monkeypatch.setenv("FAKE_CRASH_VULKAN", "1")
-    workdir = tmp_path / "work"
-    control = ConversionControl()
-    engine = _engine(tmp_path, fake_server)
+    _stopped_after(4, tmp_path, script, book, workdir)
+    monkeypatch.delenv("FAKE_CRASH_VULKAN")
+    assert ming.kokoro_started(workdir) and not ming.kokoro_took_over(workdir)
 
-    def stop_after_two(report: ConversionProgress) -> None:
-        if len(_events(tmp_path)) >= 2:
+
+def _stopped_after(
+    pieces: int, tmp_path: Path, script: Path, book: Book, workdir: Path
+) -> AutoMing:
+    """A run cancelled once it has voiced this many pieces itself."""
+    before = len(_events(tmp_path)) if (tmp_path / "fake.log").exists() else 0
+    control = ConversionControl()
+    engine = _engine(tmp_path, script)
+    engine.resume_from(workdir)
+
+    def stop(report: ConversionProgress) -> None:
+        if (tmp_path / "fake.log").exists() and len(_events(tmp_path)) >= before + pieces:
             control.cancel()
 
     with engine, pytest.raises(ConversionCancelled):
         convert_book(
-            book, engine, tmp_path / "alice.m4b", workdir=workdir, control=control,
-            progress=stop_after_two,
-        )  # fmt: skip
-    monkeypatch.delenv("FAKE_CRASH_VULKAN")  # Ming would work now
+            book, engine, tmp_path / "alice.m4b", workdir=workdir, control=control, progress=stop
+        )
+    return engine
+
+
+def _rates(workdir: Path) -> list[int]:
+    """The sample rate of each piece in the work folder, in reading order."""
+    return [wav_info(wav).sample_rate for wav in sorted((workdir / "chunks").glob("*.wav"))]
+
+
+def test_a_book_kokoro_started_is_read_again_by_the_premium_voice_once_it_works(
+    tmp_path: Path, fake_server: Path, book: Book, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The card failed before the premium voice had voiced anything. That kept the book in
+    Kokoro for good; now the next run reads all of it in the premium voice, and says so."""
+    pieces = [c.text for c in _pieces(book)]
+    workdir, output = tmp_path / "work", tmp_path / "alice.m4b"
+    _start_in_kokoro(tmp_path, fake_server, book, workdir, monkeypatch)
+    assert _rates(workdir) == [24_000] * 4
+
+    again = _engine(tmp_path, fake_server)
+    _seen, result = _convert(book, again, output, workdir)
+
+    assert _voiced(tmp_path) == [
+        *(("kokoro", "vulkan", text) for text in pieces[:4]),
+        *(("ming", "vulkan", text) for text in pieces),  # each once, from the beginning
+    ]
+    assert result.reused_chunks == 0  # type: ignore[attr-defined]
+    assert _rates(workdir) == [44_100] * len(pieces)  # one voice in the finished book
+    assert again.switched_to is None and again.label == "Ming (UK_George)"
+    assert again.warning == (
+        "The graphics card didn't work the last time, so Kokoro's George (similar British "
+        "voice) had started this book. The premium voice reads all of it this time, from the "
+        "beginning."
+    )
+
+
+@pytest.mark.parametrize("fails", ["as it starts", "on the first piece"])
+def test_kokoro_keeps_what_it_read_if_the_card_fails_again_first(
+    tmp_path: Path, fake_server: Path, book: Book, monkeypatch: pytest.MonkeyPatch, fails: str
+) -> None:
+    pieces = [c.text for c in _pieces(book)]
+    workdir = tmp_path / "work"
+    _start_in_kokoro(tmp_path, fake_server, book, workdir, monkeypatch)
+    if fails == "as it starts":
+        monkeypatch.setenv("FAKE_CRASH_VULKAN", "1")
+    else:
+        monkeypatch.setenv("FAKE_OOM_VULKAN_AFTER", "0")
+
+    again = _engine(tmp_path, fake_server)
+    _convert(book, again, tmp_path / "alice.m4b", workdir)
+
+    voiced = _voiced(tmp_path)
+    assert {model for model, _, _ in voiced} == {"kokoro"}
+    # Starting: Kokoro's four are reused. On the first piece: Kokoro reads that one again (the
+    # premium voice was to replace it), and reuses the other three.
+    repeated = [] if fails == "as it starts" else pieces[:1]
+    assert [text for _, _, text in voiced] == pieces[:4] + repeated + pieces[4:]
+    assert _rates(workdir) == [24_000] * len(pieces)
+    assert again.warning == switch_note("UK_George")  # not that the premium voice reads it
+
+
+def test_a_book_the_premium_voice_started_over_stays_in_it_when_stopped_again(
+    tmp_path: Path, fake_server: Path, book: Book, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stopped while the premium voice was reading Kokoro's pieces again: those it hadn't got
+    to are gone, or the third run would take them for a takeover and finish in Kokoro."""
+    pieces = [c.text for c in _pieces(book)]
+    workdir = tmp_path / "work"
+    _start_in_kokoro(tmp_path, fake_server, book, workdir, monkeypatch)
+    _stopped_after(2, tmp_path, fake_server, book, workdir)
+    assert _rates(workdir) == [44_100] * 2
+
+    third = _engine(tmp_path, fake_server)
+    _convert(book, third, tmp_path / "alice.m4b", workdir)
+
+    assert [t for m, _, t in _voiced(tmp_path) if m == "ming"] == pieces  # each once
+    assert _rates(workdir) == [44_100] * len(pieces)
+    assert third.switched_to is None and third.warning is None
+
+
+def test_a_card_that_fails_partway_after_starting_over_changes_the_voice_once(
+    tmp_path: Path, fake_server: Path, book: Book, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pieces = _pieces(book)
+    workdir = tmp_path / "work"
+    _start_in_kokoro(tmp_path, fake_server, book, workdir, monkeypatch)
+    monkeypatch.setenv("FAKE_OOM_VULKAN_AFTER", "2")
+
+    again = _engine(tmp_path, fake_server)
+    _convert(book, again, tmp_path / "alice.m4b", workdir)
+
+    assert _rates(workdir) == [44_100] * 2 + [24_000] * (len(pieces) - 2)
+    assert [t for _, _, t in _voiced(tmp_path)[4:]] == [c.text for c in pieces]  # each once
+    assert again.warning is not None and "The start of chapter 1 is in the premium voice" in (
+        again.warning
+    )
+
+
+def test_a_book_that_opens_with_a_scene_break_starts_over_too(
+    tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The silence made again for the scene break is the book's, never swept up with Kokoro's."""
+    paragraphs = ("* * *", "Alice sat by the river.", "A rabbit ran past.", "* * *", "The end.")
+    book = Book("Alice", (), "en", (Chapter("", paragraphs),))
+    workdir = tmp_path / "work"
+    monkeypatch.setenv("FAKE_ONLY_MODEL", "ming")
+    monkeypatch.setenv("FAKE_CRASH_VULKAN", "1")
+    _stopped_after(2, tmp_path, fake_server, book, workdir)
+    monkeypatch.delenv("FAKE_CRASH_VULKAN")
+
     _convert(book, _engine(tmp_path, fake_server), tmp_path / "alice.m4b", workdir)
-    assert {m for m, _, _ in _voiced(tmp_path)} == {"kokoro"}
-    assert [text for _, _, text in _voiced(tmp_path)] == [c.text for c in _pieces(book)]
+
+    spoken = [text for text in paragraphs if text != "* * *"]
+    assert [t for m, _, t in _voiced(tmp_path) if m == "ming"] == spoken
+    assert _rates(workdir) == [44_100] * len(paragraphs)
+
+
+def test_a_silent_scene_break_never_keeps_a_book_in_kokoro(
+    tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A book that opens with a scene break: its silence is written at the premium voice's rate
+    before that has read a word. If the card then fails on the first spoken piece, the silence
+    was taken for the premium voice's, so Kokoro read the whole book on every later run."""
+    paragraphs = ("* * *", "Alice sat by the river.", "A rabbit ran past.", "The end.")
+    book = Book("Alice", (), "en", (Chapter("", paragraphs),))
+    workdir, output = tmp_path / "work", tmp_path / "alice.m4b"
+    monkeypatch.setenv("FAKE_ONLY_MODEL", "ming")
+    monkeypatch.setenv("FAKE_OOM_VULKAN_AFTER", "0")
+    first = _engine(tmp_path, fake_server)
+    _convert(book, first, output, workdir)
+    assert _rates(workdir) == [44_100, 24_000, 24_000, 24_000]
+    # No voice read the silence, so the note doesn't say the premium voice read the start.
+    assert first.warning == switch_note("UK_George")
+    assert ming.kokoro_started(workdir) and not ming.kokoro_took_over(workdir)
+
+    # Started again, and the card fails on the same piece: still nothing to keep to.
+    _convert(book, _engine(tmp_path, fake_server), output, workdir)
+    assert ming.kokoro_started(workdir)
+
+    monkeypatch.delenv("FAKE_OOM_VULKAN_AFTER")
+    third = _engine(tmp_path, fake_server)
+    _convert(book, third, output, workdir)
+    assert [t for m, _, t in _voiced(tmp_path) if m == "ming"] == list(paragraphs[1:])
+    assert _rates(workdir) == [44_100] * len(paragraphs)
+    assert third.switched_to is None
+    assert third.warning == ming.started_over_note("UK_George")
+
+
+# --- A card, or a CPU, too slow for a piece -----------------------------------------------------
+
+
+def test_a_card_that_hangs_for_both_voices_says_who_reads_the_book_and_where(
+    tmp_path: Path, fake_server: Path, book: Book, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The premium voice runs out of time twice on the card, Kokoro takes over there, and it
+    runs out of time twice as well: Kokoro carries on on the CPU, and the note still says that
+    Kokoro reads the rest of the book."""
+    pieces = [c.text for c in _pieces(book)]
+    monkeypatch.setenv("FAKE_HANG_CARD_AFTER", "3")
+    engine = _engine(tmp_path, fake_server, request_timeout=2)
+    _convert(book, engine, tmp_path / "alice.m4b", tmp_path / "work")
+
+    assert _voiced(tmp_path) == [
+        *(("ming", "vulkan", text) for text in pieces[:3]),
+        *(("kokoro", "cpu", text) for text in pieces[3:]),
+    ]
+    assert _starts(tmp_path) == ["ming", "ming", "kokoro", "kokoro", "kokoro"]
+    note = switch_note("UK_George", chapters_done=0, partway=True)
+    assert engine.warning == f"{note} {audiocpp.DEVICE_LOST_NOTE}"
+
+
+def test_with_cpu_a_piece_too_slow_there_as_well_gets_two_tries_not_four(
+    tmp_path: Path, fake_server: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The premium voice moved to the CPU partway, and is too slow there (55 minutes a try):
+    that isn't the card failing once more."""
+    monkeypatch.setenv("FAKE_SLOW_FIRST", "30")  # every start's first request
+    engine = _engine(tmp_path, fake_server, if_card_fails="cpu", request_timeout=1)
+    with engine, pytest.raises(audiocpp.EngineTooSlow) as raised:
+        engine.synthesize("Hello.", tmp_path / "out.wav")
+    assert not raised.value.on_card and "too busy or too slow" in str(raised.value)
+    backends = [e["config"]["backend"] for e in _events(tmp_path, "start")]  # type: ignore[index]
+    assert backends == ["vulkan", "vulkan", "cpu", "cpu"]  # and none started only to be closed
 
 
 def test_a_book_kokoro_never_took_over_carries_on_in_the_premium_voice(
@@ -495,3 +684,13 @@ def test_the_position_counts_chapters_as_the_audiobook_has_them(book: Book) -> N
     assert position.where() == (1, True)
     position.update(len(chunks))
     assert position.where() == (3, False)
+
+
+def test_a_scene_break_before_anything_is_read_isnt_partway() -> None:
+    paragraphs = ("* * *", "Alice sat by the river.", "A rabbit ran past.")
+    position = BookPosition(_pieces_all(Book("Alice", (), "en", (Chapter("", paragraphs),))))
+    where = []
+    for done in range(4):
+        position.update(done)
+        where.append(position.where())
+    assert where == [(0, False), (0, False), (0, True), (1, False)]
