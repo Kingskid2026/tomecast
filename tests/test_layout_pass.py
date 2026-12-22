@@ -145,6 +145,50 @@ def test_stopping_ends_the_pass_before_the_next_page(tmp_path: Path) -> None:
     assert detector.pages == [0, 1]
 
 
+def test_the_time_left_doesnt_count_the_rules_reading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The rules read the whole book before the pass's first page. Counted as the first
+    pages' time, that made a few minutes look like an hour."""
+    clock = [0.0]
+    monkeypatch.setattr("time.monotonic", lambda: clock[0])
+    reports: list[float | None] = []
+
+    class Timed(WholePage):
+        def detect(self, page: Any, width: float, height: float) -> list[Region]:
+            clock[0] += 1
+            return super().detect(page, width, height)
+
+    def slow_rules(path: Path, **options: Any) -> Book:
+        clock[0] += 100
+        return read_pdf(path, **options)
+
+    monkeypatch.setattr(layout_pass, "read_pdf", slow_rules)
+    layout_pass.read_with_layout(
+        build_sample_book(tmp_path / "magi.pdf"), tmp_path,
+        on_page=lambda done, total, left: reports.append(left), make_layout=_layout(Timed()),
+    )  # fmt: skip
+
+    assert reports == [None, None, None, 4.0, 3.0, 2.0, 1.0, 0.0]
+
+
+def test_the_book_can_be_stopped_while_the_rules_read_it(tmp_path: Path) -> None:
+    detector = WholePage()
+    asked: list[None] = []
+
+    def stop() -> bool:
+        asked.append(None)
+        return len(asked) > 3  # the rules are on the second page
+
+    with pytest.raises(Cancelled):
+        layout_pass.read_with_layout(
+            build_sample_book(tmp_path / "magi.pdf"), tmp_path, cancelled=stop,
+            make_layout=_layout(detector),
+        )  # fmt: skip
+
+    assert detector.pages == []
+
+
 def test_a_stop_before_it_starts_loads_no_model(tmp_path: Path) -> None:
     path = build_sample_book(tmp_path / "magi.pdf")
 

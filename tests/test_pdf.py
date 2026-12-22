@@ -2040,7 +2040,13 @@ class _RecordingLayout:
         self.pages: list[int] = []
 
     def page_blocks(
-        self, page: object, index: int, chars: object, width: float, height: float
+        self,
+        page: object,
+        index: int,
+        chars: object,
+        width: float,
+        height: float,
+        left_out: object,
     ) -> None:
         self.pages.append(index)
         return None

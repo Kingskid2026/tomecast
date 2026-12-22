@@ -86,7 +86,7 @@ If a conversion stops (you press Ctrl-C, or the computer crashes), run the same 
 
 ### AI page layout for PDFs
 
-PDFs set in columns, with boxes, captions or footnotes, can come out in the wrong order. `tomecast convert BOOK.pdf --ai-layout` (or ticking **Read complex layouts with AI** in the window) has a small AI model, [Docling Heron](https://huggingface.co/docling-project/docling-layout-heron-onnx), look at each page and mark its columns, headers, footers, footnotes and captions. The words still come from the PDF itself, so the model never changes what the author wrote, and a page whose result can't be trusted is read the usual way. It runs on the CPU, about a second a page.
+PDFs set in columns, with boxes, captions or footnotes, can come out in the wrong order. `tomecast convert BOOK.pdf --ai-layout` (or ticking **Read complex layouts with AI** in the window) has a small AI model, [Docling Heron](https://huggingface.co/docling-project/docling-layout-heron-onnx), look at each page and mark its columns, headers, footers, footnotes and captions. The words still come from the PDF itself, so the model never changes what the author wrote, and a page whose result can't be trusted is read the usual way. It leaves text out as a caption, a table or a footnote only where the usual reader does too. It runs on the CPU, about a second a page.
 
 It's off by default. The model (171 MB, Apache 2.0) is downloaded the first time you use it, after asking (`-y` allows it without asking). If it can't be downloaded or run, the book is read the usual way, with a note that says why. It runs on ONNX Runtime, which the installer doesn't add, so add it first. Running the installer again keeps it.
 
