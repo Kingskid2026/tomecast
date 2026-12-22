@@ -306,10 +306,10 @@ def test_each_symbol_written_for_the_ocr_models_latex_is_spoken(
         # The fourth review: a root next to a bracket was "square" ("√(x+1)" "square x plus
         # one"), "<" and ">" were silent, and a prime in a math font after "\\alpha" or a
         # subscript was an apostrophe, also silent.
-        ("\\(\\sqrt{x+1}\\)", "skwˈɛɹ ɹˈuːt ˈɛks plˈʌs wˌʌn"),
+        ("\\(\\sqrt{x+1}\\)", "ðə skwˈɛɹ ɹˈuːt ʌv ˈɛks plˈʌs wˌʌn"),
         ("\\(\\frac{1}{\\sqrt{a}}\\)", "wˈʌn slˈæʃ skwˈɛɹ ɹˈuːt ɐ"),
-        ("\\(\\sqrt[3]{x+1}\\)", "kjˈuːb ɹˈuːt ˈɛks plˈʌs wˌʌn"),
-        ("\\( x = \\sqrt{-p} \\)", "skwˈɛɹ ɹˈuːt mˈaɪnəs pˈiː"),
+        ("\\(\\sqrt[3]{x+1}\\)", "ðə kjˈuːb ɹˈuːt ʌv ˈɛks plˈʌs wˌʌn"),
+        ("\\( x = \\sqrt{-p} \\)", "ðə skwˈɛɹ ɹˈuːt ʌv mˈaɪnəs pˈiː"),
         ("\\(x = \\pm 2\\)", "plˈʌs ɔːɹ mˈaɪnəs tˈuː"),
         ("\\(ac > b^2\\)", "ˌeɪsˈiː ɡɹˈeɪɾɚ ðɐn bˈiː skwˈɛɹd"),
         ("\\(ac < b^2\\)", "ˌeɪsˈiː lˈɛs ðɐn bˈiː skwˈɛɹd"),
@@ -348,8 +348,9 @@ def test_the_ocr_models_latex_is_said_in_words(
         # Real fn-scan replies: an inverse function before a number, and its integrals.
         (
             "\\(\\coth^{-1}2 - \\coth^{-1}3\\)",
-            "kˈɑːθ tə ðə pˈaʊɚɹ ʌv mˈaɪnəs wˈʌn tˈuː mˈaɪnəs "
-            "kˈɑːθ tə ðə pˈaʊɚɹ ʌv mˈaɪnəs wˈʌn θɹˈiː",
+            # "coth" is "hyperbolic cotangent": eSpeak read it as a word, "koth".
+            "hˌaɪpɚbˈɑːlɪk kˈoʊtændʒənt tə ðə pˈaʊɚɹ ʌv mˈaɪnəs wˈʌn tˈuː mˈaɪnəs "
+            "hˌaɪpɚbˈɑːlɪk kˈoʊtændʒənt tə ðə pˈaʊɚɹ ʌv mˈaɪnəs wˈʌn θɹˈiː",
         ),
         (
             "\\(\\int_{4}^{5} \\frac{dx}{x^{2} - 4x + 3} = -\\coth^{-1}(x - 2)\\big]_{4}^{5}\\)",
