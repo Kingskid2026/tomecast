@@ -1395,9 +1395,13 @@ _ALWAYS_TITLES = frozenset({"Mr", "Mrs", "Ms", "Dr"})  # read as titles even bef
 # Mme. said").
 _FRENCH_TITLES = frozenset({"Mme", "Mmes", "Mlle", "Mlles", "Messrs"})
 _TITLE = re.compile(rf"\b(?P<abbr>{'|'.join(_TITLES)}|{'|'.join(a.upper() for a in _TITLES)})\.")
-# Without a full stop: before a space or punctuation ("Mme Bovary", "Mme, said he").
+# Without a full stop: before a space or punctuation ("Mme Bovary", "Mme, said he"), or a
+# possessive's "s" ("Mme's hat"). In capitals only before a word in capitals ("MME BOVARY"), and
+# not after a number: "50 MME" is a dose. "MME" is an acronym too, so its word is a long one.
 _FRENCH_TITLE_WITHOUT_STOP = re.compile(
-    rf"\b(?P<abbr>{'|'.join(sorted(_FRENCH_TITLES))})(?![\w'\u2019.-])"
+    rf"\b(?P<abbr>{'|'.join(sorted(_FRENCH_TITLES))})(?:(?![\w'\u2019.-])|(?=['\u2019]s\b))"
+    r"|(?<!\d )\b(?P<capitals>MMES?(?= (?:(?:DE|DU|LA|LE) |D['\u2019])?[^\W\d_a-z]{4})"
+    r"|(?:MLLES?|MESSRS)(?= [^\W\d_a-z]['\u2019.]?[^\W\d_a-z]))"
 )
 _STREETS = {"Ave": "Avenue", "Blvd": "Boulevard", "Rd": "Road", "Hwy": "Highway", "Ln": "Lane"}
 _STREET = re.compile(rf"\b(?P<abbr>{'|'.join(_STREETS)})\.")
@@ -1503,9 +1507,15 @@ def _titles(text: str) -> str:
                 # Without "the" or "my" before it, it is a title before a name, even one that
                 # starts sentences ("Dr. So-and-so", "Dr. Now").
                 return _match_case(abbr, "Doctor") + _sentence_end_period(match.string, match.end())
-        if key in _FRENCH_TITLES and not following_capital:
+        if key in _FRENCH_TITLES and (
+            not following_capital
+            or (
+                _word_before(match.string, match.start()) in _DOCTOR_DETERMINERS
+                and _sentence_opener_after(match.string, match.end())
+            )
+        ):
             # "Mme. de Staël", "the Mme. said": said in full, and the full stop is kept where
-            # it also ends the sentence ("He bowed to the Mme.").
+            # it also ends the sentence ("He bowed to the Mme.", "to the Mme. Then he left.").
             ending = _sentence_end_period(match.string, match.end())
             return _match_case(abbr, _TITLES[key]) + ending
         if key not in _ALWAYS_TITLES and not following_capital:
@@ -1513,6 +1523,8 @@ def _titles(text: str) -> str:
         return _match_case(abbr, _TITLES[key])
 
     def french(match: re.Match[str]) -> str:
+        if match["capitals"]:
+            return _TITLES[match["capitals"].capitalize()].upper()
         return _TITLES[match["abbr"]]
 
     text = _TITLE.sub(replace, text)
@@ -1615,18 +1627,32 @@ _FOOTNOTE_STAR = re.compile(
 )
 
 
-# A comparison between two operands, with the same space on both sides of its sign or none:
-# "x > 5", "y<3", "(a + b) <= c". eSpeak says nothing for "<" and ">" ("x > 5" was "x five"),
-# and "less or equal" for "<=". Each side is checked in _comparison (_left_operand and
-# _right_operand). So a quote mark at a line's start ("> quoted"), an arrow ("<-", "->", "=>"),
-# "<<", a tag ("<b>bold") and a menu path ("File > Open") stay as they are.
-_COMPARISON = re.compile(r"(?P<gap>[ \u00a0]?)(?P<sign><=|>=|<|>)(?P=gap)")
+# A sign that may be a comparison, and the space on each side of it: "x > 5", "y<3", "(a + b)
+# <= c". eSpeak says nothing for "<" and ">" ("x > 5" was "x five"), and "less or equal" for
+# "<=". Each side is checked in _is_a_comparison (_left_operand and _right_operand). So an arrow
+# ("<-", "->", "=>"), "<<", a tag ("<b>bold") and a menu path ("File > Open") stay as they are.
+_COMPARISON = re.compile(r"(?P<before>[ \u00a0]?)(?P<sign><=|>=|<|>)(?P<after>[ \u00a0]?)")
 # A sign right before a number, at the start or with a space or an opening bracket before it:
 # "a dose of <5 mg", "(>30)", "(<$5)", ">90% of them". It reads "less than five", so the sign
 # can't be dropped. "<3" on its own is a heart ("I <3 you") and stays as written, but not
-# before a unit or a percent sign ("<3 mg", "<3%").
+# before a unit or a percent sign ("<3 mg", "<3%"). "<" may also end a range: "2-<6 years".
 _SIGN_BEFORE_A_NUMBER = re.compile(
-    r"(?:^|(?<=[ \u00a0(\[{]))(?P<sign><=|>=|<|>)(?=\.?\d|[$\u00a3\u20ac\u00a5]\d)"
+    r"(?:^|(?<=[\s(\[{])|(?<=\d[-\u2013\u2014])(?=<))(?P<sign><=|>=|<|>)(?=\.?\d|[$\u00a3\u20ac\u00a5]\d)"
+)
+# The same with a space before the number, where nothing stands before the sign to compare: at
+# the start, or after an opening bracket or punctuation ("mild (< 10 mg)", "Age: < 18", "small,
+# < 5 cm"). See _sign_and_space.
+_SIGN_AND_SPACE = re.compile(
+    r"(?P<lead>^\s*|[(\[{][ \u00a0]?|[^\w\s<>=]\s)(?P<sign><=|>=|<|>)[ \u00a0]"
+    r"(?=[-\u2212]?\.?\d|[$\u00a3\u20ac\u00a5\u221a]\.?\d)"
+)
+# What may stand before "> 5" there. Not a full stop: a line of a quoted block may start so.
+_LEADS_TO_A_THRESHOLD = "([{:;,\u2013\u2014"
+# A table's cell that is only a sign and an amount: "> 65", "> 5%", "> 10 mg", "> 65 years". A
+# longer text that starts with "> " may be a quoted line.
+_ONLY_AN_AMOUNT = re.compile(
+    r"[-\u2212$\u00a3\u20ac\u00a5]?[\d.,]*\d\s?(?:%|\u00b0[CF]?|(?:[mk]?g|[mk]?l|[ckm]?m|in|ft|yds?|"
+    r"mi|oz|lbs?|kmh?|mph)\b\.?|(?:years?|months?|weeks?|days?|hours?|minutes?|seconds?)\b)?\s*"
 )
 _HEART = re.compile(r"<3(?![\d.,]?\d)")
 # A percent sign after "<3", which makes it a measure and not a heart ("<3%").
@@ -1665,19 +1691,19 @@ _SHORT_WORD = re.compile(r"[^\W\d_]{1,3}(?![^\W\d_])")
 _VERBS_BEFORE_A_SIGN = frozenset({"is", "are", "be", "was", "were"})
 # A whole word right before a sign's gap: "no divisor > 1".
 _WORD_BEFORE = re.compile(r"(?<![^\W\d_])[^\W\d_]+$")
-_WORD_AFTER = re.compile(r"[ \u00a0]([^\W\d_]+)")
+_HEARTS_WORD = re.compile(r"\s+([^\W\d_]+)")
 
 
-def _letter_alone(text: str, index: int, *, after_a_sign: bool = False) -> bool:
-    """Whether ``text[index]`` is a letter that is a word of its own: "x" in "x > 5". With
-    ``after_a_sign``, it may follow the sign with no space ("i>j", "x<a")."""
+def _letter_alone(text: str, index: int) -> bool:
+    """Whether ``text[index]`` is a letter that is a word of its own: "x" in "x > 5". It may
+    touch the signs beside it ("i>j", and the "x" of "0<x<1"): _inside_angle_brackets keeps
+    tags ("<i>x</i>") as they are."""
     character = text[index]
     if not character.isalpha() or character in _NOT_A_VARIABLE:
         return False
     before = text[index - 1] if index > 0 else " "
     after = text[index + 1] if index + 1 < len(text) else " "
-    marks_before = "'\u2019/" if after_a_sign else "'\u2019<>/"
-    return not (before.isalpha() or after.isalpha() or before in marks_before or after in "'\u2019")
+    return not (before.isalpha() or after.isalpha() or before in "'\u2019/" or after in "'\u2019")
 
 
 _TO_SPACE_BEFORE = re.compile(r"\S*$")
@@ -1685,8 +1711,22 @@ _TO_SPACE_AFTER = re.compile(r"\S*")
 
 
 # An opening angle bracket glued to the end of a word, and what follows it up to a ">": the
-# "<1 1>" of a scanned stamp ("VerDate Sep<1 1>2014").
-_BRACKET_AFTER_A_WORD = re.compile(r"[^\W\d_]{2}<[^<>]{0,12}$")
+# "<1 1>" of a scanned stamp ("VerDate Sep<1 1>2014"). Only numbers: "aged<18 and pH>7" isn't one.
+_BRACKET_AFTER_A_WORD = re.compile(r"[^\W\d_]{2}<[\d ]{0,12}$")
+_REST_OF_A_STAMP = re.compile(r"[\d ]{1,12}>")
+# The rest of a pair of angle brackets with spaces inside, after its "<": the vector "<1, 2,
+# 3>", "<5 March 1999>". The ">" touches what is inside and nothing after it, unlike the second
+# sign of "of <5 mg and >30" and "x<5 and y>3".
+_REST_OF_A_PAIR = re.compile(
+    r"[^\s<>](?:[^<>]{0,60}[^\s<>(\[{])?>(?=[\s.,;:!?)\]}'\"\u2019\u201d]|$)"
+)
+# ...and a page's number between arrows, "page < 5 > of ten".
+_REST_OF_A_PAGE_NUMBER = re.compile(r"[ \u00a0][\d.,]+[ \u00a0]>(?=\s+[^\W\d_]{2}|\s*$|[.,;:)])")
+# A "<" that opens a tag or a pair, before a ">" with a space after it: "<font size=2> 5".
+_PAIR_BEFORE = re.compile(r"<[^\s<>=][^<>]{0,80}$")
+_TAG_BEFORE = re.compile(r"<[A-Za-z]\w* [\w-]+=[^<>]{0,80}$")
+# A ">" that closes one, after a "<" with a space before it: "x <b class=y>".
+_CLOSED_AFTER = re.compile(r"[^<>]{0,80}[^\s<>]>")
 
 
 def _inside_angle_brackets(text: str, start: int, end: int, sign: str) -> bool:
@@ -1738,7 +1778,7 @@ def _right_operand(text: str, end: int, arrow: bool) -> str | None:
     if (
         right in "([{"
         or right in _OPERAND_SIGNS
-        or _letter_alone(text, end, after_a_sign=True)
+        or _letter_alone(text, end)
         or _FUNCTION_AFTER_A_SIGN.match(text, end) is not None
         or _CAPITALS_AFTER.match(text, end) is not None
         or "\u0391" <= right <= "\u03c9"  # a Greek letter: "|f(z)| > \u03c1n(1 \u2212 p)"
@@ -1758,55 +1798,185 @@ def _a_heart(text: str, sign_start: int, gap: str) -> bool:
         # Spaced, it is a heart only before a word like "you", or at the end.
         if _ONLY_SPACE_LEFT.match(text, after) is not None:
             return True
-        word = _WORD_AFTER.match(text, after)
+        word = _HEARTS_WORD.match(text, after)
         return word is not None and word.group(1).lower() in _HEART_WORDS
     measured = _ABBREVIATED_UNIT_AFTER.match(text, after) or _PERCENT_AFTER.match(text, after)
     return measured is None
 
 
-def _comparison(match: re.Match[str]) -> str:
+def _a_pair(text: str, sign_end: int) -> bool:
+    """Whether the "<" that ends at ``sign_end`` opens a pair of angle brackets with spaces in
+    it ("<1, 2, 3>", "page < 5 > of ten"), and isn't "less than"."""
+    return (
+        _REST_OF_A_PAIR.match(text, sign_end) is not None
+        or _REST_OF_A_PAGE_NUMBER.match(text, sign_end) is not None
+    )
+
+
+# The end of a formula, whatever comes after the sign: a small letter on its own ("x >", not
+# "a"), a letter's or a bracket's power ("b\u00b2 >", "b^2 >", "(a + b)\u00b2 >"), a difference
+# or infinity, or the bar that closes an absolute value ("|f(z)| >", not a web page's "| <").
+_FORMULA_BEFORE = re.compile(
+    r"(?:(?<![\w'\u2019/])(?!a)[a-z\u03b1-\u03c9]\u2032?"
+    r"|(?:(?<![^\W\d_])[^\W\d_]|[)\]}])(?:[\u00b2\u00b3\u2070\u2074-\u2079]+|\^\d+)"
+    r"|[\u2206\u0394\u221e]|(?<=\S)\|)$"
+)
+# A word on the right of a sign, and the ones that show prose about the sign ("x > and <").
+_A_WORD_AFTER_A_SIGN = re.compile(
+    r"(?!(?:and|or|is|are|means|signs?)\b)[^\W\d_\u00b2\u00b3\u00b9\u2070-\u2079]{2}"
+)
+# Numbers that are part of a name on a menu: "Settings > 3D view".
+_NUMBER_IN_A_NAME = re.compile(r"(?:[234]D|[2-6]G|2FA)\b")
+# A ">" that may be a quote mark. In a quoted block of plain text each line starts with one,
+# and the reader joins the lines, so they stand anywhere in the paragraph: "> the ship had > 5
+# men aboard > when she sailed". It shows at the start, or before an ordinary word.
+_QUOTE_MARK_AT_THE_START = re.compile(r"\s*>(?:(?P<space>\s)|(?![\d=.$\u00a3\u20ac\u00a5]))")
+_MARK_BEFORE_A_WORD = re.compile(
+    r"\s>(?P<space>\s?)[\"'(\[\u201c\u2018]*(?=[^\W\d_\u00b2\u00b3\u00b9\u2070-\u2079]{2}|I\s[a-z]{2})"
+)
+
+
+def _formula_before(text: str, end: int) -> bool:
+    return _FORMULA_BEFORE.search(text, max(0, end - 8), end) is not None
+
+
+def _quote_marks(text: str) -> frozenset[bool]:
+    """How the quote marks (">") in ``text`` are written, if it has any: ``True`` with a space
+    after them ("> quoted"), ``False`` without one (">quoted"). A menu path's ">" ("Home >
+    2024 > March") counts as one: either way a ">" between words is no comparison."""
+    found: set[bool] = set()
+    start = _QUOTE_MARK_AT_THE_START.match(text)
+    if start is not None:
+        found.add(start["space"] is not None)
+    for match in _MARK_BEFORE_A_WORD.finditer(text):
+        if (
+            bool(match["space"]) not in found
+            and not _formula_before(text, match.start())
+            and text[match.start() - 1 : match.start()] not in tuple(_CHAIN_DOTS)
+            and _FUNCTION_AFTER_A_SIGN.match(text, match.end()) is None
+            and _CAPITALS_AFTER.match(text, match.end()) is None
+        ):
+            found.add(bool(match["space"]))
+            if len(found) == 2:
+                break
+    return frozenset(found)
+
+
+def _is_a_comparison(match: re.Match[str], quote_marks: frozenset[bool]) -> bool:
+    """Whether a sign (a match of _COMPARISON) stands between two operands."""
     text, start, end = match.string, match.start(), match.end()
     sign = match["sign"]
     if start == 0 or end >= len(text):
-        return match.group(0)
+        return False
+    before, after = bool(match["before"]), bool(match["after"])
     left = _left_operand(text, start)
-    right = _right_operand(text, end, arrow=sign == "<" and not match["gap"])
-    # After a word, only with spaces, and only before a number or a letter on its own (not
-    # "I"): "no divisor > 1", "an integer < n", "roots > a". Not a menu path ("File > Open",
-    # "Home > FAQ"), or a stamp glued to a word ("Sep<1 1>2014").
-    # After "is" or "be", capitals too: "therefore BC is > BH".
-    after_a_word = bool(match["gap"]) and (
-        right == "number"
-        or (_letter_alone(text, end) and text[end] != "I")
-        or (right == "operand" and _word_before(text, start) in _VERBS_BEFORE_A_SIGN)
-    )
-    if right is None and text[start - 1] in _CHAIN_DOTS and _SHORT_WORD.match(text, end):
-        right = "operand"  # "k2 > \u00b7 \u00b7 \u00b7 > kt"
-    if left is None or right is None or (left == "word" and not after_a_word):
-        return match.group(0)
+    right = _right_operand(text, end, arrow=sign == "<" and not after)
+    if left is None:
+        return False
+    if right is None:
+        if text[start - 1] in _CHAIN_DOTS and _SHORT_WORD.match(text, end):
+            right = "operand"  # "k2 > \u00b7 \u00b7 \u00b7 > kt"
+        elif before and after and _formula_before(text, start):
+            # A word after a formula: "b\u00b2 < ac", "x > the mean", "n > max(a, b)". Not where
+            # the paragraph has quote marks: a quoted line may end in a letter too.
+            return (sign != ">" or True not in quote_marks) and _A_WORD_AFTER_A_SIGN.match(
+                text, end
+            ) is not None
+        else:
+            return False
+    if sign == ">" and before and after in quote_marks and not _formula_before(text, start):
+        return False  # "the ship had > 5 men", "in 1859 > 5 men", in a quoted block
     if _inside_angle_brackets(text, start, end, sign):
-        return match.group(0)
-    if sign == "<" and text[start - 1] == "I" and _a_heart(text, match.start("sign"), match["gap"]):
-        return match.group(0)  # "I<3 you", a heart
-    return f" {_COMPARISON_WORDS[sign]} "
+        return False
+    if sign[0] == "<" and _a_pair(text, match.end("sign")):
+        return False  # "f <1, 2, 3> is", "page < 5 > of ten"
+    if sign == ">" and _TAG_BEFORE.search(text, max(0, start - 100), start) is not None:
+        return False  # "<b class=x>y"
+    if before != after:
+        # A space on one side only: "x< 5", "x <y". Before a number the sign is said by
+        # _sign_before_a_number if the space is before it.
+        letter = _letter_alone(text, end) and text[end] not in "aAI" and left == "operand"
+        if before:
+            if right == "number" and text[end] in "-\u2212\u221a\u221b\u221c":
+                return left == "operand"  # "x >-1", which _sign_before_a_number doesn't take
+            return letter and _CLOSED_AFTER.match(text, end) is None  # not "x <b class=y>"
+        if sign == ">" and _PAIR_BEFORE.search(text, max(0, start - 82), start) is not None:
+            return False  # "<font size=2> 5 men"
+        return right == "number" or letter
+    if left == "word":
+        # Before a number: "no divisor > 1", "aged<18", but not a name's ("Settings > 3D
+        # view"). With spaces, before a letter on its own too (not "I"):
+        # "an integer < n", "roots > a". Not a menu path ("File > Open", "Home > FAQ"). After
+        # "is" or "be", capitals too: "therefore BC is > BH".
+        if right == "number":
+            if sign == "<" and not after:
+                # "you<3", a heart, and "Sep<1 1>2014", a stamp.
+                return not (
+                    _a_heart(text, match.start("sign"), "") or _REST_OF_A_STAMP.match(text, end)
+                )
+            return _NUMBER_IN_A_NAME.match(text, end) is None
+        return before and (
+            (_letter_alone(text, end) and text[end] != "I")
+            or _word_before(text, start) in _VERBS_BEFORE_A_SIGN
+        )
+    # "I<3 you", "I < 3 you": a heart.
+    return not (
+        sign == "<"
+        and text[start - 1] == "I"
+        and _a_heart(text, match.start("sign"), match["after"])
+    )
 
 
-def _sign_before_a_number(match: re.Match[str]) -> str:
+def _sign_before_a_number(match: re.Match[str], quote_marks: frozenset[bool]) -> str:
     text, start, end = match.string, match.start(), match.end()
     sign = match["sign"]
-    if _a_heart(text, start, "") or _inside_angle_brackets(text, start, end, sign):
+    if (
+        _a_heart(text, start, "")
+        or _inside_angle_brackets(text, start, end, sign)
+        or (sign[0] == "<" and _a_pair(text, end))
+        # ">the ship had >5 men": a quoted block's mark, unless a bracket is before it.
+        or (sign == ">" and False in quote_marks and text[start - 1 : start] not in tuple("([{"))
+    ):
         return match.group(0)
-    return f"{_COMPARISON_WORDS[sign]} "
+    space = " " if text[start - 1 : start] in tuple("-\u2013\u2014") else ""
+    return f"{space}{_COMPARISON_WORDS[sign]} "
+
+
+def _sign_and_space(match: re.Match[str], quote_marks: frozenset[bool]) -> str:
+    """ "(< 10 mg)" -> "(less than 10 mg)". A ">" may be a quote mark instead, so it is said
+    only after a bracket, a colon, a comma or a dash, and not where the paragraph has quote
+    marks written like it, or where it starts a text that is only an amount ("> 65")."""
+    text, sign, lead = match.string, match["sign"], match["lead"]
+    mark = lead.strip()
+    if sign == ">":
+        if not mark:
+            if _ONLY_AN_AMOUNT.fullmatch(text, match.end()) is None:
+                return match.group(0)
+        elif mark not in _LEADS_TO_A_THRESHOLD or (mark not in "([{" and True in quote_marks):
+            return match.group(0)
+    if sign == "<" and mark and mark not in "([{" and _a_heart(text, match.start("sign"), " "):
+        return match.group(0)  # "Love you! < 3"
+    if sign[0] == "<" and _a_pair(text, match.end("sign")):
+        return match.group(0)
+    return f"{lead}{_COMPARISON_WORDS[sign]} "
 
 
 def _comparisons(text: str) -> str:
     """Comparisons in words: "x > 5" -> "x greater than 5". The first step, so the operands are
     still as written: "x\u00b2 < 4", "p < 5%" and "x > $5", not "x squared", "five percent"
     and "five dollars", which aren't operands the rule can tell from prose."""
-    if "<" in text or ">" in text:
-        text = _COMPARISON.sub(_comparison, text)
-        text = _SIGN_BEFORE_A_NUMBER.sub(_sign_before_a_number, text)
-    return text
+    if "<" not in text and ">" not in text:
+        return text
+    quote_marks = _quote_marks(text)
+
+    def compare(match: re.Match[str]) -> str:
+        if not _is_a_comparison(match, quote_marks):
+            return match.group(0)
+        return f" {_COMPARISON_WORDS[match['sign']]} "
+
+    text = _COMPARISON.sub(compare, text)
+    text = _SIGN_BEFORE_A_NUMBER.sub(lambda m: _sign_before_a_number(m, quote_marks), text)
+    return _SIGN_AND_SPACE.sub(lambda m: _sign_and_space(m, quote_marks), text)
 
 
 # A root sign before a bracket, which eSpeak doesn't say as a root: "\u221a(x + 1)" was
@@ -1841,16 +2011,43 @@ _HYPERBOLIC_NAMES = {
     "sinh": "sine", "cosh": "cosine", "tanh": "tangent", "sech": "secant",
     "csch": "cosecant", "cosech": "cosecant", "coth": "cotangent",
 }  # fmt: skip
+# Raised digits are "\w" to a pattern, so "sinh\u00b2" has no "\b" after its "h".
+_RAISED = "\u2070\u00b9\u00b2\u00b3\u2074-\u2079"
 _COSH_ARGUMENT = (
     r"(?=[(\[{\d\u2212]|\s[\d\u2212]|\s[(\[{][^\s()\[\]{}]{1,12}[)\]}]"
     r"|\s?(?![aAI]\b|o\s+[^\W\d_])[^\W\d_]\b(?!['\u2019])|\s(?:squared|cubed|to the)\b)"
 )
 _HYPERBOLIC = re.compile(
-    r"\b(?P<f>sinh|tanh|csch|cosech|coth)\b" r"|\b(?P<cosh>cosh|sech)\b" + _COSH_ARGUMENT
+    rf"\b(?P<f>sinh|tanh|csch|cosech|coth)(?:\b|(?=[{_RAISED}]))"
+    r"|\b(?P<cosh>cosh|sech)\b" + _COSH_ARGUMENT
 )
 _COSH_IN_MATHS = re.compile(r"\b(?P<cosh>cosh|sech)\b(?=\s?[a-z]{2,3}\b(?!['\u2019])|\s[(\[{])")
 _COSH_IN_A_FORMULA = re.compile(r"(?<=[=+\u2212\u00d7\d] )\b(?P<cosh>cosh|sech)\b(?=\s[(\[{])")
-_UNAMBIGUOUS_FUNCTION = re.compile(r"\b(?:sinh|tanh|csch|cosech|coth)\b")
+_UNAMBIGUOUS_FUNCTION = re.compile(rf"\b(?:sinh|tanh|csch|cosech|coth)(?:\b|(?=[{_RAISED}]))")
+# A hyperbolic function right before raised digits, which are its power and not a note's marker
+# ("cosh\u00b2 x \u2212 sinh\u00b2 x = 1"): _powers says them. "cosh" and "sech" may be words, so
+# they need what the function takes after the power (_COSH_ARGUMENT), or a formula or another
+# function beside them.
+_FUNCTION_BEFORE_A_POWER = re.compile(r"\b(?:(?:sinh|tanh|csch|cosech|coth)|(?P<cosh>cosh|sech))$")
+_AFTER_COSH = re.compile(_COSH_ARGUMENT)
+_LETTERS_AFTER_COSH = re.compile(r"\s?[a-z]{2,3}\b(?!['\u2019])|\s[(\[{]")
+
+
+def _a_functions_power(text: str, start: int, end: int) -> bool:
+    """Whether the raised digits from ``start`` to ``end`` are a hyperbolic function's power."""
+    function = _FUNCTION_BEFORE_A_POWER.search(text, max(0, start - 7), start)
+    if function is None:
+        return False
+    if function["cosh"] is None:
+        return True
+    if _AFTER_COSH.match(text, end) is not None:
+        return True
+    # "A cosh\u00b2 mx + B sinh\u00b2 mx". Capped, so a long run of them takes linear time.
+    return _LETTERS_AFTER_COSH.match(text, end) is not None and (
+        _UNAMBIGUOUS_FUNCTION.search(text, max(0, start - 200), end + 200) is not None
+    )
+
+
 # "nth", which eSpeak spells out ("N T H"): "the nth time" is "the enth time". Not "sev'nth",
 # and not "Nth" before a capitalised word, which may be "North" ("Nth Wales").
 _NTH = re.compile(r"(?<![\w'\u2019])(?P<n>[nN])th\b")
@@ -3105,7 +3302,10 @@ def _powers(text: str) -> str:
     def replace(match: re.Match[str], caret: bool) -> str:
         minus = match["minus"] is not None
         digits = match["n"].translate(_FROM_SUPERSCRIPT)
-        if not _can_be_raised(match.string, match.start(), digits, caret=caret, minus=minus):
+        text, start, end = match.string, match.start(), match.end()
+        if not _can_be_raised(text, start, digits, caret=caret, minus=minus) and (
+            digits == "1" or not _a_functions_power(text, start, end)
+        ):
             return match.group(0)
         following = match.string[match.end() : match.end() + 1]
         space = " " if following.isalnum() or (following and following in _OPENERS) else ""

@@ -56,6 +56,14 @@ def phonemes() -> Callable[[str], str]:
         ("x < \u221a2", "x less than square root two"),
         ("5 sq. miles of land", "five square miles of land"),
         ("Mme, said he.", "Madame, said he."),
+        ("if 0<x<1 then", "if zero less than x less than one then"),
+        (
+            "cosh\u00b2 x and tanh\u00b3 x",
+            "hyperbolic cosine squared x and hyperbolic tangent cubed x",
+        ),
+        ("mild (< 10 mg)", "mild (less than ten milligrams)"),
+        ("> 65", "greater than sixty-five"),
+        ("MME BOVARY", "MADAME BOVARY"),
     ],
 )
 def test_espeak_says_the_words_text_prep_means(

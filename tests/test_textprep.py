@@ -1426,6 +1426,9 @@ def test_every_word_around_a_date_is_said_once() -> None:
         "Titles: " + " ".join(f"Mme. Roland and Mlle Dupont {n}," for n in range(3_000)),
         "Hearts and words: " + "I < 3 " * 20_000 + "no divisor > 1 " * 10_000,
         "Chains and hyperbolic functions: " + "k > \u00b7 > kt, BC is > BH, a cosh (" * 5_000,
+        "> Quoted: " + "had > 5 men (< 3 mg) <1, 2, > a x<y " * 5_000,
+        "Open brackets: " + "x <a b" * 15_000 + "aged<1 2 " * 5_000,
+        "Raised functions: " + "cosh\u00b2 mx sinh\u00b2 x " * 5_000 + "cosh\u00b2 ab " * 5_000,
     ],
     ids=[
         "commas",
@@ -1459,6 +1462,9 @@ def test_every_word_around_a_date_is_said_once() -> None:
         "french titles",
         "hearts and words",
         "chains and hyperbolic functions",
+        "quoted signs",
+        "open angle brackets",
+        "raised hyperbolic functions",
     ],
 )
 def test_a_long_paragraph_is_prepared_in_time_that_grows_with_its_length(paragraph: str) -> None:
@@ -2701,6 +2707,57 @@ _TITLES_MATHS_AND_UNITS = [
     ("a floor of less than 12 m\u00b2 or area > 5 m^2", "a floor of less than twelve metres "
      "squared or area greater than five metres squared"),
     ("3 m.\u00b2 + 2 m.^2", "three metres squared + two metres squared"),
+    # A chain with no spaces around a letter: once only its first sign was said.
+    ("if 0<x<1 then", "if zero less than x less than one then"),
+    ("for 0<p<1 we have a<b<c", "for zero less than p less than one we have a less than b less "
+     "than c"),
+    ("if 1>x>0 then x>y>z", "if one greater than x greater than zero then x greater than y "
+     "greater than z"),
+    ("-1<x<1 and 0<r<=1", "minus one less than x less than one and zero less than r less than or "
+     "equal to one"),
+    ("(0<\u03b8<\u03c0) or 2<n<10", "(zero less than \u03b8 less than \u03c0) or two less than n "
+     "less than ten"),
+    ("0 < x < 1, 0<x <1 and 0< x<1", "zero less than x less than one, zero less than x less than "
+     "one and zero less than x less than one"),
+    # A space before the number, where nothing stands before the sign.
+    ("mild (< 10 mg) or severe (> 20 mg)", "mild (less than ten milligrams) or severe (greater "
+     "than twenty milligrams)"),
+    ("(< 5%), [< 5 mg] and ( > 5 )", "(less than five percent), [less than five milligrams] and "
+     "( greater than five )"),
+    ("Age: < 18", "Age: less than eighteen"),
+    ("Age: > 65", "Age: greater than sixty-five"),
+    ("small, < 5 cm; large, > 9 cm", "small, less than five centimetres; large, greater than "
+     "nine centimetres"),
+    ("< 18", "less than eighteen"),  # a table's cells
+    ("> 65", "greater than sixty-five"),
+    ("< 3", "less than three"),
+    ("> 65 years", "greater than sixty-five years"),
+    ("> 5%", "greater than five percent"),
+    ("2-<6 years", "two- less than six years"),
+    # A space on one side only, and a word or a name that touches the sign.
+    ("x< 5 and x <y and x >-1", "x less than five and x less than y and x greater than minus one"),
+    ("aged<18 and pH<7", "aged less than eighteen and pH less than seven"),
+    ("aged<18 and pH>7", "aged less than eighteen and pH greater than seven"),
+    # A word on the right of what is clearly a formula.
+    ("if b\u00b2 < ac then", "if b squared less than ac then"),
+    ("if x > the mean and n > max(a, b)", "if x greater than the mean and n greater than max(a, "
+     "b)"),
+    # A quoted line's maths is still said: a formula stands before the sign.
+    ("> If x > 5 then b\u00b2 > 4", "> If x greater than five then b squared greater than four"),
+    # Raised digits after a hyperbolic function.
+    ("cosh\u00b2 x \u2212 sinh\u00b2 x = 1", "hyperbolic cosine squared x \u2212 hyperbolic sine "
+     "squared x = one"),
+    ("tanh\u00b3 x and sinh\u2074(x)", "hyperbolic tangent cubed x and hyperbolic sine to the "
+     "power of four (x)"),
+    ("sech\u00b2 x and coth\u00b2x", "hyperbolic secant squared x and hyperbolic cotangent squared "
+     "x"),
+    ("A cosh\u00b2 mx + B sinh\u00b2 mx", "A hyperbolic cosine squared mx + B hyperbolic sine "
+     "squared mx"),
+    # French titles in capitals, a possessive, and one that ends its sentence.
+    ("MME BOVARY and MESSRS SMITH AND CO", "MADAME BOVARY and MESSIEURS SMITH AND CO"),
+    ("MME DE STAEL, MLLE LEE", "MADAME DE STAEL, MADEMOISELLE LEE"),
+    ("Mme\u2019s hat and Mlle's glove", "Madame\u2019s hat and Mademoiselle's glove"),
+    ("He bowed to the Mme. Then he left.", "He bowed to the Madame. Then he left."),
 ]  # fmt: skip
 
 # The same symbols and words where they are something else: left as they are, but for their
@@ -2777,6 +2834,25 @@ _NOT_TITLES_MATHS_OR_UNITS = [
     ("It cost \u00a32m\u00b2 more", "It cost two million pounds squared more"),
     ("He paid \u00a33 in^2 the end", "He paid three pounds in squared the end"),
     ("See p. 45 sq. The end.", "See page forty-five sq. The end."),
+    # Angle brackets with spaces in them, and a page number between arrows.
+    ("the vector <1, 2, 3> is long", "the vector <one, two, three> is long"),
+    (
+        "on <5 March 1999> he wrote",
+        "on <the fifth of March, nineteen ninety-nine> he wrote",
+    ),
+    ("page < 5 > of ten", "page < five > of ten"),
+    ("<font size=2> 5 men <b class=y>z", "<font size=two> five men <b class=y>z"),
+    # Menu paths with a number.
+    ("Home > 2024 > March", "Home > two thousand twenty-four > March"),
+    ("Settings > 3D view", "Settings > three D view"),
+    ("you<3 and Love you! < 3", "you<three and Love you! < three"),
+    # A quoted line that starts with a number, unlike a cell that is only an amount.
+    ("> 5 men were aboard", "> five men were aboard"),
+    ("the signs x > and <", "the signs x > and <"),
+    ("The Magi | < The Four Million | Home", "The Magi | < The Four Million | Home"),
+    # A club and a note's mark, and an acronym.
+    ("struck with a cosh\u00b2 and", "struck with a cosh\u00b2 and"),
+    ("50 MME DAILY and the MME IN use", "fifty MME DAILY and the MME IN use"),
 ]
 
 
@@ -2792,6 +2868,62 @@ def test_the_same_symbols_and_words_elsewhere_are_left_as_written(
     written: str, spoken: str
 ) -> None:
     assert _prepared_and_kept(written) == spoken
+
+
+@pytest.mark.parametrize("mark", ["> ", ">"])
+@pytest.mark.parametrize("before", ["", "He wrote this to her:\n"])
+def test_a_quoted_blocks_marks_are_not_said_as_greater_than(
+    tmp_path: Path, before: str, mark: str
+) -> None:
+    """The reader joins a quoted block's lines, so their ">" marks stand after words, numbers
+    and brackets, before numbers and "a" too. (Written for this test.)"""
+    lines = [
+        "I have thought about it and there are only two things that I would say, and",
+        "a few that I would not. The first is that the ship had",
+        "5 men aboard when she sailed in 1859",
+        "3 days late (see above)",
+        "2 of them ill, and the second is that nobody saw",
+        "a light on the shore that evening.",
+    ]
+    quoted = "\n".join(mark + line for line in lines)
+    book_file = tmp_path / "quoted.txt"
+    book_file.write_text(
+        f"The Quoted Test\n\nCHAPTER I.\n\nIt was a cold night.\n\n{before}{quoted}\n\n"
+        "Nobody answered the letter.\n",
+        encoding="utf-8",
+    )
+    book = clean(read_book(book_file)).book
+    said = " ".join(chunk.text for chapter in plan_chunks(book, 400) for chunk in chapter)
+    assert "greater than" not in said
+    spoken = " ".join(said.replace(">", " ").split())
+    assert "say, and a few that I would not. The first is that the ship had five men" in spoken
+    assert "saw a light on the shore that evening." in spoken
+
+
+@pytest.mark.parametrize(
+    ("written", "sentences"),
+    [
+        (
+            "The rate fell. >90% of them left.",
+            ["The rate fell.", "Greater than ninety percent of them left."],
+        ),
+        (
+            "The rate fell. < 90% of them left.",
+            ["The rate fell.", "Less than ninety percent of them left."],
+        ),
+        (
+            "He left. \u221a(x) is odd.",
+            ["He left.", "The square root of (x) is odd."],
+        ),
+        ("He left. \u221c16 is two.", ["He left.", "The fourth root of sixteen is two."]),
+        # As written, so its letter keeps its case.
+        ("He left. \u221ax is odd.", ["He left.", "\u221ax is odd."]),
+    ],
+)
+def test_a_sentence_that_starts_with_a_maths_sign_is_still_its_own(
+    written: str, sentences: list[str]
+) -> None:
+    assert split_sentences(TextPrep.for_language("en").body(written)) == sentences
 
 
 @pytest.mark.parametrize("written", [case[0] for case in _TITLES_MATHS_AND_UNITS])
