@@ -9545,6 +9545,178 @@ def test_a_bigger_line_in_the_middle_of_a_sentence_is_text(tmp_path: Path) -> No
     assert _spoken(book) == " ".join(SCANNED_LINES)
 
 
+def _numbered_pages(numbers: Sequence[str], size: float, *, tilt: float = 0) -> list[PdfPage]:
+    """A scan's chapters, two pages each: the chapter's number in type of ``size`` times the
+    body over the first, and a page number at the foot of both."""
+    pages = []
+    for index, number in enumerate(numbers):
+        foot = (210.0, 30.0, [ScanWord(str(2 * index + 5), stretch=0.8)])
+        head = (205.0, 570.0, [ScanWord(number, size=size * BODY_SIZE, stretch=0.8)])
+        text = _scanned_words(SCANNED_LINES, top=510)
+        pages.append(ocr_layer([head, *text, foot], tilt=tilt))
+        foot = (210.0, 30.0, [ScanWord(str(2 * index + 6), stretch=0.8)])
+        pages.append(ocr_layer([*_scanned_words(SCANNED_LINES), foot], tilt=tilt))
+    return pages
+
+
+@pytest.mark.parametrize("tilt", [0, 1])
+@pytest.mark.parametrize("size", [1.2, 1.3, 2.0, 3.0])
+@pytest.mark.parametrize(
+    "numbers",
+    [
+        ("I", "II", "III", "IV"),
+        ("1", "2", "3", "4"),
+        ("I.", "11.", "I1I.", "Iv."),  # as Tesseract may read them
+        ("GIFT", "COMBS", "1905"),
+    ],
+)
+def test_a_chapters_number_in_an_ocr_layer_is_read_and_starts_it(
+    tmp_path: Path, numbers: Sequence[str], size: float, tilt: float
+) -> None:
+    """Many scanned novels only number their chapters. The number is bigger than the text and
+    set apart from it, so it isn't the page's number, which cleanup leaves out."""
+    book = read_pdf(build_pdf(tmp_path / "scan.pdf", _numbered_pages(numbers, size, tilt=tilt)))
+
+    result = clean(book)
+    assert [chapter.title for chapter in result.book.chapters] == list(numbers)
+    assert _spoken(book).split() == (" ".join(SCANNED_LINES).split() * 2 * len(numbers))
+    assert [removed.text for removed in result.removed] == [
+        str(page) for page in range(5, 5 + 2 * len(numbers))
+    ]
+
+
+def test_a_chapters_number_in_the_middle_of_a_scanned_page_starts_it(tmp_path: Path) -> None:
+    half = len(SCANNED_LINES) // 2
+    page = ocr_layer(
+        [
+            *_scanned_words(SCANNED_LINES[:half]),
+            (205.0, 440.0, [ScanWord("II", size=1.4 * BODY_SIZE, stretch=0.8)]),
+            *_scanned_words(SCANNED_LINES[half:], top=400),
+        ]
+    )
+
+    book = read_pdf(build_pdf(tmp_path / "scan.pdf", [page]))
+
+    assert [chapter.title for chapter in book.chapters] == ["", "II"]
+    assert _spoken(book).split() == " ".join(SCANNED_LINES).split()
+
+
+def test_a_big_number_in_a_scans_formula_or_at_its_foot_starts_no_chapter(tmp_path: Path) -> None:
+    """OCR gives a formula's pieces odd sizes, and may make the page's number a little big."""
+    big = 1.4 * BODY_SIZE
+    page = ocr_layer(
+        [
+            *_scanned_words(SCANNED_LINES[:4]),
+            (120.0, 480.0, [ScanWord("1", size=big)]),
+            (205.0, 480.0, [ScanWord("2", size=big)]),
+            (300.0, 480.0, [ScanWord("(5)")]),
+            *_scanned_words(SCANNED_LINES[4:], top=440),
+            (210.0, 50.0, [ScanWord("37", size=big)]),
+            (150.0, 25.0, [ScanWord("Digitized"), ScanWord("by"), ScanWord("Google")]),
+        ]
+    )
+
+    book = read_pdf(build_pdf(tmp_path / "scan.pdf", [page]))
+
+    assert [chapter.title for chapter in book.raw] == [""]
+    assert not any(block.role is Role.HEADING for block in book.raw[0].blocks)
+    spoken = _spoken(book)
+    assert " ".join(SCANNED_LINES[:4]) in spoken
+    assert " ".join(SCANNED_LINES[4:]) in spoken
+
+
+@pytest.mark.parametrize(
+    ("text", "space", "chapters"),
+    [
+        ("The Combs", 3, ["", "The Combs"]),
+        ("THE COMBS", 3, ["", "THE COMBS"]),
+        ("The Combs", 1.5, [""]),  # it may be a line of the text
+        ("and the comb,", 3, [""]),
+        ("Figure 2. The Combs", 3, [""]),
+    ],
+)
+def test_a_scans_title_a_little_bigger_than_the_text_needs_room_around_it(
+    tmp_path: Path, text: str, space: float, chapters: list[str]
+) -> None:
+    """Tesseract often gives a title less than the size it's printed in, so a line only a fifth
+    bigger than the text starts a chapter if it's centred with clear space over and under it."""
+    top = 560 - 4 * LEADING - space * LEADING
+    words = [ScanWord(word, size=1.2 * BODY_SIZE, stretch=0.8) for word in text.split()]
+    width = sum(0.6 * 0.8 * 1.2 * BODY_SIZE * len(word.text) + 5 for word in words)
+    title = (212.0 - width / 2, top, words)
+    lines = [
+        *_scanned_words(SCANNED_LINES[:5]),
+        title,
+        *_scanned_words(SCANNED_LINES[5:], top=top - space * LEADING),
+    ]
+
+    book = read_pdf(build_pdf(tmp_path / "scan.pdf", [ocr_layer(lines)]))
+
+    assert [chapter.title for chapter in book.raw] == chapters
+    said = " ".join(line for c in book.raw for b in c.blocks for line in b.lines).split()
+    if len(chapters) == 1:
+        assert said == " ".join([*SCANNED_LINES[:5], text, *SCANNED_LINES[5:]]).split()
+    else:
+        assert said == " ".join(SCANNED_LINES).split()
+
+
+@pytest.mark.parametrize(
+    ("deep", "drawn", "quote"),  # drawn before this line, or after all of them
+    [
+        (2, 0, ""),
+        (2, None, ""),
+        (3, 0, ""),
+        (3, None, ""),
+        (2, 1, '"'),
+        (2, None, '"'),
+        (3, 0, '"'),
+        (3, None, '"'),
+    ],
+)
+def test_a_drop_cap_in_an_ocr_layer_stays_with_its_word(
+    tmp_path: Path, deep: int, drawn: int | None, quote: str
+) -> None:
+    """A drop cap stands on the second or third line beside it. It isn't a stray mark, to be
+    given the size of the text and read there: "NE dollar … And O sixty cents"."""
+    size = {2: 2.6, 3: 4.0}[deep] * BODY_SIZE
+    cap = (60.0, 560.0 - LEADING * (deep - 1), [ScanWord(quote + "O", size=size, stretch=0.9)])
+    beside = 60 + 0.6 * 0.9 * size * len(quote + "O") + 4
+    text = ["NE" + SCANNED_LINES[0][3:], *SCANNED_LINES[1:]]
+    lines = [
+        (beside if number < deep else x, y, words)
+        for number, (x, y, words) in enumerate(_scanned_words(text))
+    ]
+    lines.insert(len(lines) if drawn is None else drawn, cap)
+
+    book = read_pdf(build_pdf(tmp_path / "scan.pdf", [ocr_layer(lines, gap=4)]))
+
+    assert [chapter.title for chapter in book.raw] == [""]
+    assert _spoken(book) == quote + "ONE" + " ".join(SCANNED_LINES)[3:]
+
+
+def test_a_stray_big_letter_in_an_ocr_layer_is_no_chapter(tmp_path: Path) -> None:
+    lines = _scanned_words(SCANNED_LINES)
+    lines.append((205.0, 380.0, [ScanWord("M", size=2 * BODY_SIZE)]))
+    lines.append((60.0, 340.0, [ScanWord(word) for word in ["It", "was", "all", "she", "had."]]))
+
+    book = read_pdf(build_pdf(tmp_path / "scan.pdf", [ocr_layer(lines)]))
+
+    assert [chapter.title for chapter in book.raw] == [""]
+    assert not any(block.role is Role.HEADING for block in book.raw[0].blocks)
+
+
+def test_a_printed_heading_on_a_page_with_an_ocr_layer_keeps_its_size(tmp_path: Path) -> None:
+    """Only the invisible text is evened out, not what's printed on the same page."""
+    page = ocr_layer(_scanned_words(SCANNED_LINES, top=500))
+    printed = Line(60, 516, (Span("the shabby little couch", 1.4 * BODY_SIZE),))
+    page.lines.insert(0, printed)
+
+    book = read_pdf(build_pdf(tmp_path / "scan.pdf", [page]))
+
+    assert [chapter.title for chapter in book.chapters] == ["the shabby little couch"]
+    assert _spoken(book) == " ".join(SCANNED_LINES)
+
+
 def test_justified_words_in_an_ocr_layer_arent_a_tables_cells(tmp_path: Path) -> None:
     """The words of a justified line in a narrow column stand over an em apart, so each is a
     piece of its own, and three such lines line up like a table's rows. A table is left out,

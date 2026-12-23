@@ -182,6 +182,7 @@ MIN_TILT = 0.3  # degrees: a page's text turned back is turned at least this far
 TILT_SLACK = 1.5  # degrees: text this near the page's tilt is turned as the page is
 TILTED_SHARE = 0.8  # a page is tilted if this much of its text is turned the same way
 HIDDEN_SHARE = 0.5  # a page's text is an earlier OCR's if more than this much is invisible
+SCAN_TITLE_RATIO = 1.35  # the size a title in such text gets if it's only a little larger
 HIDDEN_CELL_GAP_EMS = 2.0  # the gap between a table's cells in such text, wider than words'
 YEAR_LIKE = 1000  # a number this big may be a year, so it's held to more (see _counting_up)
 FULL_LINE = 0.8  # a line that reaches this share of the text's width across is a full line
@@ -1227,6 +1228,9 @@ def _without_slanting(
 # Quote marks, and what OCR reads for them: they sit high on their line, and some OCR programs
 # give them a baseline up there.
 _HIGH_MARKS = frozenset("\"'*`^\u2018\u2019\u201c\u201d")
+# A number on a line of its own, as OCR reads one: "IV", "4.", "- 12 -", "1905". It often reads
+# "III" as "111", "Ill" or "I1I", "I" as "|" or "l", and "V" as "v".
+_SCAN_NUMERAL = re.compile(r"[-\u2013\u2014 ]*(?:\d{1,4}|[IVXLCivxlc1|!]{1,8})[-\u2013\u2014. ]*")
 # Characters that reach below the baseline: a word with one of them has the bottom of its box
 # for a baseline in some OCR programs' text.
 _LOW_LETTERS = frozenset("gjpqyQJ,;()[]{}|/$&_@")
@@ -1234,7 +1238,7 @@ _LOW_LETTERS = frozenset("gjpqyQJ,;()[]{}|/$&_@")
 
 def _even_out(chars: Sequence[_Char]) -> None:
     """Even out the type sizes and baselines in the invisible text an OCR program laid over a
-    scan, in place. Any other text stays as it is.
+    scan, in place. Any other text stays as it is, on the same page too.
 
     Such text is there to be searched, not seen. The Internet Archive's gives each word the
     size that makes it as wide as its picture (5 to 11 points in one line of 8-point type) and
@@ -1245,31 +1249,41 @@ def _even_out(chars: Sequence[_Char]) -> None:
     So each line gets one size, the median of its characters', and one baseline. That size is
     the page's usual one, too, unless it's clearly off: under 0.85 of it (small print), or at
     least CHAPTER_RATIO times it on lines that stand apart as a heading does (see
-    :func:`_sets_apart`). A doubtful line is read as text. A small raised or lowered number
-    (a footnote's marker, a fraction) keeps its size and its place, and so does a large
-    initial at the start of a line.
+    :func:`_sets_apart`) or on a chapter's number (see :meth:`_ScanPage.numbers_chapter`). A
+    line with a lot of room around it is a title from HEADING_RATIO up (see
+    :meth:`_ScanPage.titles_chapter`). A doubtful line is read as text. A small raised or
+    lowered number (a footnote's marker, a fraction) keeps its size and its place, and so does
+    a large initial, whether it stands on its paragraph's first line or a later one (see
+    :func:`_initials`).
     """
-    if not chars or sum(char.hidden for char in chars) <= HIDDEN_SHARE * len(chars):
+    hidden = [char for char in chars if char.hidden]
+    if len(hidden) <= HIDDEN_SHARE * len(chars):
         return
+    chars = hidden
     unit = statistics.median(char.size for char in chars)
     lines = [_ScanLine(line) for line in _scan_lines(chars, unit)]
     body = statistics.median(line.size for line in lines for _ in line.chars)
     drops = [a.baseline - b.baseline for a, b in itertools.pairwise(lines)]
     pitch = statistics.median([drop for drop in drops if 0.6 * unit < drop < 3 * unit] or [0.0])
+    page = _ScanPage(lines, pitch or unit)
+    initials = _initials(lines, body)
     big: list[int] = []  # lines in larger type, one right under the other
     for index, line in enumerate(lines):
-        if line.size < CHAPTER_RATIO * body:
+        if line.size < CHAPTER_RATIO * body or index in initials:
             continue
         big.append(index)
         following = lines[index + 1] if index + 1 < len(lines) else None
         if (
             following is not None
             and following.size >= CHAPTER_RATIO * body
+            and index + 1 not in initials
             and _right_under(line, following, pitch)
         ):
             continue
         above = lines[big[0] - 1] if big[0] else None
-        if not _sets_apart([lines[number] for number in big], above, following, pitch):
+        if not _sets_apart([lines[number] for number in big], above, following, pitch) and not (
+            len(big) == 1 and page.numbers_chapter(line)
+        ):
             for number in big:
                 lines[number].size = body
         biggest = max(lines[number].size for number in big)
@@ -1278,8 +1292,12 @@ def _even_out(chars: Sequence[_Char]) -> None:
                 lines[number].size = biggest
         big = []
     for line in lines:
+        larger = line.size >= HEADING_RATIO * body
         if 0.85 * body <= line.size < CHAPTER_RATIO * body:
-            line.size = body
+            if larger and page.titles_chapter(line):
+                line.size = SCAN_TITLE_RATIO * body
+            elif not (larger and page.numbers_chapter(line)):  # or it's read, as text
+                line.size = body
         for char in line.own:
             char.size, char.baseline = line.size, line.baseline
 
@@ -1333,13 +1351,117 @@ class _ScanLine:
             for char in word
         ]
         self.text = "".join(" " * char.space_before + char.text for char in chars).strip()
+        self.x0, self.x1 = min(char.x0 for char in chars), max(char.x1 for char in chars)
+
+    def segment(self, size: float) -> _Segment:
+        """The line, in type of ``size``."""
+        return _Segment(self.chars, self.x0, self.x1, self.baseline, size)
 
     def _apart(self, word: Sequence[_Char], *, first: bool) -> bool:
         size, off = word[0].size, word[0].baseline - self.baseline
-        if first and len(word) == 1 and word[0].text.isalpha():
+        if first and _is_initial(word):
             return size >= DROP_CAP_RATIO * self.size
         number = all(char.text.isdigit() for char in word)
         return number and size <= 0.8 * self.size and not -0.15 <= off / self.size <= 0.25
+
+
+def _is_initial(chars: Sequence[_Char]) -> bool:
+    """Whether characters are one letter, maybe after an opening quote mark."""
+    quoted = len(chars) == 2 and chars[0].text in _OPENING_QUOTES
+    return (len(chars) == 1 or quoted) and chars[-1].text.isalpha()
+
+
+def _initials(lines: Sequence[_ScanLine], body: float) -> set[int]:
+    """Which of an OCR layer's ``lines`` are a drop cap: one large capital, maybe after a quote
+    mark, with the lines of its paragraph beside it. It stands on the last of those, so it's a
+    line of its own here, and :func:`_join_drop_caps` puts it back on its word ("O" + "NE").
+
+    The lines beside it show that it is one, two or more of them: they start right after it,
+    in type of the usual size (``body``), and the first is level with its top and starts with a
+    letter (an item's text, "W - What is meant", may not). A stray mark or a figure's label
+    has none. The looks at the page are counted, as they are there.
+    """
+    found: set[int] = set()
+    looks = DROP_CAP_LOOKS * len(lines)
+    for index, line in enumerate(lines):
+        if (
+            line.size < DROP_CAP_RATIO * body
+            or not _is_initial(line.chars)
+            or not line.chars[-1].text.isupper()
+        ):
+            continue
+        looks -= len(lines)
+        if looks < 0:
+            break
+        cap = _Segment(line.chars).finish()
+        beside = [
+            text
+            for other in lines
+            if other is not line and _WORD.search(other.text) is not None
+            and _is_beside(cap, text := other.segment(body)) and text.x0 <= cap.x1 + body
+        ]  # fmt: skip
+        if len(beside) < 2:
+            continue
+        first = max(beside, key=lambda text: text.baseline)
+        if _tops_level(cap, first) and first.chars[0].text.isalpha():
+            found.add(index)
+    return found
+
+
+class _ScanPage:
+    """Where an OCR layer's ``lines`` are on their page, ``pitch`` apart, to tell which stand
+    apart on it, whatever order they're drawn in."""
+
+    def __init__(self, lines: Sequence[_ScanLine], pitch: float) -> None:
+        self.pitch = pitch
+        self.baselines = sorted(line.baseline for line in lines)
+        self.left = min(line.x0 for line in lines)
+        self.width = max(line.x1 for line in lines) - self.left
+
+    def is_clear(self, line: _ScanLine, lines: float) -> bool:
+        """Whether no other line is within that many ``lines`` of this one, above it, below it
+        or beside it, and the page's text goes on under it, for three lines or more (so it's
+        no page number at the foot, with a library's stamp under it)."""
+        reach = lines * self.pitch
+        below = bisect.bisect_left(self.baselines, line.baseline - reach)
+        return below >= 3 and bisect.bisect(self.baselines, line.baseline + reach) == below + 1
+
+    def is_centred(self, line: _ScanLine, slack: float) -> bool:
+        """Whether a line's middle is the text's, give or take that share of its width."""
+        middle = (line.x0 + line.x1) / 2 - self.left
+        return abs(middle - self.width / 2) <= slack * self.width
+
+    def numbers_chapter(self, line: _ScanLine) -> bool:
+        """Whether a line in larger type is a chapter's number on a line of its own ("IV", "4",
+        "1905"), and not a piece of a formula or a figure: about halfway across the text and
+        clear of it, or at its left edge and further from it.
+
+        A number missed here is taken for the page's at the top of a page, and lost. So one
+        that may be either is a chapter's: it's read out."""
+        return _SCAN_NUMERAL.fullmatch(line.text) is not None and (
+            (self.is_centred(line, 0.2) and self.is_clear(line, 1.25))
+            or (line.x0 - self.left <= 2 * line.size and self.is_clear(line, 2))
+        )
+
+    def titles_chapter(self, line: _ScanLine) -> bool:
+        """Whether a line in type only a little larger is a chapter's title or number: short,
+        centred, and over two lines' space from the text above and below it. Tesseract often
+        gives a title less than its size."""
+        text = line.text
+        word = _LETTER_RUN.search(text)
+        worded = (
+            word is not None
+            and not word.group().islower()
+            and _TITLE_WORD.search(text) is not None
+            and not text.endswith((",", ";", ":", "-"))
+            and not is_caption(text)
+        )
+        return (
+            (worded or _SCAN_NUMERAL.fullmatch(text) is not None)
+            and line.x1 - line.x0 <= 0.6 * self.width
+            and self.is_centred(line, 0.1)
+            and self.is_clear(line, 2.2)
+        )
 
 
 def _right_under(above: _ScanLine, line: _ScanLine, pitch: float) -> bool:
