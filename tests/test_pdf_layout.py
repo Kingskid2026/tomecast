@@ -1155,3 +1155,38 @@ def test_a_near_copy_of_the_same_kind_of_box_is_dropped() -> None:
     first = Region(Label.TEXT, 0.9, 10, 10, 100, 50)
     copy = Region(Label.LIST_ITEM, 0.5, 11, 10, 100, 50)
     assert heron._without_duplicates([copy, first]) == [first]
+
+
+@pytest.mark.parametrize("head", ["THE GIFT OF THE MAGI", "{}"])
+def test_a_big_running_head_the_model_calls_a_heading_is_left_out(
+    tmp_path: Path, head: str
+) -> None:
+    """The model sees one page at a time and calls a big running head, or a big page number, a
+    heading. The rules know it from the whole document, so it's still left out, and what's
+    under it is read whole."""
+    title = PageBuilder(top=PAGE_HEIGHT - 200)
+    title.heading("The Gift of the Magi", size=24)
+    pages, boxes = [title.page], [[box(Label.TITLE, 0, 0, PAGE_WIDTH, PAGE_HEIGHT)]]
+    for number in range(2, 6):
+        page = PageBuilder()
+        page.line(head.format(number), size=14, x=180, y=PAGE_HEIGHT - 32)
+        # Sentences run on from page to page.
+        page.paragraph(FIRST[4:], indent=0).paragraph(FIRST[:4], indent=0)
+        pages.append(page.page)
+        top = PAGE_HEIGHT - MARGIN
+        boxes.append(
+            [
+                box(Label.SECTION_HEADER, 0, top + 4, PAGE_WIDTH, PAGE_HEIGHT),
+                box(Label.TEXT, TEXT_LEFT, 0, TEXT_RIGHT, top),
+            ]
+        )
+    path = build_pdf(tmp_path / "heads.pdf", pages)
+    plain_result = clean(read_pdf(path))
+
+    result = clean(read_pdf(path, layout=HeronLayout(FakeDetector(boxes))))
+
+    assert [chapter.title for chapter in result.book.chapters] == ["The Gift of the Magi"]
+    assert len([r for r in result.removed if r.rule == "page-numbers"]) == 4
+    spoken = " ".join(p for c in result.book.chapters for p in c.paragraphs)
+    assert spoken == " ".join(p for c in plain_result.book.chapters for p in c.paragraphs)
+    assert spoken.count("bulldozing the grocer") == 4
