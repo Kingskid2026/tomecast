@@ -1168,6 +1168,23 @@ def test_a_bracketed_picture_in_a_cut_paragraph_is_still_left_out() -> None:
         assert result.book.chapters[0].paragraphs == (before, after)
 
 
+@pytest.mark.parametrize("margin", [True, False], ids=["sidenote", "top-of-page"])
+def test_a_caption_apart_from_a_cut_paragraph_is_still_left_out(margin: bool) -> None:
+    blocks = (
+        Block(("The yield fell, as we saw in",), page=0),
+        Block(
+            ("Figure 3: The House",),
+            page=1,
+            band=None if margin else Band.TOP,
+            sidenote=margin,
+        ),
+        Block(("Paid by the town.",), page=1, continues=True),
+    )
+    result = clean(Book("B", (), None, (), raw=(RawChapter("One", blocks),)))
+    assert result.book.chapters[0].paragraphs == ("The yield fell, as we saw in Paid by the town.",)
+    assert [(r.rule, r.text) for r in result.removed] == [("captions", "Figure 3: The House")]
+
+
 def test_a_list_of_figures_under_a_line_with_no_stop_is_still_left_out() -> None:
     """Only the first caption after a line that stops short may be the rest of a sentence:
     the entries of a list, with no full stops, don't keep each other."""

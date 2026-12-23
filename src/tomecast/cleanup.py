@@ -897,18 +897,20 @@ def _cut_sentence(flow: Sequence[Block], block: Block, after: Iterable[Block]) -
     A caption may also stand in a paragraph its figure cut ("…the sides of the well, and" /
     "Figure 3: Alice, falling" / "noticed that…"). Then the text after it starts in lowercase,
     and it's a caption, unless it reads "Fig. 3." and stops partway through a sentence itself,
-    so the text after may go on from it: that can't be told. On a PDF's page, where the lines
-    over a figure often stop short, the line before must lead into the figure's name. Before a
-    bare label ("Fig. 3.") it must too, and be on another page."""
+    so the text after may go on from it: that can't be told. In a PDF only "Fig. 3."
+    counts, not "Figure 3:". On one of its pages, where the lines over a figure often stop
+    short, the line before must lead into the figure's name. Before a bare label ("Fig. 3.") it
+    must too, and be on another page."""
     label = _CAPTION_LABEL.match(_plain(" ".join(block.lines)))
-    if label is None or (block.out_of_place and label["stop"] != "."):
+    printed = block.page is not None
+    if label is None or block.sidenote or (printed and label["stop"] != "."):
         return None
     before = next((b for b in reversed(flow) if not (b.sidenote or b.out_of_place)), None)
     if before is None or before.role is not Role.BODY or not _stops_short(before):
         return None
     if _names_a_figure(before.lines[0]):
         return None  # a list of figures, not a sentence
-    if block.page is not None:
+    if printed:
         bare = _is_bare_label(" ".join(block.lines))
         same_page = block.page == before.page
         if (bare and same_page) or ((bare or same_page) and not _leads_on(before)):
