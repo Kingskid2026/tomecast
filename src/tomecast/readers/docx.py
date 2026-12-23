@@ -15,7 +15,9 @@ text boxes, paragraphs wrapped in alternate content, and text imported from anot
 kind (RTF, for one) is refused, never silently dropped. Deleted text, hidden text, ruby text
 over a word, and a content control's placeholder ("Click or tap here to enter text.") are not
 read, as Word doesn't show them. Symbols inserted from a symbol font are read as the character
-they show.
+they show. A superscript number is kept apart from the number or word before it, as in HTML
+(:func:`~tomecast.readers._markup.raised_apart`), and so are the parts of a formula (Office Math,
+see :func:`_formula`).
 
 Footnotes and endnotes are read from their own parts. Each reference is wrapped as a footnote
 marker, and the note's text follows the paragraph that refers to it, tagged as a footnote, so
@@ -37,7 +39,7 @@ import re
 import zipfile
 import zlib
 from collections import Counter
-from collections.abc import Callable, Collection, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
@@ -53,7 +55,7 @@ from lxml import etree
 from tomecast.book import MARKER_END, MARKER_START, Block, Book, Cover, RawChapter, Role
 from tomecast.chunking import normalize_whitespace
 from tomecast.cleanup import CleanupOptions, clean
-from tomecast.readers import _markup
+from tomecast.readers import _markup, _maths
 from tomecast.readers._decoding import decode_text, readable_text
 from tomecast.readers._markup import (
     DocumentWalker,
@@ -64,6 +66,7 @@ from tomecast.readers._markup import (
     local_name,
     parse_document,
     parse_xml,
+    raised_apart,
     xml_parser,
 )
 from tomecast.readers.errors import InvalidEbookError
@@ -119,6 +122,7 @@ _PARSED_TYPES = frozenset(
 
 _W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 _R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_M = "http://schemas.openxmlformats.org/officeDocument/2006/math"
 _WP = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
 _A = "http://schemas.openxmlformats.org/drawingml/2006/main"
 
@@ -142,6 +146,11 @@ _CONTAINERS = frozenset(
 # a word), and text boxes, which are read as paragraphs of their own.
 _SKIPPED_IN_PARAGRAPH = frozenset({"del", "movefrom", "rt", "txbxcontent"})
 _SPACES = frozenset({"tab", "br", "cr", "ptab"})
+# A formula (Office Math), read whole by _Reader._formula.
+_FORMULAS = frozenset({"omath", "omathpara"})
+# A superscript made by hand is lifted by at least 1/4 of its size (LibreOffice: about 2/5). Text
+# converted from a PDF is often lifted by a point or less, to sit where it was, and isn't one.
+_LEAST_LIFT = 4
 _NOTE_REFERENCES = {"footnotereference": "footnote", "endnotereference": "endnote"}
 _NOTE_LABELS = frozenset({"footnoteref", "endnoteref"})  # a note's own number, in the note
 _NOTE_PARTS = {"footnote": RT.FOOTNOTES, "endnote": RT.ENDNOTES}
@@ -593,6 +602,7 @@ class _Reader:
             raise InvalidEbookError(f"{name} isn't a DOCX file: its document has no body")
         self.body: etree._Element = body
         self._style_names = _style_names(document, name)
+        self._raised_styles = _raised_styles(document, name)
         self._notes = {
             kind: _notes(document, kind, name, partial(self._blob, xml=True))
             for kind in _NOTE_PARTS
@@ -641,35 +651,76 @@ class _Reader:
 
         Tabs and line breaks become spaces. Note references become wrapped markers.
         """
-        parts: list[str] = []
         references: list[tuple[str, str]] = []
         custom_mark = False  # the next text is a note's own mark ("*") instead of a number
-        for element in _text_elements(paragraph):
-            name = local_name(element)
-            if name == "t":
-                # Without the characters that are never read, which include the note markers'
-                # brackets (see readable_text), before this reader adds its own.
-                text = readable_text(element.text or "")
-                if custom_mark and text:
-                    text, custom_mark = f"{MARKER_START}{text}{MARKER_END}", False
-                parts.append(text)
-            elif name in _SPACES:
-                parts.append(" ")
-            elif name == "nobreakhyphen":
-                parts.append("-")
-            elif name == "sym":
-                parts.append(_symbol(element))
-            elif name in _NOTE_REFERENCES:
-                kind = _NOTE_REFERENCES[name]
-                note_id = element.get(f"{{{_W}}}id") or ""
-                references.append((kind, note_id))
-                if _flag(element, "customMarkFollows"):
-                    custom_mark = True
-                else:
-                    parts.append(f"{MARKER_START}{self._label(kind, note_id)}{MARKER_END}")
-            elif name in _NOTE_LABELS and label:
-                parts.append(f"{MARKER_START}{label}{MARKER_END}")
-        return normalize_whitespace("".join(parts)), references
+
+        def read(elements: Iterable[etree._Element]) -> str:
+            nonlocal custom_mark
+            parts: list[str] = []
+            raised: list[str] = []  # the superscript being read, which may be in several runs
+            in_raised_run = False
+
+            def add(text: str, *, is_raised: bool = False) -> None:
+                if is_raised:
+                    raised.append(text)
+                elif text:
+                    if raised:
+                        parts.append(raised_apart(parts, "".join(raised)))
+                        raised.clear()
+                    parts.append(text)
+
+            for element in elements:
+                name = local_name(element)
+                if name == "r":
+                    in_raised_run = self._is_raised(element)
+                elif name == "t":
+                    # Without the characters that are never read, which include the note
+                    # markers' brackets (see readable_text), before this reader adds its own.
+                    text = readable_text(element.text or "")
+                    if custom_mark and text:
+                        custom_mark = False
+                        add(f"{MARKER_START}{text}{MARKER_END}")
+                    else:
+                        add(text, is_raised=in_raised_run)
+                elif name in _SPACES:
+                    add(" ", is_raised=in_raised_run)
+                elif name == "nobreakhyphen":
+                    add("-", is_raised=in_raised_run)
+                elif name == "sym":
+                    add(_symbol(element), is_raised=in_raised_run)
+                elif name in _FORMULAS:
+                    add(_formula(element, read))
+                elif name in _NOTE_REFERENCES:
+                    kind = _NOTE_REFERENCES[name]
+                    note_id = element.get(f"{{{_W}}}id") or ""
+                    references.append((kind, note_id))
+                    if _flag(element, "customMarkFollows"):
+                        custom_mark = True
+                    else:
+                        add(f"{MARKER_START}{self._label(kind, note_id)}{MARKER_END}")
+                elif name in _NOTE_LABELS and label:
+                    add(f"{MARKER_START}{label}{MARKER_END}")
+            if raised:
+                parts.append(raised_apart(parts, "".join(raised)))
+            return "".join(parts)
+
+        text = read(_text_elements(paragraph))
+        return normalize_whitespace(_maths.settled(text)), references
+
+    def _is_raised(self, run: etree._Element) -> bool:
+        """Whether a run is superscript: by its own formatting, or else by its style. Some
+        converters (LibreOffice, from a web page) lift the text and make it smaller instead."""
+        properties = _child(run, "rpr")
+        if properties is None:
+            return False
+        own = _vertical_alignment(properties)
+        if own is not None:
+            return own == "superscript"
+        lift, size = _half_points(properties, "position"), _half_points(properties, "sz")
+        if size > 0 and lift * _LEAST_LIFT >= size:
+            return True
+        style = _child(properties, "rstyle")
+        return style is not None and (style.get(f"{{{_W}}}val") or "") in self._raised_styles
 
     def _label(self, kind: str, note_id: str) -> str:
         """A note's number, as Word shows it: footnotes 1, 2, 3 and endnotes i, ii, iii."""
@@ -745,7 +796,7 @@ class _Reader:
 def _text_elements(element: etree._Element) -> Iterator[etree._Element]:
     """Yield the elements of a paragraph in document order, leaving out what Word doesn't
     show: deleted text, hidden runs, ruby text, content-control placeholders, and the copy of
-    alternate content that isn't used."""
+    alternate content that isn't used. A formula is yielded whole, without what's in it."""
     for child in element:
         name = local_name(child)
         if not name or name in _SKIPPED_IN_PARAGRAPH:
@@ -758,7 +809,8 @@ def _text_elements(element: etree._Element) -> Iterator[etree._Element]:
         if (name == "r" and _is_hidden(child)) or (name == "sdt" and _is_placeholder(child)):
             continue
         yield child
-        yield from _text_elements(child)
+        if name not in _FORMULAS:  # read whole, by _formula
+            yield from _text_elements(child)
 
 
 def _text_boxes(element: etree._Element) -> Iterator[etree._Element]:
@@ -821,6 +873,120 @@ def _symbol(sym: etree._Element) -> str:
     return character if character.isprintable() else " "  # not controls or private use
 
 
+# --- Formulas ------------------------------------------------------------------------------
+
+# The parts each of Word's structures in a formula has, in the order they're written.
+_FORMULA_PARTS = {
+    "f": ("num", "den"),
+    "ssup": ("e", "sup"),
+    "ssub": ("e", "sub"),
+    "ssubsup": ("e", "sub", "sup"),
+    "spre": ("sub", "sup", "e"),
+    "rad": ("deg", "e"),
+    "nary": ("sub", "sup", "e"),
+    "limlow": ("e", "lim"),
+    "limupp": ("e", "lim"),
+    "func": ("fname", "e"),
+}
+_LONG_WORD = re.compile(r"[^\W\d_]{2}")
+# The brackets and bars a delimiter may draw that eSpeak passes over.
+_DELIMITERS = frozenset("()[]{}|")
+
+
+def _formula(element: etree._Element, read: Callable[[Iterable[etree._Element]], str]) -> str:
+    """The text of a formula, or of a part of one, its parts kept apart (see
+    :mod:`tomecast.readers._maths`). ``read`` gives the text of a run.
+
+    A structure is written as it's set if it has just the parts it should. Otherwise its parts
+    are kept apart, in order, so nothing in it is lost.
+    """
+    names: list[str] = []
+    texts: list[str] = []
+    for child in _shown_in_formula(element):
+        name = local_name(child)
+        if name in _FORMULAS or name not in {"r", "t"}:
+            text = _formula(child, read)
+        elif name == "r":
+            text = read([child, *_text_elements(child)])
+            if not _LONG_WORD.search(text) and not _is_normal_text(child):
+                text = text.replace("-", _maths.MINUS)  # as Word draws it
+        else:
+            text = read([child])
+        names.append(name)
+        texts.append(text)
+    kind = local_name(element)
+    if kind == "omathpara":  # each formula is on a line of its own
+        return f" {_maths.apart(texts)} "
+    if kind in {"m", "mr", "eqarr"}:  # a matrix's cells, or lines of equations
+        return _maths.apart(texts)
+    if kind == "d":
+        opening, separator, closing = (
+            _formula_character(element, name, default)
+            for name, default in (("begchr", "("), ("sepchr", "|"), ("endchr", ")"))
+        )
+        return _maths.fenced(opening, texts, separator, closing)
+    if kind not in _FORMULA_PARTS:
+        return "".join(texts)
+    if tuple(names) != _FORMULA_PARTS[kind]:
+        return _maths.apart(texts)
+    match kind, texts:
+        case "f", [top, bottom] if _formula_property(element, "type") != "noBar":
+            return _maths.fraction(top, bottom)
+        case "ssup", [base, raised]:
+            return _maths.power(base, raised)
+        case "ssub", [base, lowered]:
+            return _maths.index(base, lowered)
+        case "ssubsup", [base, lowered, raised]:
+            return _maths.index_and_power(base, lowered, raised)
+        case "rad", [degree, radicand]:
+            return _maths.root(degree, radicand)
+        case "nary", _:
+            sign = _formula_property(element, "chr")
+            return _maths.apart(("∫" if sign is None else readable_text(sign), *texts))
+        case "func", [name, argument]:
+            return f"{_maths.word(name)}{argument}"
+        case _:
+            return _maths.apart(texts)
+
+
+def _shown_in_formula(element: etree._Element) -> Iterator[etree._Element]:
+    """The children of an element in a formula that hold its text: not deleted or hidden text,
+    nor a structure's properties."""
+    for child in element:
+        name = local_name(child)
+        if not name or name in _SKIPPED_IN_PARAGRAPH or name.endswith("pr"):
+            continue
+        if (name == "r" and _is_hidden(child)) or (name == "sdt" and _is_placeholder(child)):
+            continue
+        if name == "alternatecontent":
+            branch = _alternate_branch(child)
+            if branch is not None:
+                yield from _shown_in_formula(branch)
+            continue
+        yield child
+
+
+def _formula_property(element: etree._Element, name: str) -> str | None:
+    """The value of one of a structure's properties (``m:chr`` in its ``m:naryPr``), or None if
+    it isn't set."""
+    properties = _child(element, f"{local_name(element)}pr")
+    setting = _child(properties, name) if properties is not None else None
+    return setting.get(f"{{{_M}}}val", "") if setting is not None else None
+
+
+def _formula_character(element: etree._Element, name: str, default: str) -> str:
+    """A bracket or separator a delimiter draws, or "" if it's one eSpeak would read out."""
+    character = _formula_property(element, name)
+    character = default if character is None else readable_text(character).strip()
+    return character if character in _DELIMITERS or character in {",", ";"} else ""
+
+
+def _is_normal_text(run: etree._Element) -> bool:
+    """Whether a run in a formula is words, not maths (Normal Text in Word)."""
+    properties = _child(run, "rpr")
+    return properties is not None and _child(properties, "nor") is not None
+
+
 def _roman(number: int) -> str:
     """A number in lowercase roman numerals: 4 is "iv"."""
     result = ""
@@ -846,6 +1012,46 @@ def _style_names(document: DocumentObject, name: str) -> dict[str, str]:
         if style_id and style_name is not None:
             names[style_id] = normalize_whitespace(style_name.get(f"{{{_W}}}val") or "").lower()
     return names
+
+
+def _vertical_alignment(properties: etree._Element) -> str | None:
+    """How a run's properties set it, if they say: "superscript", "subscript" or "baseline"."""
+    alignment = _child(properties, "vertalign")
+    return (alignment.get(f"{{{_W}}}val") or "").lower() if alignment is not None else None
+
+
+def _half_points(properties: etree._Element, name: str) -> int:
+    """A measure in a run's properties, in half-points, or 0 if it isn't set."""
+    measure = _child(properties, name)
+    try:
+        return int(measure.get(f"{{{_W}}}val") or "0") if measure is not None else 0
+    except ValueError:
+        return 0
+
+
+def _raised_styles(document: DocumentObject, name: str) -> frozenset[str]:
+    """The IDs of the styles that are superscript, by themselves or by the style they're based
+    on."""
+    with _python_docx(name):
+        styles = document.styles.element
+    alignments: dict[str, str | None] = {}
+    parents: dict[str, str] = {}
+    for style in styles:
+        style_id = style.get(f"{{{_W}}}styleId") if local_name(style) == "style" else None
+        if not style_id:
+            continue
+        properties, parent = _child(style, "rpr"), _child(style, "basedon")
+        alignments[style_id] = _vertical_alignment(properties) if properties is not None else None
+        parents[style_id] = (parent.get(f"{{{_W}}}val") or "") if parent is not None else ""
+    for style_id in alignments:
+        chain: dict[str, None] = {}  # the styles that don't say, up to one that does
+        current = style_id
+        while alignments.get(current, "") is None and current not in chain:
+            chain[current] = None
+            current = parents[current]
+        for based in chain:
+            alignments[based] = alignments.get(current) or ""
+    return frozenset(key for key, alignment in alignments.items() if alignment == "superscript")
 
 
 def _notes(
