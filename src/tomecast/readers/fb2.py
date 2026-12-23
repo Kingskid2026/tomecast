@@ -62,6 +62,7 @@ from tomecast.readers._markup import (
     first,
     image_type,
     local_name,
+    raised_apart,
     read_limited,
     readable_source,
     readable_tree,
@@ -299,6 +300,10 @@ def _inline_text(element: etree._Element, notes: Mapping[str, str], refs: list[s
             typed = _typed_as_note(child)
             if label and _is_label(label, typed=typed, note_label=notes.get(note_id or "")):
                 parts.append(f"{MARKER_START}{label}{MARKER_END}")
+            elif local_name(child) == "sup":
+                raised: list[str] = []
+                gather(child, raised)
+                parts.append(raised_apart(parts, "".join(raised)))
             else:  # not a link to a note, or words that link to one: part of the sentence
                 gather(child, parts)
             parts.append(child.tail or "")

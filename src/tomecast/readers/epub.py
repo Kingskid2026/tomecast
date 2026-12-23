@@ -36,6 +36,7 @@ from lxml import etree
 
 from tomecast.book import MARKER_END, MARKER_START, Book, Cover, RawChapter
 from tomecast.chunking import normalize_whitespace
+from tomecast.readers._markup import _BLOCK_TAGS as BLOCK_TAGS
 from tomecast.readers._markup import (
     Block,
     ChapterStart,
@@ -54,12 +55,15 @@ from tomecast.readers._markup import (
     image_type,
     local_name,
     looks_like_markup,
+    mathml_text,
     parse_document,
     parse_xml,
     picture_caption,
+    raised_apart,
     tokens,
 )
 from tomecast.readers._markup import _is_noteref as is_noteref
+from tomecast.readers._maths import settled
 from tomecast.readers.errors import InvalidEbookError
 
 __all__ = ["InvalidEbookError", "read_epub"]
@@ -460,8 +464,11 @@ def _read_nav(archive: _Archive, nav_path: str) -> list[_TocEntry]:
 
 
 def _toc_label(link: etree._Element) -> str:
-    """Return a nav entry's text, with note references in it marked as the walker marks them
-    in the text (see :class:`~tomecast.readers._markup.DocumentWalker`).
+    """Return a contents entry's text (a nav link's, or an NCX label's), with note references
+    in it marked as the walker marks them in the text (see
+    :class:`~tomecast.readers._markup.DocumentWalker`), and with its line breaks, blocks, raised
+    numbers and formulas kept apart as they are there, so the title matches the page's heading,
+    which then isn't read again.
 
     Some tables of contents copy a heading's markup, note link and all: ``CHAPTER XVIII.<a
     epub:type="noteref" href="#n1">[1]</a> TITLE``. Marked, the label goes the way of the
@@ -475,17 +482,30 @@ def _toc_label(link: etree._Element) -> str:
             pieces.append(element.text)
         for child in element:
             if isinstance(child.tag, str):  # an element, not a comment
-                if is_noteref(child, local_name(child)):
+                name = local_name(child)
+                if is_noteref(child, name):
                     label = element_text(child)
                     gap = " " if label[:1].isdigit() and _ends_in_word(pieces) else ""
                     pieces.append(f"{MARKER_START}{gap}{label}{MARKER_END}")
+                elif name == "math":
+                    pieces.append(mathml_text(child))
+                elif name == "sup":
+                    start = len(pieces)
+                    visit(child)
+                    raised = "".join(pieces[start:])
+                    del pieces[start:]
+                    pieces.append(raised_apart(pieces, raised))
+                elif name == "br" or name in BLOCK_TAGS:  # a line of its own
+                    pieces.append(" ")
+                    visit(child)
+                    pieces.append(" ")
                 else:
                     visit(child)
             if child.tail:
                 pieces.append(child.tail)
 
     visit(link)
-    return normalize_whitespace("".join(pieces))
+    return normalize_whitespace(settled("".join(pieces)))
 
 
 def _ends_in_word(pieces: Sequence[str]) -> bool:
@@ -517,7 +537,7 @@ def _read_ncx(archive: _Archive, ncx_path: str) -> list[_TocEntry]:
         src = content.get("src") if content is not None else None
         if src and not urlsplit(src).scheme:
             path, fragment = _resolve_href(ncx_path, src)
-            title = element_text(label) if label is not None else ""
+            title = _toc_label(label) if label is not None else ""
             level = _depth(point, nav_map, "navpoint") + 1
             entries.append(_TocEntry(title, archive.canonical(path), fragment, level))
     return entries

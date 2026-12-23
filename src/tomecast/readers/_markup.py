@@ -25,6 +25,8 @@ Books tag their own parts, and the walker uses the tags instead of guessing:
   Gutenberg's "(return)") is never read. A raised number never runs into a number or word
   before it ("1905<sup>1</sup>" is "1905 1", not "19051"; see
   :meth:`DocumentWalker._ends_in_word`).
+- **Formulas:** MathML's parts are kept apart, as text prep reads them ("10^6", "½"), and what
+  it doesn't show (its TeX source) isn't read; see :func:`mathml_text`.
 - **Headings:** an ``<hgroup>``'s parts, and paragraphs typed title, subtitle or label, count
   as heading text when a chapter's opening headings are checked against its title.
 - **Captions:** a picture's caption (see :func:`_is_caption`) is
@@ -53,6 +55,7 @@ from tomecast.book import MARKER_END, MARKER_START, Chapter, RawChapter, Role
 from tomecast.book import Block as RawBlock
 from tomecast.chunking import normalize_whitespace
 from tomecast.cleanup import CAPTION_MAX_WORDS, FRONT_MATTER_WORDS, is_numbered_chapter
+from tomecast.readers import _maths
 from tomecast.readers._decoding import decode_markup, needs_readable_text, readable_text
 from tomecast.readers.errors import InvalidEbookError
 
@@ -127,6 +130,29 @@ _PICTURE_TAGS = frozenset({"img", "image", "svg", "picture", "object"})
 _SVG_NAMESPACE = "{http://www.w3.org/2000/svg}"
 _SVG_UNSEEN_TAGS = frozenset({"desc", "metadata"})  # an SVG's descriptions, never drawn
 _DISPLAY_NONE = re.compile(r"(?:^|;)\s*display\s*:\s*none\b", re.IGNORECASE)
+
+# MathML (see mathml_text). An <annotation> is a formula's source (its TeX, say), and an
+# <mphantom> holds its place without being drawn: a reader sees neither.
+_MATHML_ANNOTATIONS = frozenset({"annotation", "annotation-xml"})
+_MATHML_UNSEEN_TAGS = _MATHML_ANNOTATIONS | {"mphantom"}
+# Its elements that set their parts above, below or in front of each other.
+_MATHML_LAYOUT = frozenset(
+    {
+        "mfrac", "msup", "msub", "msubsup", "mroot", "msqrt", "mfenced", "munder", "mover",
+        "munderover",
+    }
+)  # fmt: skip
+_NO_LINE = re.compile(r"\s*0")  # a fraction's line, 0 thick: "n" over "k", as in "n choose k"
+# Its parts that are kept apart from what's around them: a table's cells, the rows of worked
+# sums, and content MathML, which says what a formula means and draws nothing between its parts.
+_MATHML_ITEMS = frozenset(
+    {
+        "mtd", "msrow", "mmultiscripts",
+        "apply", "bind", "bvar", "ci", "cn", "condition", "csymbol", "degree", "interval",
+        "lambda", "list", "lowlimit", "matrixrow", "otherwise", "piece", "sep", "set", "uplimit",
+        "vector",
+    }
+)  # fmt: skip
 
 # Sections that aren't the book's text, as the book tags them (epub:type, and ARIA roles).
 _JUNK_TYPES = frozenset(
@@ -333,6 +359,10 @@ class DocumentWalker:
             self._pieces.append(f"{MARKER_START}{gap}{label}{MARKER_END}")
             self._has_text = True
             return
+        if name == "math" and not _holds_blocks(element):
+            self._start_chapters_within(element)
+            self._add(mathml_text(element))
+            return
         if _starts_with_raised_number(element, name) and self._ends_in_word():
             self._pieces.append(" ")  # "300<sup>3</sup>" is "300 3", not "3003"
         if (
@@ -375,17 +405,7 @@ class DocumentWalker:
         "a". eSpeak reads a word and a number joined ("Paris2") as both anyway.
         """
         last = self._pieces[-1] if self._pieces else ""
-        if not isinstance(last, str):
-            return False
-        if last.endswith(MARKER_END):
-            # A note reference just before: a number after it is kept apart from both the
-            # reference, if it's read, and the number or word before it, if it isn't
-            # ("1905<sup><a>1</a></sup><sup>2</sup>" isn't "19052").
-            return True
-        # Only the last two characters matter, and searching the whole piece would take
-        # quadratic time on a long run of letters followed by anything else.
-        word = _TRAILING_WORD.search(last[-2:])
-        return word is not None and (word[0][-1].isdigit() or len(word[0]) > 1)
+        return isinstance(last, str) and _ends_in_word(last)
 
     def _read_contents(self, element: etree._Element) -> None:
         self._add(element.text)
@@ -466,7 +486,7 @@ class DocumentWalker:
         # the heading's words. A drop cap's letter is never a heading of its own, even in a
         # heading's markup: it starts the next paragraph, like any drop cap in its own block.
         if has_text:
-            raw = self._without_gutenberg_lines(_render(pieces))
+            raw = self._without_gutenberg_lines(_maths.settled(_render(pieces)))
         elif heading_level and not lone_drop_cap:
             raw = " ".join(picture.alt for picture in pictures)
         else:
@@ -499,6 +519,135 @@ class DocumentWalker:
             text = text[: end.start()]
             self._ended = True
         return text
+
+
+def _ends_in_word(before: str) -> bool:
+    """Return whether text ends in a number or word that a raised number after it must be kept
+    apart from (see :meth:`DocumentWalker._ends_in_word`)."""
+    if before.endswith(MARKER_END):
+        # A note reference just before: a number after it is kept apart from both the
+        # reference, if it's read, and the number or word before it, if it isn't
+        # ("1905<sup><a>1</a></sup><sup>2</sup>" isn't "19052").
+        return True
+    # Only the last two characters matter, and searching the whole text would take
+    # quadratic time on a long run of letters followed by anything else.
+    word = _TRAILING_WORD.search(before[-2:])
+    return word is not None and (word[0][-1].isdigit() or len(word[0]) > 1)
+
+
+def raised_apart(pieces: Sequence[str], raised: str) -> str:
+    """Return raised text (a superscript, whole) as it goes after the pieces of text before it.
+
+    One that starts with a number is kept apart from a number or word before it, the same way
+    in every format: "10" and a raised "6" are "10 6", not "106", and "1905" and a raised "12"
+    are "1905 12". Any other joins it, as the ending of an ordinal ("21st") or of a word ("Mr")
+    does.
+    """
+    if not _RAISED_NUMBER.match(raised):
+        return raised
+    before = ""
+    for piece in reversed(pieces):
+        before = piece + before
+        if len(before) > 1:
+            break
+    return f" {raised}" if _ends_in_word(before) else raised
+
+
+def mathml_text(math: etree._Element) -> str:
+    """Return a ``<math>`` element's text, its parts kept apart (see
+    :mod:`tomecast.readers._maths`, whose ``settled`` finishes the text it's put in).
+
+    What a reader never sees isn't read: annotations, which hold the formula's TeX source or
+    its meaning, and phantoms. A formula with nothing to see is read from its ``alttext``, or
+    else from its annotations, rather than not at all.
+    """
+    text = _mathml_row(math)
+    if not _maths.settled(text).strip():
+        annotations = [
+            inner for inner in math.iterdescendants() if local_name(inner) in _MATHML_ANNOTATIONS
+        ]
+        sources = [readable_text(math.get("alttext") or "")]
+        sources += [_maths.settled(_mathml_row(annotation)) for annotation in annotations]
+        text = next((source for source in map(_maths.in_words, sources) if source), "")
+    if (math.get("display") or "").strip().lower() == "block":  # on a line of its own
+        return f" {text} "
+    return text
+
+
+def _mathml_row(element: etree._Element) -> str:
+    """The text of an element's contents, as they're written."""
+    parts = [element.text or ""]
+    for child in element:
+        if isinstance(child.tag, str):
+            parts.append(_mathml_part(child))
+        parts.append(child.tail or "")
+    return "".join(parts)
+
+
+def _mathml_part(element: etree._Element) -> str:
+    """The text of one element in a formula.
+
+    One that sets its parts above, below or in front of each other is written as they're set,
+    if it has just the parts it should. Otherwise they're kept apart, in order.
+    """
+    name = local_name(element)
+    if _is_skipped(element, name) or name in _MATHML_UNSEEN_TAGS:
+        return ""
+    if _is_noteref(element, name):
+        return f"{MARKER_START}{element_text(element)}{MARKER_END}"
+    if name == "br":
+        return " "
+    if name == "mo" and (element.text or "").strip() == "-" and not len(element):
+        return _maths.MINUS  # as it's drawn; eSpeak doesn't say a hyphen
+    if name not in _MATHML_LAYOUT:
+        row = _mathml_row(element)
+        if name in _MATHML_ITEMS:
+            return _maths.apart((row,))
+        if name == "mi" and len(row.strip()) > 1 and row.strip().isalpha():
+            return _maths.word(row)  # "sin", then "x"
+        return row
+    loose = element.text or ""
+    parts: list[str] = []
+    for child in element:
+        if isinstance(child.tag, str) and local_name(child) not in _MATHML_ANNOTATIONS:
+            parts.append(_mathml_part(child))
+        loose += child.tail or ""
+    if loose.strip():  # text where there should be none
+        return _maths.apart((_mathml_row(element),))
+    match name, parts:
+        case "mfrac", [top, bottom] if not _NO_LINE.match(element.get("linethickness") or ""):
+            return _maths.fraction(top, bottom)
+        case "msup", [base, raised]:
+            return _maths.power(base, raised)
+        case "msub", [base, lowered]:
+            return _maths.index(base, lowered)
+        case "msubsup", [base, lowered, raised]:
+            return _maths.index_and_power(base, lowered, raised)
+        case "mroot", [radicand, degree]:
+            return _maths.root(degree, radicand)
+        case "msqrt", _:
+            return _maths.root("", "".join(parts))
+        case "mfenced", _:
+            opening, closing = element.get("open", "("), element.get("close", ")")
+            separators = "".join(element.get("separators", ",").split())
+            return _maths.fenced(
+                readable_text(opening).strip(),
+                parts,
+                readable_text(separators),
+                readable_text(closing).strip(),
+            )
+        case "munder" | "mover" | "munderover", [base, *marks] if not any(
+            any(map(str.isalnum, _maths.settled(mark))) for mark in marks
+        ):
+            return "".join((base, *marks))  # an accent or a bar on it
+        case _:
+            return _maths.apart(parts)
+
+
+def _holds_blocks(element: etree._Element) -> bool:
+    """Return whether an element holds a block of text. A ``<math>`` that does was never closed,
+    and what follows it in the page is in it."""
+    return any(local_name(inner) in _BLOCK_TAGS for inner in element.iterdescendants())
 
 
 def _render(pieces: Sequence[str | _Picture]) -> str:
@@ -587,11 +736,20 @@ def _is_skipped(element: etree._Element, name: str) -> bool:
     """Return whether an element, and everything inside it, is known not to be book text."""
     if name in _NEVER_READ_TAGS or _is_svg_description(element, name):
         return True
+    if name in _MATHML_ANNOTATIONS and _is_annotation(element):
+        return True
     if not element.attrib:  # most elements have no attributes, so nothing marks them
         return False
     if _is_page_number(element) or tokens(element.get("class")) & _SKIPPED_CLASSES:
         return True
     return _is_skipped_section(element) or _is_unseen(element) or _is_backlink(element, name)
+
+
+def _is_annotation(element: etree._Element) -> bool:
+    """Return whether an element is a formula's annotation, never drawn. (One that holds blocks
+    of text was never closed, so they're the page's.)"""
+    in_formula = any(local_name(ancestor) == "math" for ancestor in element.iterancestors())
+    return in_formula and not _holds_blocks(element)
 
 
 def _is_page_number(element: etree._Element) -> bool:

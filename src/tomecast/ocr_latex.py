@@ -1178,7 +1178,7 @@ class _Markup:
             if top is None or bottom is None:
                 self.unresolved.append("\\" + name)
                 return " ".join(part for part in (top, bottom) if part)
-            return _fraction(top, bottom)
+            return fraction(top, bottom)
         if name == "sqrt":
             index = self.optional()
             radicand = self.math_argument()
@@ -1284,7 +1284,7 @@ def _accented(base: str, mark: str) -> str:
     return base
 
 
-def _fraction(top: str, bottom: str) -> str:
+def fraction(top: str, bottom: str) -> str:
     """``top`` over ``bottom``: "½" where there's such a character, "3⁄32" for other
     numbers, "a/b" or "(a + 1)/b" otherwise."""
     top, bottom = " ".join(top.split()), " ".join(bottom.split())
