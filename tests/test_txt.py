@@ -3134,3 +3134,378 @@ def test_a_paragraph_of_tens_of_thousands_of_lines_is_joined(tmp_path: Path) -> 
     )
     assert book.chapters[0].paragraphs == (" ".join(["Pennies, bulldozing.", *[once] * 6_000]),)
     _assert_no_words_lost(text, book)
+
+
+# --- Files with no blank lines -----------------------------------------------------------------
+
+STORY = (
+    ("Chapter 1", (ALICE_1, ALICE_2, "“Well!” thought Alice.")),
+    ("Chapter 2: The Pool of Tears", (ALICE_3, "She had read Chapter 1 twice.", ISHMAEL)),
+    ("Chapter 3", (ALICE_2, ISHMAEL, ALICE_1)),
+)
+
+
+def _story_lines(indent: str = "", width: int = 0) -> list[str]:
+    """STORY with no blank lines: a line for each paragraph, or wrapped to ``width``."""
+    lines: list[str] = []
+    for title, paragraphs in STORY:
+        lines.append(title)
+        for paragraph in paragraphs:
+            lines += (indent + (_wrap(paragraph, width) if width else paragraph)).split("\n")
+    return lines
+
+
+def test_the_shortest_book_with_a_paragraph_on_each_line_keeps_its_chapters(
+    tmp_path: Path,
+) -> None:
+    text = (
+        "My Novel\nby Jane Doe\nChapter 1\nIt was a cold night. Nobody spoke.\n"
+        "Then the door opened.\nChapter 2\nMorning came at last.\n"
+    )
+
+    book = read_txt(_write(tmp_path, text))
+
+    assert titles_of(book) == ["", "Chapter 1", "Chapter 2"]
+    assert paragraphs_of(book) == [
+        ["My Novel", "by Jane Doe"],
+        ["It was a cold night. Nobody spoke.", "Then the door opened."],
+        ["Morning came at last."],
+    ]
+
+
+@pytest.mark.parametrize("indent", ["", "\t", "    ", "\u3000\u3000"])
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_a_file_with_a_paragraph_on_each_line_is_read_line_by_line(
+    tmp_path: Path, indent: str, newline: str
+) -> None:
+    """A word processor's plain-text export."""
+    text = newline.join(["My Novel", "by Jane Doe", *_story_lines(indent)]) + newline
+
+    book = read_txt(_write(tmp_path, text))
+
+    assert titles_of(book) == ["", *(title for title, _ in STORY)]
+    assert paragraphs_of(book)[1:] == [list(paragraphs) for _, paragraphs in STORY]
+    _assert_no_words_lost(text, book)
+
+
+def test_a_contents_list_in_a_file_with_a_paragraph_on_each_line_starts_no_chapters(
+    tmp_path: Path,
+) -> None:
+    listed = ["Contents", *(title for title, _ in STORY)]
+    text = "\n".join(["My Novel", *listed, *_story_lines()])
+
+    book = read_txt(_write(tmp_path, text))
+
+    assert titles_of(book) == ["", "Contents", *(title for title, _ in STORY)]
+    _assert_no_words_lost(text, book)
+
+
+def test_verse_in_a_file_with_a_paragraph_on_each_line_changes_nothing(tmp_path: Path) -> None:
+    """Alice's Adventures in Wonderland, exported by a word processor: the Mouse's tail is set in
+    short lines that start in lowercase, but the lines around it are too long to be wrapped."""
+    tail = ["“Fury said to a", "mouse, That he", "met in the", "house.”"]
+    lines = [*_story_lines(), *_story_lines(), *_story_lines()]
+    lines[10:10] = tail
+    text = "\n".join(lines)
+
+    book = read_txt(_write(tmp_path, text))
+
+    assert titles_of(book) == [title for title, _ in STORY] * 3
+    assert sum(map(len, paragraphs_of(book))) == len(lines) - len(book.chapters)
+    _assert_no_words_lost(text, book)
+
+
+def test_indents_start_the_paragraphs_of_wrapped_text_with_no_blank_lines(tmp_path: Path) -> None:
+    text = "\n".join(["My Novel", "by Jane Doe", *_story_lines("    ", 60)])
+
+    book = read_txt(_write(tmp_path, text))
+
+    assert titles_of(book) == ["", *(title for title, _ in STORY)]
+    assert paragraphs_of(book)[1:] == [list(paragraphs) for _, paragraphs in STORY]
+    _assert_no_words_lost(text, book)
+
+
+@pytest.mark.parametrize("indent", ["", "    "])
+def test_an_epigraph_after_a_contents_list_with_no_blank_lines_is_read(
+    tmp_path: Path, indent: str
+) -> None:
+    """The Great Gatsby's opening: one paragraph of all of it would be left out as contents."""
+    opening = ["The Great Gatsby", "by F. Scott Fitzgerald", "Table of Contents", "I", "II", "III"]
+    epigraph = ["Once again to Zelda", "I must have you!"]
+    paragraphs = [indent + line for line in (*opening, *epigraph)]
+    for numeral in ("I", "II", "III"):
+        paragraphs.append(numeral)
+        for paragraph in (ALICE_1, ISHMAEL, ALICE_2, ALICE_1, ISHMAEL):
+            paragraphs.append("    " + _wrap(paragraph))
+    text = "\n".join(paragraphs)
+
+    book = read_txt(_write(tmp_path, text))
+
+    assert titles_of(book)[-3:] == ["I", "II", "III"]
+    assert _letters("".join(epigraph)) in _letters(_spoken(text, tmp_path))
+    _assert_no_words_lost(text, book)
+
+
+@pytest.mark.parametrize("indent", ["", "    "])
+@pytest.mark.parametrize(
+    "between",
+    [
+        ("For Anna",),
+        ("For Anna", "The Sea Is a Mirror of the Moon", "ILLUSTRATIONS", "The Mill at Night"),
+        ("BOOK ONE", "THE COMING OF THE NIGHT"),
+        ("The Tides at the Mill", "The river rises with every new moon."),
+    ],
+)
+@pytest.mark.parametrize("number", ["CHAPTER {}. ", "{}. "])
+def test_what_follows_a_contents_list_with_no_blank_lines_is_read(
+    tmp_path: Path, indent: str, between: tuple[str, ...], number: str
+) -> None:
+    """No two blank lines in a row show where the list ends, so it ends at its last entry that
+    comes again."""
+    titles = [
+        number.format(numeral) + title
+        for numeral, title in (("I", "The Mill"), ("II", "The River"), ("III", "Night"))
+    ]
+    lines = ["The Old Mill", "by Jane Smith", "CONTENTS", *titles, "Epilogue"]
+    lines += [indent + line for line in between]
+    for title in (*titles, "Epilogue"):
+        lines.append(title)
+        lines += [
+            indent + _wrap(paragraph) if indent else paragraph
+            for paragraph in (ALICE_1, ISHMAEL, ALICE_2) * 5
+        ]
+    text = "\n".join(lines)
+
+    book = read_txt(_write(tmp_path, text))
+
+    contents = next(c for c in book.chapters if c.title == "CONTENTS")
+    assert contents.paragraphs == (" ".join([*titles, "Epilogue"]),)
+    assert [title for title in titles_of(book) if title in titles] == titles
+    assert _letters("".join(between)) in _letters(_spoken(text, tmp_path))
+    _assert_no_words_lost(text, book)
+
+
+def test_a_chapter_line_inside_an_indented_paragraph_is_text(tmp_path: Path) -> None:
+    lines = _story_lines("    ", 60)
+    at = lines.index("Chapter 3")
+    lines[at:at] = [
+        "    She put the book down on the bank, and then she read again",
+        "Chapter 2",
+        "of it, with the pictures, until the Rabbit came by her.",
+    ]
+
+    book = read_txt(_write(tmp_path, "\n".join(lines)))
+
+    assert titles_of(book) == [title for title, _ in STORY]
+    assert book.chapters[1].paragraphs[-1] == (
+        "She put the book down on the bank, and then she read again Chapter 2 of it, with the "
+        "pictures, until the Rabbit came by her."
+    )
+
+
+def test_wrapped_text_with_no_blank_lines_or_indents_is_one_paragraph(tmp_path: Path) -> None:
+    """Where its paragraphs start can't be told, so it isn't cut at every line."""
+    text = "\n".join(["My Novel", *_story_lines(width=60)])
+
+    book = read_txt(_write(tmp_path, text, "story.txt"))
+
+    assert titles_of(book) == ["story"]
+    assert paragraphs_of(book) == [[" ".join(text.split())]]
+
+
+def test_wrapped_text_with_blank_lines_is_not_cut_at_its_lines(tmp_path: Path) -> None:
+    text = "\n\n".join(
+        "\n\n".join([title, *(_wrap(paragraph) for paragraph in paragraphs)])
+        for title, paragraphs in STORY
+    )
+
+    book = read_txt(_write(tmp_path, text))
+
+    assert paragraphs_of(book) == [list(paragraphs) for _, paragraphs in STORY]
+
+
+# --- Contents lists whose entries aren't lines that read as headings ---------------------------
+
+# Around the World in Eighty Days: some of its titles are over 100 characters.
+LONG_TITLES = (
+    "IN WHICH PHILEAS FOGG AND PASSEPARTOUT ACCEPT EACH OTHER, THE ONE AS MASTER, THE OTHER AS MAN",
+    "IN WHICH PASSEPARTOUT IS CONVINCED THAT HE HAS AT LAST FOUND HIS IDEAL",
+    "IN WHICH A CONVERSATION TAKES PLACE WHICH SEEMS LIKELY TO COST PHILEAS FOGG DEAR",
+    "IN WHICH PHILEAS FOGG ASTOUNDS PASSEPARTOUT, HIS SERVANT",
+)
+NUMERALS = ("I", "II", "III", "IV")
+TEXTS = (ALICE_1, ALICE_2, ALICE_3, ISHMAEL)
+
+
+def _listed_book(entries: str, titles: Sequence[str], opening: str = "") -> str:
+    """A book laid out as Project Gutenberg's are: a contents list, then its chapters."""
+    chapters = "\n\n\n\n\n".join(
+        f"CHAPTER {numeral}.\n{_wrap(title, 72)}\n\n\n{_wrap(text, 72)}\n\n{_wrap(ALICE_2, 72)}"
+        for numeral, title, text in zip(NUMERALS, titles, TEXTS, strict=True)
+    )
+    return (
+        f"The Old Mill\n\nby Jane Smith\n\n\nContents\n\n{entries}\n\n\n\n\n{opening}{chapters}\n"
+    )
+
+
+def _entries(titles: Sequence[str], start: str = " CHAPTER {}. ") -> str:
+    return "\n".join(
+        start.format(numeral) + title for numeral, title in zip(NUMERALS, titles, strict=True)
+    )
+
+
+def _is_left_out(text: str, tmp_path: Path) -> None:
+    """The list is contents, and all after it is a chapter that is read."""
+    book = read_txt(_write(tmp_path, text))
+    result = clean(book)
+
+    assert titles_of(book)[:3] == ["", "Contents", "CHAPTER I."]
+    assert titles_of(book)[-1] == "CHAPTER IV."
+    assert result.matter == (Matter.FRONT, Matter.CONTENTS, None, None, None, None)
+    _assert_no_words_lost(text, book)
+    spoken = _letters(_spoken(text, tmp_path))
+    assert spoken == _letters(text[text.index("\n\n\n\n\n") :])
+
+
+@pytest.mark.parametrize("long", [(0,), (1,), (3,), (0, 3), (0, 1, 2, 3)])
+def test_a_contents_list_with_long_entries_is_left_out(
+    tmp_path: Path, long: tuple[int, ...]
+) -> None:
+    more = ", TOGETHER WITH ALL THAT CAME OF IT IN THE END"
+    titles = [title[:50].rsplit(" ", 1)[0] for title in LONG_TITLES]
+    titles = [LONG_TITLES[i] + more if i in long else title for i, title in enumerate(titles)]
+    text = _listed_book(_entries(titles), titles)
+    assert [len(line) > 100 for line in text.split("\n") if line.startswith(" ")] == [
+        i in long for i in range(4)
+    ]
+
+    _is_left_out(text, tmp_path)
+
+
+@pytest.mark.parametrize("start", ["{:<9}", "{}. ", "CHAPTER {}.\u00a0 \u00a0 ", "Chapter {} "])
+def test_a_contents_list_of_other_numbers_is_left_out(tmp_path: Path, start: str) -> None:
+    """Oliver Twist's list is bare numerals, and The Pickwick Papers' has no-break spaces."""
+    _is_left_out(_listed_book(_entries(LONG_TITLES, start), LONG_TITLES), tmp_path)
+
+
+def test_a_contents_list_wrapped_under_its_numbers_is_left_out(tmp_path: Path) -> None:
+    entries = "\n".join(
+        f"{numeral:<9}{_wrap(title, 50)}".replace("\n", "\n         ")
+        for numeral, title in zip(NUMERALS, LONG_TITLES, strict=True)
+    )
+
+    _is_left_out(_listed_book(entries, LONG_TITLES), tmp_path)
+
+
+def test_a_contents_list_run_together_is_left_out(tmp_path: Path) -> None:
+    """The Pickwick Papers' second list."""
+    entries = " ".join(f"{i}. {title.title()}" for i, title in enumerate(LONG_TITLES, 1))
+
+    _is_left_out(_listed_book(_wrap(entries, 72), LONG_TITLES), tmp_path)
+
+
+def test_a_contents_list_with_titles_around_its_chapters_is_left_out(tmp_path: Path) -> None:
+    """The Prince's list: titles without numbers, one right above "CHAPTER I.", a chapter whose
+    title differs a little, and a last title cut short."""
+    listed = [*LONG_TITLES[:3], "IN WHICH PHILEAS FOGG AT LAST ASTOUNDS PASSEPARTOUT, HIS SERVANT"]
+    given = [
+        *LONG_TITLES[:3],
+        "IN WHICH PHILEAS FOGG AT LAST ASTOUNDS JEAN PASSEPARTOUT, HIS SERVANT",
+    ]
+    entries = (
+        f" INTRODUCTION\n YOUTH, 1-25\n\n THE MILL\n{_entries(listed)}\n\n"
+        " A DESCRIPTION OF THE MILL AND ALL THAT"
+    )
+    opening = f"INTRODUCTION\n\n{ALICE_1}\n\nYOUTH — 1-25\n\n{ALICE_3}\n\n\nTHE MILL\n\n\n"
+    end = f"\n\nA DESCRIPTION OF THE MILL AND ALL THAT\nBELONGED TO IT\n\n{ISHMAEL}\n"
+    text = _listed_book(entries, given, opening) + end
+
+    book = read_txt(_write(tmp_path, text))
+
+    assert titles_of(book)[:4] == ["", "Contents", "", "CHAPTER I."]
+    assert clean(book).matter[:4] == (Matter.FRONT, Matter.CONTENTS, None, None)
+    _assert_no_words_lost(text, book)
+    spoken = _letters(_spoken(text, tmp_path))
+    assert spoken == _letters(text[text.index("\n\n\n\n\n") :])
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [
+        _entries([*LONG_TITLES[:3], "IN WHICH NOTHING THE BOOK SAYS LATER IS PROMISED"], "{:<9}"),
+        _entries(LONG_TITLES, "{:<9}").replace("II  ", "II  \n  A line of the author's own.\n", 1),
+        _entries(LONG_TITLES, "{:<9}") + "\nand a last word that comes nowhere else",
+        _entries(LONG_TITLES[::-1], "{:<9}"),
+        _entries([f"{title} AND MORE THAT IS NOT IN IT" for title in LONG_TITLES], "{:<9}"),
+    ],
+    ids=["another title", "a line between", "more after it", "another order", "longer titles"],
+)
+def test_a_contents_list_that_doesnt_all_come_again_is_not_called_one(
+    tmp_path: Path, entries: str
+) -> None:
+    """The reader leaves it in the opening section, as printed: it isn't called contents."""
+    text = _listed_book(entries, LONG_TITLES)
+
+    book = read_txt(_write(tmp_path, text))
+
+    assert titles_of(book) == ["", *(f"CHAPTER {numeral}." for numeral in NUMERALS)]
+    _assert_no_words_lost(text, book)
+
+
+def test_a_list_of_long_entries_with_no_chapters_after_it_is_read(tmp_path: Path) -> None:
+    entries = _entries([f"{title}, {LONG_TITLES[1]}" for title in LONG_TITLES])
+    text = f"The Old Mill\n\nContents\n\n{entries}\n\n\n\n{ALICE_1}\n\n{ALICE_2}\n"
+
+    assert _letters(text) in _letters(_spoken(text, tmp_path))
+
+
+def test_text_after_a_repeated_list_is_read(tmp_path: Path) -> None:
+    text = _listed_book(_entries(LONG_TITLES, "{:<9}") + "\n\nOnce again to Zelda.", LONG_TITLES)
+
+    assert "Once again to Zelda." in _spoken(text, tmp_path)
+    assert "IV IN WHICH" not in _spoken(text, tmp_path)
+
+
+def test_the_first_chapter_keeps_its_mark_after_a_list_that_starts_with_a_long_entry(
+    tmp_path: Path,
+) -> None:
+    """With no "Contents" line, or titles the chapters don't repeat, the list is read, but the
+    real "CHAPTER I." isn't taken for its last entry."""
+    entries = _entries([LONG_TITLES[0] * 2, "A Letter", "The Mill", "Home"])
+    text = _listed_book(entries, ["", "", "", ""]).replace("Contents\n", "")
+
+    book = read_txt(_write(tmp_path, text))
+
+    assert titles_of(book)[-4:] == [f"CHAPTER {numeral}." for numeral in NUMERALS]
+    _assert_no_words_lost(text, book)
+
+
+@pytest.mark.parametrize(
+    ("text", "encoding"),
+    [
+        ("第一章\n\n很久很久以前，有一个小村庄。\n", "gbk"),
+        ("Глава 1\n\nВсе счастливые семьи похожи друг на друга.\n", "cp1251"),
+        ("第一章\n\n吾輩は猫である。名前はまだ無い。\n", "cp932"),
+    ],
+)
+def test_a_file_in_an_encoding_that_cant_be_told_is_refused(
+    tmp_path: Path, text: str, encoding: str
+) -> None:
+    with pytest.raises(InvalidEbookError, match=r"book\.txt is in a text encoding .* UTF-8"):
+        read_txt(_write(tmp_path, text.encode(encoding)))
+    _assert_no_words_lost("book" + text, read_txt(_write(tmp_path, text)))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "« Où étaient les élèves ? » L’été, à Noël, là-bas… Ça a été très gênant.",
+        "„Übermütig,“ sagte er. Größe, Süße, Mädchen – für die Öffnung müßte ich früh auf.",
+        "Mörður hét maður er kallaður var gígja. Hann var sonur Sighvats hins rauða.",
+        "Été",
+    ],
+)
+def test_western_books_in_windows_1252_are_read(tmp_path: Path, text: str) -> None:
+    book = read_txt(_write(tmp_path, text.encode("cp1252")))
+
+    assert paragraphs_of(book) == [[text]]

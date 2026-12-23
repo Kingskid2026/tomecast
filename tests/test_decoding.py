@@ -5,7 +5,14 @@ import codecs
 import pytest
 
 from tomecast.book import MARKER_END, MARKER_START
-from tomecast.readers._decoding import decode_markup, decode_text, readable_text
+from tomecast.readers._decoding import (
+    UnknownEncodingError,
+    decode_markup,
+    decode_text,
+    readable_text,
+)
+
+ALICE = "“Curiouser and curiouser!” cried Alice (she was so much surprised)."
 
 
 def test_windows_1252_punctuation_and_its_undefined_bytes() -> None:
@@ -123,3 +130,61 @@ def test_readable_text_removes_the_footnote_marker_characters_and_nothing_else()
     text = f"The scribe wrote {MARKER_START}every word{MARKER_END} here."
 
     assert readable_text(text) == "The scribe wrote every word here."
+
+
+# --- Old encodings other than Windows-1252 -----------------------------------------------------
+
+# Public-domain openings: Journey to the West, Anna Karenina, and I Am a Cat.
+CHINESE = "诗曰：混沌未分天地乱，茫茫渺渺无人见。自从盘古破鸿蒙，开辟从兹清浊辨。"
+TAIWANESE = "詩曰：混沌未分天地亂，茫茫渺渺無人見。自從盤古破鴻濛，開闢從茲清濁辨。"
+RUSSIAN = (
+    "Глава 1\n\nВсе счастливые семьи похожи друг на друга, каждая несчастливая семья несчастлива."
+)
+JAPANESE = "吾輩は猫である。名前はまだ無い。どこで生れたかとんと見当がつかぬ。"
+
+
+@pytest.mark.parametrize(
+    ("text", "encoding"),
+    [
+        (CHINESE, "gbk"),
+        (TAIWANESE, "big5"),
+        (RUSSIAN, "cp1251"),
+        (RUSSIAN, "koi8-r"),
+        (RUSSIAN, "cp866"),
+        (JAPANESE, "cp932"),
+        (JAPANESE, "euc_jp"),
+        ("나는 고양이다. 이름은 아직 없다. 어디서 태어났는지 도무지 모른다.", "cp949"),
+        ("Όλες οι ευτυχισμένες οικογένειες μοιάζουν μεταξύ τους.", "cp1253"),
+    ],
+)
+def test_text_in_another_old_encoding_is_refused_not_read_as_junk(text: str, encoding: str) -> None:
+    # Windows-1252 decodes every byte, so these would be read as lines of accented letters.
+    with pytest.raises(UnknownEncodingError):
+        decode_text(text.encode(encoding))
+    # A long English header doesn't hide it.
+    with pytest.raises(UnknownEncodingError):
+        decode_text(b"This eBook is for the use of anyone anywhere.\n" * 5 + text.encode(encoding))
+    assert decode_text(text.encode()) == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # Hugo, Goethe, the Njáls saga and Cervantes, and the letters Icelandic adds.
+        "« Où étaient les élèves ? » L’été, à Noël, là-bas… Ça a été très gênant, œuvre à façon.",
+        "„Übermütig,“ sagte er. Größe, Süße, Mädchen – für die Öffnung müßte ich früh aufstehen.",
+        "Mörður hét maður er kallaður var gígja. Hann var sonur Sighvats hins rauða. Þá mælti hún.",
+        "¿Qué? ¡Señor! En un lugar de la Mancha, de cuyo nombre no quiero acordarme, vivía él.",
+        "ÉTÉ\n\nÀ Noël",
+        "Été",
+        "À É È Ù Ç",
+        "He wrote the letters À Á Â Ã Ä Å Æ Ç È É on the board, and she copied every one of them.",
+        # A table drawn with DOS box characters, which are "ÚÄÄÂÄÄ¿" in Windows-1252.
+        "ÚÄÄÄÄÄÄÂÄÄÄÄÄÄÂÄÄÄÄÄÄ¿\n³ Name ³ Age  ³ Town ³\nÀÄÄÄÄÄÄÁÄÄÄÄÄÄÁÄÄÄÄÄÄÙ",
+    ],
+)
+def test_western_text_is_still_windows_1252(text: str) -> None:
+    data = text.encode("cp1252")
+
+    assert decode_text(data) == text
+    assert decode_text(f"{ALICE}\n\n".encode("cp1252") * 3 + data).endswith(text)

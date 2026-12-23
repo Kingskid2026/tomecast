@@ -54,7 +54,7 @@ from tomecast.book import MARKER_END, MARKER_START, Block, Book, Cover, RawChapt
 from tomecast.chunking import normalize_whitespace
 from tomecast.cleanup import CleanupOptions, clean
 from tomecast.readers import _markup
-from tomecast.readers._decoding import decode_text, readable_text
+from tomecast.readers._decoding import UnknownEncodingError, decode_text, readable_text
 from tomecast.readers._markup import (
     DocumentWalker,
     MarkupBudget,
@@ -730,9 +730,15 @@ class _Reader:
                     level = block.heading_level
                     yield _Paragraph(f"heading {level}" if level else "", block.text)
         elif kind == "text":
-            for text in _plain_text_paragraphs(
-                readable_text(decode_text(self._blob(part, xml=False)))
-            ):
+            try:
+                imported = decode_text(self._blob(part, xml=False))
+            except UnknownEncodingError as error:
+                raise InvalidEbookError(
+                    f"{self._name} has text imported from another file, in a text encoding "
+                    "Tomecast can't read. Open it in Word and save it as a new DOCX, which "
+                    "makes the imported text part of the document."
+                ) from error
+            for text in _plain_text_paragraphs(readable_text(imported)):
                 yield _Paragraph("", text)
         else:
             raise InvalidEbookError(
