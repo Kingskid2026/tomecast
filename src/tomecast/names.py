@@ -80,7 +80,7 @@ def find_names(
     pronunciation fix. The most frequent come first.
     """
     ordinary = common if common is not None else common_words()
-    skipped = {speakable(word).lower() for word in skip}
+    skipped = {_straight(speakable(word).lower()) for word in skip}
     capitalised: Counter[str] = Counter()
     mid_sentence: Counter[str] = Counter()
     lowercase: set[str] = set()
@@ -114,9 +114,14 @@ def find_names(
         and mid_sentence[word] > 0  # a word only ever seen after a full stop is just a word
         and word.lower() not in ordinary
         and word.lower() not in lowercase
-        and word.lower() not in skipped
+        and _straight(word.lower()) not in skipped
     ]
     return sorted(names, key=lambda name: (-name.count, name.word))
+
+
+def _straight(word: str) -> str:
+    """``word`` with straight apostrophes: a fix for "O'Brien" covers "O\u2019Brien"."""
+    return word.replace("\u2019", "'")
 
 
 def _abbreviations_said_in_full(paragraph: str) -> set[int]:

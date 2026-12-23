@@ -138,6 +138,21 @@ def speakable(text: str) -> str:
 ZERO_WIDTH = "\u200b\u200c\u200d\u2060\ufeff"
 _ZERO_WIDTH = re.compile(f"[{ZERO_WIDTH}]+")
 
+# Those of them that only ever say "no line break here": the word joiner, and the byte-order mark
+# in its old use. The others also shape a script's letters or join an emoji, so they stay.
+_WORD_JOINERS = re.compile("[\u2060\ufeff]+")
+
+
+def without_word_joiners(text: str) -> str:
+    """``text`` without U+2060 and U+FEFF, which have no width and no sound: Standard Ebooks put
+    them around a dash ("1914\u2060\u2013\u20601918"). :func:`normalised` has taken out those
+    between two letters, and eSpeak reads the rest the same without them, so no two words are
+    joined that it reads apart. A text with nothing else in it is left as it is, so it stays a
+    pause, and is not an empty paragraph."""
+    found = _WORD_JOINERS.sub("", text)
+    return found if found.strip() else text
+
+
 # Compatibility letters and digits eSpeak NG reads out by code or not at all, made plain
 # (NFKC): (decomposition kind, first, last). Only those whose plain form is letters or digits
 # count, so fullwidth punctuation (！，？), which ends a sentence in Chinese, stays.

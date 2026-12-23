@@ -222,6 +222,21 @@ _MONTH_FIRST = re.compile(
     rf"\b(?P<month>{_MONTH_FULL}|(?:{_MONTH_SHORT})\b\.?)\s+(?P<day>\d{{1,2}})"
     rf"(?:st|nd|rd|th)?\b(?![:\d]|[.,]\d)(?:,?\s+(?P<year>\d{{4}})\b(?![,.]\d))?"
 )
+# Two days right after their month: "July 1-3, 1863", "June 5\u20136", "July 1 to 3". The dash may
+# be an em dash, which is how a typed "--" gets here ("Sept. 19--20, 1881").
+_MONTH_DAY_RANGE = re.compile(
+    rf"\b(?P<month>{_MONTH_FULL}|(?:{_MONTH_SHORT})\b\.?)\s+(?P<first>\d{{1,2}})(?:st|nd|rd|th)?"
+    r"(?P<join>\s?[-\u2013\u2014]\s?|\s+(?:to|through|till|until|and|or|&)\s+)"
+    r"(?P<last>\d{1,2})(?:st|nd|rd|th)?\b(?![/\d]|[.,:]\d|\s?[-\u2013\u2014]\s?\d)"
+    r"(?P<year_part>,?\s+(?P<year>1\d{3}|20\d\d)\b(?![,.]\d|[:/]))?"
+)
+# With no year, what shows that the second number of "July 1 - 3" or "July 1 to 3" is a day too:
+# the end, punctuation, or one of these words after it ("July 1 to 3 the fleet").
+_NOTHING_COUNTED = re.compile(
+    r"\s*(?:$|[.,;:!?)\]\"'\u201d\u2019](?!\d))"
+    r"|\s+(?:the|he|she|it|they|we|you|was|were|is|are|had|has|when|while|at|by|on|inclusive)\b"
+)
+_COUNTED = re.compile(r"\s?[%\u00b0$\u00a3\u20ac]")
 # Older books put a comma between them: "In July, 1776".
 _MONTH_YEAR = re.compile(
     rf"\b(?P<month>{_MONTH_FULL}|(?:{_MONTH_SHORT})\b\.?)(?P<gap>,?\s+)(?P<year>\d{{4}})\b"
@@ -369,6 +384,32 @@ def _spoken_day_list(days: str, last: int, last_suffixed: bool) -> str | None:
     return "".join(spoken)
 
 
+def _is_day_range(match: re.Match[str], *, dated: bool) -> bool:
+    """Whether the two numbers after a month (:data:`_MONTH_DAY_RANGE`) are both days: "July
+    1-3". ``dated`` says a year follows them, and then they are if they can be. Without one, a
+    count or a time may come after the first day ("On May 1 - 3 men came", "July 1-3 p.m."),
+    and "July 1 and 2" and "July 1\u20142" may be more than a date, so those are left alone."""
+    if not 1 <= int(match["first"]) < int(match["last"]) <= 31:
+        return False
+    if dated:
+        return True
+    text, end = match.string, match.end("last")
+    if match["join"] in _DASHES:  # joined to both: only a count or a time isn't a day
+        return not (
+            _next_word(text, end) in _QUANTITY_WORDS
+            or _MERIDIEM_AFTER.match(text, end)
+            or _COUNTED.match(text, end)
+            or (
+                (unit := _ABBREVIATED_UNIT_AFTER.match(text, end)) is not None
+                and _is_unit(unit, match["last"], match.start("last"))
+            )
+        )
+    join = match["join"].strip()
+    return join not in ("\u2014", "and", "or", "&") and (
+        _NOTHING_COUNTED.match(text, end) is not None
+    )
+
+
 def _iso_dates(text: str) -> str:
     def replace(match: re.Match[str]) -> str:
         y, m, d = (int(g) for g in match.groups())
@@ -381,6 +422,20 @@ def _iso_dates(text: str) -> str:
 
 
 def _dates(text: str) -> str:
+    def month_range(match: re.Match[str]) -> str:
+        # "July 1-3, 1500 men": the number after the days is a count, not their year.
+        counted = _next_word(match.string, match.end()) in _QUANTITY_WORDS
+        dated = match["year"] is not None and not counted
+        if not _is_day_range(match, dated=dated):
+            return match.group(0)  # "May 40-50": read as before, by the rules below
+        month = MONTHS[_month_number(match["month"]) - 1]
+        join = match["join"]
+        join = join if any(c.isalnum() or c == "&" for c in join) else " to "
+        spoken = f"{month} {ordinal(int(match['first']))}{join}{ordinal(int(match['last']))}"
+        if dated:
+            return f"{spoken}, {_year_text(match['year'])}"
+        return spoken + (match["year_part"] or "")
+
     def month_first(match: re.Match[str]) -> str:
         day = int(match["day"])
         if not _valid_day(day):
@@ -432,6 +487,7 @@ def _dates(text: str) -> str:
         return f"{match['lead']}{MONTHS[_month_number(match['month']) - 1]}."
 
     text = _DAY_FIRST.sub(day_first, text)
+    text = _MONTH_DAY_RANGE.sub(month_range, text)
     text = _MONTH_FIRST.sub(month_first, text)
     text = _MONTH_YEAR.sub(month_year, text)
     return _BARE_MONTH.sub(bare_month, text)
@@ -1499,8 +1555,201 @@ def _before_a_word(match: re.Match[str], spoken: str) -> str:
     return f"{spoken} " if joined else spoken
 
 
+# "MS." and "Ms." are also "manuscript", in notes and older books ("the Bannatyne MS., the
+# Auchinleck MS.", "a Ms. of Mirchond"), and "MSS." and "Mss." "manuscripts". In capitals it is
+# the title only before a name in capitals ("MS. SMITH"). What isn't clearly either stays as
+# written in capitals ("She has MS. It is": a disease), and the title in small letters, as before.
+_MANUSCRIPT = re.compile(r"\b(?P<abbr>MSS|Mss|MS|Ms)\.")
+_AFTER_MANUSCRIPT = re.compile(
+    rf"(?P<gap>\s*[{re.escape(_OPENERS)}]*)(?P<word>[^\W\d_]+(?:['\u2019-][^\W\d_]+)*)(?P<dot>\.?)"
+)
+# The words of its own phrase before it: "the", "a Vatican", "the original", "the same".
+_ITS_PHRASE = re.compile(
+    r"\b(?P<lead>(?i:the|an?|this|that|these|those|his|her|my|your|our|their|its|some|any|no|every"
+    r"|each|another|one|two))\s+(?P<between>(?:[^\W\d_][\w'\u2019-]*\s+){0,2})$"
+)
+_POSSESSIVES = frozenset("his her my your our their".split())
+# Words that show those aren't one phrase ("the effects of MS.", "a Miss or Ms.") or that "Ms."
+# is spoken of as a title ("the title Ms.").
+_NOT_IN_ITS_PHRASE = frozenset(
+    (
+        "of in on at to by for from with without and or nor but is was are were has have had "
+        "title titles word words prefix honorific form term abbreviation called miss mrs mr dr"
+    ).split()
+)
+# Words that come after "Ms." for a manuscript and not for a woman: "Ms. history", "MS. Found in a
+# Bottle".
+_MANUSCRIPT_WORDS = frozenset(
+    (
+        "of found written preserved belonging containing "
+        "account annals book books catalogue chronicle chronicles codex collection collections "
+        "copies copy description diary extract extracts fragment fragments history journal "
+        "journals leaf leaves letter letters life lives note notes page pages poem poems "
+        "reading readings record records sermon sermons statutes text texts treatise treatises "
+        "translation translations version volume volumes"
+    ).split()
+)
+# And ones that do after "the" or "in" too: "a Ms. in the Vatican", "still extant in Ms. at".
+_AFTER_THE_MS = frozenset(
+    (
+        "in at from by is was are were has had which that where the as to with under now still "
+        "being may might must can could will would should"
+    ).split()
+)
+# "Ms. de Sta\u00ebl", "Ms. van Dyke".
+_NAME_PARTICLES = frozenset(
+    "de du des la le van von der den di da del della ten ter el al bin bint ibn af av zu".split()
+)
+# Names in capitals that no name is: "THE MS. WAS LOST", "MS. FOUND IN A BOTTLE".
+_NOT_A_NAME_IN_CAPITALS = _MANUSCRIPT_WORDS | _AFTER_THE_MS | _SENTENCE_OPENERS
+# In the same paragraph, words that show a manuscript is meant, and ones that show "MS" is the
+# disease, a degree or a company.
+_ABOUT_WRITING = re.compile(
+    r"\b(?:(?i:manuscripts?|codex|codices|palimpsests?|parchments?|vellum|authors?|editors?"
+    r"|publish\w*|print(?:ed|ers?)|transcri\w+|read|wrote|written|writing|poems?|poets?|novels?"
+    r"|typewrit\w+|typed)|M[Ss][Ss])\b"
+)
+_ANOTHER_MS = re.compile(
+    r"\b(?:(?i:diseases?|diagnos\w+|sclerosis|symptoms?|patients?|doctors?|nurses?|treatments?"
+    r"|medications?|neurolog\w+|wheelchair|relaps\w+|lesions?|degrees?|software)|Mrs|Miss|MSS?(?!\.))\b"
+)
+# A shelf mark after it: "MS. Harley 2253", "MS. Bodl. 264", "MS. Cotton Vitellius A. xv".
+_SHELF_MARK = re.compile(r"\s+[A-Z][^\W\d_]*\.?(?:\s+[A-Z][^\W\d_]*\.?){0,2},?\s+(?:\d|[ivxlc]+\b)")
+_A_NAME_IN_CAPITALS = re.compile(
+    r"\s*(?:[^\W\d_a-z]\.\s?){0,3}(?P<name>[^\W\d_a-z][^\W\d_a-z'\u2019-]+)\b"
+)
+
+
+def _is_name_in_capitals(match: re.Match[str]) -> bool:
+    """Whether "MS." is the title of a name in capitals: "ASKED MS. SMITH", "MS. J. SMITH:". Not
+    after a word in small letters ("in MS. BODLEY 264"), unless it starts a sentence, or after
+    "THE"."""
+    text, start, end = match.string, match.start(), match.end()
+    found = _A_NAME_IN_CAPITALS.match(text, end)
+    if found is None or found["name"].lower() in _NOT_A_NAME_IN_CAPITALS:
+        return False
+    if _DIGIT_AFTER.match(text, found.end()):
+        return False
+    if _SENTENCE_START_BEFORE.search(text, max(0, start - 40), start) is not None:
+        return True
+    found = _WORD_BEFORE_ABBREVIATION.search(text, max(0, start - 40), start)
+    before = found.group(1) if found else ""
+    return before == before.upper() and before not in ("THE", "THIS", "THAT", "A", "AN")
+
+
+def _manuscript_phrase(text: str, start: int) -> re.Match[str] | None:
+    """The words before an "MS." that starts at ``start``, if they show it is a thing: "the",
+    "a Vatican", "this curious"."""
+    found = _ITS_PHRASE.search(text, max(0, start - 60), start)
+    if found is None:
+        return None
+    between = found["between"].lower().split()
+    return None if _NOT_IN_ITS_PHRASE.intersection(between) else found
+
+
+def _ends_after_manuscript(text: str, end: int) -> str:
+    """The full stop of an "MS." that ends at ``end``, where it ends its sentence too: at the
+    end, or before an ordinary word with a capital ("your MS. It is good"), but not before a
+    name or a shelf mark ("the MS. Harley 2253")."""
+    stop = _sentence_end_period(text, end)
+    word = _AFTER_MANUSCRIPT.match(text, end)
+    if not stop or word is None:
+        return stop
+    if _SHELF_MARK.match(text, end) and not _sentence_opener_after(text, end):
+        return ""
+    return "." if word["word"].lower() in ordinary_words() else ""
+
+
+def _manuscripts(text: str) -> str:
+    """ "MS." and "Ms." as "manuscript" where they clearly are, and "MSS." as "manuscripts". A
+    title is left for :func:`_titles`, and so is an "MS." that isn't clear, which stays as it is."""
+
+    def replace(match: re.Match[str]) -> str:
+        abbr = match["abbr"]
+        end = match.end()
+        if abbr.upper() == "MSS":
+            # Always, but where its full stop may be the sentence's and "MSS" is an acronym here.
+            clear = not text[end : end + 1].isalnum() and not (
+                acronym and _sentence_end_period(text, end)
+            )
+        else:
+            clear = _is_manuscript(match, writing=writing, another=another)
+        if not clear:
+            return match.group(0)
+        spoken = "manuscripts" if abbr.upper() == "MSS" else "manuscript"
+        if _SENTENCE_START_BEFORE.search(text, max(0, match.start() - 40), match.start()):
+            spoken = spoken.capitalize()  # "MS. Found in a Bottle"
+        found = _AFTER_MANUSCRIPT.match(text, end)
+        if found is not None and found["word"].lower() in _MANUSCRIPT_WORDS:
+            return spoken  # "the Ms. Chronicle of Tabary": no sentence ends there
+        return spoken + _ends_after_manuscript(text, end)
+
+    if _MANUSCRIPT.search(text) is None:
+        return text
+    # Once for the paragraph, however many it has.
+    writing = _ABOUT_WRITING.search(text) is not None
+    another = _ANOTHER_MS.search(text) is not None
+    acronym = re.search(r"\bMSS\b(?!\.)", text) is not None
+    return _MANUSCRIPT.sub(replace, text)
+
+
+def _is_manuscript(match: re.Match[str], *, writing: bool, another: bool) -> bool:
+    """Whether "MS." or "Ms." is clearly "manuscript". ``writing`` says the paragraph is about
+    writing (:data:`_ABOUT_WRITING`), and ``another`` that "MS" may be something else in it
+    (:data:`_ANOTHER_MS`)."""
+    text, start, end = match.string, match.start(), match.end()
+    before = text[max(0, start - 12) : start].rstrip(" ")
+    capitals = match["abbr"] == "MS"
+    if text[end : end + 1].isalnum() or text[end : end + 1] in tuple("-\u2010\u2011."):
+        return False
+    if before[-1:].isdigit() or _word_before(text, start) == "an":
+        return False  # "5 MS." (milliseconds), "an MS." (said as letters)
+    if capitals and _is_name_in_capitals(match):
+        return False
+    phrase = _manuscript_phrase(text, start)
+    found = _AFTER_MANUSCRIPT.match(text, end)
+    if capitals and before[-1:] == "," and phrase is None:
+        return False  # "Jackson, MS. 39201", "M.A., MS."
+    if _DIGIT_AFTER.match(text, end):
+        return capitals or phrase is not None  # "See MS. 12."
+    # "the Florentine Ms. (l. ii": a bracket is punctuation, whatever is in it.
+    word = found["word"] if found is not None and "(" not in found["gap"] else ""
+    if word and word[0].islower():
+        if capitals:
+            return word != "degree"
+        if word in _NAME_PARTICLES or word.startswith(("d'", "d\u2019", "l'", "l\u2019")):
+            return False
+        if word in _MANUSCRIPT_WORDS:
+            return True  # "Ms. history"
+        if phrase is None:
+            return word in _AFTER_THE_MS and before.endswith(" in")  # "extant in Ms. at"
+        if word in {"and", "or", "but"}:  # not "the Ms. and Mr. Jones"
+            return not _after_is_capital(text, found.end() if found else end)
+        return word in _AFTER_THE_MS or word.endswith(("ed", "s"))  # not "a Ms. magazine"
+    if not word and not _sentence_end_period(text, end):
+        # Punctuation: "a MS., and", "the Florentine Ms. (l. ii"; not "(MS.)" or "Mrs., Ms., or".
+        return phrase is not None or (capitals and before[-1:] != "(")
+    # Its full stop may end the sentence, or a name or a title may come after it.
+    if word.lower() in _MANUSCRIPT_WORDS:
+        opens = _SENTENCE_START_BEFORE.search(text, max(0, start - 40), start) is not None
+        return phrase is not None or (capitals and opens)
+    if capitals and _SHELF_MARK.match(text, end) and not _sentence_opener_after(text, end):
+        return word.lower() not in ordinary_words() or phrase is not None
+    if another:
+        return False
+    if word and not _sentence_opener_after(text, end):
+        return capitals and writing  # "the Wardour MS. Letters lay": no opener, so be sure
+    if phrase is None:
+        return capitals and writing
+    return writing or (
+        phrase["lead"].lower() not in _POSSESSIVES and word.lower() not in {"an", "so"}
+    )
+
+
 def _titles(text: str) -> str:
     def replace(match: re.Match[str]) -> str:
+        if match["abbr"] == "MS" and not _is_name_in_capitals(match):
+            return match.group(0)  # "She has MS. It is": letters, and no title
         return _before_a_word(match, title(match))
 
     def title(match: re.Match[str]) -> str:
@@ -1612,11 +1861,65 @@ _REFERENCES = (
     (re.compile(r"\b[Vv]ol\.\s?(?=\d)"), "volume "),
     (re.compile(r"\b[Cc]hap\.\s?(?=\d)"), "chapter "),
     (re.compile(r"(?<![\w.])ch\.\s?(?=\d)"), "chapter "),
-    (re.compile(r"(?<![\w.])(?:ca|c)\.\s?(?=\d{3,4}\b)"), "circa "),
+    (re.compile(r"(?<![\w.])ca\.\s?(?=\d{3,4}\b)"), "circa "),
 )
+# "c." before a number is "circa" where the number may be a year ("c. 1850", "(c. 800)"), and
+# stays as written where it cites a chapter ("l. ii. c. 117", "19 & 20 Vict. c. 120"). No chapter
+# has four digits, so only three can be one. Not after "&": "legacies, &c. 2744" is "et cetera".
+_CIRCA = re.compile(r"(?<![\w.&])(?<!&\s)c\.\s?(?=(?P<number>\d{3,4})\b)")
+_AN_ERA_AFTER = re.compile(
+    r"\d{3}(?:\s?[-\u2013\u2014]\s?\d{1,4})?,?\s?(?:B\.?\s?C|A\.?\s?D|C\.?\s?E)\b"
+)
+# A citation goes on, or closes its bracket after a mark: "c. 131, p. 355", "c. 106, 107.)",
+# "(c. 281.)", "c. 192, &c.".
+_CITATION_AFTER = re.compile(
+    r"\d{3}(?:\s?[-\u2013\u2014]\s?\d{1,3})?(?:[.,;]+\)|[,;]\s*(?:\d{1,3}\b(?!,\d)|pp?\.|&c))"
+)
+# What cites comes before it: a numeral with its full stop, or a small one ("i. c. 289", "book ii,
+# c. 104"), an abbreviation ("Vict.", "Orat. Parent.", "lib."), or a number and a mark ("l. 12, c.
+# 104"). Not "b.", "d.", "fl." and "r.", which come before a year (_BEFORE_A_YEAR).
+_CITATION_BEFORE = re.compile(
+    r"(?:(?<![^\W\d_])(?P<small>[ivxl]+)[.,]*|(?<![^\W\d_])(?P<word>[^\W\d_]+)\.,?"
+    r"|(?<![\d,])\d{1,3}[.,])\s*$"
+)
+_BEFORE_A_YEAR = frozenset("b d fl r m bur bap ob est".split())
+_REIGNS = frozenset("vict geo will wm ann anne car jac eliz hen edw ric phil mar".split())
+# An author named after a quotation, or on a line of its own: "the past.\u201d--Petronius, c. 128."
+_AUTHOR_BEFORE = re.compile(
+    rf"(?:^|--|\u2014|[{re.escape(_CLOSERS)}]\s|[.!?]\s)\s*[A-Z][^\W\d_]+,\s*$"
+)
+_NOTHING_AFTER_THREE_DIGITS = re.compile(rf"\d{{3}}[.\s{re.escape(_CLOSERS)}]*$")
+
+
+def _circa(match: re.Match[str]) -> str:
+    text, start = match.string, match.start()
+    at = match.end()  # where the number starts
+    if len(match["number"]) == 4 or _AN_ERA_AFTER.match(text, at):
+        return "circa "
+    if _CITATION_AFTER.match(text, at) or (
+        _NOTHING_AFTER_THREE_DIGITS.match(text, at)
+        and _AUTHOR_BEFORE.search(text, max(0, start - 40), start)
+    ):
+        return match.group(0)
+    before = _CITATION_BEFORE.search(text, max(0, start - 40), start)
+    if before is None:
+        return "circa "
+    if before["small"]:
+        return match.group(0)
+    if before["word"] is None:  # "group 12, c. 300 people" is no citation
+        return "circa " if _NEXT_WORD.match(text, at + 3) else match.group(0)
+    word = before["word"].lower()
+    if word in _BEFORE_A_YEAR:
+        return "circa "
+    numeral = before["word"].isupper() and _ROMAN_WORD.fullmatch(before["word"]) is not None
+    if numeral or word in _REIGNS or word in NOT_SENTENCE_ENDS:
+        return match.group(0)
+    # A full stop after an ordinary word ends a sentence, and cites nothing.
+    return "circa " if len(word) > 2 and word in ordinary_words() else match.group(0)
 
 
 def _latin_and_references(text: str) -> str:
+    text = _CIRCA.sub(_circa, text)  # first, while what it stands beside is as written: "p. 5"
     for pattern, spoken in _REFERENCES:
         text = pattern.sub(spoken, text)
     for pattern, spoken, can_end in _LATIN:
@@ -2033,6 +2336,56 @@ def _after_determiner(text: str, keyword_start: int) -> bool:
     return _before_word(before, len(before)).lower() in _DETERMINERS
 
 
+# "World War I" is a war's name, so its I is a number before a word too: "World War I began".
+_WORLD_WAR_BEFORE = re.compile(
+    r"(?:(?P<before>[\w'\u2019]+)\s+)?\b(?:World\s+[Ww]ar|WORLD\s+WAR)\s+$"
+)
+# Before these the war is "the First World War" or "the last World War", and the I the pronoun:
+# "In the First World War I served in France".
+_WAR_NAMED_ALREADY = frozenset(
+    (
+        "first second third fourth 1st 2nd 2d 3rd 3d 4th last late next great previous recent "
+        "present new another whole entire same"
+    ).split()
+)
+# After "the" either may be meant, since the first one was "the World War" until the second:
+# "After the World War I returned home", "the World War I veterans". There it is a number before
+# what the war's name describes, or in a list with the second.
+_THE_WORLD_WAR = frozenset("the this that these those which what whose every each any".split())
+_WORLD_WAR_THINGS = re.compile(
+    r"\s+(?:(?:and|or)\s+(?:World\s+War\s+)?II\b|(?i:"
+    r"aces?|air|aircraft|airmen|airplanes?|allies|ambulances?|armies|armistice|army|artillery|"
+    r"battles?|battlefields?|battleships?|bombs?|bonds?|bunkers?|campaigns?|casualties|"
+    r"cemeter(?:y|ies)|centenary|centennial|cruisers?|dead|diar(?:y|ies)|doughboys?|draft|"
+    r"effort|era|exhibits?|fighters?|films?|front|gas|generals?|generation|guns?|helmets?|"
+    r"hero(?:es)?|histor(?:y|ies|ian|ians)|letters|medals?|memorials?|military|monuments?|"
+    r"museum|navy|nurses?|officers?|period|pilots?|planes?|poems?|poets?|poetry|posters?|"
+    r"propaganda|recruits?|rifles?|service|shells?|ships?|soldiers?|song|songs|submarines?|"
+    r"tanks?|trench(?:es)?|troops|uniforms?|veterans?|weapons?|years)\b)"
+)
+
+
+def names_world_war_i(text: str, start: int) -> bool:
+    """Whether the "I" at ``start``, before a word, is the number of "World War I". The pronoun
+    comes there only after "the" or a war that is named already ("In the First World War I
+    served"). The no-word-lost check (tomecast.textprep) asks this too."""
+    before = _WORLD_WAR_BEFORE.search(text, max(0, start - 40), start)
+    if before is None or text[start : start + 1] != "I":
+        return False
+    end = start + 1
+    if _HYPHEN_INTO_WORD.match(text, end):
+        return True  # "World War I-era"
+    following = _WORD_AFTER.match(text, end)
+    if following is None:
+        return False  # for the rules below: "World War I." is a number like "Part I."
+    if following[1] in ("am", "have"):
+        return False  # "Ever since World War I have": a war "has"
+    word = (before["before"] or "").lower()
+    if word in _THE_WORLD_WAR:
+        return _WORLD_WAR_THINGS.match(text, end) is not None
+    return word not in _WAR_NAMED_ALREADY
+
+
 def _numbered_i(text: str, keyword_start: int, end: int) -> bool:
     """Whether the "I" ending at ``end``, right after the keyword at ``keyword_start``, is a
     number rather than the pronoun, which is left alone.
@@ -2085,6 +2438,8 @@ def _single_letter_kept(match: re.Match[str], keyword: str, numeral: str) -> boo
     not after a determiner.
     """
     text, end = match.string, match.end("num")
+    if names_world_war_i(text, match.start("num")):
+        return False  # "World War I began", "World War I-era"
     if _HYPHEN_INTO_WORD.match(text, end):
         return True  # "Letter V-shaped", "Day x-ray", a respelling "Book i-vahn"
     if not (keyword[:1].isupper() or keyword.endswith(".")):
@@ -3916,6 +4271,7 @@ _STEPS: tuple[Callable[[str], str], ...] = (
     _currency,
     _percentages,
     _units,
+    _manuscripts,  # before the titles, which say what is left of "Ms." as one
     _titles,
     _streets_and_saints,
     _latin_and_references,
@@ -3943,7 +4299,7 @@ EXPANDED_ABBREVIATIONS = frozenset(
     | {a.lower() for a in _MONTH_ABBREVIATIONS}
     | {
         "st", "etc", "cf", "viz", "approx", "vs", "c", "p", "pp", "no", "nos", "fig", "figs",
-        "vol", "vols", "ch", "chap", "ca",
+        "vol", "vols", "ch", "chap", "ca", "mss",
     }
 )  # fmt: skip
 

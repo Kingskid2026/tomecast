@@ -334,3 +334,24 @@ def test_a_fix_for_a_lowercase_entry_is_the_one_that_applies(folders: tuple[Path
     lists.set_for_name("Dinah", "DIE-nuh")  # changes that line, keeping its left side
     assert _global_text(data) == "dinah → DIE-nuh\n"
     assert _book_text(book) == BOOK_LIST
+
+
+def test_a_fix_covers_a_name_with_the_other_apostrophe(folders: tuple[Path, Path]) -> None:
+    book, data = folders
+    pronunciations.book_list_path(book).write_text("O'Brien → oh-BRY-en\n", encoding="utf-8")
+    lists = _lists(book, data)
+    assert lists.fix_for("O\u2019Brien") == Fix("O'Brien", "oh-BRY-en", "book")
+    lists.set_for_name("O\u2019Brien", "oh-BREE-en")  # changes that line, and adds no second one
+    assert _book_text(book) == "O'Brien → oh-BREE-en\n"
+    lists.set_for_name("O\u2019Brien", "")
+    assert lists.fix_for("O\u2019Brien") is None
+
+
+def test_the_fix_with_the_names_own_apostrophe_is_shown(folders: tuple[Path, Path]) -> None:
+    """The one the conversion uses, even where the other one is in the book's list."""
+    book, data = folders
+    pronunciations.book_list_path(book).write_text("O'Brien → straight\n", encoding="utf-8")
+    pronunciations.global_list_path(data).write_text("O\u2019Brien → curly\n", encoding="utf-8")
+    lists = _lists(book, data)
+    assert lists.fix_for("O\u2019Brien") == Fix("O\u2019Brien", "curly", "all")
+    assert lists.combined().apply("O\u2019Brien and O'Brien") == "Curly and Straight"
