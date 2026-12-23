@@ -122,7 +122,9 @@ NARROW_SHARE = 0.6  # boxes narrower than this share of the text width can be in
 
 @dataclass(frozen=True, slots=True)
 class Region:
-    """A box the layout model found, in PDF page coordinates (points, y going up)."""
+    """A box the layout model found, in PDF page coordinates (points, y going up). A page is
+    laid out with its boxes measured from the corner of the part that's shown, like its
+    characters (:meth:`HeronLayout.page_blocks`)."""
 
     label: Label
     score: float
@@ -734,7 +736,11 @@ class HeronLayout:
     ) -> list[_PageBlock] | None:
         started = time.perf_counter()
         try:
-            regions = self.detector.detect(page, width, height)
+            left, bottom = (float(value) for value in page.get_bbox()[:2])
+            regions = [  # given as drawn, but chars are measured from that corner
+                replace(r, x0=r.x0 - left, y0=r.y0 - bottom, x1=r.x1 - left, y1=r.y1 - bottom)
+                for r in self.detector.detect(page, width, height)
+            ]
             result = layout_page(chars, regions, index, width, height, left_out)
         except LayoutMismatch as error:
             self.fallbacks.append((index, str(error)))
