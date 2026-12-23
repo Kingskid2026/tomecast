@@ -2280,7 +2280,8 @@ def test_a_download_that_fails_partway_leaves_the_error_on_its_own_line(
     err = capsys.readouterr().err
     assert (
         "\r  Downloading test voice model: 50% of 2 MB\n"
-        "tomecast: error: test voice model failed its checksum check"
+        "tomecast: error: couldn't download test voice model from https://example.invalid/m.gguf: "
+        "only 1,000,000 of its 2,000,000 bytes arrived\n"
     ) in err
 
 
