@@ -532,7 +532,7 @@ def _read_document(
             raise InvalidEbookError(
                 f"{path.name} has more text than Tomecast can read (up to {MAX_CHARS:,} characters)"
             )
-    cropped = _settle_crops(document, path, pages)
+    cropped = _settle_crops(document, path, pages, cancelled)
 
     chars = sum(page.chars for page in pages)
     sideways = sum(page.sideways for page in pages)
@@ -1155,6 +1155,20 @@ def _reading_turn(textpage: Any, rotation: int, box: _Box) -> int:
     return 0 if as_drawn > as_shown else rotation
 
 
+def _text_as_drawn(page: Any) -> Any:
+    """The text of a page that's read as it's drawn, whatever its /Rotate says.
+
+    PDFium puts the pieces of a line in order from left to right as the page is shown. On a page
+    shown upside down that's backwards, so the lines fell apart, and whole paragraphs were taken
+    for tables and left out without a word."""
+    rotation = page.get_rotation()
+    page.set_rotation(0)
+    try:
+        return page.get_textpage()
+    finally:
+        page.set_rotation(rotation)
+
+
 def _standing(textpage: Any, rotation: int, box: _Box | None) -> tuple[int, int, int]:
     """How many characters a page has in ``box`` (anywhere, if it's None), and how many of
     them stand upright as the page is drawn, and turned ``rotation`` degrees clockwise."""
@@ -1289,7 +1303,9 @@ def _unmapped(textpage: Any, box: _Box | None) -> tuple[int, int, bool]:
     return len(flagged), len(flagged) + mapped, words
 
 
-def _settle_crops(document: Any, path: Path, pages: list[_Page]) -> list[int]:
+def _settle_crops(
+    document: Any, path: Path, pages: list[_Page], cancelled: IsCancelled | None = None
+) -> list[int]:
     """Decide on the text found outside the pages' boxes (``_Page.cropped``), once every page
     is read. Returns the pages (0-based) whose cropped text is left out and is nowhere else, for
     a warning.
@@ -1297,7 +1313,8 @@ def _settle_crops(document: Any, path: Path, pages: list[_Page]) -> list[int]:
     - Text another page shows is left out: a sheet of two pages split by cropping is listed
       twice, and each half holds the whole sheet's text. It's the same sheet if the text drawn
       on it is the same, all of it.
-    - Other text outside a crop box (a printer's line) is left out, and the page is named.
+    - Other text outside a crop box (a printer's line) is left out, and the page is named. So is
+      text off a page that's part of such a sheet: another page shows some of what it doesn't.
     - But if nothing would be left of the page's text, or the page has no crop box (the text is
       off its media box), the box can't be trusted: the page is read again, with all its text.
     """
@@ -1323,12 +1340,15 @@ def _settle_crops(document: Any, path: Path, pages: list[_Page]) -> list[int]:
         if not page.cropped:
             continue
         cropped = {id(char) for char in page.cropped}
-        counts = zip(page.sheet, shown[drawn(page)], strict=True)
-        if all(count for char, count in counts if id(char) in cropped):
+        together = zip(page.sheet, shown[drawn(page)], strict=True)
+        counts = [count for char, count in together if id(char) in cropped]
+        if all(counts):
             continue
-        if page.has_crop and page.read:
+        if any(counts) or (page.has_crop and page.read):
             named.append(page.index)
             continue
+        if cancelled is not None and cancelled():
+            raise Cancelled
         again = _open_page(document, page.index, path)
         try:
             _drop_crop(again)
@@ -2334,6 +2354,9 @@ def _read_page(
         rotation = _reading_turn(textpage, rotation, box)
         if not rotation:  # read as drawn
             width, height = drawn
+            if page.get_rotation():
+                textpage.close()
+                textpage = _text_as_drawn(page)
         chars, sideways = _page_chars(textpage, rotation, *drawn, private=private, turned=turned)
         turn = _shown(rotation, *drawn)
         if left or bottom:  # measure from the box's corner, turned as the characters are
@@ -2401,8 +2424,7 @@ def _use_layout(
     """Lay the pages out again with the AI pass (``layout``), but the pages read by OCR and
     those it leaves to the rules. A page read turned (a pdflscape landscape page) is the
     rules' too: the pass gives its boxes as the page is drawn, and the rules' characters are
-    turned with it. On a page whose box starts away from (0, 0), the characters are put back
-    where they're drawn while the pass reads it, to line up with its boxes."""
+    turned with it."""
     left_out = _left_out(document, pages, body)
     for page in pages:
         if page.scanned or page.rotation or not page.read:
@@ -2410,21 +2432,14 @@ def _use_layout(
         if cancelled is not None and cancelled():
             raise Cancelled
         drawn = _open_page(document, page.index, path)
-        _move(page.read, page.left, page.bottom)
+        drawn.set_rotation(0)  # it's read as drawn, so the model sees it that way too
         try:
             blocks = layout.page_blocks(
                 drawn, page.index, page.read, page.width, page.height, left_out[page.index]
             )
         finally:
             drawn.close()
-            _move(page.read, -page.left, -page.bottom)
         if blocks is not None:
-            for line in (line for block in blocks for line in block.lines):
-                parts: list[_Line | _Segment] = [line, *line.segments]
-                for part in parts:
-                    part.x0 -= page.left
-                    part.x1 -= page.left
-                    part.baseline -= page.bottom
             page.blocks, page.labelled, page.rules, page.lined = blocks, True, (), {}
 
 

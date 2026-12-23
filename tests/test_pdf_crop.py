@@ -28,6 +28,7 @@ from pdf_factory import (
 
 from tomecast.book import Book, Role
 from tomecast.cleanup import clean
+from tomecast.downloads import Cancelled
 from tomecast.readers import InvalidEbookError
 from tomecast.readers.errors import ScannedPdfError
 from tomecast.readers.pdf import read_pdf
@@ -151,6 +152,28 @@ def test_a_sheet_split_in_two_is_read_once(tmp_path: Path, box: str) -> None:
     assert paragraphs(book) == PARAGRAPHS
     assert layout(book) == layout(whole)
     assert book.warnings == ()  # nothing is lost: the other half is a page of its own
+
+
+@pytest.mark.parametrize("box", ["crop", "media"])
+def test_a_split_sheet_with_a_printers_line_is_read_once(tmp_path: Path, box: str) -> None:
+    """No page shows the printer's line under the sheet, but the pages are still its halves: the
+    other half isn't read again, not even on a blank half, and the line is named."""
+    pages = story_pages(count=4)
+    if box == "crop":
+        pages[3] = PdfPage()
+    split = [*two_up(pages[0], pages[1], box), *two_up(pages[2], pages[3], box)]
+    for number, half in enumerate(split):
+        half.lines.append(Line(MARGIN, -20, spans(f"{SLUG} {number // 2}", 6)))
+        if box == "crop":
+            half.media = (0, -30, 2 * PAGE_WIDTH, PAGE_HEIGHT)
+
+    book = read_pdf(build_pdf(tmp_path / "split.pdf", split))
+
+    assert paragraphs(book) == PARAGRAPHS[: 3 if box == "crop" else 4]
+    assert book.warnings == (
+        "Text cropped off pages 1\u20134 is left out: it's outside the part of the pages that's "
+        "shown.",
+    )
 
 
 def test_the_blank_half_of_a_split_sheet_stays_blank(tmp_path: Path) -> None:
@@ -332,6 +355,49 @@ def test_the_ai_pass_reads_a_cropped_page(tmp_path: Path, x: float, y: float) ->
     assert [text for text in second.paragraphs if text in PARAGRAPHS] == PARAGRAPHS[3:]
 
 
+@pytest.mark.parametrize("box", ["crop", "media"])
+@pytest.mark.parametrize("y", [0, 300, PAGE_HEIGHT])
+def test_the_ai_pass_finds_a_cropped_pages_edges(tmp_path: Path, box: str, y: float) -> None:
+    """A heading in the middle of a page isn't at its top, however high up the sheet the page
+    is drawn. It was taken for a running head, and left out if it came more than once, or read
+    before the page's text."""
+    heads = ["Exercises", "The Comb", "Exercises", "The Watch", "Exercises", "The Chain"]
+    sheets = []
+    for page, head in zip(story_pages(), heads, strict=True):
+        page.lines.append(Line(MARGIN, 300, spans(head, 11, "bold")))
+        page.lines.append(Line(MARGIN, 270, spans("He took it out on the sly.")))
+        sheet = moved(page, 0, y)
+        sheet.height = y + PAGE_HEIGHT
+        shown = (0, y, PAGE_WIDTH, y + PAGE_HEIGHT)
+        sheets.append(replace(sheet, crop=shown) if box == "crop" else replace(sheet, media=shown))
+    regions = [
+        Region(label, 0.95, 40, y + low, PAGE_WIDTH - 40, y + high)
+        for label, low, high in (
+            (Label.PAGE_HEADER, 610, 630),
+            (Label.TEXT, 320, 605),
+            (Label.SECTION_HEADER, 295, 315),
+            (Label.TEXT, 260, 285),
+            (Label.PAGE_FOOTER, 20, 45),
+        )
+    ]
+    pass_ = HeronLayout(FakeDetector([regions] * len(sheets)))
+
+    book = read_pdf(build_pdf(tmp_path / "high.pdf", sheets), layout=pass_)
+
+    assert pass_.fallbacks == []
+    said = [
+        t for chapter in clean(book).book.chapters for t in (chapter.title, *chapter.paragraphs)
+    ]
+    said = [text for text in said if text != "Chapter One"]
+    sly = "He took it out on the sly."
+    assert said == [
+        text
+        for paragraph, head in zip(PARAGRAPHS, heads, strict=True)
+        for text in (paragraph, head, sly)
+    ]
+    assert book.warnings == ()
+
+
 # --- When a crop box changes nothing -------------------------------------------------------------
 
 
@@ -373,6 +439,24 @@ def test_text_off_a_page_with_no_crop_box_is_still_read(tmp_path: Path) -> None:
     assert "Chapter One" in said
     assert PARAGRAPHS[0] in said
     assert book.warnings == ()
+
+
+def test_reading_can_be_stopped_while_pages_are_read_again(tmp_path: Path) -> None:
+    """Pages whose box is ignored are read a second time, which takes as long as the first."""
+    count = 3
+    pages = [replace(page, crop=(0, 0, 20, 20)) for page in story_pages(count=count)]
+    path = build_pdf(tmp_path / "cropped.pdf", pages)
+    asked = 0
+
+    def cancelled() -> bool:  # once every page is read
+        nonlocal asked
+        asked += 1
+        return asked > count
+
+    with pytest.raises(Cancelled):
+        read_pdf(path, cancelled=cancelled)
+
+    assert asked == count + 1
 
 
 def test_a_line_the_crop_box_cuts_through_is_read_whole(tmp_path: Path) -> None:

@@ -2122,6 +2122,30 @@ def test_a_page_turned_in_a_viewer_is_read_as_drawn(tmp_path: Path, rotate: int)
     assert (every.chapters[0].paragraphs, every.warnings) == (text, ())
 
 
+@pytest.mark.parametrize("rotate", [90, 180, 270])
+def test_a_line_drawn_in_pieces_on_a_turned_page_is_read_in_order(
+    tmp_path: Path, rotate: int
+) -> None:
+    """PDFium sorts the pieces of a line (here its words) by where they're shown, so a page
+    turned upside down in a viewer had its lines' pieces backwards. The paragraphs were taken
+    for tables, and left out without a word."""
+    page = PageBuilder()
+    for lines in SECTIONS:
+        page.paragraph(lines)
+    words = []
+    for line in page.page.lines:
+        x = line.x
+        for word in line.spans[0].text.split():
+            words.append(Line(x, line.y, spans(word, font="typeset")))
+            x += typeset_width(word) + 8
+    page.page.lines = words
+
+    book = read_pdf(build_pdf(tmp_path / "pieces.pdf", [page.page.turned_in_viewer(rotate)]))
+
+    assert clean(book).book.chapters[0].paragraphs == tuple(" ".join(lines) for lines in SECTIONS)
+    assert book.warnings == ()
+
+
 @pytest.mark.parametrize("layout", ["landscape", "turned-in-viewer"])
 def test_a_turned_page_is_read_the_way_most_of_its_text_stands_upright(
     tmp_path: Path, layout: str
