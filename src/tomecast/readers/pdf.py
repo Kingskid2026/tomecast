@@ -395,13 +395,21 @@ _BROKEN_WORD = re.compile(r"[^\W_][-\u00ad\u2010]$")
 # A page number in a running head: digits, or a lowercase roman numeral.
 _HEAD_NUMBER = re.compile(rf"\d{{1,5}}|{ROMAN_PATTERN.lower()}")
 _MARKER_SPAN = re.compile(f"{MARKER_START}[^{MARKER_END}]*{MARKER_END}")
-# A note's marker in a title: any but a letter with more of its word after it ("McCoy").
-_TITLE_MARKER = re.compile(
-    rf"{MARKER_START}(?![a-z]{MARKER_END}[^\W\d_])[^{MARKER_END}]*{MARKER_END}"
+# An abbreviation's raised letter ("Mr", "St", "No", "XIXe"), not a note's marker: after one
+# capital letter (but the words "A" and "I"), an "n" or a roman numeral. Not "a", "b" or "c",
+# which label most lettered notes, unless the word goes on after it ("McCoy").
+_RAISED_ENDING = re.compile(
+    rf"(?<!\S)([\W_]*(?:[B-HJ-Z]|n|[IVXLCDM]{{2,}})){MARKER_START}"
+    rf"([d-z](?={MARKER_END})|c(?={MARKER_END}[^\W\d_])){MARKER_END}"
 )
 # A line that only numbers what's under it: "CHAPTER I.", "II", "Letter 4", "Act I, Scene 2".
 _NUMBER_LINE = re.compile(rf"^\W*(?:(?:[^\W\d_]+\.?\s+)?{NUMBER_PATTERN}\b\W*){{1,2}}$", re.I)
 _BYLINE = re.compile(r"^\W*(?:By|BY)\s")
+# A line that names a part of a book, over a title of its own: "Prologue" over "The Comb".
+_PART_LINE = re.compile(
+    r"^\W*(?:prologue|epilogue|preface|foreword|introduction|interlude|appendix|afterword)\W*$",
+    re.I,
+)
 _LINE_NUMBER = re.compile(r"^[1-9][0-9]{0,3}$")
 _WORD = re.compile(r"[^\W\d_]{2,}")  # a word, not a symbol, a number or a variable
 _TITLE_WORD = re.compile(r"[^\W\d_]{3,}")  # a centred title has a word of three letters
@@ -2017,7 +2025,7 @@ class _PageBlock:
     band: Band | None = None
     continues: bool = False
     role: Role = Role.BODY
-    furniture: bool = False  # a layout model marked it as a page header or footer
+    furniture: bool = False  # known to be a page header or footer, however few there are
     running: bool = False  # a running head or page number, whatever its size (see _running_heads)
     document_index: bool = False  # a layout model marked it as a contents list or index
     section: bool = False  # a bare numeral that numbers a section (see _number_sections)
@@ -2484,10 +2492,14 @@ def _running_heads(pages: Sequence[_Page], body: float, title: str) -> dict[int,
       or alone at the top, counts only if sentences run on from page to page under it (see
       :func:`_carries_over`), as they never do under a heading.
     * Words set where other pages' text starts are the text's first line.
+    * A title can come back too: "Exercises" after each lesson, "Morning" and "Evening", or a
+      narrator's name over each of her chapters. So words that repeat need a sign that they
+      aren't one (see :func:`_not_titles`).
     * If a big head's words are nowhere else in the book, on a line or lines of their own,
       then the first one is the only title there is, so it stays a heading, unless it cuts a
-      sentence. ``title`` is the document's title: a head that gives it is known, but on the
-      book's first page.
+      sentence. So does the first one after pages with another head in its place, which may be
+      over a new chapter. ``title`` is the document's title: a head that gives it is known, but
+      on the book's first page.
     """
     edges = [edge for page in pages for edge in _edge_lines(page, body)]
     bare = {(edge.page, edge.band) for edge in edges if is_page_number(edge.line.text)}
@@ -2514,10 +2526,14 @@ def _running_heads(pages: Sequence[_Page], body: float, title: str) -> dict[int,
         ):
             heads.append((words, group))
     used = {(edge.page, edge.band) for _, group in heads for edge in group}
+    unsure: list[tuple[str, list[_EdgeLine]]] = []
     for (_, words), group in worded.items():
         group = _nearby([edge for edge in group if (edge.page, edge.band) not in used])
         if group:
-            heads.append((words, group))
+            (heads if _not_titles(group, pages) else unsure).append((words, group))
+    # A chapter's head may be on too few pages to tell, but it's set as the others are.
+    sure = [group for words, group in heads if words]
+    heads += [(words, group) for words, group in unsure if any(_alike(group, g) for g in sure)]
     starts = _text_edges(pages, edges, body)
     heads = [(words, group) for words, group in heads if not words or not _in_text(group, starts)]
 
@@ -2525,19 +2541,52 @@ def _running_heads(pages: Sequence[_Page], body: float, title: str) -> dict[int,
     known = _words_elsewhere(pages, titles, heads, body)
     first_page = next((page.index for page in pages if page.chars), 0)
     for words, group in heads:
-        first = group[0]
-        if (
-            first.heading
-            and words
-            and first.band is Band.TOP
-            and words not in known
-            and not (words == _head_words(title) and first.page != first_page)
-            and not _carries_over(pages, first.page)
-        ):
-            group = group[1:]
-        for edge in group:
+        steps = [after.page - before.page for before, after in itertools.pairwise(group)]
+        step = statistics.median_low(steps) if steps else 0
+        for index, edge in enumerate(group):
+            if (
+                edge.heading
+                and words
+                and edge.band is Band.TOP
+                and (index == 0 or steps[index - 1] > step)
+                and words not in known
+                and not (words == _head_words(title) and edge.page != first_page)
+                and not _carries_over(pages, edge)
+            ):
+                continue  # the only title there is
             found.setdefault(edge.page, set()).add(edge.band)
     return found
+
+
+def _not_titles(group: Sequence[_EdgeLine], pages: Sequence[_Page]) -> bool:
+    """Whether the lines of ``group``, which say the same, are plainly a running head and not
+    titles that repeat ("Exercises" after each lesson). Sentences run on from page to page
+    under them, on two pages at least; or some of them, but not most, are apart from a title
+    under them as big as they are; or most are short lines in type no bigger than the text,
+    which each page alone shows to be its header or footer (see :func:`_bands`)."""
+    if sum(_carries_over(pages, edge) for edge in group) >= 2 and _carry_over(group, pages):
+        return True
+    if any(edge.heading for edge in group):
+        titled = sum(
+            edge.band is Band.TOP
+            and edge.clear
+            and pages[edge.page].lines[1].size >= edge.line.size
+            for edge in group
+        )
+        return 0 < titled < len(group) / 2
+    banded = sum(any(b.band is edge.band for b in pages[edge.page].blocks) for edge in group)
+    return banded > len(group) / 2
+
+
+def _alike(group: Sequence[_EdgeLine], other: Sequence[_EdgeLine]) -> bool:
+    """Whether two groups of lines are at the same edge, in the same place and size."""
+    size, other_size = (statistics.median(e.line.size for e in g) for g in (group, other))
+    place, other_place = (statistics.median(e.place for e in g) for g in (group, other))
+    return (
+        group[0].band is other[0].band
+        and abs(size - other_size) <= 0.1 * other_size
+        and abs(place - other_place) <= HEAD_PLACE_EMS * other_size
+    )
 
 
 def _edge_lines(page: _Page, body: float) -> Iterator[_EdgeLine]:
@@ -2637,7 +2686,8 @@ def _nearby(group: Sequence[_EdgeLine]) -> list[_EdgeLine]:
 
 def _set_apart(group: Sequence[_EdgeLine], words: str, offset: int) -> bool:
     """Whether the number in a head with ``words`` is plainly the page's: set apart from the
-    words on most pages, or at the left on some and at the right on others."""
+    words on most pages (in a heading's type, "Day    1" may still be a title), or at the left
+    on some and at the right on others."""
     numbers = [
         number
         for edge in group
@@ -2645,32 +2695,42 @@ def _set_apart(group: Sequence[_EdgeLine], words: str, offset: int) -> bool:
         if (number.words, number.offset) == (words, offset)
     ]
     return bool(words) and (
-        2 * sum(number.apart for number in numbers) > len(numbers)
+        (
+            not any(edge.heading for edge in group)
+            and 2 * sum(number.apart for number in numbers) > len(numbers)
+        )
         or len({number.first for number in numbers}) == 2
     )
 
 
 def _carry_over(group: Sequence[_EdgeLine], pages: Sequence[_Page]) -> bool:
     """Whether enough pages of ``group`` go on with a sentence from the page before."""
-    carried = sum(_carries_over(pages, edge.page) for edge in group)
+    carried = sum(_carries_over(pages, edge) for edge in group)
     return carried >= max(1, HEAD_CARRIED_SHARE * len(group))
 
 
-def _carries_over(pages: Sequence[_Page], index: int) -> bool:
-    """Whether the text under the first line of a page goes on with a sentence from the page
-    before: that one's last full line of text breaks off, and this one starts in lowercase."""
-    if not index or len(pages[index].lines) < 2 or len(pages[index - 1].lines) < 2:
+def _carries_over(pages: Sequence[_Page], edge: _EdgeLine) -> bool:
+    """Whether the text of ``edge``'s page (under it, if it's at the top) goes on with a
+    sentence from the page before: that one is mostly lines as long as the text is wide, the
+    last of them breaks off, and this one starts in lowercase. The last line of a poem breaks
+    off too, but a poem's lines are long and short."""
+    if not edge.page or len(pages[edge.page - 1].lines) < 2:
         return False
-    before = pages[index - 1].lines
+    lines, before = pages[edge.page].lines, pages[edge.page - 1].lines
+    head = edge.band is Band.TOP or (
+        lines[0].baseline - lines[1].baseline >= BAND_GAP_EMS * lines[1].size
+    )
     size = statistics.median(line.size for line in before)
     apart = before[-2].baseline - before[-1].baseline
     foot = is_page_number(before[-1].text) or apart >= BAND_GAP_EMS * size
     last = before[-2] if foot else before[-1]
     left, right = min(line.x0 for line in before), max(line.x1 for line in before)
+    full = [line.x1 >= left + FULL_LINE * (right - left) for line in before]
     return (
-        last.x1 >= left + FULL_LINE * (right - left)
+        full[-2 if foot else -1]
+        and 2 * sum(full) >= len(before) - 2  # but its header and footer
         and _SENTENCE_END.search(_MARKER_SPAN.sub("", last.text)) is None
-        and _first_letter_is_lowercase(pages[index].lines[1].text)
+        and _first_letter_is_lowercase(lines[1 if head else 0].text)
     )
 
 
@@ -4563,6 +4623,13 @@ def _classify(pages: Sequence[_Page], body: float, moving: Set[int]) -> list[_Pa
         _settle_raised(page)
         result.extend(page.blocks)
     _powers_over_block_ends(result)
+    if any(block.running for block in result):
+        # Cleanup counts a head's copies, and two of three aren't enough for it when the first
+        # is read as the title. This one is known to be a head.
+        found = find_furniture([RawChapter("", tuple(_block(block) for block in result))])
+        numbers = {number for _, number in found}
+        for number, block in enumerate(result):
+            block.furniture |= block.running and number not in numbers
     return result
 
 
@@ -4883,7 +4950,10 @@ def _settle_raised(page: _Page) -> None:
     would turn "x² then" into "x then". Nor does a label run into its note's first word
     ("2The…") make one a marker: only a raised marker confirms such a label (see
     :func:`_first_note`), so under a note it may be the text's own ("3Com…"), and "a²"
-    keeps its exponent."""
+    keeps its exponent.
+
+    A raised letter that ends an abbreviation ("Mʳ Darcy", "XIXᵉ siècle") is part of its word,
+    unless one of the page's notes has that label."""
     labels = {
         label[0]
         for block in page.blocks
@@ -4898,6 +4968,7 @@ def _settle_raised(page: _Page) -> None:
         for match in _MARKER.finditer(line.text)
         for key in _marker_keys(match.group(1))
     }
+    notes = _notes(page.blocks)
 
     def settle(match: re.Match[str]) -> str:
         run = match.group(1)
@@ -4905,10 +4976,21 @@ def _settle_raised(page: _Page) -> None:
             return f"{MARKER_START}{run}{MARKER_END}"
         return f"^{run}"  # also before a unit and its power: "10³ m²"
 
+    def ending(match: re.Match[str]) -> str:
+        return match.group(0) if match.group(2) in notes else match.group(1) + match.group(2)
+
     for block in page.blocks:
         for line in block.lines:
+            if MARKER_START in line.text:
+                line.text = _RAISED_ENDING.sub(ending, line.text)
             if _MAYBE_START in line.text:
                 line.text = _MAYBE.sub(settle, line.text)
+
+
+def _notes(blocks: Iterable[_PageBlock]) -> set[str]:
+    """The labels of the footnotes in ``blocks``."""
+    found = (_note_label(block) for block in blocks if block.role is Role.FOOTNOTE)
+    return {label[0] for label in found if label is not None}
 
 
 # --- Chapters --------------------------------------------------------------------------------
@@ -5092,6 +5174,9 @@ def _heading_starts(
     and the numeral opens the title: "II. The Comb". A title that wraps is one part, not one
     for each line (see :func:`_title_goes_on`). See :func:`_starts_chapter` for ``contents``
     and ``pages``."""
+    by_page: dict[int, list[_PageBlock]] = {}
+    for block in blocks:
+        by_page.setdefault(block.page, []).append(block)
     starts: list[_Start] = []
     index = 0
     end = 0  # where the last chapter's title ends
@@ -5118,7 +5203,8 @@ def _heading_starts(
                 parts.append([blocks[end]])
             end += 1
         texts = [join_lines(ln.text for b in part for ln in b.lines) for part in parts]
-        title, marked = _join_title(texts), _join_title(texts, marked=True)
+        notes = _notes(by_page[block.page])
+        title, marked = _join_title(texts, notes), _join_title(texts, notes, marked=True)
         starts.append(_Start(first, title, title_blocks=end - first, marked=marked))
         index = end
     return starts
@@ -5130,10 +5216,11 @@ def _title_goes_on(part: Sequence[_PageBlock], block: _PageBlock) -> bool:
     away, in the same size, and centred on it or level with its left edge. Unless the line
     above can't end there ("the", "Rabbit-"), the next is no more than a little wider, and in
     capitals only if that one is: "PRAYER" over a line of text is a title of its own. So are
-    a chapter's number on its line ("CHAPTER I", "II", "Letter 4"), a chapter's heading under
-    another heading, and a byline."""
+    a chapter's number on its line ("CHAPTER I", "II", "Letter 4"), a part's name ("Prologue"),
+    a chapter's heading under another heading, and a byline."""
     above, below = part[-1].lines[-1], block.lines[0]
     size = max(above.size, below.size)
+    title = join_lines(ln.text for b in part for ln in b.lines)
     centres = abs((above.x0 + above.x1) - (below.x0 + below.x1)) / 2
     alike = (
         below.x1 - below.x0 <= 1.25 * (above.x1 - above.x0)
@@ -5148,7 +5235,8 @@ def _title_goes_on(part: Sequence[_PageBlock], block: _PageBlock) -> bool:
         and 0 < above.baseline - below.baseline <= 1.5 * size
         and min(centres, abs(above.x0 - below.x0)) <= size
         and (alike or _runs_on(above.text))
-        and _NUMBER_LINE.match(join_lines(ln.text for b in part for ln in b.lines)) is None
+        and _NUMBER_LINE.match(title) is None
+        and _PART_LINE.match(title) is None
         and _NUMBER_LINE.match(block.text) is None
         and not is_chapter_heading(block.text)
         and _BYLINE.match(block.text) is None
@@ -5168,14 +5256,30 @@ def _over_title(numeral: _PageBlock, title: _PageBlock, body: float) -> bool:
     return numeral.page == title.page and numeral.size >= FOOTNOTE_RATIO * body
 
 
-def _join_title(parts: Sequence[str], *, marked: bool = False) -> str:
+def _join_title(
+    parts: Sequence[str], notes: Set[str] = frozenset(), *, marked: bool = False
+) -> str:
     """One title from its parts, with a stop between them. A note's marker on a part goes with
-    its number ("The War of 1812¹" isn't "18121"), unless it's all there is, and unless it's
-    a letter in a word (the raised "c" of "McCoy"). The markers all stay if it's ``marked``."""
+    its number ("The War of 1812¹" isn't "18121"), unless it's all there is. A raised letter
+    with more of its word after it stays ("MᶜCoy"), and so does what none of the page's
+    ``notes`` is labelled with, if it can be the title's own: a letter ("Mʳ Hyde"), or a
+    number or symbol that isn't at the end ("The Chi² Test") or is in a formula ("E = mc²").
+    The notes' markers all stay if it's ``marked``."""
+
+    def kept(match: re.Match[str]) -> str:
+        label, text = match.group(1), match.string
+        after = text[match.end() :]
+        if label.isalpha() and after[:1].isalpha():
+            return label
+        if any(key in notes for key in _marker_keys(label)):
+            return match.group(0)
+        return label if label.isalpha() or after.strip() or "=" in text else match.group(0)
+
     title = ""
     for part in parts:
-        unmarked = _TITLE_MARKER.sub("", part)
+        part = _MARKER.sub(kept, part)
         if not marked:
+            unmarked = _MARKER_SPAN.sub("", part)
             part = unmarked if unmarked.strip() else part
             part = part.replace(MARKER_START, "").replace(MARKER_END, "")
         part = " ".join(part.split())

@@ -221,18 +221,126 @@ def test_the_text_under_a_wide_head_keeps_its_order(tmp_path: Path) -> None:
 
 
 def test_big_chapter_titles_at_the_tops_of_pages_stay_chapters(tmp_path: Path) -> None:
-    """A line that doesn't repeat is a title, over a head that does."""
-    titles = ["The Comb", "The Watch-Chain", "The Pier-Glass", "Madame Sofronie", "The Chops"]
+    """A line that doesn't repeat is a title, over a head that does: the head is over the
+    chapters' other pages too, though no sentence runs on under it."""
+    titles = ["The Comb", "The Watch-Chain", "The Pier-Glass"]
+    text = (TEXT * 2)[:9]
     pages = []
-    for number, title in enumerate(titles):
+    for number in range(9):
         page = PageBuilder().header("The Gift of the Magi", size=14)
-        page.heading(title, size=16).paragraph(wrap(TEXT[number], 60))
+        if number % 3 == 0:
+            page.heading(titles[number // 3], size=16)
+        page.paragraph(wrap(text[number], 60))
         pages.append(page.footer(str(number + 1), size=14))
 
     chapters = spoken(read(tmp_path, pages))
 
-    assert chapters[0] == ("The Gift of the Magi. The Comb", TEXT[0])
-    assert chapters[1:] == list(zip(titles[1:], TEXT[1:5], strict=True))
+    assert [title for title, _ in chapters] == ["The Gift of the Magi. The Comb", *titles[1:]]
+    assert [said for _, said in chapters] == [" ".join(text[n : n + 3]) for n in (0, 3, 6)]
+
+
+def chapters_of(
+    titles: Sequence[str], lengths: Sequence[int], *, size: float, sink: float = 0
+) -> tuple[list[PageBuilder], list[tuple[str, str]]]:
+    """Chapters that start on new pages under their titles, each ``lengths`` pages long in
+    turn, with sentences that run on from page to page in a chapter; and how they're read."""
+    pages: list[PageBuilder] = []
+    said: list[tuple[str, str]] = []
+    lines = wrap(" ".join(TEXT), 60)
+    for number, title in enumerate(titles):
+        length = lengths[number % len(lengths)]
+        text = [line for n in range(length) for line in lines[8 * n : 8 * n + 8]]
+        text[-1] = "and that was that."
+        for start in range(0, len(text), 8):
+            page = PageBuilder()
+            if not start:
+                page.gap(sink).heading(title, size=size)
+            for line in text[start : start + 8]:
+                page.line(line)
+            pages.append(page.footer(str(len(pages) + 1)))
+        said.append((title, plain(" ".join(text))))
+    return pages, said
+
+
+@pytest.mark.parametrize(
+    ("titles", "lengths"),
+    [
+        (["Morning", "Evening"] * 5, [1]),
+        (["The Comb", "Exercises", "The Watch", "Exercises", "The Chain", "Exercises"], [3, 1]),
+        (["Alice", "Ben", "Alice", "Clara", "Alice", "Ben", "Alice", "Clara"], [1]),
+        (["Alice", "Ben", "Alice", "Clara", "Alice", "Ben", "Alice", "Clara"], [2, 1, 1]),
+        (["Alice", "Ben", "Alice", "Clara", "Alice", "Ben", "Alice", "Clara"], [2]),
+        (["Untitled"] * 4 + ["Ode"] + ["Untitled"] * 3, [1]),
+    ],
+)
+@pytest.mark.parametrize(("size", "sink"), [(18, 0), (18, 40), (14, 0), (13, 0)])
+def test_chapter_titles_that_come_back_on_nearby_pages_are_read(
+    tmp_path: Path, titles: list[str], lengths: list[int], size: float, sink: float
+) -> None:
+    """The same title over every few pages isn't a running head: no sentence runs on under
+    it. So each is read, over its own text."""
+    pages, said = chapters_of(titles, lengths, size=size, sink=sink)
+
+    book = clean(read(tmp_path, pages))
+
+    if size >= 1.25 * BODY_SIZE:  # a chapter title's size
+        assert [(c.title, " ".join(c.paragraphs)) for c in book.book.chapters] == said
+    else:
+        text = " ".join(" ".join(c.paragraphs) for c in book.book.chapters)
+        assert text == " ".join(f"{title} {text}" for title, text in said)
+    assert {removed.text for removed in book.removed} == {str(n + 1) for n in range(len(pages))}
+
+
+def test_a_narrators_name_that_returns_in_the_running_head_is_read_again(tmp_path: Path) -> None:
+    """Chapters titled only by the head of each of their pages: the first of a chapter's heads
+    is its title, also when an earlier chapter had the same one."""
+    names = ["Alice", "Ben", "Alice", "Clara", "Alice"]
+    pages: list[PageBuilder] = []
+    for name in names:
+        pages += flow(lambda page, _, name=name: page.header(name, size=14), TEXT[:3], lines=6)  # type: ignore[misc]
+
+    assert spoken(read(tmp_path, pages)) == [(name, " ".join(TEXT[:3])) for name in names]
+
+
+def test_a_head_on_a_few_pages_is_known_by_the_other_heads(tmp_path: Path) -> None:
+    """A story's head may be on three pages where every page ends a sentence. It's set as the
+    heads that sentences run on under are, so it's a head too."""
+    first = flow(
+        lambda page, _: page.header("The Comb of Della", size=14), title="The Comb of Della"
+    )
+    second = []
+    for number in range(4):
+        page = PageBuilder()
+        page.header("The Watch of Jim", size=14) if number else page.heading("The Watch of Jim")
+        second.append(page.paragraph(wrap(TEXT[number], 60)))
+
+    assert spoken(read(tmp_path, [*first, *second])) == [
+        ("The Comb of Della", " ".join(TEXT)), ("The Watch of Jim", " ".join(TEXT[:4])),
+    ]  # fmt: skip
+
+
+def test_a_wide_line_that_opens_page_after_page_is_read(tmp_path: Path) -> None:
+    """Letters a page each that start with the same words, with a space under them."""
+    opening = "My dear Sister Anne, and all the family at home in Boston,"
+    pages = [
+        PageBuilder().line(opening).gap(16).paragraph(wrap(text, 60)).footer(str(number + 1))
+        for number, text in enumerate(TEXT[:6])
+    ]
+
+    text = " ".join(text for _, text in spoken(read(tmp_path, pages)))
+
+    assert text == " ".join(f"{opening} {text}" for text in TEXT[:6])
+
+
+def test_a_title_with_its_number_set_far_from_it_is_read(tmp_path: Path) -> None:
+    """ "Day     1", "Day     2": a wide gap doesn't make the number the page's."""
+    pages = []
+    for number, text in enumerate(TEXT[:6]):
+        page = PageBuilder()
+        page.line("Day", size=16, y=page.y, x=60).line(str(number + 1), size=16, x=110)
+        pages.append(page.gap(16).paragraph(wrap(text, 60)))
+
+    assert spoken(read(tmp_path, pages)) == [(f"Day {n + 1}", TEXT[n]) for n in range(6)]
 
 
 @pytest.mark.parametrize("title", ["Day {}", "Chapter {}", "Sonnet {}", "{}", "{} A Poem"])
@@ -324,6 +432,8 @@ def test_the_same_heading_in_each_chapter_is_read(tmp_path: Path) -> None:
         (["IV", "The Rabbit Sends in", "a Little Bill"], "IV. The Rabbit Sends in a Little Bill"),
         (["Act I, Scene 2", "A Street in Rome"], "Act I, Scene 2. A Street in Rome"),
         (["The Gift of the Magi", "By O. Henry"], "The Gift of the Magi. By O. Henry"),
+        (["Prologue", "The Comb"], "Prologue. The Comb"),
+        (["EPILOGUE", "THE WATCH"], "EPILOGUE. THE WATCH"),
         (["PRAYER", "The Chaplain Offered It"], "PRAYER. The Chaplain Offered It"),
         (["THE LOBSTER QUADRILLE", "Will You Dance?"], "THE LOBSTER QUADRILLE. Will You Dance?"),
         (["Who Stole the Tarts?", "Alice in Court"], "Who Stole the Tarts? Alice in Court"),
@@ -400,7 +510,16 @@ def test_a_title_with_only_the_note_on_it_is_read(tmp_path: Path) -> None:
     ("heading", "title"),
     [
         ("The Square of x^2^", "The Square of x^2"),  # a power
+        ("Einstein and E = mc^2^", "Einstein and E = mc2"),
+        ("The Chi^2^ Test", "The Chi2 Test"),  # not at the end, and no note has it
+        ("The A^*^ Search", "The A* Search"),
+        ("^14^C Dating", "14C Dating"),
         ("The Fall of the House of M^c^Coy", "The Fall of the House of McCoy"),  # a letter
+        ("D^r^ Jekyll and M^r^ Hyde", "Dr Jekyll and Mr Hyde"),
+        ("Paris au XIX^e^ siècle", "Paris au XIXe siècle"),
+        ("Symphony N^o^ 5", "Symphony No 5"),
+        ("Y^e^ Olde Shoppe", "Ye Olde Shoppe"),
+        ("The Letters of Geo^e^", "The Letters of Geoe"),
     ],
 )
 def test_a_raised_part_of_a_title_that_is_no_note_stays(
@@ -410,6 +529,23 @@ def test_a_raised_part_of_a_title_that_is_no_note_stays(
     page.heading(heading).paragraph(wrap(TEXT[1], 60))
 
     assert read(tmp_path, [page]).chapters[0].title == title
+
+
+def test_a_raised_letter_that_ends_an_abbreviation_is_read(tmp_path: Path) -> None:
+    """In a title or in the text, a raised letter is a note's marker if a note on the page has
+    it for its label, and else the end of the abbreviation it's on."""
+    text = "The good M^r^ Darcy^d^ wrote to S^t^ Ives in the XVIII^e^ siècle, N^o^ 5, by M^c^Coy."
+    page = PageBuilder()
+    page.heading("M^r^ Darcy^d^ at S^t^ Ives").paragraph(wrap(text, 60))
+    page.footnotes(["^d^ A note on the man."])
+
+    result = clean(read(tmp_path, [page]))
+
+    assert [(c.title, c.paragraphs) for c in result.book.chapters] == [
+        ("Mr Darcy at St Ives",
+         ("The good Mr Darcy wrote to St Ives in the XVIIIe siècle, No 5, by McCoy.",)),
+    ]  # fmt: skip
+    assert ("footnotes", "A note on the man.") in [(r.rule, r.text) for r in result.removed]
 
 
 def test_the_text_is_set_in_the_body_size() -> None:
