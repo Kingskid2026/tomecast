@@ -1171,7 +1171,7 @@ def test_a_big_running_head_the_model_calls_a_heading_is_left_out(
         page = PageBuilder()
         page.line(head.format(number), size=14, x=180, y=PAGE_HEIGHT - 32)
         # Sentences run on from page to page.
-        page.paragraph(FIRST[1:4], indent=0).paragraph(FIRST[2:4], indent=0)
+        page.paragraph(FIRST[4:], indent=0).paragraph(FIRST[:4], indent=0)
         pages.append(page.page)
         top = PAGE_HEIGHT - MARGIN
         boxes.append(
@@ -1189,4 +1189,4 @@ def test_a_big_running_head_the_model_calls_a_heading_is_left_out(
     assert len([r for r in result.removed if r.rule == "page-numbers"]) == 4
     spoken = " ".join(p for c in result.book.chapters for p in c.paragraphs)
     assert spoken == " ".join(p for c in plain_result.book.chapters for p in c.paragraphs)
-    assert spoken.count("bulldozing the grocer") == 8
+    assert spoken.count("bulldozing the grocer") == 4

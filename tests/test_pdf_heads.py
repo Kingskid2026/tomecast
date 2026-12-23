@@ -291,6 +291,29 @@ def test_chapter_titles_that_come_back_on_nearby_pages_are_read(
     assert {removed.text for removed in book.removed} == {str(n + 1) for n in range(len(pages))}
 
 
+@pytest.mark.parametrize("title", ["Untitled", "{}"])
+def test_poems_with_no_stops_keep_their_titles(tmp_path: Path, title: str) -> None:
+    """A poem that ends in its longest line with no stop, before one that starts in lowercase,
+    looks like a sentence that runs on. It ends partway down its page, though, and isn't as
+    wide as prose."""
+    lines = [
+        "of the first three heavens is its home",
+        "and there is no frigate like a book",
+        "to take us lands away nor any coursers",
+        "like a page of prancing poetry so far away",
+    ]
+    pages, said = [], []
+    for number in range(8):
+        poem = lines[number % 3 :]
+        page = PageBuilder().heading(title.format(number + 1), size=16)
+        for line in poem:
+            page.line(line)
+        pages.append(page)
+        said.append((title.format(number + 1), " ".join(poem)))
+
+    assert spoken(read(tmp_path, pages)) == said
+
+
 def test_a_narrators_name_that_returns_in_the_running_head_is_read_again(tmp_path: Path) -> None:
     """Chapters titled only by the head of each of their pages: the first of a chapter's heads
     is its title, also when an earlier chapter had the same one."""

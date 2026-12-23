@@ -2490,7 +2490,7 @@ def _running_heads(pages: Sequence[_Page], body: float, title: str) -> dict[int,
     * "Day 12" on one page and "Day 13" on the next, or a big "12" and "13" at the tops of
       pages, may number a book's parts, one to a page. So a number a word space from its words,
       or alone at the top, counts only if sentences run on from page to page under it (see
-      :func:`_carries_over`), as they never do under a heading.
+      :func:`_carried_pages`), as they never do under a heading.
     * Words set where other pages' text starts are the text's first line.
     * A title can come back too: "Exercises" after each lesson, "Morning" and "Evening", or a
       narrator's name over each of her chapters. So words that repeat need a sign that they
@@ -2503,6 +2503,7 @@ def _running_heads(pages: Sequence[_Page], body: float, title: str) -> dict[int,
     """
     edges = [edge for page in pages for edge in _edge_lines(page, body)]
     bare = {(edge.page, edge.band) for edge in edges if is_page_number(edge.line.text)}
+    carried = _carried_pages(pages, edges)
     other = {Band.TOP: Band.BOTTOM, Band.BOTTOM: Band.TOP}
     numbered: dict[tuple[Band, str, int], list[_EdgeLine]] = {}
     worded: dict[tuple[Band, str], list[_EdgeLine]] = {}
@@ -2522,7 +2523,7 @@ def _running_heads(pages: Sequence[_Page], body: float, title: str) -> dict[int,
         if group and (
             (band is Band.BOTTOM and not words)
             or _set_apart(group, words, offset)
-            or _carry_over(group, pages)
+            or _carry_over(group, carried)
         ):
             heads.append((words, group))
     used = {(edge.page, edge.band) for _, group in heads for edge in group}
@@ -2530,7 +2531,7 @@ def _running_heads(pages: Sequence[_Page], body: float, title: str) -> dict[int,
     for (_, words), group in worded.items():
         group = _nearby([edge for edge in group if (edge.page, edge.band) not in used])
         if group:
-            (heads if _not_titles(group, pages) else unsure).append((words, group))
+            (heads if _not_titles(group, pages, carried) else unsure).append((words, group))
     # A chapter's head may be on too few pages to tell, but it's set as the others are.
     sure = [group for words, group in heads if words]
     heads += [(words, group) for words, group in unsure if any(_alike(group, g) for g in sure)]
@@ -2551,26 +2552,26 @@ def _running_heads(pages: Sequence[_Page], body: float, title: str) -> dict[int,
                 and (index == 0 or steps[index - 1] > step)
                 and words not in known
                 and not (words == _head_words(title) and edge.page != first_page)
-                and not _carries_over(pages, edge)
+                and edge.page not in carried
             ):
                 continue  # the only title there is
             found.setdefault(edge.page, set()).add(edge.band)
     return found
 
 
-def _not_titles(group: Sequence[_EdgeLine], pages: Sequence[_Page]) -> bool:
+def _not_titles(group: Sequence[_EdgeLine], pages: Sequence[_Page], carried: Set[int]) -> bool:
     """Whether the lines of ``group``, which say the same, are plainly a running head and not
     titles that repeat ("Exercises" after each lesson). Sentences run on from page to page
-    under them, on two pages at least; or some of them, but not most, are apart from a title
-    under them as big as they are; or most are short lines in type no bigger than the text,
+    under them, on two pages at least; or some of them, but not most, are apart from a
+    bigger title under them; or most are short lines in type no bigger than the text,
     which each page alone shows to be its header or footer (see :func:`_bands`)."""
-    if sum(_carries_over(pages, edge) for edge in group) >= 2 and _carry_over(group, pages):
+    if sum(edge.page in carried for edge in group) >= 2 and _carry_over(group, carried):
         return True
     if any(edge.heading for edge in group):
         titled = sum(
             edge.band is Band.TOP
             and edge.clear
-            and pages[edge.page].lines[1].size >= edge.line.size
+            and pages[edge.page].lines[1].size >= 1.05 * edge.line.size
             for edge in group
         )
         return 0 < titled < len(group) / 2
@@ -2703,35 +2704,48 @@ def _set_apart(group: Sequence[_EdgeLine], words: str, offset: int) -> bool:
     )
 
 
-def _carry_over(group: Sequence[_EdgeLine], pages: Sequence[_Page]) -> bool:
+def _carry_over(group: Sequence[_EdgeLine], carried: Set[int]) -> bool:
     """Whether enough pages of ``group`` go on with a sentence from the page before."""
-    carried = sum(_carries_over(pages, edge) for edge in group)
-    return carried >= max(1, HEAD_CARRIED_SHARE * len(group))
+    count = sum(edge.page in carried for edge in group)
+    return count >= max(1, HEAD_CARRIED_SHARE * len(group))
 
 
-def _carries_over(pages: Sequence[_Page], edge: _EdgeLine) -> bool:
-    """Whether the text of ``edge``'s page (under it, if it's at the top) goes on with a
-    sentence from the page before: that one is mostly lines as long as the text is wide, the
-    last of them breaks off, and this one starts in lowercase. The last line of a poem breaks
-    off too, but a poem's lines are long and short."""
-    if not edge.page or len(pages[edge.page - 1].lines) < 2:
-        return False
-    lines, before = pages[edge.page].lines, pages[edge.page - 1].lines
-    head = edge.band is Band.TOP or (
-        lines[0].baseline - lines[1].baseline >= BAND_GAP_EMS * lines[1].size
-    )
-    size = statistics.median(line.size for line in before)
-    apart = before[-2].baseline - before[-1].baseline
-    foot = is_page_number(before[-1].text) or apart >= BAND_GAP_EMS * size
-    last = before[-2] if foot else before[-1]
-    left, right = min(line.x0 for line in before), max(line.x1 for line in before)
-    full = [line.x1 >= left + FULL_LINE * (right - left) for line in before]
-    return (
-        full[-2 if foot else -1]
-        and 2 * sum(full) >= len(before) - 2  # but its header and footer
-        and _SENTENCE_END.search(_MARKER_SPAN.sub("", last.text)) is None
-        and _first_letter_is_lowercase(lines[1 if head else 0].text)
-    )
+def _carried_pages(pages: Sequence[_Page], edges: Sequence[_EdgeLine]) -> set[int]:
+    """The pages that go on with a sentence from the page before, by their index. The text of
+    the page before, without its header and footer among ``edges``, breaks off in a full line,
+    and this page's starts in lowercase.
+
+    A poem with no stops may end like that, and the next one start so. But a page of prose is
+    broken off where the page ends, not where the poem does: its text goes as far down as on
+    the other pages (within a few lines) and is wider than half the page, its lines are mostly
+    full, and the next page's first word wouldn't have fitted on the last of them."""
+    apart = {(edge.page, edge.band) for edge in edges}
+    texts = [
+        page.lines[
+            (page.index, Band.TOP) in apart : len(page.lines) - ((page.index, Band.BOTTOM) in apart)
+        ]
+        for page in pages
+    ]
+    ends = sorted(lines[-1].baseline for lines in texts if lines)
+    carried: set[int] = set()
+    for page, before, after in zip(pages[1:], texts, texts[1:], strict=False):
+        if not before or not after or not _first_letter_is_lowercase(after[0].text):
+            continue
+        last = before[-1]
+        size = statistics.median(line.size for line in before)
+        left, right = min(line.x0 for line in before), max(line.x1 for line in before)
+        full = [line.x1 >= left + FULL_LINE * (right - left) for line in before]
+        word = _word_width([char for segment in after[0].segments for char in segment.chars])
+        if (
+            full[-1]
+            and 2 * sum(full) >= len(full)
+            and last.x1 + 0.5 * size + word >= right
+            and last.baseline <= ends[len(ends) // 4] + 4 * size
+            and right - left > 0.5 * page.width
+            and _SENTENCE_END.search(_MARKER_SPAN.sub("", last.text)) is None
+        ):
+            carried.add(page.index)
+    return carried
 
 
 def _text_edges(
