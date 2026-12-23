@@ -15,6 +15,7 @@ The "typeset" fonts set text the way TeX does, for books typeset with ligatures:
 
 from __future__ import annotations
 
+import math
 import re
 import textwrap
 import zlib
@@ -138,13 +139,18 @@ class Span:
 @dataclass(frozen=True, slots=True)
 class Line:
     """One line of text, drawn from ``(x, y)`` (its baseline) left to right, or turned
-    ``angle`` degrees anticlockwise about that point (90: reading upwards)."""
+    ``angle`` degrees anticlockwise about that point (90: reading upwards). ``stretch`` makes
+    it that many times as wide without making it taller, as OCR programs fit a word to its
+    picture. ``slant`` leans its letters to the right by that much of their height, as programs
+    make an italic of a font that has none."""
 
     x: float
     y: float
     spans: tuple[Span, ...]
-    angle: int = 0
+    angle: float = 0
     invisible: bool = False  # drawn in render mode 3, as OCR programs lay text over a scan
+    stretch: float = 1.0
+    slant: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -437,6 +443,50 @@ class PageBuilder:
         return self
 
 
+@dataclass(frozen=True, slots=True)
+class ScanWord:
+    """One word of an OCR layer: its type size, how far it's stretched across, and how far its
+    baseline is above its line's."""
+
+    text: str
+    size: float = BODY_SIZE
+    stretch: float = 1.0
+    rise: float = 0.0
+
+
+def ocr_layer(
+    lines: Sequence[tuple[float, float, Sequence[ScanWord]]],
+    *,
+    tilt: float = 0.0,
+    rotate: int = 0,
+    gap: float = 5.0,
+    width: float = PAGE_WIDTH,
+    height: float = PAGE_HEIGHT,
+) -> PdfPage:
+    """A scanned page with the invisible text an OCR program lays over its picture: each word
+    drawn on its own, squeezed or stretched to fit. A line is the ``x`` and ``y`` it starts at
+    and its words, ``gap`` points apart. ``tilt`` is how far the page was turned on the
+    scanner (degrees, anticlockwise, about its middle), and ``rotate`` its /Rotate."""
+    page = PdfPage(width=width, height=height, rotate=rotate)
+    page.pictures.append(Picture(0, 0, width, height))
+    cos, sin = math.cos(math.radians(tilt)), math.sin(math.radians(tilt))
+    for x, y, words in lines:
+        for word in words:
+            across, up = x - width / 2, y + word.rise - height / 2
+            page.lines.append(
+                Line(
+                    width / 2 + across * cos - up * sin,
+                    height / 2 + across * sin + up * cos,
+                    (Span(word.text, word.size, "mono"),),
+                    angle=tilt,
+                    invisible=True,
+                    stretch=word.stretch,
+                )
+            )
+            x += 0.6 * word.size * word.stretch * len(word.text) + gap  # Courier's width
+    return page
+
+
 def typeset_width(text: str, size: float = BODY_SIZE) -> float:
     """How wide ``text`` (printable ASCII) is set in a typeset font, from the first letter's
     start to the last one's end, with the usual gaps between words."""
@@ -584,6 +634,9 @@ def _typeset_font(objects: _Objects, ligatures: str, name: str | None = None) ->
     )
 
 
+_QUARTERS: dict[float, tuple[float, float]] = {0: (1, 0), 90: (0, 1), 180: (-1, 0), 270: (0, -1)}
+
+
 def _content(page: PdfPage) -> bytes:
     out: list[bytes] = []
     for rule in page.rules:
@@ -604,9 +657,14 @@ def _content(page: PdfPage) -> bytes:
         # A text matrix that turns the line by its angle, plus the page's turn undone.
         x, y = page.drawn(line.x, line.y)
         turn = (line.angle + page.rotate) % 360
-        cos, sin = {0: (1, 0), 90: (0, 1), 180: (-1, 0), 270: (0, -1)}[turn]
+        cos, sin = _QUARTERS.get(turn) or (
+            round(math.cos(math.radians(turn)), 5),
+            round(math.sin(math.radians(turn)), 5),
+        )
+        across, up = cos * line.stretch, sin * line.stretch
+        lean, tall = line.slant * cos - sin, line.slant * sin + cos
         mode = "3 Tr " if line.invisible else ""  # invisible, as OCR programs draw text
-        parts = [f"BT {mode}{cos} {sin} {-sin} {cos} {x:.2f} {y:.2f} Tm".encode()]
+        parts = [f"BT {mode}{across} {up} {lean} {tall} {x:.2f} {y:.2f} Tm".encode()]
         for span in line.spans:
             parts.append(
                 f"/{_FONT_KEYS[span.font]} {span.size:.2f} Tf {span.rise:.2f} Ts ".encode()
