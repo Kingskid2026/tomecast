@@ -3,11 +3,11 @@
 Plain text has no structure, so this reader finds it:
 
 - **Encoding:** a byte-order mark wins, then UTF-16 spotted by its NUL bytes, then UTF-8 (with
-  any stray bytes in mostly-UTF-8 text read as Windows-1252), then Windows-1252, which accepts
-  every byte, so decoding never fails (see :mod:`tomecast.readers._decoding`). A file full of
-  control characters is binary, not text, and is refused. Characters that are never read, like
-  NUL, are removed. Text saved from a terminal loses its formatting: colour codes go whole, and
-  a letter overstruck with a backspace (underlined or bold) is read once.
+  any stray bytes in mostly-UTF-8 text read as Windows-1252), then Windows-1252 (see
+  :mod:`tomecast.readers._decoding`). A file full of control characters is binary, not text,
+  and is refused, and so is text in another old encoding, such as GBK. Characters that are
+  never read, like NUL, are removed. Text saved from a terminal loses its formatting: colour
+  codes go whole, and a letter overstruck with a backspace (underlined or bold) is read once.
 - **Project Gutenberg:** the license text outside the ``*** START`` and ``*** END`` markers is
   dropped, the ``Title:`` and ``Author:`` lines of the header name the book, and its
   ``Language:`` line ("French") gives the book's language ("fr"). Older texts are covered too:
@@ -21,6 +21,9 @@ Plain text has no structure, so this reader finds it:
   "IV. A TITLE" (a capital roman numeral, a full stop and a capitalised title) counts when at
   least two such lines stand between blank lines. Bare capital roman numerals ("XII") on a
   line of their own count too, when at least two of them appear and no other chapter lines do.
+- **No blank lines:** a file with none, or next to none, gets one where each paragraph starts,
+  if its lines are whole paragraphs or an indent starts each one
+  (:func:`_with_paragraph_breaks`). A wrapped file that shows neither is one paragraph.
 - **Contents:** a table of contents is a run of headings close together (only blank lines
   between them, or what an entry holds: the rest of a long title, a synopsis, the titles of a
   part's chapters, but no paragraph of sentences) in which some kind of heading comes more than
@@ -31,6 +34,8 @@ Plain text has no structure, so this reader finds it:
   line right after one of its kind, or last of three or more of one kind with only blank lines
   between them, is listed too. A list starts no chapters: it's kept as one paragraph, in a
   chapter of its own titled by its "Contents" line (if it has one), so cleanup can flag it.
+  Under a "Contents" line, a list whose entries don't read as headings (over 100 characters,
+  or "IV  A TITLE") counts only if all of it comes again (:func:`_with_repeated_lists`).
 - **Titles a contents list names:** in a file with no chapter lines, a "Contents" line over a
   list of titles without numbers ("THE GOLDEN BIRD", "HANS IN LUCK") makes each title that
   comes again later, in order, on a line of its own, a chapter, and the list contents. A title
@@ -55,11 +60,12 @@ Plain text has no structure, so this reader finds it:
 from __future__ import annotations
 
 import bisect
+import difflib
 import itertools
 import re
 import sys
 from collections import Counter
-from collections.abc import Iterator, Sequence
+from collections.abc import Collection, Iterable, Iterator, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
@@ -75,7 +81,12 @@ from tomecast.cleanup import (
     reads_as_index,
     skippable_by_title,
 )
-from tomecast.readers._decoding import decode_text, readable_text
+from tomecast.readers._decoding import (
+    UnknownEncodingError,
+    decode_text,
+    readable_text,
+    windows_1252,
+)
 from tomecast.readers._markup import (
     GUTENBERG_END,
     GUTENBERG_START,
@@ -115,6 +126,34 @@ _MAX_ENTRY_CHARACTERS = 1000
 # How many headings _story_start compares before it gives up (a real list needs a few hundred).
 _MAX_STORY_TRIES = 100_000
 
+# Spaces other than a plain one or a tab, which the patterns below don't match.
+_ODD_SPACES = dict.fromkeys(map(ord, "\xa0\u202f\u205f\u3000"), " ") | dict.fromkeys(
+    range(0x2000, 0x200B), " "
+)
+
+# A file counts as having no blank lines when it has at most one break of them for every this
+# many lines of text (see _with_paragraph_breaks).
+_LINES_FOR_EACH_BREAK = 20
+# In a file of one paragraph per line, at least this share of the lines end a sentence, and at
+# most this share start in lowercase. In a wrapped one about 1 in 4 ends one, and half or more
+# start so.
+_PARAGRAPH_LINES_ENDING = 0.7
+_PARAGRAPH_LINES_LOWERCASE = 0.02
+# With the title page and the contents list, which may hold more lines like titles than text.
+_LINES_ENDING = 0.5
+_LINES_LOWERCASE = 0.05
+# No file is wrapped to lines this long. When they hold half of a file's text, its short lines
+# may be verse, and more of them start in lowercase (the Mouse's tail in Alice).
+_LONGER_THAN_WRAPPED = 150
+_LONG_LINES_LOWERCASE = 0.1
+# In a file whose paragraphs are only set off by an indent, at least this share of the lines
+# before an indented one end a sentence, and at least this share of the others start in lowercase.
+_INDENTED_AFTER_AN_END = 0.9
+_WRAPPED_LINES_LOWERCASE = 0.3
+_ENDS_A_SENTENCE = re.compile(
+    r"(?:[.!?:\u2026\u2014\u3002\uff01\uff1f]|--)[\"'*_)\]\u201d\u2019\u00bb\u300d\u300f\s]*$"
+)
+
 # Line ends joined to the next line without a space, as cleanup.join_lines joins them.
 _HYPHENS = ("-", "\u2010")
 _SOFT_HYPHEN = "\u00ad"
@@ -122,6 +161,7 @@ _DASHES = ("\u2014", "\u2013", "/")
 _WORD = re.compile(r"[^\W\d_]+")
 _LAST_WORD = re.compile(r"[^\W\d_]+$")
 _FIRST_WORD = re.compile(r"[^\W\d_]+")
+_LETTER = re.compile(r"[^\W\d_]")
 
 # Project Gutenberg's plain-text markup. An underscore at a word's edge is italics ("_The
 # Times._"), and eSpeak reads "._" as "dot"; so is one between a number and letters when the
@@ -221,6 +261,28 @@ _CHAPTER_LINE = re.compile(
 _ROMAN_TITLED = re.compile(rf"(?![LCDM]\.)(?P<number>{_ROMAN})\.[ \t]+(?![A-Z]\.){_CAPITALISED}.*")
 _BARE_ROMAN = re.compile(rf"{_ROMAN}\.?")
 _CONTENTS_HEADING = re.compile(r"\W*(?:table[ \t]+of[ \t]+)?contents\W*", re.IGNORECASE)
+# The same with a word before it, over a second list ("DETAILED CONTENTS" in Pickwick).
+_ANY_CONTENTS_HEADING = re.compile(
+    r"\W*(?:(?:detailed|analytical|general|full|complete|synoptical)[ \t]+)?"
+    r"(?:table[ \t]+of[ \t]+)?contents\W*",
+    re.IGNORECASE,
+)
+# The number a contents entry starts with, with or without a word before it: "CHAPTER IV. A
+# FIELD DAY", "IV  OLIVER, BEING OFFERED ANOTHER PLACE", "4. A Field Day", "XII".
+_ENTRY_NUMBER = re.compile(
+    rf"(?:(?P<kind>{'|'.join(_KEYWORDS)})[ \t]+(?P<number>{_NUMBER})|(?P<bare>\d{{1,3}}|{_ROMAN}))"
+    r"(?![\w'\u2019])",
+    re.IGNORECASE,
+)
+# A number in entries run together into one paragraph: "1. The Pickwickians 2. The first Day's…".
+_RUN_TOGETHER_NUMBER = re.compile(r"(?<!\S)(\d{1,3})\.(?=\s)")
+# A note's number after a title ("CHAPTER XVIII.[1]").
+_NOTE_NUMBER = re.compile(r"\[\d{1,3}\]")
+# The fewest words of an unnumbered entry that may be the start of a longer title: a shorter one
+# must be the whole title.
+_MIN_CUT_TITLE = 5
+# The most words of an entry that are compared with a title that differs from it.
+_MAX_TITLE_WORDS = 200
 _NUMBER_VALUES = {
     "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8,
     "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14,
@@ -255,12 +317,22 @@ def read_txt(path: Path) -> Book:
 
 
 def _decode(data: bytes, name: str) -> str:
-    """Decode bytes to text, never failing on odd encodings or stray bytes, but refusing binary
-    files. Characters that are never read aloud, like NUL, are removed."""
-    text = decode_text(data)
+    """Decode bytes to text, never failing on a few stray bytes, but refusing binary files and
+    text in an old encoding that can't be told. Characters that are never read aloud, like
+    NUL, are removed."""
+    known = True
+    try:
+        text = decode_text(data)
+    except UnknownEncodingError:
+        text, known = windows_1252(data), False  # only to see whether it's text at all
     sample = text[:_SNIFF_CHARACTERS]
     if len(_BINARY_CONTROLS.findall(sample)) > len(sample) * _MAX_CONTROL_RATIO:
         raise InvalidEbookError(f"{name} isn't a text file: it looks like binary data")
+    if not known:
+        raise InvalidEbookError(
+            f"{name} is in a text encoding Tomecast can't read. Open it in a text editor, save "
+            "it as UTF-8 and try again."
+        )
     if "\x1b" in text:
         text = _TERMINAL_ESCAPE.sub("", text)
     if "\x08" in text:
@@ -369,8 +441,13 @@ _MAX_GUESS_PASSES = 10
 
 def _events(text: str, book_title: str, authors: Sequence[str] = ()) -> list[Event]:
     lines = text.replace("\r\n", "\n").replace("\r", "\n").replace("\f", "\n\n").split("\n")
+    spaced = _with_paragraph_breaks(lines)
+    had_breaks = spaced is lines
+    lines = spaced
     headings = _headings(lines)
-    contents = _contents_lists(lines, headings)
+    contents = _with_repeated_lists(
+        lines, headings, _contents_lists(lines, headings, had_breaks), had_breaks
+    )
     listed = {i for found in contents for i in range(found.first, found.last + 1)}
     chapter_lines = set(headings) - listed or _bare_roman_lines(lines) - listed
     words = _Words(text)
@@ -619,6 +696,128 @@ def _blank(lines: Sequence[str], index: int) -> bool:
     return not 0 <= index < len(lines) or not lines[index].strip()
 
 
+def _with_paragraph_breaks(lines: list[str]) -> list[str]:
+    """The lines of a file that has no blank lines, or next to none, with one put where a
+    paragraph starts, so that it's read like any other. Any other file's lines are returned as
+    they are.
+
+    There are two such layouts. In one, each line is a paragraph, indented or not: a word
+    processor's plain-text export ("My Novel" / "Chapter 1" / "It was a cold night. …"). Nearly
+    all of its lines end a sentence and start one. In the other, lines are wrapped and an indent
+    starts each paragraph: the line before an indented one ends a sentence, and the others mostly
+    start in lowercase. A chapter line there gets a blank line before it when the line before
+    ends a sentence too, and the line after it doesn't start in lowercase (see
+    :func:`_is_set_apart`). So does a line after one under half as long as most, which is a
+    title page's, a list's or a chapter's title: run together, a contents list and the epigraph
+    after it would be one paragraph, and left out as contents.
+
+    A wrapped file without indents shows neither. Where its paragraphs start can't be told, so
+    it's left as it is, one paragraph, rather than cut at every line.
+    """
+    text = [i for i, line in enumerate(lines) if line.strip()]
+    breaks = sum(1 for one, two in itertools.pairwise(text) if two != one + 1)
+    if len(text) < 3 or breaks * _LINES_FOR_EACH_BREAK > len(text):
+        return lines
+    shapes = {
+        i
+        for i in text
+        if _CHAPTER_LINE.fullmatch(shape := lines[i].strip().translate(_ODD_SPACES))
+        or _BARE_ROMAN.fullmatch(shape)
+    }
+    titled = {
+        i
+        for i in text
+        if len(shape := lines[i].strip().translate(_ODD_SPACES)) <= _SHORT_LINE
+        and _ROMAN_TITLED.fullmatch(shape)
+    }
+    headings = shapes | titled
+    # Neither these nor a row of asterisks are prose.
+    prose = [i for i in text if i not in headings and _LETTER.search(lines[i])]
+    # What comes before the first chapter line may be a title page and a list, which aren't prose.
+    first = min(headings, default=0)
+    story = [i for i in prose if i > first] or prose
+    long = sum(len(lines[i]) for i in prose if len(lines[i]) > _LONGER_THAN_WRAPPED)
+    unwrapped = long * 2 >= sum(len(lines[i]) for i in prose)
+    lowercase = sum(_starts_lowercase(lines[i]) for i in prose)
+    if (
+        _share(_ends_a_sentence(lines[i]) for i in story) >= _PARAGRAPH_LINES_ENDING
+        and _share(_ends_a_sentence(lines[i]) for i in prose) >= _LINES_ENDING
+        and (
+            lowercase <= len(prose) * _LONG_LINES_LOWERCASE
+            if unwrapped
+            else _share(_starts_lowercase(lines[i]) for i in story) <= _PARAGRAPH_LINES_LOWERCASE
+            and lowercase <= max(1, len(prose) * _LINES_LOWERCASE)
+        )
+    ):
+        starts = set(text)
+    else:
+        margin = _margin_of_wrapped_lines(lines, story)
+        if margin is None:
+            return lines
+        width = sorted(len(lines[i].rstrip()) for i in story)[len(story) * 9 // 10]
+        starts = {
+            i
+            for i in text
+            if (i in headings and _is_set_apart(lines, i))
+            or (i not in shapes and _LETTER.search(lines[i]) and _indent(lines[i]) > margin)
+            # Only a title or a paragraph's last line is that short.
+            or (len(lines[i - 1].strip()) < width / 2 and not _starts_lowercase(lines[i]))
+        }
+    spaced: list[str] = []
+    for i, line in enumerate(lines):
+        if i in starts and spaced and spaced[-1].strip():
+            spaced.append("")
+        spaced.append(line)
+    return spaced
+
+
+def _margin_of_wrapped_lines(lines: Sequence[str], story: Sequence[int]) -> int | None:
+    """The indent of the lines (numbers of ``story``) of wrapped text whose paragraphs start with
+    a deeper one, or None if indents don't say so (see :func:`_with_paragraph_breaks`)."""
+    indents = {i: _indent(lines[i]) for i in story}
+    margin = min(indents.values(), default=0)
+    starts = {i for i in story if indents[i] > margin}
+    after_text = [i for i in starts if i - 1 in indents]
+    if (
+        len(after_text) >= 3
+        and _share(_ends_a_sentence(lines[i - 1]) for i in after_text) >= _INDENTED_AFTER_AN_END
+        and _share(_starts_lowercase(lines[i]) for i in starts) <= _PARAGRAPH_LINES_LOWERCASE
+        and _share(_starts_lowercase(lines[i]) for i in story if i not in starts)
+        >= _WRAPPED_LINES_LOWERCASE
+    ):
+        return margin
+    return None
+
+
+def _is_set_apart(lines: Sequence[str], i: int) -> bool:
+    """Whether a chapter line in wrapped text with no blank lines stands between two paragraphs:
+    it's short, the line before it ends one, and the line after it doesn't go on with one."""
+    return (
+        len(lines[i].strip()) <= _SHORT_LINE
+        and (_ends_a_sentence(lines[i - 1]) or not _LETTER.search(lines[i - 1]))
+        and not (i + 1 < len(lines) and _starts_lowercase(lines[i + 1]))
+    )
+
+
+def _indent(line: str) -> int:
+    text = line.expandtabs()
+    return len(text) - len(text.lstrip())
+
+
+def _share(found: Iterable[bool]) -> float:
+    """The share of ``found`` that is true (0 for none at all)."""
+    values = list(found)
+    return sum(values) / len(values) if values else 0.0
+
+
+def _ends_a_sentence(line: str) -> bool:
+    return _ENDS_A_SENTENCE.search(line[-20:]) is not None
+
+
+def _starts_lowercase(line: str) -> bool:
+    return next((c for c in line if c.isalpha()), "A").islower()
+
+
 def _headings(lines: Sequence[str]) -> dict[int, _Heading]:
     """The lines that are headings ("Chapter 12", "IV. A TITLE"), by line index.
 
@@ -631,7 +830,7 @@ def _headings(lines: Sequence[str]) -> dict[int, _Heading]:
     """
     shapes: dict[int, tuple[_Heading, bool]] = {}  # line index -> (heading, "IV. A TITLE"?)
     for i, line in enumerate(lines):
-        stripped = line.strip()
+        stripped = line.strip().translate(_ODD_SPACES)
         if len(stripped) > _MAX_CHAPTER_LINE:
             continue
         if match := _CHAPTER_LINE.fullmatch(stripped):
@@ -685,7 +884,9 @@ def _adjacent(indices: Sequence[int]) -> Iterator[list[int]]:
         yield run
 
 
-def _contents_lists(lines: Sequence[str], headings: dict[int, _Heading]) -> list[_Contents]:
+def _contents_lists(
+    lines: Sequence[str], headings: dict[int, _Heading], had_breaks: bool
+) -> list[_Contents]:
     """Find the tables of contents among the headings.
 
     A contents list is a run of two or more headings close together (see
@@ -698,20 +899,34 @@ def _contents_lists(lines: Sequence[str], headings: dict[int, _Heading]) -> list
     chapter would be empty), on the line right after one of its kind, or last of three or more
     of one kind with only blank lines between them, is listed too, even if the book doesn't
     name it again.
+
+    ``had_breaks`` is whether the file came with blank lines. If :func:`_with_paragraph_breaks`
+    put them in, no two in a row show where the list ends, so what's under its last entry is
+    only listed as far as it comes again (see :func:`_end_of_repeated`). A dedication or a part's
+    heading there is read.
     """
+    # The last line that says the same as each line.
+    places = {} if had_breaks else {_entry_key(line): i for i, line in enumerate(lines)}
+
+    def end_of_list(entry: int, stop: int | None) -> int:
+        last = _end_of_entry(lines, entry, stop)
+        return last if had_breaks else _end_of_repeated(lines, entry, last, places)
+
     order = sorted(headings)
     found: list[_Contents] = []
     after = _Names()  # the headings after the run being looked at
     for run in reversed(list(_runs_of_headings(lines, order))):
         start = _story_start(lines, run, headings)
         entries = run[:start]
+        if not had_breaks and start < len(run):
+            entries = _without_a_part_heading(entries, run[start:], headings, after)
         if (
             len(entries) >= 2
             and len({headings[index].kind for index in entries}) < len(entries)
             and (start < len(run) or all(headings[index] in after for index in entries))
         ):
-            stop = run[start] if start < len(run) else None
-            last = _end_of_entry(lines, entries[-1], stop)
+            stop = run[len(entries)] if len(entries) < len(run) else None
+            last = end_of_list(entries[-1], stop)
             found.append(_contents_around(lines, headings, entries[0], last))
         else:
             listed = _empty_chapters(lines, run, headings)
@@ -719,14 +934,292 @@ def _contents_lists(lines: Sequence[str], headings: dict[int, _Heading]) -> list
                 enumerate(run), key=lambda item: item[1] in listed
             ):
                 if is_listed:
-                    places = [place for place, _ in group]
-                    stop = run[places[-1] + 1] if places[-1] + 1 < len(run) else None
-                    last = _end_of_entry(lines, run[places[-1]], stop)
-                    found.append(_contents_around(lines, headings, run[places[0]], last))
+                    at = [place for place, _ in group]
+                    stop = run[at[-1] + 1] if at[-1] + 1 < len(run) else None
+                    last = end_of_list(run[at[-1]], stop)
+                    found.append(_contents_around(lines, headings, run[at[0]], last))
         for index in run:
             after.add(headings[index])
     found.reverse()
     return found
+
+
+def _with_repeated_lists(
+    lines: Sequence[str],
+    headings: dict[int, _Heading],
+    contents: list[_Contents],
+    had_breaks: bool,
+) -> list[_Contents]:
+    """The contents lists found among the headings (``contents``), with those under a "Contents"
+    line that :func:`_contents_lists` can't make out, as their entries aren't lines it takes for
+    headings: some are over :data:`_MAX_CHAPTER_LINE` characters, or have only a number before
+    their title ("IV  OLIVER, BEING OFFERED…"), or the first has a line right above it, or they're
+    run together into one paragraph.
+
+    Since the lines alone don't show that this is a list, all of it must come again after it (see
+    :func:`_repeated_list`). A list that doesn't is read, as it was printed.
+    """
+    headed = {found.heading for found in contents}
+    listed = _lines_of(contents)
+    starts = [
+        i
+        for i, line in enumerate(lines)
+        if i not in listed
+        and _ANY_CONTENTS_HEADING.fullmatch(line.strip().translate(_ODD_SPACES))
+        and _blank(lines, i - 1)
+        and not _starts_lowercase(line)
+    ]
+    if headed.issuperset(starts):
+        return contents
+    titles = _Titles(lines, {i: found for i, found in headings.items() if i not in listed})
+    repeated = [
+        found
+        for heading, stop in itertools.pairwise([*starts, len(lines)])
+        if heading not in headed
+        and (found := _repeated_list(lines, heading, stop, titles)) is not None
+    ]
+    # Without the lines of these lists, the other headings may read differently.
+    taken = _lines_of(repeated)
+    others = _contents_lists(
+        lines, {i: found for i, found in headings.items() if i not in taken}, had_breaks
+    )
+    if not taken.isdisjoint(_lines_of(others)) or not {
+        found.heading for found in repeated
+    }.isdisjoint(found.heading for found in others):
+        return contents
+    return sorted([*others, *repeated], key=lambda found: found.first)
+
+
+def _lines_of(contents: Iterable[_Contents]) -> set[int]:
+    return {i for found in contents for i in range(found.first, found.last + 1)}
+
+
+def _repeated_list(
+    lines: Sequence[str], heading: int, stop: int, titles: _Titles
+) -> _Contents | None:
+    """The list under the "Contents" line ``heading``, if all of it comes again after it, in
+    order: each numbered entry at a chapter with its number and its title (two entries or more),
+    and each without a number as a title on lines of its own. Up to 1 numbered entry in 10 may
+    differ from its chapter's title by a word in 10 ("INTRUSTED" for "ENTRUSTED").
+
+    The list is looked for up to two blank lines in a row, to where its first entry comes again,
+    or to line ``stop``. Text after its last entry and a blank line isn't part of it.
+    """
+    first = next((i for i in range(heading + 1, stop) if _title_words(lines[i])), None)
+    if first is None:
+        return None
+    end = first + 1
+    while end < stop and not (_blank(lines, end) and _blank(lines, end + 1)):
+        if _blank(lines, end - 1) and titles.same_title(first, end):
+            break
+        end += 1
+    block = next((i for i in range(first, end) if _blank(lines, i)), end)
+    if _runs_together(lines[first:block], block, titles):
+        return _Contents(heading, first, block - 1)
+
+    words: list[str] = []  # the entry being read
+    place: int | None = None  # where its title comes again
+    numbered = False
+    after = end - 1  # the entries' titles come after the list, and after one another
+    chapters: set[int] = set()
+    different: set[int] = set()  # the chapters whose titles differ a little
+    last: int | None = None  # the last line of an entry so far
+    unknown = False  # whether a line that isn't an entry's has come
+    for i in range(first, end):
+        if not _title_words(lines[i]):
+            place = None  # no entry runs over a blank line, or a rule ("-----")
+            continue
+        for nearly, line in itertools.product(
+            (False, True), (lines[i], _PAGE_NUMBER.sub("", lines[i].rstrip()))
+        ):
+            own = _title_words(line)
+            entry = _numbered_entry(line)
+            chapter = titles.chapter(entry[0], after) if entry is not None else None
+            if entry and chapter and titles.says(entry[1], chapter, True, nearly=nearly):
+                words, place, numbered, after = entry[1], chapter, True, chapter
+                chapters.add(chapter)
+            elif place is not None and titles.says([*words, *own], place, numbered, nearly=nearly):
+                words = [*words, *own]
+            elif own and not nearly and (title := titles.title(own, after)) is not None:
+                words, place, numbered, after = own, title, False, title
+            else:
+                continue
+            if nearly and place is not None:
+                different.add(place)
+            break
+        else:
+            if last == i - 1:
+                return None  # more of an entry, which doesn't come again
+            unknown = True
+            continue
+        if unknown:
+            return None  # an entry after a line that doesn't come again
+        last = i
+    if last is None or len(chapters) < 2 or not _few_differ(different, chapters):
+        return None
+    return _Contents(heading, first, last)
+
+
+def _runs_together(block: Sequence[str], end: int, titles: _Titles) -> bool:
+    """Whether a paragraph is a contents list's entries run together, numbered from 1 up ("1. The
+    Pickwickians 2. The first Day's Journey…"): three or more, that come again after line
+    ``end`` as :func:`_repeated_list` says."""
+    text = " ".join(line.strip() for line in block)
+    entries: list[re.Match[str]] = []
+    for number in _RUN_TOGETHER_NUMBER.finditer(text):
+        if int(number[1]) == len(entries) + 1:
+            entries.append(number)
+    if len(entries) < 3 or entries[0].start() != 0:
+        return False
+    after = end - 1
+    different: set[int] = set()
+    for entry, next_entry in itertools.zip_longest(entries, entries[1:]):
+        words = _title_words(text[entry.end() : next_entry.start() if next_entry else None])
+        chapter = titles.chapter(_Heading("", entry[1]), after)
+        if chapter is None:
+            return False
+        if not titles.says(words, chapter, True):
+            if not titles.says(words, chapter, True, nearly=True):
+                return False
+            different.add(chapter)
+        after = chapter
+    return _few_differ(different, entries)
+
+
+def _few_differ(different: Collection[object], entries: Collection[object]) -> bool:
+    """Whether at most one of up to 10 entries differs from its title, or 1 in 10 of more."""
+    return len(different) * 10 <= max(10, len(entries))
+
+
+def _numbered_entry(line: str) -> tuple[_Heading, list[str]] | None:
+    """What a contents entry names, and the words of its title, or None without a number."""
+    text = line.strip().translate(_ODD_SPACES)
+    number = _ENTRY_NUMBER.match(text)
+    if number is None:
+        return None
+    heading = _Heading(
+        (number["kind"] or "").casefold(), _number_key(number["number"] or number["bare"])
+    )
+    return heading, _title_words(text[number.end() :])
+
+
+def _title_words(text: str) -> list[str]:
+    return _TITLE_WORD.findall(text.casefold())
+
+
+class _Titles:
+    """The titles after a book's contents list, to find its entries' again."""
+
+    def __init__(self, lines: Sequence[str], chapters: dict[int, _Heading]) -> None:
+        self._lines = lines
+        self._chapters = self._by_name(chapters)
+        self._last_chapter = max(chapters, default=-1)
+        # Bare numerals ("XII") are chapters only where no others follow, as in _events.
+        self._numerals = self._by_name(
+            {
+                i: _Heading("", _number_key(lines[i].strip().rstrip(".")))
+                for i in _bare_roman_lines(lines)
+            }
+        )
+        self._blocks: dict[tuple[str, ...], list[int]] | None = None
+
+    @staticmethod
+    def _by_name(chapters: dict[int, _Heading]) -> dict[tuple[str, str], list[int]]:
+        """The lines of the chapters with each kind and number, and with each number (under the
+        kind "any"), in order."""
+        lines: dict[tuple[str, str], list[int]] = {}
+        for i in sorted(chapters):
+            for kind in (chapters[i].kind, "any"):
+                lines.setdefault((kind, chapters[i].number), []).append(i)
+        return lines
+
+    def chapter(self, heading: _Heading, after: int) -> int | None:
+        """The first chapter after line ``after`` that ``heading`` names, if there is one."""
+        chapters = self._chapters if after < self._last_chapter else self._numerals
+        kinds = (heading.kind, "") if heading.kind else ("any",)
+        places = [_first_after(chapters.get((kind, heading.number), []), after) for kind in kinds]
+        return min((place for place in places if place is not None), default=None)
+
+    def title(self, words: Sequence[str], after: int) -> int | None:
+        """The first line after ``after`` where a title that is these words, or that starts with
+        them when they're :data:`_MIN_CUT_TITLE` or more, stands on lines of its own."""
+        if self._blocks is None:
+            self._blocks = {}
+            for start, block in _short_blocks(self._lines):
+                key = tuple(_title_words(" ".join(block)))
+                self._blocks.setdefault(key, []).append(start)
+                if len(key) > _MIN_CUT_TITLE and not _reads_as_sentences(" ".join(block)):
+                    self._blocks.setdefault((*key[:_MIN_CUT_TITLE], ""), []).append(start)
+        whole = _first_after(self._blocks.get(tuple(words), []), after)
+        if whole is not None or len(words) < _MIN_CUT_TITLE:
+            return whole
+        cut = _first_after(self._blocks.get((*words[:_MIN_CUT_TITLE], ""), []), after)
+        return cut if cut is not None and self.says(words, cut, False) else None
+
+    def says(
+        self, words: Sequence[str], line: int, numbered: bool, *, nearly: bool = False
+    ) -> bool:
+        """Whether the title on line ``line`` (after its number, if ``numbered``) starts with
+        ``words``: their letters and digits, up to the end of a word, whatever the spaces between
+        them ("anothe r Chapter"). With ``nearly``, whether it has 9 in 10 of them in order."""
+        wanted = "".join(words)
+        title = self._title_at(line, numbered)
+        if nearly:
+            if len(words) > _MAX_TITLE_WORDS:
+                return False
+            said = list(itertools.islice(title, len(words) + _MIN_CUT_TITLE))
+            matcher = difflib.SequenceMatcher(None, words, said, autojunk=False)
+            found = sum(block.size for block in matcher.get_matching_blocks())
+            return (len(words) - found) * 10 <= len(words)
+        at = 0
+        while at < len(wanted):
+            word = next(title, "")
+            if not word or not wanted.startswith(word, at):
+                return False
+            at += len(word)
+        return True
+
+    def _title_at(self, line: int, numbered: bool) -> Iterator[str]:
+        """The words of the title on line ``line``, up to a blank line after it, in at most
+        :data:`_MAX_ENTRY_LINES` lines."""
+        found = False
+        for index in range(line, min(line + _MAX_ENTRY_LINES, len(self._lines))):
+            if found and _blank(self._lines, index):
+                return
+            text = _NOTE_NUMBER.sub(" ", self._lines[index]).translate(_ODD_SPACES).strip()
+            if index == line and numbered and (number := _ENTRY_NUMBER.match(text)):
+                text = text[number.end() :]
+            for word in _title_words(text):
+                found = True
+                yield word
+
+    def same_title(self, entry: int, line: int) -> bool:
+        """Whether line ``line`` is where the list's entry on line ``entry`` comes again."""
+        named = _numbered_entry(self._lines[entry])
+        if named is not None and self.chapter(named[0], line - 1) == line:
+            return self.says(named[1], line, True)
+        return not _blank(self._lines, line) and _entry_key(self._lines[line]) == _entry_key(
+            self._lines[entry]
+        )
+
+
+def _first_after(lines: Sequence[int], after: int) -> int | None:
+    """The first of these sorted line numbers that is more than ``after``, if any."""
+    place = bisect.bisect_right(lines, after)
+    return lines[place] if place < len(lines) else None
+
+
+def _short_blocks(lines: Sequence[str]) -> Iterator[tuple[int, list[str]]]:
+    """The first line and the lines of each block of up to :data:`_MAX_TITLE_LINES` lines
+    between blank ones."""
+    block: list[str] = []
+    for index in range(len(lines) + 1):
+        if not _blank(lines, index):
+            block.append(lines[index].strip())
+        elif block:
+            if len(block) <= _MAX_TITLE_LINES:
+                yield index - len(block), block
+            block = []
 
 
 class _Names:
@@ -739,6 +1232,10 @@ class _Names:
     def add(self, heading: _Heading) -> None:
         self._named.add((heading.kind, heading.number))
         self._numbers.add(heading.number)
+
+    def exactly(self, heading: _Heading) -> bool:
+        """Whether one of the headings has the same kind and number as ``heading``."""
+        return (heading.kind, heading.number) in self._named
 
     def __contains__(self, heading: _Heading) -> bool:
         """Whether one of the headings names the same as ``heading``."""
@@ -861,12 +1358,50 @@ def _end_of_entry(lines: Sequence[str], entry: int, stop: int | None) -> int:
     return last
 
 
+def _without_a_part_heading(
+    entries: list[int], story: Sequence[int], headings: dict[int, _Heading], after: _Names
+) -> list[int]:
+    """The entries of a contents list without the headings at its end that stand over the first
+    chapter instead ("BOOK ONE", between "X. THE EPILOGUE" and the real "I. THE EVE OF THE
+    WAR."). They aren't named by the headings of the ``story`` or ``after`` it, where a number
+    alone doesn't name a book, and they're of another kind than the entry before, or named by
+    an entry before."""
+    names = {headings[index] for index in story}
+    listed = Counter(headings[index] for index in entries)
+    end = len(entries)
+    while end > 1:
+        last, before = headings[entries[end - 1]], headings[entries[end - 2]]
+        if last in names or after.exactly(last) or (last.kind == before.kind and listed[last] == 1):
+            break
+        listed[last] -= 1
+        end -= 1
+    return entries[:end]
+
+
+def _end_of_repeated(lines: Sequence[str], entry: int, last: int, places: dict[str, int]) -> int:
+    """How far the lines after a contents list's last entry, on line ``entry``, up to line
+    ``last``, belong to the list: as long as each says the same as a line after them
+    (``places`` is the last line that says each thing), or goes on with the line right above it
+    in lowercase."""
+    end = entry
+    for index in range(entry + 1, last + 1):
+        if _blank(lines, index):
+            continue
+        goes_on = end == index - 1 and _starts_lowercase(lines[index])
+        if not goes_on and places[_entry_key(lines[index])] <= last:
+            break
+        end = index
+    return end
+
+
 def _empty_chapters(
     lines: Sequence[str], run: Sequence[int], headings: dict[int, _Heading]
 ) -> set[int]:
     """The headings in a run that would start empty chapters: with only blank lines between
     one and the next of its kind, or on the line right after one of its kind. The last of
-    three or more of one kind with only blank lines between them is listed with them."""
+    three or more of one kind with only blank lines between them is listed with them, unless its
+    number is lower than the one before ("CHAPTER XII. Home", then "CHAPTER I."): that's where
+    the story starts, after a list whose first entry wasn't taken for a heading."""
     listed: set[int] = set()
     for group in _split_at_text(lines, run):
         for index, after in itertools.pairwise(group):
@@ -875,9 +1410,19 @@ def _empty_chapters(
                 if after == index + 1:
                     listed.add(after)
         last = headings[group[-1]].kind
-        if len(group) >= 3 and all(headings[index].kind == last for index in group[-3:]):
+        if (
+            len(group) >= 3
+            and all(headings[index].kind == last for index in group[-3:])
+            and not _starts_again(headings[group[-2]], headings[group[-1]])
+        ):
             listed.add(group[-1])
     return listed
+
+
+def _starts_again(before: _Heading, after: _Heading) -> bool:
+    """Whether the numbers of two headings go down from one to the next."""
+    numbers = before.number, after.number
+    return all(n.isdigit() for n in numbers) and int(after.number) < int(before.number)
 
 
 def _split_at_text(lines: Sequence[str], run: Sequence[int]) -> Iterator[list[int]]:
@@ -938,7 +1483,7 @@ def _number_key(number: str) -> str:
     return str(total)
 
 
-def _bare_roman_lines(lines: list[str]) -> set[int]:
+def _bare_roman_lines(lines: Sequence[str]) -> set[int]:
     """Lines that are just a capital roman numeral with blank lines (or the file's edge) around
     them. One alone is more likely a stray letter than a chapter, so at least two are needed."""
     found = {

@@ -1401,6 +1401,22 @@ def test_imported_html_named_as_html_with_a_doctype_is_read(
     assert paragraphs_of(read_docx(path)) == [["Before.", "Alpha rode out at dawn.", "After."]]
 
 
+def test_imported_plain_text_in_an_old_encoding(tmp_path: Path) -> None:
+    """Windows-1252 is read. Text in an encoding that can't be told is refused, not read as junk."""
+    document = Document()
+    document.add_paragraph("Before.")
+    _import(document, "chunk1.txt", "text/plain", "“Café,” she said.".encode("cp1252"))
+    path = tmp_path / "book.docx"
+    document.save(str(path))
+    assert paragraphs_of(read_docx(path)) == [["Before.", "“Café,” she said."]]
+
+    russian = "Все счастливые семьи похожи друг на друга."
+    _import(document, "chunk2.txt", "text/plain", russian.encode("cp1251"))
+    document.save(str(path))
+    with pytest.raises(InvalidEbookError, match=r"book\.docx has text imported .* encoding"):
+        read_docx(path)
+
+
 def test_imported_plain_text_that_starts_with_a_doctype_is_read(tmp_path: Path) -> None:
     """Imported plain text is read as text, never parsed as XML: a listing in a programming
     book may start with an XML prolog and a DOCTYPE."""

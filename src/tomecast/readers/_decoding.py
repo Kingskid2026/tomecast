@@ -14,6 +14,9 @@ what browsers do (the WHATWG Encoding Standard) where it matters for books:
   don't fit: those few are then read as Windows-1252. So no byte is ever dropped.
 - Windows-1252 decodes every byte, so decoding never fails: 0x80 to 0x9F are its punctuation
   (0x85 is "…"), and the five bytes it leaves undefined become C1 control characters.
+- So a plain-text file in another old encoding (Chinese GBK, Russian Windows-1251, Japanese
+  Shift JIS) decodes too, as lines of accented junk. :func:`decode_text` refuses such a file
+  instead (see :func:`_is_another_encoding`). It never guesses which encoding it is.
 
 :func:`readable_text` then removes what is never meant to be read: NUL and the other control
 characters, U+FFFD, and the two private-use characters Tomecast marks footnote markers with.
@@ -94,11 +97,37 @@ _C1_AS_WINDOWS_1252 = {
 _UTF8_STRAY_SHARE = 1.0
 _DECLARED_STRAY_SHARE = 0.01
 
+# The bytes above ASCII that Western text in Windows-1252 often has beside its accented letters:
+# quotes, dashes and spaces, and the signs in "¿Qué?", "1º", "½", "20°", "£5", "€5" and "§ 5".
+_WESTERN_SIGNS = (
+    "\u20ac\u201e\u2026\u2039\u2018\u2019\u201c\u201d\u2022\u2013\u2014\u2122\u203a"
+    "\xa0\xa1\xa3\xa7\xaa\xab\xb0\xb7\xba\xbb\xbc\xbd\xbe\xbf"
+).encode("cp1252")
+_ASCII_LETTERS = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+_OTHER_HIGH_BYTES = bytes(byte for byte in range(0x80, 0x100) if byte not in _WESTERN_SIGNS)
+_ALL_BUT_ASCII_LETTERS = bytes(byte for byte in range(256) if byte not in _ASCII_LETTERS)
+_ALL_BUT_OTHER_HIGH_BYTES = bytes(byte for byte in range(256) if byte not in _OTHER_HIGH_BYTES)
+_LINE_BREAK = re.compile(rb"[\r\n]+")
+# In Western text most letters are ASCII, in every line: about 1 in 20 is accented in French and
+# 1 in 7 in Icelandic. A line of another encoding read as Windows-1252 has more bytes above ASCII
+# than ASCII letters, and at least this many, of this many kinds (a table drawn with DOS box
+# characters has a few kinds, over and over: "ÚÄÄÄÂÄÄÄ¿").
+_FOREIGN_LINE_BYTES = 6
+_FOREIGN_LINE_KINDS = 5
+# The share of a text's letters in such lines that makes it another encoding's. It's small, as a
+# short book can come with a long license in English, and Western books hold no such lines at all
+# but for the odd row of accented letters.
+_FOREIGN_SHARE = 0.1
+
 # Stray bytes are first kept as lone surrogates (U+DC00 plus the byte), which no decoder makes
 # from valid text, so they can be counted and then read as Windows-1252.
 _ESCAPE_STRAY_BYTES = "tomecast-escape-stray-bytes"
 _STRAY_BYTE = re.compile("[\udc00-\udcff]")
 _STRAY_BYTE_AS_WINDOWS_1252 = {0xDC00 + byte: _WINDOWS_1252[byte] for byte in range(256)}
+
+
+class UnknownEncodingError(ValueError):
+    """Raised for plain text in an old encoding Tomecast can't tell, such as GBK."""
 
 
 def windows_1252(data: bytes) -> str:
@@ -126,9 +155,42 @@ def _stray_bytes_as_windows_1252(text: str) -> str:
 
 def decode_text(data: bytes) -> str:
     """Decode a plain-text file: by its byte-order mark, as UTF-16 if it looks like it, else as
-    UTF-8 (stray bytes as Windows-1252) or Windows-1252. Never fails."""
+    UTF-8 (stray bytes as Windows-1252) or Windows-1252.
+
+    Raises:
+        UnknownEncodingError: if it's none of them (see :func:`_is_another_encoding`), as it
+            would be read aloud as junk from beginning to end.
+    """
     text = _decode_unicode(data)
-    return text if text is not None else decode_utf8(data)
+    if text is None:
+        text = _decode_utf8(data)
+    if text is None:
+        if _is_another_encoding(data):
+            raise UnknownEncodingError("the text is in an encoding that can't be told")
+        text = windows_1252(data)
+    return text
+
+
+def _is_another_encoding(data: bytes) -> bool:
+    """Whether bytes that aren't UTF-8 aren't Windows-1252 either, but another old encoding, such
+    as GBK, Big5, Shift JIS, Windows-1251 or KOI8-R: lines with more bytes above ASCII than
+    ASCII letters hold a tenth of its letters or more.
+
+    Encodings that share most letters with ASCII (Windows-1250 for Polish and Czech, Windows-1254
+    for Turkish) can't be told from Windows-1252 so, and are read as it.
+    """
+    letters = foreign = 0
+    for line in _LINE_BREAK.split(data):
+        ascii_letters = len(line.translate(None, _ALL_BUT_ASCII_LETTERS))
+        others = line.translate(None, _ALL_BUT_OTHER_HIGH_BYTES)
+        letters += ascii_letters + len(others)
+        if (
+            len(others) > ascii_letters
+            and len(others) >= _FOREIGN_LINE_BYTES
+            and len(set(others)) >= _FOREIGN_LINE_KINDS
+        ):
+            foreign += ascii_letters + len(others)
+    return foreign > 0 and foreign >= letters * _FOREIGN_SHARE
 
 
 def decode_markup(data: bytes) -> str:
@@ -164,12 +226,16 @@ def decode_markup(data: bytes) -> str:
 def decode_utf8(data: bytes) -> str:
     """Decode bytes as UTF-8, reading stray bytes in mostly-UTF-8 text as Windows-1252, or as
     Windows-1252 throughout if they aren't mostly UTF-8."""
+    text = _decode_utf8(data)
+    return text if text is not None else windows_1252(data)
+
+
+def _decode_utf8(data: bytes) -> str | None:
+    """Decode bytes that are UTF-8, or mostly so (see :func:`_decode_mostly`), else None."""
     try:
         return data.decode("utf-8")
     except UnicodeDecodeError:
-        pass
-    text = _decode_mostly(data, "utf-8", _UTF8_STRAY_SHARE)
-    return text if text is not None else windows_1252(data)
+        return _decode_mostly(data, "utf-8", _UTF8_STRAY_SHARE)
 
 
 def _decode_mostly(data: bytes, encoding: str, stray_share: float) -> str | None:
