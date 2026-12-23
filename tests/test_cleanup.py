@@ -1250,6 +1250,141 @@ def test_a_caption_that_took_in_a_line_naming_a_figure_is_read(lines: tuple[str,
     assert clean(book).book.chapters[0].paragraphs == (" ".join(lines),)
 
 
+def _printed(*blocks: Block) -> Book:
+    return Book("B", (), None, (), raw=(RawChapter("One", blocks),))
+
+
+FARM = "The new seed did so well that all the farm-"
+
+
+@pytest.mark.parametrize("page", [0, 1], ids=["same-page", "next-page"])
+@pytest.mark.parametrize(
+    ("before", "caption", "after"),
+    [
+        (FARM, ("Figure 3.2 The yield of wheat",), "ers bought it."),
+        (FARM, ("Fig. 3 The yield of wheat",), "ers bought it."),
+        (FARM, ("Figure 3.2",), "ers bought it."),
+        (FARM, ("Table 4.1 1870 prices",), "ers bought it."),
+        (FARM, ("Figure 3.2 The yield of wheat, by county,", "in 1870."), "ers bought it."),
+        (FARM, ("Figure 3.2 shows the yield",), "ers bought it."),
+        ("It did so well that all of the", ("Figure 3.2 shows the yield",), "farmers bought it."),
+        ("In time all the farmers", ("Figure 3.2 shows the yield.",), "bought it."),
+        ("In time all the farmers", ("Figure 3.2 The yield",), "bought it."),
+    ],
+)
+def test_a_paragraph_is_joined_past_a_caption_that_is_read(
+    before: str, caption: tuple[str, ...], after: str, page: int
+) -> None:
+    """A caption with no punctuation after its number is read, as it can't be told from text.
+    But the paragraph its figure cut mustn't be read around it, in the middle of a sentence or
+    a word: it's joined past the caption, as past one that's left out."""
+    result = clean(
+        _printed(
+            Block((before,), page=0),
+            Block(caption, page=page, continues=page == 1),
+            Block((after,), page=page, continues=True),
+            Block(("Then the rain came.",), page=page),
+        )
+    )
+    assert result.book.chapters[0].paragraphs == (
+        join_lines((before, after)),
+        " ".join(caption),
+        "Then the rain came.",
+    )
+    assert result.removed == ()
+
+
+@pytest.mark.parametrize(
+    ("before", "half", "after"),
+    [
+        # The figure's sentence carries on the text before it, and is cut too.
+        ("The yield had fallen, as we saw in", "Figure 3.2 shows how the", "yield rose."),
+        # Or it opens a paragraph under a line with no full stop.
+        ("E = mc", "Figure 3.2 shows how the", "yield rose."),
+        ("The yield had fallen.", "Figure 3.2 shows how the", "yield rose."),
+        ("The yield had fallen.", "Figure 3.2 The yield of the", "wheat rose."),
+        # Not a figure's name.
+        ("The two sides are equal, so the", "figure is a square, the side of", "which is R."),
+        ("They followed the old", "map I drew them, up to the", "river."),
+    ],
+)
+def test_a_sentence_that_names_a_figure_stays_in_order(before: str, half: str, after: str) -> None:
+    result = clean(
+        _printed(
+            Block((before,), page=0),
+            Block((half,), page=1, continues=True),
+            Block((after,), page=2, continues=True),
+        )
+    )
+    assert " ".join(result.book.chapters[0].paragraphs) == f"{before} {half} {after}"
+    assert result.book.chapters[0].paragraphs[-1].endswith(f"{half} {after}")
+
+
+@pytest.mark.parametrize(
+    "caption",
+    [
+        ("Figure 3.2 The yield of wheat", "in the north"),
+        ("Figure 3.2 The yield of", "Wheat"),
+        ("Figure 3.2 The yield", "of wheat", "in the north"),
+    ],
+)
+def test_a_centred_captions_other_lines_are_read_with_it(caption: tuple[str, ...]) -> None:
+    """Each line of a centred caption is a block of its own. The rest of the paragraph was
+    joined to the caption's last line."""
+    result = clean(
+        _printed(
+            Block((FARM,), page=0),
+            *(Block((line,), page=0) for line in caption),
+            Block(("ers bought it.",), page=0, continues=True),
+        )
+    )
+    assert result.book.chapters[0].paragraphs == (
+        "The new seed did so well that all the farmers bought it.",
+        " ".join(caption),
+    )
+
+
+def test_a_paragraph_under_a_caption_that_is_read_is_not_taken_into_it() -> None:
+    texts = ("The rain came.", "Figure 3.2 The yield of wheat", "Then it stopped.", "All was well.")
+    result = clean(_printed(*(Block((text,), page=0) for text in texts)))
+    assert result.book.chapters[0].paragraphs == texts
+
+
+def test_the_rest_of_a_paragraph_set_right_under_a_caption_is_joined_to_it() -> None:
+    result = clean(
+        _printed(
+            Block((FARM,), page=0),
+            Block(("Figure 3.2 The yield of wheat.", "ers bought it."), page=0),
+        )
+    )
+    assert result.book.chapters[0].paragraphs == (
+        "The new seed did so well that all the farmers bought it.",
+        "Figure 3.2 The yield of wheat.",
+    )
+
+
+@pytest.mark.parametrize("after", ["Saxon kings were buried.", "sey was a farm."])
+def test_a_caption_is_left_out_of_a_word_it_cut(after: str) -> None:
+    """No figure's name goes on a word broken in two, so this isn't the rest of a sentence."""
+    result = clean(
+        _printed(
+            Block(("There the Anglo-",), page=0),
+            Block(("Fig. 3. The lever.",), page=1, out_of_place=True),
+            Block((after,), page=1, continues=True),
+        )
+    )
+    assert result.book.chapters[0].paragraphs == (join_lines(("There the Anglo-", after)),)
+    assert [(r.rule, r.text) for r in result.removed] == [("captions", "Fig. 3. The lever.")]
+
+
+def test_a_bare_label_over_a_long_paragraph_is_read() -> None:
+    """A block longer than a caption is read whole, its label too."""
+    lines = ("Fig. 26.", "noticed that it was dark, " + "and the rain came down " * 20 + "again.")
+    result = clean(_printed(Block(("Alice went on, and",), page=0), Block(lines, page=0)))
+    assert " ".join(result.book.chapters[0].paragraphs) == f"Alice went on, and {' '.join(lines)}"
+    assert result.removed == ()
+
+
 def test_paragraphs_that_name_figures_get_no_section_left_out() -> None:
     """A caption that's read because it can't be told from text may look like a line of a
     contents list ("Figure 1.2 The barn 12"). It mustn't make a list of the section."""
@@ -1261,6 +1396,25 @@ def test_paragraphs_that_name_figures_get_no_section_left_out() -> None:
     result = clean(_book(*sections))
     assert result.skipped == frozenset()
     assert [chapter.paragraphs for chapter in result.book.chapters] == [p for _, p in sections]
+
+
+def test_text_joined_past_a_caption_gets_no_section_left_out() -> None:
+    """Lowercase text under a caption's line may be taken for the rest of it. The section is
+    still judged by its text, so it isn't left out as a title page or a contents list."""
+    blocks = [
+        Block(("by Ann Lee",), page=0),
+        Block(("Figure 1.2 The barn 12",), page=0),
+        Block(("noticed that it was dark.",), page=0),
+    ]
+    sections = (
+        RawChapter("The Farm", tuple(blocks)),
+        RawChapter("Chapter 1", (Block(("The rain came down on the valley.",), page=1),)),
+    )
+    result = clean(Book("The Farm", ("Ann Lee",), None, (), raw=sections))
+    assert result.skipped == frozenset()
+    assert " ".join(result.book.chapters[0].paragraphs) == (
+        "by Ann Lee Figure 1.2 The barn 12 noticed that it was dark."
+    )
 
 
 @pytest.mark.parametrize(

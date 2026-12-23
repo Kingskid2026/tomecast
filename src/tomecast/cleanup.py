@@ -298,7 +298,10 @@ def _clean_chapter(
     notes: list[Block] = []
     lines: list[str] = []
     listed: list[str] = []
-    unnamed: list[Block] = []  # flow without the blocks that open with a figure's name
+    # flow without the blocks that open with a figure's name and a stop, and with the rest as
+    # the reader found them
+    unnamed: list[Block] = []
+    changed = False  # whether the two differ
     resumed = False  # the last block carried on a sentence a PDF page break cut at "Fig. 3."
     for block_index, block in enumerate(raw.blocks):
         text = join_lines(block.lines, words)
@@ -337,11 +340,20 @@ def _clean_chapter(
                 continue
             if resumed and block.out_of_place:  # the sentence's own text, so it joins it
                 block = replace(block, out_of_place=False, continues=True)
+        if flow and _ends_caption(flow[-1], block):
+            flow[-1] = replace(flow[-1], lines=(*flow[-1].lines, *block.lines))
+            unnamed.append(found)
+            continue
+        if _cuts_a_paragraph(flow, block, itertools.islice(raw.blocks, block_index + 1, None)):
+            block = replace(block, out_of_place=True, continues=False)
+            changed = True
         if block.role is Role.FOOTNOTE and options.footnotes != "keep":
             notes.append(block)
             continue
         flow.append(block)
-        if not named:
+        if named:
+            changed = True
+        else:
             unnamed.append(found)
 
     def rows(block: Block) -> tuple[str, ...]:
@@ -377,7 +389,7 @@ def _clean_chapter(
         return None
     own = Chapter(title, tuple(own_text))
     without = own
-    if len(unnamed) < len(flow):
+    if changed:
         texts = (
             _finish(row, options, [], None)
             for block in _join_fragments(unnamed)
@@ -793,12 +805,21 @@ CAPTIONS_IN_A_ROW = 50  # how far past a caption the text after it is looked for
 # "3.2a", "3.2(a)"), then punctuation that no digit follows. The number is atomic: the stop
 # inside "3.2" is never taken for the one after it, or "Figure 3.2 shows how the yield rose"
 # would be a caption.
+_FIGURE = r"(?:fig(?:ure)?\.?|plate|illus(?:tration)?\.?|table|map|chart|diagram|exhibit)\s+"
 _CAPTION_LABEL = re.compile(
-    r"^\s*(?:fig(?:ure)?\.?|plate|illus(?:tration)?\.?|table|map|chart|diagram|exhibit)\s+"
+    rf"^\s*{_FIGURE}"
     r"(?>(?:\d+|[ivxlc]+)(?:[.\-\u2010\u2011\u2013]\d+)*[a-z]?(?:\s?\(\w{1,3}\))?)"
     r"\s*(?P<stop>[:.\u2014\u2013|])(?!\d)",
     re.IGNORECASE,
 )
+# A figure's name at the start of a block, whatever follows it, capitalized as captions print
+# it: a line of text that starts "figure is a square" doesn't name figure "i".
+_FIGURE_NAME = re.compile(
+    rf"^\s*(?=[A-Z])(?i:{_FIGURE})"
+    r"(?>(?:\d+|[IVXLC]+)(?:[.\-\u2010\u2011\u2013]\d+)*(?:(?<=\d)[a-zA-Z])?"
+    r"(?:\s?\(\w{1,3}\))?)(?!\w)"
+)
+_OPENING_MARKS = " \t\"'\u201c\u2018"
 # What follows "Fig. 3." when it's a caption's key to the parts of a drawing ("a, nucleus; b,
 # wall"), not a sentence that goes on in lowercase.
 _PART_LETTER = re.compile(r"[a-z]\s*[,;:)\]=\u2014\u2013]")
@@ -810,6 +831,10 @@ _LEADS_ON = frozenset(
      "through", "to", "under", "unlike", "upon", "was", "when", "where", "whereas", "while",
      "with"}
 )  # fmt: skip
+
+# Words that can't be the last before a figure's name, or the last of a caption's title.
+_NEEDS_A_NOUN = frozenset({"the", "a", "an", "its", "their", "our", "your", "his", "my"})
+_TITLE_GOES_ON = _NEEDS_A_NOUN | frozenset({"of", "and", "or", "nor", "&"})
 
 
 def _names_a_figure(text: str) -> bool:
@@ -854,7 +879,11 @@ def _labels_apart(blocks: Sequence[Block]) -> tuple[Block, ...]:
     they read like a sentence about the figure ("Fig. 26. was the first"), so the PDF reader,
     which goes by :func:`is_caption`, leaves them in one block. But a sentence's line isn't so
     short: the figure stands in a paragraph, which goes on under it ("…In" / "Fig. 26." /
-    "each of the two triangles…"), so the label is out of place in it, as a caption is."""
+    "each of the two triangles…"), so the label is out of place in it, as a caption is. (Not
+    in a block longer than a caption, which is read whole: the label would be left out.)
+
+    So is a title that's read ("Figure 3.2 The yield of wheat.") over the rest of a sentence
+    that the text before it stops partway through."""
     result: list[Block] = []
     for block in blocks:
         if (
@@ -863,13 +892,117 @@ def _labels_apart(blocks: Sequence[Block]) -> tuple[Block, ...]:
             and not (block.scanned or block.sidenote)
             and len(block.lines) > 1
             and _starts_lowercase(_plain(block.lines[1]))
-            and _is_bare_label(block.lines[0])
-            and not is_caption(" ".join(block.lines[:2]))
+            and (_opens_with_label(block) or _opens_with_title(result, block))
         ):
             result.append(replace(block, lines=block.lines[:1], continues=False, out_of_place=True))
             block = replace(block, lines=block.lines[1:], continues=True)
         result.append(block)
     return tuple(result)
+
+
+def _opens_with_label(block: Block) -> bool:
+    """Whether a block no longer than a caption has only a figure's label on its first line,
+    and the PDF reader didn't take it for a caption."""
+    return (
+        _is_bare_label(block.lines[0])
+        and _names_a_figure(" ".join(block.lines))
+        and not is_caption(" ".join(block.lines[:2]))
+    )
+
+
+def _opens_with_title(before: Sequence[Block], block: Block) -> bool:
+    """Whether a block's first line is a figure's whole title, after text (``before``) that
+    stops partway through a sentence."""
+    title = _plain(block.lines[0]).rstrip()
+    if not _titles_a_figure(title) or _ENDS_SENTENCE.search(title) is None:
+        return False
+    text = _text_before(before)
+    return text is not None and _stops_short(text)
+
+
+def _titles_a_figure(text: str) -> bool:
+    """Whether a block opens with a figure's name and, with no punctuation, a title: "Figure
+    3.2 The yield of wheat", or the name alone. In a sentence, a lowercase word or
+    punctuation comes after the name ("Figure 3.2 shows…", "Figure 3.2, which…")."""
+    plain = _plain(text)
+    name = _FIGURE_NAME.match(plain)
+    if name is None or len(plain.split()) > CAPTION_MAX_WORDS:
+        return False
+    title = plain[name.end() :].lstrip(_OPENING_MARKS)
+    return not title or title[0].isupper() or title[0].isdigit()
+
+
+def _cuts_a_paragraph(flow: Sequence[Block], block: Block, after: Iterable[Block]) -> bool:
+    """Whether a printed block that opens with a figure's name, and is read, is out of place
+    in the text around it (``flow`` before it, ``after`` after it), as the captions that the
+    PDF reader finds are: a paragraph its figure cut ("…better than the far-" / "Figure 3.2
+    The yield of wheat" / "mers who had not") is joined past it, and it's read after.
+
+    A title always is: no sentence goes on with one. A sentence ("Figure 3.2 shows…") may be
+    the text's own, cut by a page itself ("Figure 3.2 shows how the" / "yield rose"), so it's
+    out of place only where that can't be: after a word broken in two, or where the text after
+    it goes on in lowercase and only the text before it can be what goes on."""
+    text = " ".join(block.lines)
+    if (
+        block.page is None
+        or block.role is not Role.BODY
+        or (block.sidenote or block.out_of_place or block.scanned)
+        or _FIGURE_NAME.match(_plain(text)) is None
+        or len(_plain(text).split()) > CAPTION_MAX_WORDS
+        or is_caption(text)  # one that's read: see _cut_sentence
+    ):
+        return False
+    if _titles_a_figure(text):
+        return True
+    before = _text_before(flow)
+    if before is None or before.role is not Role.BODY or not _stops_short(before):
+        return False
+    if _breaks_a_word(before):
+        return True
+    if _stops_short(block):
+        # It stops partway too. Only text that can't lead into it was cut by it.
+        cut = _last_word(before) in _NEEDS_A_NOUN
+    else:
+        cut = not (block.continues and _leads_on(before))
+    return cut and _resumes_in_lowercase(after)
+
+
+def _resumes_in_lowercase(after: Iterable[Block]) -> bool:
+    """Whether the next text in ``after`` carries on a paragraph, starting in lowercase. The
+    captions, notes and the like before it are passed over."""
+    for following in itertools.islice(after, CAPTIONS_IN_A_ROW):
+        if following.role is Role.HEADING:
+            return False
+        if (
+            following.role is not Role.BODY
+            or following.band is not None
+            or (following.sidenote or following.out_of_place)
+            or _titles_a_figure(" ".join(following.lines))
+        ):
+            continue
+        return following.continues and _starts_lowercase(_plain(following.lines[0]))
+    return False
+
+
+def _ends_caption(title: Block, block: Block) -> bool:
+    """Whether a printed block is the next line of a figure's title that's read out of place
+    (see :func:`_cuts_a_paragraph`): "Figure 3.2 The yield of wheat" over "in the north", or
+    "Figure 3.2 The yield of" over "Wheat". It's set apart from the text, so it isn't flush."""
+    if (
+        block.page is None
+        or block.page != title.page
+        or not title.out_of_place
+        or block.role is not Role.BODY
+        or block.band is not None
+        or (block.sidenote or block.out_of_place or block.scanned or block.continues)
+        or not _titles_a_figure(" ".join(title.lines))
+        or not _stops_short(title)
+    ):
+        return False
+    if _starts_lowercase(_plain(block.lines[0])):
+        return True
+    goes_on = _breaks_a_word(title) or _last_word(title) in _TITLE_GOES_ON
+    return goes_on and len(block.lines) == 1 and not _FIGURE_NAME.match(_plain(block.lines[0]))
 
 
 def _takes_in_text(block: Block, words: Container[str]) -> bool:
@@ -905,11 +1038,11 @@ def _cut_sentence(flow: Sequence[Block], block: Block, after: Iterable[Block]) -
     printed = block.page is not None
     if label is None or block.sidenote or (printed and label["stop"] != "."):
         return None
-    before = next((b for b in reversed(flow) if not (b.sidenote or b.out_of_place)), None)
+    before = _text_before(flow)
     if before is None or before.role is not Role.BODY or not _stops_short(before):
         return None
-    if _names_a_figure(before.lines[0]):
-        return None  # a list of figures, not a sentence
+    if _names_a_figure(before.lines[0]) or (printed and _breaks_a_word(before)):
+        return None  # a list of figures, not a sentence, or a word its figure cut
     if printed:
         bare = _is_bare_label(" ".join(block.lines))
         same_page = block.page == before.page
@@ -921,7 +1054,7 @@ def _cut_sentence(flow: Sequence[Block], block: Block, after: Iterable[Block]) -
             continue
         if following.out_of_place:  # maybe the rest of this block: see Block.out_of_place
             last = following
-        elif is_caption(" ".join(following.lines)):
+        elif is_caption(text := " ".join(following.lines)) or _titles_a_figure(text):
             continue
         elif _starts_lowercase(_plain(following.lines[0])):
             return False if label["stop"] == "." and _stops_short(last) else None
@@ -930,10 +1063,26 @@ def _cut_sentence(flow: Sequence[Block], block: Block, after: Iterable[Block]) -
     return True
 
 
+def _text_before(flow: Sequence[Block]) -> Block | None:
+    """The last block of the text's own: not a sidenote, or one read out of place."""
+    return next((b for b in reversed(flow) if not (b.sidenote or b.out_of_place)), None)
+
+
+def _last_word(block: Block) -> str:
+    """A block's last word, casefolded, without its note markers and the marks before it."""
+    words = _MARKER.sub("", block.lines[-1]).split() if block.lines else []
+    return words[-1].lstrip("([\"'\u201c\u2018").casefold() if words else ""
+
+
 def _leads_on(block: Block) -> bool:
     """Whether a block's last word leads into a name ("…as we saw in")."""
-    words = _MARKER.sub("", block.lines[-1]).split()
-    return bool(words) and words[-1].lstrip("([\"'\u201c\u2018").casefold() in _LEADS_ON
+    return _last_word(block) in _LEADS_ON
+
+
+def _breaks_a_word(block: Block) -> bool:
+    """Whether a block ends in a word broken over the line ("far-"; not a range, "1914-")."""
+    last = _MARKER.sub("", block.lines[-1]).rstrip() if block.lines else ""
+    return _BROKEN_WORD.search(last) is not None and not last[-2:-1].isdigit()
 
 
 def _stops_short(block: Block) -> bool:
