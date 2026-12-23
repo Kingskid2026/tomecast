@@ -23,9 +23,11 @@ in NFC, without zero-width characters inside a word, and with compatibility lett
 and mathematical letters and digits, Roman numeral signs...) made plain. English text then has
 the letters eSpeak's English reads out by code ("ṛ", "ễ", "ǎ", polytonic Greek) folded to
 their base letters, after the pronunciation fixes, so a list can still say how "Kṛṣṇa" sounds
-(:func:`tomecast.marks.folded`). Enclosed letters ("🅰", "🅿", "🄰") become plain capitals
-there too, set apart from any word next to them, since eSpeak NG 1.52 can crash on one
-joined to a word ("पार्किंग🅿"), and a joined word changes ("Park 🅿️here" -> "Park P here").
+(:func:`tomecast.marks.folded`). It also loses the word joiners that Standard Ebooks put around
+a dash, before the fixes and the rules, which would not see the range in "1914\u20131918" with
+them (:func:`tomecast.marks.without_word_joiners`). Enclosed letters ("🅰", "🅿", "🄰") become
+plain capitals there too, set apart from any word next to them, since eSpeak NG 1.52 can crash on
+one joined to a word ("पार्किंग🅿"), and a joined word changes ("Park 🅿️here" -> "Park P here").
 
 Last of all, a hyphen-minus that eSpeak doesn't join to the character before it (a sign, a
 no-break space, a variation selector...) gets a space after it when a character of another
@@ -56,7 +58,13 @@ from typing import Protocol
 from tomecast.book import Chapter
 from tomecast.chunking import ABBREVIATIONS
 from tomecast.language import normalize_language
-from tomecast.marks import folded, hyphens_spaced, normalised, speakable
+from tomecast.marks import (
+    folded,
+    hyphens_spaced,
+    normalised,
+    speakable,
+    without_word_joiners,
+)
 from tomecast.pronunciations import Pronunciations
 from tomecast.textprep_en import (
     A_LETTER,
@@ -66,6 +74,7 @@ from tomecast.textprep_en import (
     NUMBERED_I_BEFORE,
     ROMAN_PATTERN,
     EnglishRules,
+    names_world_war_i,
     ordinary_words,
     roman_value,
 )
@@ -125,7 +134,7 @@ _ROMAN_WORD = re.compile(ROMAN_PATTERN)
 # The pronoun "I": a capital I on its own before a lowercase word ("I wrote", "the Book I
 # wrote"). The numeral I is never there, apart from a list, "of" or a citation ("Part I and
 # II", "Book I of the Iliad", "Book I chapter 3"), so an I that goes from here is a lost word,
-# not a Roman numeral.
+# not a Roman numeral. Nor is it in "World War I began" (names_world_war_i).
 _PRONOUN_I = re.compile(rf"(?<![^\W\d_])I(?=\s+(?!{NUMBERED_I_BEFORE})[a-z])")
 # A letter joined by a hyphen to the word after it: "x-ray", "T-shirt", a respelling
 # "i-vahn". It is part of that word, never a Roman numeral on its own, so one that goes is a
@@ -192,10 +201,15 @@ def words_lost(
             lost.append(word)
     for low, words in counted.items():
         lost.extend(words[: max(0, len(words) - kept[low])])
-    pronouns_gone = len(_PRONOUN_I.findall(before)) - len(_PRONOUN_I.findall(after))
+    pronouns_gone = _pronouns(before) - _pronouns(after)
     lost.extend(["I"] * pronouns_gone)
     lost.extend((_joined_letters(before) - _joined_letters(after)).elements())
     return lost
+
+
+def _pronouns(text: str) -> int:
+    """How many times ``text`` has the pronoun "I" before a word."""
+    return sum(not names_world_war_i(text, found.start()) for found in _PRONOUN_I.finditer(text))
 
 
 # Runs of letters and of other word characters: "x²y" is the letters "x" and "y".
@@ -252,8 +266,13 @@ def _may_go(text: str, start: int, end: int, consumed: frozenset[str]) -> bool:
 
 def _joined_letters(text: str) -> Counter[str]:
     """The letters joined by a hyphen to a word in ``text``. Only real letters count: the
-    pattern also matches a number in a circle, and "①-③" is a range ("one to three")."""
-    return Counter(letter.lower() for letter in _JOINED_LETTER.findall(text) if letter.isalpha())
+    pattern also matches a number in a circle, and "①-③" is a range ("one to three"). The I of
+    "World War I-era" is a number."""
+    return Counter(
+        found.group().lower()
+        for found in _JOINED_LETTER.finditer(text)
+        if found.group().isalpha() and not names_world_war_i(text, found.start())
+    )
 
 
 def titled_by_letter(chapters: Iterable[Chapter]) -> bool:
@@ -343,6 +362,8 @@ class TextPrep:
     def _prepare(self, text: str, rule: _Rule, *, by_sentence: bool = False) -> str:
         # The letters and marks first, so the fixes see them as the lists' left sides are.
         written = speakable(normalised(text))
+        if self.rules.language == "en":
+            written = without_word_joiners(written)  # "1914\u2060\u2013\u20601918" is a range
         # Where a sentence clearly starts, judged on the text as written, before a fix or a rule
         # turns "Govt." into "Government." or "5" into "five" (see _mark_sentence_starts).
         marked = self.rules.language == "en" and _SENTENCE_START not in written

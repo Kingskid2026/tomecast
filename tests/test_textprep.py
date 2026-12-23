@@ -5230,3 +5230,233 @@ def test_long_runs_are_set_apart_in_linear_time(text: str) -> None:
     started = time.perf_counter()
     marks.hyphens_spaced(marks.normalised(text))
     assert time.perf_counter() - started < 5  # linear: well under a second
+
+
+# --- wars, days, manuscripts, citations and word joiners --------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        ("World War I began.", "World War one began."),
+        ("Before World War I the town was small.", "Before World War one the town was small."),
+        (
+            "World War I had ended; World War I veterans came. World War II began.",
+            "World War one had ended; World War one veterans came. World War two began.",
+        ),
+        ("AFTER WORLD WAR I ENDED", "AFTER WORLD WAR one ENDED"),
+        ("a World War I pilot", "a World War one pilot"),
+        ("a World War I-era plane", "a World War one-era plane"),
+        ("the post-World War I boom", "the post-World War one boom"),
+        ("the World War I veterans", "the World War one veterans"),
+        ("the World War I and II bombers", "the World War one and II bombers"),
+        ("the World War I Memorial", "the World War one Memorial"),
+        # The pronoun, after a war that has its name already or was once the only one.
+        ("In the First World War I served.", "In the First World War I served."),
+        ("In the Second World War I lost him.", "In the Second World War I lost him."),
+        ("After the World War I went home.", "After the World War I went home."),
+        ("the last World War I saw", "the last World War I saw"),
+        ("Since World War I have waited.", "Since World War I have waited."),
+        # Any other war, and the labels the general rule leaves.
+        ("The War I fought in was long.", "The War I fought in was long."),
+        ("In that war I lost my leg.", "In that war I lost my leg."),
+        ("Type I diabetes, a Phase I trial", "Type I diabetes, a Phase I trial"),
+        ("In the World I know, war I hate.", "In the World I know, war I hate."),
+    ],
+)
+def test_world_war_i_is_a_number_before_a_word(written: str, spoken: str) -> None:
+    assert say(written) == spoken
+    assert prep_text(written) == spoken  # the safety net lets it through
+
+
+def test_the_safety_net_still_counts_the_pronoun_after_a_war() -> None:
+    assert words_lost("World War I began", "World War one began") == []
+    assert words_lost("a World War I-era gun", "a World War one-era gun") == []
+    assert words_lost("In the First World War I fought", "In the First World War one fought") == [
+        "I"
+    ]
+    assert words_lost("World War I began. I went.", "World War one began. one went.") == ["I"]
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        (
+            "The battle of July 1-3, 1863, decided it.",
+            "The battle of July first to third, eighteen sixty-three, decided it.",
+        ),
+        ("May 5-6, 1862", "May fifth to sixth, eighteen sixty-two"),
+        ("May 5\u20136 1862", "May fifth to sixth, eighteen sixty-two"),
+        ("Sept. 19-20, 1881", "September nineteenth to twentieth, eighteen eighty-one"),
+        ("Sept. 19--20, 1881", "September nineteenth to twentieth, eighteen eighty-one"),
+        ("July 1st-3rd, 1863", "July first to third, eighteen sixty-three"),
+        ("on June 5\u20136 the fleet", "on June fifth to sixth the fleet"),
+        ("From July 1\u20133 it rained", "From July first to third it rained"),
+        ("July 1 to 3, 1863", "July first to third, eighteen sixty-three"),
+        ("July 1 through 3, 1863", "July first through third, eighteen sixty-three"),
+        ("July 1 and 2, 1863", "July first and second, eighteen sixty-three"),
+        ("from July 1 to 3.", "from July first to third."),
+        ("Dec. 24-25: closed", "December twenty-fourth to twenty-fifth: closed"),
+        ("July 1-3:30", "July first-three thirty"),
+        ("July 1 to 3 the fleet lay", "July first to third the fleet lay"),
+        ("July 1 - 3, 1863", "July first to third, eighteen sixty-three"),
+        ("July 1-3, 1500 men fell", "July first to third, one thousand five hundred men fell"),
+        # Two whole dates, and the day-first form, read as they did.
+        (
+            "July 1, 1863-July 3, 1863",
+            "July first, eighteen sixty-three-July third, eighteen sixty-three",
+        ),
+        ("on 5-6 May 1862", "on the fifth to sixth of May, eighteen sixty-two"),
+        ("April 2 - 3 May", "April second - the third of May"),
+        # Not two days: a count, a time, or numbers that can't be days.
+        ("on May 40-50", "on May forty to fifty"),
+        ("May 3-2", "May third-two"),
+        ("On May 1 - 3 men came", "On May first - three men came"),
+        ("On May 1-3 men came", "On May first-three men came"),
+        ("On May 1 to 3 of them", "On May first to three of them"),
+        ("On July 1 and 2 more", "On July first and two more"),
+        ("July 1\u20143 fell", "July first\u2014three fell"),
+        ("July 1 - 3 p.m.", "July first - three pee em."),
+        ("July 1, 1863, was hot", "July first, eighteen sixty-three, was hot"),
+    ],
+)
+def test_a_range_of_days_after_its_month(written: str, spoken: str) -> None:
+    assert say(written) == spoken
+    assert prep_text(written) == spoken
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        ("In the MS. sometimes written so.", "In the manuscript sometimes written so."),
+        ("I have read your MS. It is good.", "I have read your manuscript. It is good."),
+        ("MS. Found in a Bottle", "Manuscript Found in a Bottle"),
+        ("MS. FOUND IN A BOTTLE", "Manuscript FOUND IN A BOTTLE"),
+        (
+            "The MS. was lost, and the MSS. too.",
+            "The manuscript was lost, and the manuscripts too.",
+        ),
+        ("See MS. 12.", "See manuscript twelve."),
+        (
+            "from the MS. Harley 2253",
+            "from the manuscript Harley two thousand two hundred fifty-three",
+        ),
+        ("the Bannatyne MS., and others", "the Bannatyne manuscript, and others"),
+        ("a Vatican Ms. of Mirchond", "a Vatican manuscript of Mirchond"),
+        ("the Florentine Ms. (now lost)", "the Florentine manuscript (now lost)"),
+        ("extant in Ms. at Paris", "extant in manuscript at Paris"),
+        ("some Mss. declare so", "some manuscripts declare so"),
+        ("the best MSS. The reading is", "the best manuscripts. The reading is"),
+        # A woman's title.
+        ("Ms. Jones and Ms. Smith came.", "Mizz Jones and Mizz Smith came."),
+        ("Ms. de Beauvoir and Ms. van Dyke", "Mizz de Beauvoir and Mizz van Dyke"),
+        ("the Ms. Smith I knew", "the Mizz Smith I knew"),
+        ("Ms. magazine", "Mizz magazine"),
+        ("Mr., Mrs., Ms., or Dr.", "Mister, Missus, Mizz, or Doctor"),
+        ("ASKED MS. SMITH ABOUT IT", "ASKED MIZZ SMITH ABOUT IT"),
+        ("MS. J. SMITH: I did not.", "MIZZ J. SMITH: I did not."),
+        ("BY MR. ROE: MS. BROWN", "BY MISTER ROE: MIZZ BROWN"),
+        # In capitals and not clear: the letters, never a title.
+        ("She has MS. It is a disease.", "She has MS. It is a disease."),
+        ("Her MS. She fell.", "Her MS. She fell."),
+        ("Oxford, MS. The road", "Oxford, MS. The road"),
+        ("an MS. degree", "an MS. degree"),
+    ],
+)
+def test_manuscripts_and_the_title(written: str, spoken: str) -> None:
+    assert say(written) == spoken
+    assert prep_text(written) == spoken
+
+
+def test_a_manuscript_keeps_the_end_of_its_sentence() -> None:
+    assert split_sentences(prep_text("I have read your MS. It is good.")) == [
+        "I have read your manuscript.",
+        "It is good.",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("written", "spoken"),
+    [
+        ("c. 1850", "circa eighteen fifty"),
+        ("(c. 800)", "(circa eight hundred)"),
+        ("born c. 450 BC", "born circa four hundred fifty BC"),
+        ("Homer, b. c. 750 B.C.", "Homer, b. circa seven hundred fifty bee see."),
+        ("as Bede, c. 731, says", "as Bede, circa seven hundred thirty-one, says"),
+        ("Leo III, c. 800, ruled", "Leo the third, circa eight hundred, ruled"),
+        ("He died. c. 800 it fell", "He died. circa eight hundred it fell"),
+        ("in group 12, c. 300 people", "in group twelve, circa three hundred people"),
+        ("ca. 800", "circa eight hundred"),
+        # Chapters, and "&c.".
+        ("Froissart, i. c. 289.", "Froissart, i. c. two hundred eighty-nine."),
+        (
+            "the 19 & 20 Vict. c. 120, and 21 & 22 Vict. c. 77",
+            "the nineteen and twenty Vict. c. one hundred twenty, and twenty-one and twenty-two "
+            "Vict. c. seventy-seven",
+        ),
+        ("(l. ii. c. 117)", "(l. ii. c. one hundred seventeen)"),
+        ("Geo. III. c. 120", "Geo. III. c. one hundred twenty"),
+        ("lib. 3, c. 104", "lib. three, c. one hundred four"),
+        ("(Gesta, c. 106, 107.)", "(Gesta, c. one hundred six, one hundred seven.)"),
+        (
+            "Parent. c. 131, p. 355",
+            "Parent. c. one hundred thirty-one, page three hundred fifty-five",
+        ),
+        ("the past.\u201d--Petronius, c. 128.", None),
+        (
+            "Bequests, legacies, &c. 2744",
+            "Bequests, legacies, et cetera two thousand seven hundred forty-four",
+        ),
+    ],
+)
+def test_circa_and_chapters(written: str, spoken: str | None) -> None:
+    if spoken is None:
+        assert "circa" not in say(written)
+        return
+    assert say(written) == spoken
+    assert prep_text(written) == spoken
+
+
+@pytest.mark.parametrize("joiner", ["\u2060", "\ufeff"])
+def test_word_joiners_around_a_dash_hide_no_range(joiner: str) -> None:
+    prep = TextPrep.for_language("en")
+    for dash in "-\u2013":
+        for around in (f"{joiner}{dash}{joiner}", f"{joiner}{dash}", f"{dash}{joiner}"):
+            years = f"the war of 1914{around}1918 was long"
+            assert prep.body(years) == "the war of nineteen fourteen to nineteen eighteen was long"
+            assert prep.heading(f"Notes, 1914{around}1918").endswith(" to nineteen eighteen")
+            assert prep.body(f"chapters 3{around}5") == "chapters three to five"
+    # No two words are joined that were apart, and none is lost.
+    written = f"the streets{joiner}\u2014though he{joiner} said {joiner}so.{joiner} Yes"
+    assert prep.body(written) == "the streets\u2014though he said so. Yes"
+    assert words_lost(written, prep.body(written)) == []
+
+
+def test_only_the_two_word_joiners_go() -> None:
+    kept = "emoji \U0001f468\u200d\U0001f469, and/\u200bor, a\u200c b"
+    assert prep_text(kept) == kept
+    hindi = TextPrep.for_language("hi")
+    assert hindi.body("1914\u2060\u20131918") == "1914\u2060\u20131918"  # no English rules there
+
+
+def test_a_paragraph_of_only_word_joiners_is_no_speech() -> None:
+    book = Book("Joiners", (), "en", (Chapter("One", ("It began.", "\u2060\ufeff", "It ended.")),))
+    chunks = [chunk for chapter in plan_chunks(book, 200) for chunk in chapter]
+    assert [chunk.text for chunk in chunks if chunk.speakable] == ["One", "It began.", "It ended."]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "She has MS. It is so. " * 8_000,
+        "the MSS. The " * 12_000,
+        "World War I began. " * 9_000,
+        "July 1-3, 1863, " * 9_000,
+        "l. ii. c. 117, " * 9_000,
+    ],
+    ids=["MS.", "MSS.", "World War I", "days", "chapters"],
+)
+def test_a_long_run_of_them_is_read_in_linear_time(text: str) -> None:
+    started = time.perf_counter()
+    say(text)
+    assert time.perf_counter() - started < 10  # linear: about a second

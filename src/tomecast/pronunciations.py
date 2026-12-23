@@ -14,7 +14,10 @@ A list is a text file with one fix per line::
   spelling, and its ALL-CAPS version (for headings).
 * Apostrophe-like marks touching a letter count as apostrophes on both sides
   (:func:`tomecast.marks.speakable`), so ``Qurʾān`` matches the book's ``Qur'ān`` and the
-  other way round, and a fix for ``Siobhan`` covers ``Siobhanʼs``. Letters are compared the
+  other way round, and a fix for ``Siobhan`` covers ``Siobhanʼs``. A straight apostrophe and a
+  curly one count as the same too, so ``O'Brien`` typed on a keyboard matches the book's
+  ``O\u2019Brien``. If a list has both with different values, the one written like the book's word
+  is used (:func:`same_apostrophes`). Letters are compared the
   way text prep writes them (:func:`tomecast.marks.normalised`), so an accent typed as a
   separate combining mark, or a zero-width space inside a word, makes no difference.
 * Several words work too: ``New Zealand → noo zee-lund``.
@@ -174,7 +177,8 @@ class Pronunciations:
 
     entries: tuple[Pronunciation, ...] = ()
     _pattern: re.Pattern[str] | None = field(default=None, init=False, repr=False, compare=False)
-    # Every entry, grouped by its lowercase left side, in list order: (any case?, key, spoken).
+    # Every entry, grouped by its lowercase left side with straight apostrophes, in list order:
+    # (any case?, key, spoken).
     _rules: dict[str, list[tuple[bool, str, str]]] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
@@ -187,7 +191,9 @@ class Pronunciations:
         for entry in self.entries:
             key = _normalise_key(entry.written)
             any_case = key == key.lower()
-            rules.setdefault(key.lower(), []).append((any_case, key, respelling(entry.spoken)))
+            rules.setdefault(_straight(key).lower(), []).append(
+                (any_case, key, respelling(entry.spoken))
+            )
             if any_case:
                 alternatives["(?i:" + _literal(key) + ")"] = len(key)
             else:
@@ -219,23 +225,25 @@ class Pronunciations:
         :func:`tomecast.marks.speakable`), the way the left sides are matched.
         """
         text = speakable(normalised(text))
-        if self._pattern is None:
+        pattern = self._pattern
+        if pattern is None:
             return text
 
         def replace(match: re.Match[str]) -> str:
             found = _normalise_key(match.group())
-            candidates = self._rules.get(found.lower(), [])
-            written_in_capitals = any(
-                not any_case and key == found for any_case, key, _ in candidates
-            )
-            for any_case, key, spoken in reversed(candidates):
-                if any_case or key == found:
-                    return _with_capital(found, spoken)
-                if found == key.upper() and len(key) > 1 and not written_in_capitals:
-                    return _with_capital(found, spoken)
-            return match.group()
+            every = self._rules.get(_straight(found).lower(), [])
+            # The entries written with the book's own apostrophes first, then the others.
+            exact = [rule for rule in every if _marks(rule[1]) == _marks(found)]
+            spoken = _spoken_for(found, exact)
+            if spoken is None and not _may_close_a_quote(match):
+                straight = [(any_case, _straight(key), said) for any_case, key, said in every]
+                spoken = _spoken_for(_straight(found), straight)
+            if spoken is not None:
+                return _with_capital(found, spoken)
+            word, mark = match.group()[:-1], match.group()[-1]
+            return self.apply(word) + mark  # the word inside the quotation may have its own fix
 
-        return self._pattern.sub(replace, text)
+        return pattern.sub(replace, text)
 
     def then(self, other: Pronunciations) -> Pronunciations:
         """These fixes followed by ``other``'s; where both fix a word, ``other`` wins."""
@@ -244,6 +252,32 @@ class Pronunciations:
     def written_words(self) -> frozenset[str]:
         """The lowercase left sides, for skipping words that already have a fix."""
         return frozenset(_normalise_key(e.written).lower() for e in self.entries)
+
+
+def _spoken_for(found: str, rules: list[tuple[bool, str, str]]) -> str | None:
+    """What the last of ``rules`` that matches the word ``found`` says it as."""
+    written_in_capitals = any(not any_case and key == found for any_case, key, _ in rules)
+    for any_case, key, spoken in reversed(rules):
+        if key == found or (any_case and key == found.lower()):
+            return spoken
+        if found == key.upper() and len(key) > 1 and not written_in_capitals:
+            return spoken
+    return None
+
+
+_OPENS_A_QUOTE = re.compile(r"(?<!\w)['\u2018](?=\w)")
+_CLOSES_A_QUOTE = re.compile(r"['\u2019](?!\w)")
+
+
+def _may_close_a_quote(match: re.Match[str]) -> bool:
+    """True if the mark that ends a word may close a quotation that opened before it, and be no
+    apostrophe of the word's own: "\u2018He saw Ma\u2019" doesn't have "Ma'"."""
+    if match.group()[-1] not in "'\u2019":
+        return False
+    before = match.string[max(0, match.start() - 2000) : match.start() + 1]
+    opened = max((found.start() for found in _OPENS_A_QUOTE.finditer(before)), default=-1)
+    closed = max((found.start() for found in _CLOSES_A_QUOTE.finditer(before)), default=-1)
+    return opened > closed
 
 
 def _with_capital(written: str, spoken: str) -> str:
@@ -290,9 +324,21 @@ def _normalise_key(text: str) -> str:
     return speakable(normalised(" ".join(text.split())))
 
 
+def _straight(key: str) -> str:
+    """``key`` (from :func:`_normalise_key`) with its curly apostrophes straight. Only U+2019,
+    which is the apostrophe of printed books; U+2018 only opens quotes."""
+    return key.replace("\u2019", "'")
+
+
+def _marks(key: str) -> str:
+    """Which apostrophes ``key`` has, in order."""
+    return "".join(character for character in key if character in "'\u2019")
+
+
 def _literal(key: str) -> str:
-    """``key`` as a regex that matches it literally, with any run of whitespace between words."""
-    return re.escape(key).replace(r"\ ", r"\s+")
+    """``key`` as a regex that matches it literally, with any run of whitespace between words
+    and either apostrophe for the other."""
+    return re.escape(_straight(key)).replace(r"\ ", r"\s+").replace("'", "['\u2019]")
 
 
 def _lines(text: str) -> Iterator[tuple[int, Pronunciation | None]]:
@@ -417,12 +463,20 @@ def matches(written: str, word: str) -> bool:
     """True if a fix whose left side is ``written`` applies to the whole of ``word``.
 
     The same rule :class:`Pronunciations` uses: a lowercase left side matches any case, one
-    with a capital matches that spelling and its ALL-CAPS version.
+    with a capital matches that spelling and its ALL-CAPS version, and a straight apostrophe
+    matches a curly one. Where another fix has the word's own apostrophes, that one is used
+    (:func:`same_apostrophes`).
     """
-    key, word = _normalise_key(written), _normalise_key(word)
+    key, word = _straight(_normalise_key(written)), _straight(_normalise_key(word))
     if key == key.lower():
         return word.lower() == key
     return word == key or (len(key) > 1 and word == key.upper())
+
+
+def same_apostrophes(written: str, word: str) -> bool:
+    """True if ``written`` and ``word`` have the same apostrophes, straight or curly. Of two fixes
+    that match a word, ``O'Brien`` and ``O\u2019Brien``, the one that has the word's own is used."""
+    return _marks(_normalise_key(written)) == _marks(_normalise_key(word))
 
 
 def edit(text: str, written: str, spoken: str | None) -> str:

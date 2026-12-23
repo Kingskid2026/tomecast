@@ -604,3 +604,42 @@ def test_save_writes_through_a_link_and_removes_an_empty_list(tmp_path: Path) ->
     assert not plain.exists()  # nothing left: no empty file next to the book
     pronunciations.save(tmp_path / "never.txt", "")
     assert not (tmp_path / "never.txt").exists()
+
+
+@pytest.mark.parametrize(
+    ("written", "text", "spoken"),
+    [
+        ("O'Brien", "O\u2019Brien left", "Oh-bry-en left"),
+        ("O\u2019Brien", "O'Brien left", "Oh-bry-en left"),
+        ("O'Brien", "\u2018O\u2019Brien\u2019s hat\u2019", "\u2018Oh-bry-en\u2019s hat\u2019"),
+        ("o'brien", "O\u2019BRIEN", "Oh-bry-en"),
+        ("Qur\u02be\u0101n", "the Qur\u2019\u0101n", "the Oh-bry-en"),
+        # Only the word changes: the marks of the rest stay as the book has them.
+        (
+            "O'Brien",
+            "\u2018It\u2019s O\u2019Brien,\u2019 he said",
+            "\u2018It\u2019s Oh-bry-en,\u2019 he said",
+        ),
+        # A quotation mark is no apostrophe.
+        ("O'Brien", "\u2018Brien\u2019 and O\u2018Brien", "\u2018Brien\u2019 and O\u2018Brien"),
+        ("Ma'", "\u2018He saw Ma\u2019 today", "\u2018He saw Ma\u2019 today"),
+        ("goin'", "He\u2019s goin\u2019 home", "He\u2019s oh-bry-en home"),
+        ("O'Brien", "OBrien", "OBrien"),
+    ],
+)
+def test_straight_and_curly_apostrophes_are_the_same(written: str, text: str, spoken: str) -> None:
+    fixes = Pronunciations((Pronunciation(written, "oh-bry-en"),))
+    assert fixes.apply(text) == spoken
+
+
+def test_a_fix_with_the_books_own_apostrophe_wins() -> None:
+    for order in (1, -1):
+        entries = (Pronunciation("O'Brien", "straight"), Pronunciation("O\u2019Brien", "curly"))
+        fixes = Pronunciations(entries[::order])
+        assert fixes.apply("O'Brien and O\u2019Brien") == "Straight and Curly"
+
+
+def test_a_word_in_a_quotation_still_gets_its_own_fix() -> None:
+    fixes = Pronunciations((Pronunciation("Ma'", "mah"), Pronunciation("Ma", "maw")))
+    assert fixes.apply("\u2018He saw Ma\u2019 today") == "\u2018He saw Maw\u2019 today"
+    assert fixes.apply("He saw Ma\u2019 today") == "He saw Mah today"

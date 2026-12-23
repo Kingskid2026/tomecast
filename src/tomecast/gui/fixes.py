@@ -26,6 +26,7 @@ from tomecast.pronunciations import (
     phonetic_lines,
     phonetic_notation,
     read_list,
+    same_apostrophes,
     same_written,
     save,
     unreadable_reason,
@@ -221,12 +222,17 @@ class FixLists:
         ]
 
     def fix_for(self, word: str) -> Fix | None:
-        """The fix that applies to ``word``: the book's list first, then the global one."""
-        for scope in SCOPES:
-            for written, spoken in reversed(self._files[scope].latest().items()):
-                if matches(written, word):
-                    return Fix(written, spoken, scope)
-        return None
+        """The fix that applies to ``word``: the book's list first, then the global one. A fix
+        with the word's own apostrophes comes before one with the other kind, as in
+        :meth:`tomecast.pronunciations.Pronunciations.apply`."""
+        found = [
+            Fix(written, spoken, scope)
+            for scope in SCOPES
+            for written, spoken in reversed(self._files[scope].latest().items())
+            if matches(written, word)
+        ]
+        exact = (fix for fix in found if same_apostrophes(fix.word, word))
+        return next(exact, found[0] if found else None)
 
     def set_for_name(self, word: str, say: str) -> None:
         """Save ``say`` as the fix for ``word`` (a name the finder listed); an empty ``say``

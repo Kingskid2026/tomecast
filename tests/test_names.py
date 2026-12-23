@@ -238,3 +238,9 @@ def test_a_name_is_shown_as_the_book_spells_it() -> None:
     assert find_names(paragraphs, common=frozenset()) == [Name("Qur\u02bean", 3)]
     # A list's fix for it hides it, whichever apostrophe the list was typed with.
     assert find_names(paragraphs, common=frozenset(), skip={"qur'an"}) == []
+
+
+def test_a_fix_hides_a_name_with_either_apostrophe() -> None:
+    paragraphs = ["Then O\u2019Brien came, and O\u2019Brien sat. So O\u2019Brien spoke."]
+    assert find_names(paragraphs, common=frozenset()) == [Name("O\u2019Brien", 3)]
+    assert find_names(paragraphs, common=frozenset(), skip={"o'brien"}) == []
