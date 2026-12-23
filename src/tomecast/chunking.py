@@ -101,6 +101,19 @@ _SPLIT_PREFERENCES = (
     re.compile("[;:](?=\\s)|[\uff1b\uff1a]"),
     re.compile(f"[,{_DASHES})](?=\\s)|[\uff0c\u3001]"),
 )
+# Words that lead into the next one: articles, possessives, prepositions and conjunctions.
+_LEADING_WORDS = frozenset(
+    {
+        "a", "an", "the", "my", "your", "his", "her", "its", "our", "their",
+        "about", "above", "across", "after", "against", "along", "among", "around", "at",
+        "before", "behind", "below", "beneath", "beside", "between", "beyond", "by", "down",
+        "during", "for", "from", "in", "inside", "into", "like", "near", "of", "off", "on",
+        "onto", "over", "past", "round", "since", "through", "to", "toward", "towards", "under",
+        "until", "up", "upon", "with", "within", "without",
+        "and", "as", "because", "but", "if", "nor", "or", "so", "than", "that", "though",
+        "unless", "when", "where", "whether", "while", "yet",
+    }
+)  # fmt: skip
 
 
 def normalize_whitespace(text: str) -> str:
@@ -175,19 +188,24 @@ def _first_letter_or_digit(text: str, start: int) -> int:
     return match.start() if match else len(text)
 
 
-def split_long(sentence: str, max_chars: int) -> list[str]:
+def split_long(sentence: str, max_chars: int, *, whole_phrases: bool = False) -> list[str]:
     """Split a sentence into pieces of at most ``max_chars`` characters.
 
     Splits at ``;`` or ``:`` first, then at commas, dashes or closing brackets, then at the
     last space that fits, and only cuts inside a word if a single word is longer than
     ``max_chars``. No characters other than the single spaces between pieces are dropped.
+
+    ``whole_phrases`` never cuts at a space right after an article, a preposition or a
+    conjunction ("the life of the | Virgin") when an earlier space will do: a voice asked to
+    end there may make up the next word. It's for the listen-back check's retries only: the
+    book's own chunks are cut without it, so that saved audio keeps matching their text.
     """
     if max_chars < 1:
         raise ValueError("max_chars must be at least 1")
     pieces: list[str] = []
     rest = sentence
     while len(rest) > max_chars:
-        cut, skip = _find_cut(rest, max_chars)
+        cut, skip = _find_cut(rest, max_chars, whole_phrases)
         pieces.append(rest[:cut])
         rest = rest[cut + skip :]
     if rest:
@@ -195,7 +213,7 @@ def split_long(sentence: str, max_chars: int) -> list[str]:
     return pieces
 
 
-def _find_cut(text: str, max_chars: int) -> tuple[int, int]:
+def _find_cut(text: str, max_chars: int, whole_phrases: bool) -> tuple[int, int]:
     """Return (cut index, characters to skip after it) for a text longer than max_chars."""
     window = text[: max_chars + 1]  # a split point may sit right before position max_chars
     minimum = max_chars // 3  # don't make tiny pieces when a better split exists
@@ -205,9 +223,19 @@ def _find_cut(text: str, max_chars: int) -> tuple[int, int]:
             cut = cuts[-1]
             return cut, 1 if text[cut : cut + 1] == " " else 0
     space = window.rfind(" ", 0, max_chars + 1)
+    if whole_phrases:
+        spaces = [i for i, character in enumerate(window) if character == " " and i >= minimum]
+        ends = (i for i in reversed(spaces) if not _leads_on(window[:i]))
+        space = next(ends, space)
     if space > 0:
         return space, 1
     return max_chars, 0  # one enormous word: cut it, dropping nothing
+
+
+def _leads_on(piece: str) -> bool:
+    """Whether the last word of ``piece`` leads into the next one ("the", "of", "and")."""
+    word = piece.rsplit(" ", 1)[-1].lstrip(_OPENING_PUNCTUATION)
+    return word.lower() in _LEADING_WORDS
 
 
 def chunk_paragraphs(chapter: int, paragraphs: Sequence[str], max_chars: int) -> list[Chunk]:

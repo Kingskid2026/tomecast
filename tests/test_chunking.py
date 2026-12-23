@@ -47,6 +47,41 @@ def test_split_long_prefers_semicolons_then_commas() -> None:
     assert " ".join(pieces) == sentence
 
 
+# Pieces the premium voice was given for a retry (Dorian Gray, chapter XI).
+@pytest.mark.parametrize(
+    ("text", "first", "whole"),
+    [
+        ("He read of the room that was prepared at the palace at Rheims for the use of Queen Joan "
+         "of Burgundy.", "for the use of", "for the use"),
+        ("The orphreys were divided into panels representing scenes from the life of the Virgin.",
+         "the life of the", "from the life"),
+        ("while dwarfs and peacocks strutted round him and the flute-player mocked the "
+         "torchbearers", "mocked the", "mocked"),
+    ],
+)  # fmt: skip
+def test_split_long_can_keep_a_phrase_whole(text: str, first: str, whole: str) -> None:
+    assert split_long(text, 80)[0].endswith(first)  # what the book's own chunks do: unchanged
+    pieces = split_long(text, 80, whole_phrases=True)
+    assert pieces[0].endswith(whole)
+    assert " ".join(pieces) == text
+
+
+@pytest.mark.parametrize("size", [1, 5, 12, 40, 80])
+def test_split_long_keeping_phrases_loses_nothing_and_keeps_to_the_cap(size: int) -> None:
+    text = (
+        "of the and to a in of the for the by the with the and (the) so that if the or an "
+        "inn of the “the” old road; and then, by the sea, incomprehensibilities " * 3
+    ).strip()
+    pieces = split_long(text, size, whole_phrases=True)
+    assert all(0 < len(piece) <= size for piece in pieces)
+    assert "".join(pieces).replace(" ", "") == text.replace(" ", "")
+
+
+def test_split_long_cuts_after_a_leading_word_when_nothing_else_fits() -> None:
+    text = "of the in the by the of the in the"
+    assert split_long(text, 14, whole_phrases=True) == split_long(text, 14)
+
+
 def test_split_long_cuts_a_giant_word_without_losing_letters() -> None:
     word = "x" * 25
     pieces = split_long(word, max_chars=10)

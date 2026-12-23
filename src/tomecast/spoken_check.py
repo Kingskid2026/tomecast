@@ -8,8 +8,8 @@ docs/spoken-check.md:
 
 * a speech recogniser (behind the small :class:`Transcriber` interface) writes down what was said,
 * :func:`compare` lines the heard words up with the chunk's words and finds the gaps,
-* :class:`SkipRule` decides whether the gaps are real skips or the recogniser's own noise,
-* :func:`speak_checked` regenerates (new seed, then smaller pieces) until every piece passes.
+* :class:`SkipRule` fails audio with any word missing, or with words nobody wrote at its end,
+* :func:`speak_checked` regenerates (new seeds, then smaller pieces) until every piece passes.
   When the smallest pieces still fail, it hands :class:`WordsSkippedError` to an
   ``on_unfixable`` strategy: :func:`stop` (the default) raises it, :class:`UseOtherVoice`
   voices the chunk with another voice and says so. Audio missing words is never kept silently.
@@ -20,6 +20,7 @@ so the decisions are unit-tested with plain text.
 
 from __future__ import annotations
 
+import itertools
 import math
 import re
 import unicodedata
@@ -105,6 +106,27 @@ _NUMBERS = frozenset(
 _NUMBER_FILLERS = frozenset({"and", "a", "point", "oh", "oclock"})
 _DIGITS = re.compile(r"\d+(?:st|nd|rd|th|s)?")
 
+# Words that turn a sentence into its opposite. One that isn't heard as some negation is always
+# a lost word, even when another word was heard in its place ("didn't" heard as "did").
+_NEGATIONS = frozenset(
+    {
+        "not", "no", "never", "nor", "neither", "none", "nothing", "nobody", "nowhere", "cannot",
+        "dont", "doesnt", "didnt", "isnt", "arent", "wasnt", "werent", "aint", "hasnt", "havent",
+        "hadnt", "wont", "wouldnt", "cant", "couldnt", "shant", "shouldnt", "mustnt", "neednt",
+        "mightnt", "oughtnt", "darent",
+    }
+)  # fmt: skip
+# What a recogniser may write for one: "no", "not", "won't" (or "as was his wont").
+_SOUNDS_NEGATIVE = _NEGATIONS | {"know", "knot", "nought", "naught", "want"}
+
+# Characters that are never read out. Any other mark ("√", "™", "*", "=") or a digit may be
+# spoken as a word or a few that the text doesn't have, so words heard for it aren't invented.
+_SILENT_MARKS = frozenset(
+    ".,;:!?'\"()[]{}-\u2010\u2011\u2012\u2013\u2014\u2015\u2018\u2019\u201a\u201c\u201d\u201e\u2026"
+    "\u2032\u2033\u00ab\u00bb\u00a1\u00bf\u00b7\u02bc"
+)
+_WORDS_PER_MARK = 3  # "square root of"
+
 
 def _fold(text: str) -> str:
     decomposed = unicodedata.normalize("NFKD", text)
@@ -173,6 +195,8 @@ def _similar(a: str, b: str) -> bool:
     """Close enough to be the same spoken word, misheard or spelled differently."""
     if a == b or _FOREIGN in (a, b):
         return True
+    if (a in _NEGATIONS) != (b in _NEGATIONS):
+        return False  # "couldn't" and "could", "never" and "ever"
     shorter = min(len(a), len(b))
     if shorter < 4 or abs(len(a) - len(b)) > max(2, shorter // 3):
         # Short words must match exactly, and a much longer word is a different word
@@ -198,8 +222,9 @@ def _joined(a: str, b: str) -> bool:
 
     Only a join or split, with at most one letter different per ten (``Lot Lorien`` for
     ``Lothlorien``). Missing letters beyond that are missing words, so ``downstairs as I``
-    heard as ``down stairs`` is not a join."""
-    if not a or not b:
+    heard as ``down stairs`` is not a join. Nor is anything with another script's word in it,
+    whose letters aren't known."""
+    if not a or not b or _FOREIGN in a or _FOREIGN in b:
         return False
     allowed = max(1, max(len(a), len(b)) // 10)
     return abs(len(a) - len(b)) <= allowed and _edit_distance(a, b) <= allowed
@@ -543,16 +568,27 @@ class Gap:
     respelled: int = 0  # expected words that are a respelling or another script's word
     respelled_runs: int = 0  # how many separate respellings those words make up
     # Numbers only on both sides: whether they are the same numbers by value, read whole
-    # (the gap widened to the numbers around it). None when either side has other words.
+    # (the gap widened to the numbers around it). None when either side has other words, or
+    # nothing was heard and that changed the number.
     same_number: bool | None = None
     # Words of a number are missing and its value changed, though part of it was heard
     # ("one thousand miles" heard as "one miles"). A skip even when only one word is lost.
     number_cut: bool = False
 
     @property
+    def negation_lost(self) -> bool:
+        """A "not", "no", "never" (or "didn't" …) wasn't heard as any kind of negation."""
+        if _letters(self.expected) == _letters(self.heard):
+            return False  # "none the less" and "nonetheless"
+        written = sum(word in _NEGATIONS for word in self.expected)
+        return written > sum(word in _SOUNDS_NEGATIVE for word in self.heard)
+
+    @property
     def same_words(self) -> bool:
         """The heard words say the same thing another way: a join or split, or the same
         number written differently."""
+        if self.negation_lost:
+            return False  # "never" and "ever" are a letter apart
         if _joined(_letters(self.expected), _letters(self.heard)):
             return True
         return bool(self.same_number)
@@ -573,7 +609,8 @@ class Gap:
         ought`` heard as nothing loses 5, and so does ``one thousand eight hundred sixty five``
         heard as ``eighteen``. A respelled name counts as heard when *something* was heard
         in its place (the recogniser writes the name, not the respelling), and is lost in full
-        when nothing was.
+        when nothing was. A negation is lost unless some negation was heard: ``didn't`` heard as
+        ``did`` loses 1.
         """
         if self.same_words:
             return 0
@@ -584,7 +621,7 @@ class Gap:
         unheard_runs = max(0, self.respelled_runs - heard)
         if unheard_runs:
             lost += math.ceil(self.respelled * unheard_runs / self.respelled_runs)
-        return lost
+        return max(lost, 1) if self.negation_lost else lost
 
     @property
     def unclear(self) -> int:
@@ -605,6 +642,7 @@ class Comparison:
     heard: tuple[str, ...]
     gaps: tuple[Gap, ...]
     missing_sentences: tuple[str, ...] = ()  # sentences of which no word was heard
+    invented: tuple[str, ...] = ()  # stretches of words heard that nobody wrote (see _invented)
 
     @property
     def words_lost(self) -> int:
@@ -636,6 +674,7 @@ class Comparison:
             if gap.lost or gap.unclear:
                 heard = " ".join(gap.heard) or "nothing"
                 parts.append(f'"{" ".join(gap.expected)}" (heard {heard})')
+        parts.extend(f'"{words}" (heard, but not in the text)' for words in self.invented)
         return "; ".join(parts)
 
 
@@ -643,36 +682,60 @@ def _align(expected: Sequence[str], heard: Sequence[str]) -> list[tuple[int, int
     """Minimum-edit alignment; returns the non-matching spans as (a0, a1, b0, b1).
 
     Plain dynamic programming rather than difflib's longest-block heuristic. Matching words
-    cost 0, a substitution, insertion or deletion 1. Chunks are at most a few dozen words, so
-    the O(n·m) table is tiny.
+    cost 0, a substitution, insertion or deletion 1. Among the cheapest alignments, the one
+    with the most matches wins, then the one with the fewest gaps: "to look forward to, to
+    watch" heard as "to look forward to" is one gap of two words ("to watch"), never two gaps
+    of one either side of the repeated "to". Chunks are at most a few dozen words, so the
+    O(n·m) table is tiny.
     """
     n, m = len(expected), len(heard)
     same = [[_similar(a, b) for b in heard] for a in expected]
-    cost = [[0] * (m + 1) for _ in range(n + 1)]
-    for i in range(1, n + 1):
-        cost[i][0] = i
-    for j in range(1, m + 1):
-        cost[0][j] = j
-    for i in range(1, n + 1):
-        for j in range(1, m + 1):
-            diagonal = cost[i - 1][j - 1] + (0 if same[i - 1][j - 1] else 1)
-            cost[i][j] = min(diagonal, cost[i - 1][j] + 1, cost[i][j - 1] + 1)
+    # Costs are (edits, substitutions, gaps), so a tuple comparison is the order above. Two
+    # tables: the best alignment of the first i and j words that ends in a match (``closed``),
+    # and the best that ends inside a gap (``opened``).
+    never = (n + m + 1, 0, 0)
+    closed = [[never] * (m + 1) for _ in range(n + 1)]
+    opened = [[never] * (m + 1) for _ in range(n + 1)]
+    closed[0][0] = (0, 0, 0)
+
+    def widen(i: int, j: int, substituted: int) -> tuple[int, int, int]:
+        """The cheapest alignment up to (i, j) with one more edit after it."""
+        edits, subs, gaps = opened[i][j]
+        new_edits, new_subs, new_gaps = closed[i][j]
+        carried_on = (edits + 1, subs + substituted, gaps)
+        return min(carried_on, (new_edits + 1, new_subs + substituted, new_gaps + 1))
+
+    for i in range(n + 1):
+        for j in range(m + 1):
+            if i and j and same[i - 1][j - 1]:
+                closed[i][j] = min(closed[i - 1][j - 1], opened[i - 1][j - 1])
+            opened[i][j] = min(
+                widen(i - 1, j - 1, 1) if i and j else never,
+                widen(i - 1, j, 0) if i else never,
+                widen(i, j - 1, 0) if j else never,
+            )
     # Walk back from the end, taking a match whenever it is on a cheapest path. So when Ming
     # jumps from one copy of a word to a later one, the matches stay with the later copy and
     # the gap is reported at the earlier one, where the jump began.
     pairs: list[tuple[int, int]] = []
     i, j = n, m
-    while i > 0 and j > 0:
-        if same[i - 1][j - 1] and cost[i][j] == cost[i - 1][j - 1]:
+    in_gap = opened[n][m] < closed[n][m]
+    while i > 0 or j > 0:
+        if not in_gap:
             pairs.append((i - 1, j - 1))
             i, j = i - 1, j - 1
-        elif cost[i][j] == cost[i - 1][j] + 1:
-            i -= 1
-        elif cost[i][j] == cost[i][j - 1] + 1:
-            j -= 1
-        else:  # substitution
-            i, j = i - 1, j - 1
+            in_gap = opened[i][j] < closed[i][j]
+            continue
+        here = opened[i][j]
+        for back_i, back_j, substituted in ((i - 1, j, 0), (i, j - 1, 0), (i - 1, j - 1, 1)):
+            if back_i < 0 or back_j < 0 or widen(back_i, back_j, substituted) != here:
+                continue
+            i, j = back_i, back_j
+            edits, subs, gaps = closed[i][j]
+            in_gap = (edits + 1, subs + substituted, gaps + 1) != here
+            break
     pairs.reverse()
+    pairs = _without_joins(pairs, expected, heard)
     spans = []
     a = b = 0
     for pa, pb in [*pairs, (n, m)]:
@@ -680,6 +743,31 @@ def _align(expected: Sequence[str], heard: Sequence[str]) -> list[tuple[int, int
             spans.append((a, pa, b, pb))
         a, b = pa + 1, pb + 1
     return spans
+
+
+def _without_joins(
+    pairs: list[tuple[int, int]], expected: Sequence[str], heard: Sequence[str]
+) -> list[tuple[int, int]]:
+    """``pairs`` without the matches that only look like one: "morrow" matched with "tomorrow"
+    in "to-morrow", which leaves "to" looking lost. When a word that isn't the same as the one
+    heard makes a join or split (:func:`_joined`) with the gap beside it, it belongs in that
+    gap, which then loses nothing: "all ways" and "always", "a while" and "awhile"."""
+    kept: list[tuple[int, int]] = []
+    ends = [*pairs, (len(expected), len(heard))]
+    last_a = last_b = -1  # the match before this one, or the join it became part of
+    for index, (pa, pb) in enumerate(pairs):
+        next_a, next_b = ends[index + 1]
+        before = (last_a + 1, pa + 1, last_b + 1, pb + 1)
+        after = (pa, next_a, pb, next_b)
+        gap_before = pa > last_a + 1 or pb > last_b + 1
+        gap_after = next_a > pa + 1 or next_b > pb + 1
+        last_a, last_b = pa, pb
+        if expected[pa] != heard[pb] and gap_before != gap_after:
+            a0, a1, b0, b1 = before if gap_before else after
+            if _joined(_letters(expected[a0:a1]), _letters(heard[b0:b1])):
+                continue
+        kept.append((pa, pb))
+    return kept
 
 
 def _words_by_sentence(text: str) -> tuple[list[str], list[tuple[int, int, str]]]:
@@ -771,6 +859,7 @@ def compare(
 
 
 def _losses(comparison: Comparison) -> tuple[int, ...]:
+    """How bad a comparison is: compare two with ``<``, and all zeros is a clean one."""
     return (
         comparison.nothing_heard,
         len(comparison.missing_sentences),
@@ -778,6 +867,7 @@ def _losses(comparison: Comparison) -> tuple[int, ...]:
         comparison.words_lost,
         comparison.largest_gap,
         comparison.most_unclear,
+        sum(len(words.split()) for words in comparison.invented),
     )
 
 
@@ -789,9 +879,11 @@ def _number_gap(
     expected: Sequence[str], heard: Sequence[str], span: tuple[int, int, int, int]
 ) -> tuple[bool | None, bool]:
     """For a gap of number words, ``(same_number, cut)``, each read with the numbers around
-    the gap. ``same_number`` (None unless both sides are only numbers): the same values. ``cut``:
-    part of the number was heard, but words of it are missing and its value changed ("one
-    thousand miles" heard as "one miles")."""
+    the gap. ``same_number`` (None unless both sides are only numbers): the same values, or
+    words left out that don't change them ("two hundred and five", which a recogniser writes
+    as "205" and text prep makes "two hundred five"). ``cut``: part of the number was heard,
+    but words of it are missing and its value changed ("one thousand miles" heard as "one
+    miles")."""
     a0, a1, b0, b1 = span
     written, said = expected[a0:a1], heard[b0:b1]
     inside = _numbers_only(written) or _joins_a_number(expected, a0, a1)
@@ -803,15 +895,15 @@ def _number_gap(
     # A cut changes the value: "five point five zero" heard as "5.5" lost a word, not a value.
     same_value = same or _same_values(whole_written, whole_heard, exact=False)
     cut = not same_value and bool(whole_heard) and _spoken_count(written) > _spoken_count(said)
-    return (same if said else None), cut
+    return (same if said or same else None), cut
 
 
 def _joins_a_number(words: Sequence[str], start: int, end: int) -> bool:
-    """Whether ``words[start:end]`` is only "point" or "oh" between two number words, so part
-    of the number: "ten oh six" heard as "ten six", "two point five" as "two five"."""
+    """Whether ``words[start:end]`` is only "point", "oh" or "and" between two number words, so
+    part of the number: "ten oh six" heard as "ten six", "two point five" as "two five"."""
     if start == 0 or end >= len(words):
         return False
-    if any(word not in ("point", "oh") for word in words[start:end]):
+    if any(word not in ("point", "oh", "and") for word in words[start:end]):
         return False
     return all(_numbers_only([words[index]]) for index in (start - 1, end))
 
@@ -822,6 +914,7 @@ def _compared(expected_text: str, heard_text: str, marks: list[bool]) -> Compari
     heard = tuple(
         word for sentence in split_sentences(heard_text) for word in spoken_words(sentence)
     )
+    spans = _align(expected, heard)
     gaps = tuple(
         Gap(
             start=a0,
@@ -832,14 +925,56 @@ def _compared(expected_text: str, heard_text: str, marks: list[bool]) -> Compari
             same_number=same_number,
             number_cut=cut,
         )
-        for a0, a1, b0, b1 in _align(expected, heard)
+        for a0, a1, b0, b1 in spans
         for same_number, cut in [_number_gap(expected, heard, (a0, a1, b0, b1))]
         if a1 > a0  # words heard that weren't written (a repeated word, a filler) lose nothing
     )
     missing = tuple(
         text for start, end, text in sentences if _sentence_missing(start, end, gaps, marks)
     )
-    return Comparison(expected=expected, heard=heard, gaps=gaps, missing_sentences=missing)
+    return Comparison(
+        expected=expected,
+        heard=heard,
+        gaps=gaps,
+        missing_sentences=missing,
+        invented=_invented(expected_text, expected, heard, spans),
+    )
+
+
+def _invented(
+    text: str,
+    expected: Sequence[str],
+    heard: Sequence[str],
+    spans: Sequence[tuple[int, int, int, int]],
+) -> tuple[str, ...]:
+    """The words heard that nobody wrote, where they can only be the voice's own.
+
+    A recogniser often splits a word it doesn't know ("Simonetto" heard as "some a neto") or
+    adds a short one in the middle ("lace overlaid and with"), so a few extra words there say
+    nothing. But it adds none after the last word: in 3,693 pieces of the premium voice, every
+    word heard past the end was one the voice had made up ("the life of the" said as "the life
+    of the pies"). So these count:
+
+    * any word after the last written one, when that one was heard;
+    * a burst of three words or more anywhere, heard for nothing or for far fewer letters.
+
+    A mark that may be read out ("√", "™", "* * *") allows a few words more for each.
+    """
+    marks = sum(not (c.isalpha() or c.isspace() or c in _SILENT_MARKS)
+                and not unicodedata.combining(c) for c in text)  # fmt: skip
+    allowed = marks * _WORDS_PER_MARK
+    found = []
+    for a0, a1, b0, b1 in spans:
+        written, said = expected[a0:a1], heard[b0:b1]
+        if not written:
+            limit = 0 if a0 == len(expected) else 2
+        elif len(_letters(said)) > 2 * len(_letters(written)) + 5 and not _numbers_only(written):
+            limit = len(written) + 2
+        else:
+            continue
+        if len(said) > limit + allowed:
+            found.append(" ".join(said))
+    return tuple(found)
 
 
 # --- Deciding ---------------------------------------------------------------------------------
@@ -847,23 +982,25 @@ def _compared(expected_text: str, heard_text: str, marks: list[bool]) -> Compari
 
 @dataclass(frozen=True, slots=True)
 class SkipRule:
-    """When a comparison counts as skipped words.
+    """When audio fails, and how badly.
 
-    Defaults are measured in docs/spoken-check.md on 376 Ming and Kokoro chunks. Audio with
-    words missing fails when:
+    Audio fails (:meth:`failed`) when any word is missing, however short (``every_word``), or
+    when words nobody wrote were heard (``invented``, see :func:`_invented`). One missing word
+    is sometimes the recogniser's own slip, but in whole books read by the premium voice most
+    were real ("keeps her so [still]", "for our [child's] sake"), and nothing in the transcript
+    tells the two apart. So it is tried again, never passed.
+
+    Audio has *skipped* (:meth:`skipped`) when more than a word is gone. That depends on the
+    text, so new seeds seldom help (:class:`RetryPlan`). Measured in docs/spoken-check.md on
+    376 Ming and Kokoro chunks:
 
     * nothing at all was heard (always, whatever the settings),
     * a whole sentence wasn't heard, however short (``whole_sentences``): "Yes." matters,
     * a number lost a word and so changed value, though the rest of it was heard
       (``cut_numbers``): "one thousand miles" heard as "one miles", "ten million" as "10",
     * one gap lost ``min_gap`` words or more,
-    * the chunk lost ``min_total`` words in all (single words adding up, across every piece of
-      a split chunk),
+    * the audio lost ``min_total`` words in all (single words adding up),
     * or ``min_unclear`` written words in a row were heard as something else entirely.
-
-    One missing word inside a sentence is usually the recogniser (``I shall`` heard as
-    ``she'll``), so on its own it passes. Ming's real skips lose 2 to 11 words at a time,
-    mostly 3 to 5, so there is a clear gap between them and the noise.
     """
 
     min_gap: int = 2
@@ -871,9 +1008,17 @@ class SkipRule:
     min_unclear: int = 2
     whole_sentences: bool = True
     cut_numbers: bool = True
+    every_word: bool = True
+    invented: bool = True
 
-    def skipped(self, comparison: Comparison, already_lost: int = 0) -> bool:
-        """``already_lost`` is what earlier pieces of the same chunk lost."""
+    def failed(self, comparison: Comparison) -> bool:
+        """Whether the audio can't be used as it is."""
+        if self.every_word and comparison.words_lost:
+            return True
+        return bool(self.invented and comparison.invented) or self.skipped(comparison)
+
+    def skipped(self, comparison: Comparison) -> bool:
+        """Whether more than a word is gone."""
         if comparison.nothing_heard:
             return True
         if self.whole_sentences and comparison.missing_sentences:
@@ -882,7 +1027,7 @@ class SkipRule:
             return True
         return (
             comparison.largest_gap >= self.min_gap
-            or comparison.words_lost + already_lost >= self.min_total
+            or comparison.words_lost >= self.min_total
             or comparison.most_unclear >= self.min_unclear
         )
 
@@ -897,13 +1042,12 @@ def check(
     rule: SkipRule = DEFAULT_RULE,
     prepare_heard: Callable[[str], str] | None = None,
     respellings: Iterable[str] = (),
-    already_lost: int = 0,
 ) -> tuple[bool, Comparison]:
     """``(passed, comparison)`` for one chunk's text and its transcript."""
     comparison = compare(
         expected_text, heard_text, prepare_heard=prepare_heard, respellings=respellings
     )
-    return not rule.skipped(comparison, already_lost), comparison
+    return not rule.failed(comparison), comparison
 
 
 # --- Regenerating -----------------------------------------------------------------------------
@@ -926,7 +1070,7 @@ class WordsSkippedError(MissingAudioError):
         self.tries = tries  # how many times these words were voiced
         super().__init__(
             f"no usable audio for {chunk_id} ({text[:80]!r}): words were missing or unclear in all "
-            f"{tries} tries: {comparison.describe()}"
+            f"{tries} tries, in the best of them: {comparison.describe()}"
         )
 
 
@@ -937,15 +1081,18 @@ class RetryPlan:
     Measured on Ming (docs/spoken-check.md): skips depend on the text, so the same text with a
     new seed is fixed only about a quarter of the time, while the same words in smaller pieces
     almost always come out whole. So: one new seed (keeps the sentence's prosody), then split
-    at ``split_sizes`` characters, each piece checked on its own with fresh seeds.
+    at ``split_sizes`` characters, each piece checked on its own with fresh seeds. A single
+    missing word is different: a new seed usually brings it back, so while the best try has
+    lost no more than that, up to ``word_reseeds`` new seeds are tried before splitting.
     """
 
     reseeds: int = 1
+    word_reseeds: int = 3
     split_sizes: tuple[int, ...] = (80, 40)
     seed_step: int = 1_000_003  # spreads retry seeds out; a seed is never used twice per chunk
 
     def __post_init__(self) -> None:
-        if self.reseeds < 0:
+        if self.reseeds < 0 or self.word_reseeds < 0:
             raise ValueError("reseeds can't be negative")
         if self.seed_step < 1:
             raise ValueError("seed_step must be positive")
@@ -1000,14 +1147,13 @@ class Listener:
     prepare_heard: Callable[[str], str] | None = None  # the book's text prep, for digits
     respellings: tuple[str, ...] = ()  # spoken sides of the pronunciation lists
 
-    def check(self, text: str, wav: Path, already_lost: int = 0) -> tuple[bool, Comparison]:
+    def check(self, text: str, wav: Path) -> tuple[bool, Comparison]:
         return check(
             text,
             self.transcriber.transcribe(wav),
             rule=self.rule,
             prepare_heard=self.prepare_heard,
             respellings=self.respellings,
-            already_lost=already_lost,
         )
 
 
@@ -1071,12 +1217,12 @@ def speak_checked(
 ) -> CheckedChunk:
     """Voice ``text`` and make sure every word was spoken, regenerating if not.
 
-    Tries the whole text with ``seed`` and then ``plan.reseeds`` new seeds. If words are still
-    missing, splits it at ``plan.split_sizes[0]`` characters (with :func:`split_long`, the same
-    splitter as chunking, so no text is lost) and checks each piece the same way, splitting a
-    failing piece further at the next size. Words lost by earlier pieces count against later
-    ones, so splitting never lets more words through than the whole chunk could lose. No seed
-    is used twice. When the smallest pieces still fail, or a split would leave a piece the
+    Tries the whole text with ``seed`` and then new seeds (:class:`RetryPlan` says how many),
+    ending at once on a clean try. If words are still missing, splits it at
+    ``plan.split_sizes[0]`` characters (with :func:`split_long`, the same splitter as chunking,
+    so no text is lost, but never right after a word like "the" or "of" when another cut fits)
+    and checks each piece the same way, splitting a failing piece further at the next size. No
+    seed is used twice. When the smallest pieces still fail, or a split would leave a piece the
     check can't read on its own (a quote in another script), ``on_unfixable`` decides: by
     default :func:`stop` raises :class:`WordsSkippedError`. Raises
     :class:`UncheckableTextError` before voicing anything if the text can't be checked.
@@ -1096,29 +1242,32 @@ def speak_checked(
 
 def _speak(run: _Run, text: str, seed: int, level: int, tries_before: int) -> None:
     plan, result = run.plan, run.result
-    worst: Comparison | None = None
-    for attempt in range(plan.reseeds + 1):
+    best: Comparison | None = None
+    for attempt in itertools.count():
         attempt_seed = run.fresh_seed(seed + attempt * plan.seed_step)
         wav = run.synthesize(text, attempt_seed)
         result.attempts += 1
-        passed, comparison = run.listener.check(text, wav, already_lost=result.words_lost)
+        passed, comparison = run.listener.check(text, wav)
         if passed:
             result.pieces.append(SpokenPiece(text, wav, attempt_seed, comparison))
             return
-        worst = comparison
-    assert worst is not None  # reseeds >= 0, so there was at least one attempt
-    tries = tries_before + plan.reseeds + 1
+        best = comparison if best is None else min(best, comparison, key=_losses)
+        nearly = not run.listener.rule.skipped(best)  # no more than a word is wrong
+        if attempt >= (max(plan.reseeds, plan.word_reseeds) if nearly else plan.reseeds):
+            break
+    assert best is not None  # there was at least one attempt
+    tries = tries_before + attempt + 1
     for index in range(level, len(plan.split_sizes)):
-        pieces = split_long(text, plan.split_sizes[index])
+        pieces = split_long(text, plan.split_sizes[index], whole_phrases=True)
         if len(pieces) > 1:
             break
     else:  # already as small as the plan goes
-        raise WordsSkippedError(run.chunk_id, run.chunk_text, text, worst, tries)
+        raise WordsSkippedError(run.chunk_id, run.chunk_text, text, best, tries)
     if any(uncheckable(piece) for piece in pieces):
         # A piece the check can't read on its own (a quote in another script, split off from
         # the English around it) could never pass: nothing smaller can be tried, so the chunk
         # is unfixable and goes to ``on_unfixable`` (Kokoro reads all of it), never unchecked.
-        raise WordsSkippedError(run.chunk_id, run.chunk_text, text, worst, tries)
+        raise WordsSkippedError(run.chunk_id, run.chunk_text, text, best, tries)
     for number, piece in enumerate(pieces, start=1):
         piece_seed = seed + (index + 1) * 7919 + number * plan.seed_step
         _speak(run, piece, piece_seed, index + 1, tries)

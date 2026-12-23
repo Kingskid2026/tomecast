@@ -3237,10 +3237,11 @@ def test_a_book_the_check_cant_read_is_refused_before_anything_is_voiced(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     # Mostly English, so the voice can read the book (one that is mostly Russian is refused
-    # sooner, as the voice can't read it at all), but the check can't hear the Russian.
+    # sooner, as the voice can't read it at all), but the check can't hear the Russian: two
+    # pieces of six, too many to leave to Kokoro.
     russian = (
         "The rain kept falling on the old grey roofs of the town, and nobody went out. "
-        "Она сказала, что никогда не вернётся домой."
+        "Она сказала, что никогда не вернётся домой. Он молчал."
     )
     assert cli.main(["convert", str(_jabberwock_epub(tmp_path, russian))]) == 1
 

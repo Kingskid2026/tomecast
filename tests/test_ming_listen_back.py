@@ -315,12 +315,13 @@ def test_with_stop_a_chunk_nothing_fixes_stops_the_book_and_isnt_retried_twice(
     assert not any(name.endswith(".partial") for name in made)
 
 
-def test_text_the_check_cant_read_is_refused_before_anything_is_voiced(
+def test_with_stop_text_the_check_cant_read_is_refused_before_anything_is_voiced(
     tmp_path: Path, fake_server: Path, builds: dict[str, Path]
 ) -> None:
     engine = _ming(tmp_path, fake_server, builds)
     greek = "Ἐν ἀρχῇ ἦν ὁ λόγος, καὶ ὁ λόγος ἦν πρὸς τὸν θεόν."
     with engine, _check(tmp_path, engine, builds) as check:
+        check.on_unfixable = "stop"
         assert check.uncheckable(["It began.", greek]) != ""
         assert check.uncheckable(["It began.", "The word was λόγος."]) == ""
         with pytest.raises(listen_back.UncheckablePiece) as raised:
@@ -328,6 +329,23 @@ def test_text_the_check_cant_read_is_refused_before_anything_is_voiced(
     assert spoken_check.not_the_builds_fault(raised.value)
     assert _events(tmp_path, "transcribed") == []
     assert _events(tmp_path, "voiced") == []
+
+
+def test_text_the_check_cant_read_is_read_by_kokoro_and_never_by_the_premium_voice(
+    tmp_path: Path, fake_server: Path, builds: dict[str, Path]
+) -> None:
+    engine = _ming(tmp_path, fake_server, builds)
+    greek = "Ἐν ἀρχῇ ἦν ὁ λόγος, καὶ ὁ λόγος ἦν πρὸς τὸν θεόν."
+    with engine, _check(tmp_path, engine, builds) as check:
+        (wav,) = check("c001-p0001-s01", greek, lambda text: tmp_path / "never.wav")
+        assert wav_info(wav).sample_rate == 44_100  # matched to the premium voice's
+        assert check.note == (
+            "Kokoro's George (similar British voice) read 1 piece of text in another alphabet, "
+            "which can't be checked for skipped words in the premium voice."
+        )
+    (kokoro,) = _voiced(tmp_path, "kokoro")
+    assert kokoro["body"]["input"] == greek  # type: ignore[index]
+    assert _voiced(tmp_path, "ming") == [] and _events(tmp_path, "transcribed") == []
 
 
 def test_once_kokoro_has_taken_over_chunks_are_voiced_once_and_not_checked(

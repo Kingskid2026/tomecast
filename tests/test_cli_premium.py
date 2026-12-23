@@ -503,27 +503,60 @@ def test_the_listen_back_checks_failures_never_roll_the_build_back(
     assert ("words were missing" if kind == "skipped" else "can't be checked") in err
 
 
-def test_a_book_the_check_cant_read_is_refused_before_anything_is_voiced(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    _never_rolled_back(monkeypatch)
-    # Mostly English, so the voice check only warns about the Greek; but the listen-back check
-    # can't read the piece that's all Greek.
-    book = build_epub(
+_JOHN = (
+    "<p>In the beginning was the Word, and the Word was with God, and the Word was God. The same "
+    "was in the beginning with God.</p>"
+)
+_JOHN_IN_GREEK = "Ἐν ἀρχῇ ἦν ὁ λόγος, καὶ ὁ λόγος ἦν πρὸς τὸν θεόν."
+
+
+def _john(tmp_path: Path, *, english: int, greek: int) -> Path:
+    """A book of ``english`` English paragraphs, then ``greek`` Greek ones, then English."""
+    return build_epub(
         tmp_path / "greek.epub",
         [
             Page(
                 "c1.xhtml",
-                "<p>In the beginning was the Word, and the Word was with God, and the Word was "
-                "God. The same was in the beginning with God.</p>"
-                "<p>Ἐν ἀρχῇ ἦν ὁ λόγος, καὶ ὁ λόγος ἦν πρὸς τὸν θεόν.</p>",
+                _JOHN * english + f"<p>{_JOHN_IN_GREEK}</p>" * greek + "<p>So it was written.</p>",
             )
         ],
         toc=[NavPoint("Chapter 1", "c1.xhtml")],
         title="Greek",
     )
-    assert cli.main(["convert", str(book), "--voice", "UK_George"]) == 1
-    assert "this book can't be checked for skipped words" in capsys.readouterr().err
+
+
+def test_a_paragraph_the_check_cant_read_is_read_by_kokoro_and_the_book_is_made(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """One line of Greek (Moby-Dick has two) is no reason to refuse an English book."""
+    monkeypatch.setattr(FakeKokoroServer, "rate", ming.SAMPLE_RATE)
+    assert (
+        cli.main(["convert", str(_john(tmp_path, english=4, greek=1)), "--voice", "UK_George"]) == 0
+    )
+    (kokoro,) = FakeKokoroServer.made
+    spoken = "Εν αρχη ην ο λόγος, και ο λόγος ην προς τον θεόν."  # without its ancient accents
+    assert kokoro.texts == [spoken] and kokoro.voice == "bm_george"
+    assert spoken not in FakeKokoro.texts  # the premium voice never read it unchecked
+    assert FakeKokoro.texts[-1] == "So it was written."
+    out = capsys.readouterr().out
+    assert (
+        "Note: Kokoro's George (similar British voice) read 1 piece of text in another alphabet, "
+        "which can't be checked for skipped words in the premium voice."
+    ) in out
+
+
+def test_a_book_the_check_mostly_cant_read_is_refused_before_anything_is_voiced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _never_rolled_back(monkeypatch)
+    # Mostly English, so the voice check only warns about the Greek; but the listen-back check
+    # can't read a third of its pieces.
+    assert (
+        cli.main(["convert", str(_john(tmp_path, english=1, greek=2)), "--voice", "UK_George"]) == 1
+    )
+    err = capsys.readouterr().err
+    assert "this book can't be checked for skipped words" in err
+    assert "a standard voice can make this book" in err
     assert FakeKokoro.texts == []  # nothing voiced
     assert not any(ears.started for ears in FakeRecogniserServer.made)
 
