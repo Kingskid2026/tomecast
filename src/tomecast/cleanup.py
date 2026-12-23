@@ -38,10 +38,11 @@ never drops body text by accident: tests check that every sentence of the body s
 from __future__ import annotations
 
 import bisect
+import itertools
 import re
 import statistics
 from collections.abc import Container, Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Literal
 
@@ -189,6 +190,7 @@ def _clean(book: Book, options: CleanupOptions) -> tuple[CleanupResult, list[int
         RawChapter(chapter.title, tuple(Block((paragraph,)) for paragraph in chapter.paragraphs))
         for chapter in book.chapters
     )
+    raw = tuple(replace(chapter, blocks=_labels_apart(chapter.blocks)) for chapter in raw)
     furniture = _find_furniture(raw)
     # Only printed lines split words, and the book's words are only needed if a line does.
     words = book_words(raw) if book.raw and _splits_words(raw) else frozenset[str]()
@@ -199,6 +201,7 @@ def _clean(book: Book, options: CleanupOptions) -> tuple[CleanupResult, list[int
     own_texts: list[Chapter] = []
     chapter_lines: list[list[str]] = []
     index_lines: list[list[str]] = []
+    unnamed: list[Chapter] = []  # the same, without the paragraphs that open with a figure's name
     removed: list[Removal] = []
     sources: list[int] = []
     for raw_index, raw_chapter in enumerate(raw):
@@ -207,12 +210,13 @@ def _clean(book: Book, options: CleanupOptions) -> tuple[CleanupResult, list[int
         index = len(chapters) if cleaned_chapter is not None else None
         removed.extend(Removal(rule, text, index, page) for rule, text, page in log)
         if cleaned_chapter is not None:
-            chapter, own_text, lines, listed = cleaned_chapter
+            chapter, own_text, lines, listed, without = cleaned_chapter
             chapters.append(chapter)
             sources.append(raw_index)
             own_texts.append(own_text)
             chapter_lines.append(lines)
             index_lines.append(listed)
+            unnamed.append(without)
 
     cleaned = Book(
         title=book.title,
@@ -225,6 +229,8 @@ def _clean(book: Book, options: CleanupOptions) -> tuple[CleanupResult, list[int
         picture_pages=book.picture_pages,
     )
     matter = _find_matter(own_texts, book.title, chapter_lines, index_lines, authors=book.authors)
+    if unnamed != own_texts:
+        matter = _agreed_matter(matter, unnamed, book, chapter_lines, index_lines)
     skipped = frozenset(i for i, kind in enumerate(matter) if kind in options.skip)
     for index in sorted(skipped):
         kind = matter[index]
@@ -241,9 +247,35 @@ def find_matter(book: Book) -> tuple[Matter | None, ...]:
 
 _Log = list[tuple[str, str, int | None]]  # (rule, text, page)
 # A cleaned chapter, the same chapter without its footnotes, its lines as printed without
-# its footnotes (or its page furniture, when that's removed), and those of the lines that a
-# layout model marked as a contents list or index.
-_Cleaned = tuple[Chapter, Chapter, list[str], list[str]]
+# its footnotes (or its page furniture, when that's removed), those of the lines that a
+# layout model marked as a contents list or index, and the chapter without its footnotes or
+# the paragraphs that open with a figure's name (see _agreed_matter).
+_Cleaned = tuple[Chapter, Chapter, list[str], list[str], Chapter]
+
+
+def _agreed_matter(
+    matter: Sequence[Matter | None],
+    unnamed: Sequence[Chapter],
+    book: Book,
+    lines: Sequence[Sequence[str]],
+    listed: Sequence[Sequence[str]],
+) -> tuple[Matter | None, ...]:
+    """``matter``, less the sections that are front or back matter only with the paragraphs
+    that open with a figure's name ("Figure 3.2 The barn 12"), which ``unnamed`` leaves out.
+    Such a paragraph may be a caption that's read because it can't be told from text, so it
+    mustn't make the section around it look like a list, and get it left out."""
+    held = [i for i, chapter in enumerate(unnamed) if chapter.title or chapter.paragraphs]
+    without = _find_matter(
+        [unnamed[i] for i in held],
+        book.title,
+        [lines[i] for i in held],
+        [listed[i] for i in held],
+        authors=book.authors,
+    )
+    agreed = list(matter)
+    for index, kind in zip(held, without, strict=True):
+        agreed[index] = kind if matter[index] is not None else None
+    return tuple(agreed)
 
 
 def _clean_chapter(
@@ -260,6 +292,8 @@ def _clean_chapter(
     notes: list[Block] = []
     lines: list[str] = []
     listed: list[str] = []
+    unnamed: list[Block] = []  # flow without the blocks that open with a figure's name
+    resumed = False  # the last block carried on a sentence a PDF page break cut at "Fig. 3."
     for block_index, block in enumerate(raw.blocks):
         text = join_lines(block.lines, words)
         if (raw_index, block_index) in furniture and options.page_numbers:
@@ -279,22 +313,38 @@ def _clean_chapter(
         if block.role is Role.TABLE and options.tables and not block.scanned:
             log.append(("tables", _plain(" / ".join(block.lines)), block.page))
             continue
-        is_figure_text = not block.scanned and (
-            block.role is Role.CAPTION or (block.role is Role.BODY and is_caption(text))
-        )
-        if is_figure_text and options.captions:
-            log.append(("captions", _plain(text), block.page))
-            continue
+        named = False
+        found = block
+        if options.captions and not block.scanned:
+            named = block.role is Role.BODY and _names_a_figure(text)
+            left_out = block.role is Role.CAPTION
+            if block.role is Role.BODY and is_caption(text) and not _takes_in_text(block, words):
+                sentence = _cut_sentence(
+                    flow, block, itertools.islice(raw.blocks, block_index + 1, None)
+                )
+                left_out = sentence is None
+                resumed = sentence is True
+            elif not block.out_of_place:
+                resumed = False
+            if left_out:
+                log.append(("captions", _plain(text), block.page))
+                continue
+            if resumed and block.out_of_place:  # the sentence's own text, so it joins it
+                block = replace(block, out_of_place=False, continues=True)
         if block.role is Role.FOOTNOTE and options.footnotes != "keep":
             notes.append(block)
             continue
         flow.append(block)
+        if not named:
+            unnamed.append(found)
+
+    def rows(block: Block) -> tuple[str, ...]:
+        return block.lines if block.role is Role.TABLE else (join_lines(block.lines, words),)
 
     paragraphs: list[str] = []
     own_text: list[str] = []  # the paragraphs that aren't footnotes
     for block in _join_fragments(flow):
-        rows = block.lines if block.role is Role.TABLE else (join_lines(block.lines, words),)
-        for row in rows:
+        for row in rows(block):
             paragraph = _finish(row, options, log, block.page)
             if paragraph:
                 paragraphs.append(paragraph)
@@ -319,7 +369,17 @@ def _clean_chapter(
         return None
     if not title and not paragraphs:
         return None
-    return Chapter(title, tuple(paragraphs)), Chapter(title, tuple(own_text)), lines, listed
+    own = Chapter(title, tuple(own_text))
+    without = own
+    if len(unnamed) < len(flow):
+        texts = (
+            _finish(row, options, [], None)
+            for block in _join_fragments(unnamed)
+            if block.role is not Role.FOOTNOTE
+            for row in rows(block)
+        )
+        without = Chapter(title, tuple(text for text in texts if text))
+    return Chapter(title, tuple(paragraphs)), own, lines, listed, without
 
 
 def _only_notes(raw: RawChapter) -> bool:
@@ -722,12 +782,155 @@ _CAPTION = re.compile(
     re.IGNORECASE,
 )
 CAPTION_MAX_WORDS = 80
+CAPTIONS_IN_A_ROW = 50  # how far past a caption the text after it is looked for
+# The start of a caption, read strictly: the whole number ("3.2", "3.2.1", "3-2", "IV",
+# "3.2a", "3.2(a)"), then punctuation that no digit follows. The number is atomic: the stop
+# inside "3.2" is never taken for the one after it, or "Figure 3.2 shows how the yield rose"
+# would be a caption.
+_CAPTION_LABEL = re.compile(
+    r"^\s*(?:fig(?:ure)?\.?|plate|illus(?:tration)?\.?|table|map|chart|diagram|exhibit)\s+"
+    r"(?>(?:\d+|[ivxlc]+)(?:[.\-\u2010\u2011\u2013]\d+)*[a-z]?(?:\s?\(\w{1,3}\))?)"
+    r"\s*(?P<stop>[:.\u2014\u2013|])(?!\d)",
+    re.IGNORECASE,
+)
+# What follows "Fig. 3." when it's a caption's key to the parts of a drawing ("a, nucleus; b,
+# wall"), not a sentence that goes on in lowercase.
+_PART_LETTER = re.compile(r"[a-z]\s*[,;:)\]=\u2014\u2013]")
+# Words that lead into a figure's name when a sentence is cut after them ("…as we saw in" /
+# "Fig. 3. It then went on").
+_LEADS_ON = frozenset(
+    {"also", "and", "as", "at", "between", "both", "but", "by", "compare", "consider", "for",
+     "from", "if", "in", "into", "is", "like", "of", "on", "or", "see", "than", "that",
+     "through", "to", "under", "unlike", "upon", "was", "when", "where", "whereas", "while",
+     "with"}
+)  # fmt: skip
+
+
+def _names_a_figure(text: str) -> bool:
+    """Whether a paragraph no longer than a caption opens with a figure's name and a stop
+    ("Figure 3: …"), or with a number that has a stop in it ("Figure 3.2 shows…"). Every
+    caption does (see :func:`is_caption`), and so may text."""
+    plain = _plain(text)
+    return _CAPTION.match(plain) is not None and len(plain.split()) <= CAPTION_MAX_WORDS
 
 
 def is_caption(text: str) -> bool:
-    """Whether a paragraph is a figure or table caption ("Figure 3: …", "[Illustration]")."""
+    """Whether a paragraph is a figure or table caption ("Figure 3: …", "[Illustration]").
+
+    A paragraph that only names a figure ("Figure 3.2 shows…", "Table 4.1 lists…", "Fig. 3.
+    is…") isn't one. Nor is "Figure 3.2 The yield of wheat", with no punctuation after the
+    number: a caption read aloud is noise, and a paragraph left out is lost."""
+    if not _names_a_figure(text):
+        return False
     plain = _plain(text)
-    return bool(_CAPTION.match(plain)) and len(plain.split()) <= CAPTION_MAX_WORDS
+    if plain.lstrip().startswith("["):
+        return True
+    label = _CAPTION_LABEL.match(plain)
+    if label is None:
+        return False
+    rest = plain[label.end() :].lstrip()
+    if label["stop"] != "." or not rest:
+        return True
+    # "Table I. was the first", "Fig. 3., which": the stop is the number's own.
+    return rest[0] not in ",;)]" and (not rest[0].islower() or bool(_PART_LETTER.match(rest)))
+
+
+def _is_bare_label(text: str) -> bool:
+    """Whether a line is only a figure's label with a full stop: "Fig. 26."."""
+    plain = _plain(text)
+    label = _CAPTION_LABEL.match(plain)
+    return label is not None and label["stop"] == "." and not plain[label.end() :].strip()
+
+
+def _labels_apart(blocks: Sequence[Block]) -> tuple[Block, ...]:
+    """``blocks``, with a figure's bare label on a line of its own ("Fig. 26.") apart from the
+    text under it in its block on a PDF's page, where that text starts in lowercase. Together
+    they read like a sentence about the figure ("Fig. 26. was the first"), so the PDF reader,
+    which goes by :func:`is_caption`, leaves them in one block. But a sentence's line isn't so
+    short: the figure stands in a paragraph, which goes on under it ("…In" / "Fig. 26." /
+    "each of the two triangles…"), so the label is out of place in it, as a caption is."""
+    result: list[Block] = []
+    for block in blocks:
+        if (
+            block.page is not None
+            and block.role is Role.BODY
+            and not (block.scanned or block.sidenote)
+            and len(block.lines) > 1
+            and _starts_lowercase(_plain(block.lines[1]))
+            and _is_bare_label(block.lines[0])
+            and not is_caption(" ".join(block.lines[:2]))
+        ):
+            result.append(replace(block, lines=block.lines[:1], continues=False, out_of_place=True))
+            block = replace(block, lines=block.lines[1:], continues=True)
+        result.append(block)
+    return tuple(result)
+
+
+def _takes_in_text(block: Block, words: Container[str]) -> bool:
+    """Whether a printed caption's lines hold a line of text that opens by naming a figure
+    ("Figure 1: The yields of the" over "Figure 3.2 shows how they rose"), or its label is only
+    whole with its second line ("Table 4.1" over "\u2014 Counties"). The PDF reader gives a
+    caption its lines by :func:`is_caption`, one at a time, so a line that isn't a caption's to
+    it may be taken in: then the block is read whole, rather than text left out with it."""
+
+    def only_named(text: str) -> bool:
+        return _names_a_figure(text) and not is_caption(text)
+
+    lines = block.lines
+    return len(lines) > 1 and (
+        only_named(join_lines(lines[:1], words)) or any(only_named(line) for line in lines[1:])
+    )
+
+
+def _cut_sentence(flow: Sequence[Block], block: Block, after: Iterable[Block]) -> bool | None:
+    """Whether a block that starts like a caption goes on with a sentence that a page break
+    (or a paragraph break inside it) cut: "…as we saw in" before "Fig. 3. It then went on".
+    True if it does, False if it may (so it's read, where it is), None if it's a caption.
+    ``flow`` is the text before it in its chapter and ``after`` the blocks after it.
+
+    A caption may also stand in a paragraph its figure cut ("…the sides of the well, and" /
+    "Figure 3: Alice, falling" / "noticed that…"). Then the text after it starts in lowercase,
+    and it's a caption, unless it reads "Fig. 3." and stops partway through a sentence itself,
+    so the text after may go on from it: that can't be told. On a PDF's page, where the lines
+    over a figure often stop short, the line before must lead into the figure's name. Before a
+    bare label ("Fig. 3.") it must too, and be on another page."""
+    label = _CAPTION_LABEL.match(_plain(" ".join(block.lines)))
+    if label is None or (block.out_of_place and label["stop"] != "."):
+        return None
+    before = next((b for b in reversed(flow) if not (b.sidenote or b.out_of_place)), None)
+    if before is None or before.role is not Role.BODY or not _stops_short(before):
+        return None
+    if _names_a_figure(before.lines[0]):
+        return None  # a list of figures, not a sentence
+    if block.page is not None:
+        bare = _is_bare_label(" ".join(block.lines))
+        same_page = block.page == before.page
+        if (bare and same_page) or ((bare or same_page) and not _leads_on(before)):
+            return None
+    last = block
+    for following in itertools.islice(after, CAPTIONS_IN_A_ROW):
+        if following.role is not Role.BODY or following.band is not None or following.sidenote:
+            continue
+        if following.out_of_place:  # maybe the rest of this block: see Block.out_of_place
+            last = following
+        elif is_caption(" ".join(following.lines)):
+            continue
+        elif _starts_lowercase(_plain(following.lines[0])):
+            return False if label["stop"] == "." and _stops_short(last) else None
+        else:
+            break
+    return True
+
+
+def _leads_on(block: Block) -> bool:
+    """Whether a block's last word leads into a name ("…as we saw in")."""
+    words = _MARKER.sub("", block.lines[-1]).split()
+    return bool(words) and words[-1].lstrip("([\"'\u201c\u2018").casefold() in _LEADS_ON
+
+
+def _stops_short(block: Block) -> bool:
+    """Whether a block's last line stops partway through a sentence, its note markers aside."""
+    return bool(block.lines) and _unfinished((_MARKER.sub("", block.lines[-1]),))
 
 
 def _plain(text: str) -> str:

@@ -1037,6 +1037,47 @@ def test_a_paragraph_that_was_only_a_link_goes() -> None:
         ("[Illustration]", True),
         ("Figure 3 shows the flat.", False),
         ("Table manners mattered to Jim.", False),
+        # The stop inside a number isn't the one after it.
+        ("Figure 3.2 shows how the yield rose.", False),
+        ("Figure 3.2a shows it.", False),
+        ("Fig. 3.2 shows it.", False),
+        ("Table 4.1 lists the counties.", False),
+        ("Map 2.1 gives the route.", False),
+        ("Chart 1.4 compares them.", False),
+        ("Figure 3.2.1 shows it.", False),
+        ("Figure 3.2(a) shows it.", False),
+        ("Fig. 3-2 shows it.", False),
+        ("Fig. 3\u20132 shows it.", False),
+        ("Table IV.2 lists them.", False),
+        ("Table IV lists them.", False),
+        ("Figure 3.2, which we saw, shows it.", False),
+        ("Figure 3.2. The yield of wheat", True),
+        ("Figure 3.2: The yield of wheat", True),
+        ("Figure 3.2a. The yield of wheat", True),
+        ("Fig. 3.2 | The yield of wheat", True),
+        ("Table 4.1 \u2014 The counties", True),
+        ("Map 2.1: The route", True),
+        ("Chart 1.4 \u2013 Prices", True),
+        ("Figure 3.2.1: The yield", True),
+        ("Figure 3.2(a): The yield", True),
+        ("Fig. 3-2. The yield", True),
+        ("Fig. 3\u20132: The yield", True),
+        ("Table IV.2: The counties", True),
+        ("Table IV. The counties", True),
+        ("Fig. 12.\u2014The lever", True),
+        # With no punctuation after the number it may be text, so it's read.
+        ("Figure 3.2 The yield of wheat", False),
+        ("Figure 3 The yield of wheat", False),
+        ("Figure 3.2", False),
+        ("Figure 3", False),
+        ("Figure 3.2.", True),
+        ("Figure 3.", True),
+        # The stop of an abbreviated number, in a sentence that goes on.
+        ("Table I. was the first to be made.", False),
+        ("Fig. 3. shows the lever.", False),
+        ("Fig. 3., which we saw, shows the lever.", False),
+        ("Fig. 3. a, nucleus; b, cell wall.", True),  # the parts of a drawing
+        ("[Illustration: Fig. 3.2 shows the yield]", True),
         ("Figure: " + "word " * 90, False),
     ],
 )
@@ -1052,6 +1093,157 @@ def test_captions_are_removed_from_any_book() -> None:
 
     assert result.book.chapters[0].paragraphs == ("Della cried.",)
     assert kept.book.chapters[0].paragraphs == ("[Illustration: Della]", "Della cried.")
+
+
+YIELDS = (
+    "The farmers met in the hall that evening to talk about the harvest.",
+    "Figure 3.2 shows how the yield of wheat rose after the war. The farmers who had used the "
+    "new seed did far better than those who had not.",
+    "Table 4.1 lists the counties we visited. Each one was measured twice, once in spring and "
+    "once in autumn.",
+    "Figure 3.2a shows the same for barley.",
+    "Table I. was the first to be made.",
+    "They went home when the talk was done.",
+)
+
+
+@pytest.mark.parametrize("suffix", [".html", ".txt", ".docx"])
+def test_a_paragraph_that_opens_with_a_figures_number_is_read(tmp_path: Path, suffix: str) -> None:
+    """A paragraph that opens with a figure's or table's name and a number with a stop in it,
+    as textbooks number them by chapter, was left out whole as a caption: the stop in "3.2"
+    was taken for the one after the number. Real captions still go."""
+    caption = "Figure 3.2: The yield of wheat, by county."
+    texts = (*YIELDS[:2], caption, *YIELDS[2:])
+    path = tmp_path / f"book{suffix}"
+    if suffix == ".docx":
+        build_docx(path, [("Heading 1", "Chapter 1"), *(("Normal", text) for text in texts)])
+    elif suffix == ".html":
+        body = "".join(f"<p>{text}</p>" for text in texts)
+        path.write_text(f"<html><body><h1>Chapter 1</h1>{body}</body></html>", encoding="utf-8")
+    else:
+        path.write_text("\n\n".join(("CHAPTER 1", *texts)) + "\n", encoding="utf-8")
+
+    result = clean(read_book(path))
+
+    assert result.book.chapters[0].paragraphs == YIELDS
+    assert [(r.rule, r.text) for r in result.removed] == [("captions", caption)]
+    plan = plan_chunks(result.book, 200, chapters=result.kept)
+    spoken = " ".join(chunk.text for chunks in plan for chunk in chunks)
+    for words in ("after the war", "than those who had not", "the counties we visited",
+                  "once in autumn", "the same for barley", "the first to be made"):  # fmt: skip
+        assert words in spoken
+
+
+@pytest.mark.parametrize(
+    "half",
+    [
+        "Fig. 3. It then went on to rise for ten years.",
+        "Fig. 3.2. It then went on to rise for ten years.",
+        "Table 4 \u2013 the one for the north \u2013 it had risen.",
+    ],
+)
+def test_a_paragraph_cut_before_a_figures_name_is_read(half: str) -> None:
+    """The second half of a sentence cut before a figure's name starts like a caption."""
+    before = "The yield had fallen for years, as we saw in"
+    paragraphs = (before, half, "Then the rain came.")
+    assert clean(_book(("One", paragraphs))).book.chapters[0].paragraphs == paragraphs
+    # After a whole sentence, or in a paragraph the figure cut, it's a caption.
+    for around in (("The yield fell.", "Then it rose."), (before, "the next chapter.")):
+        result = clean(_book(("One", (around[0], half, around[1]))))
+        assert result.book.chapters[0].paragraphs == around
+        assert [r.rule for r in result.removed] == ["captions"]
+
+
+def test_a_sentence_that_may_go_on_after_its_figures_name_is_read() -> None:
+    """Every line a paragraph, as some converted books have it: "Fig. 3." opens a line that
+    stops partway through a sentence, so the line under it may go on from it."""
+    lines = ("The yield fell, as we saw in", "Fig. 3. It then went on to", "rise for ten years.")
+    assert clean(_book(("One", lines))).book.chapters[0].paragraphs == lines
+
+
+def test_a_bracketed_picture_in_a_cut_paragraph_is_still_left_out() -> None:
+    before, after = "The yield fell, as we saw in", "Then it rose."
+    for caption in ("[Illustration]", "[Illustration: Fig. 3.2 shows the yield]"):
+        result = clean(_book(("One", (before, caption, after))))
+        assert result.book.chapters[0].paragraphs == (before, after)
+
+
+def test_a_list_of_figures_under_a_line_with_no_stop_is_still_left_out() -> None:
+    """Only the first caption after a line that stops short may be the rest of a sentence:
+    the entries of a list, with no full stops, don't keep each other."""
+    entries = tuple(f"Fig. {n}. The lever at rest" for n in range(1, 200))
+    result = clean(_book(("One", ("As shown in the drawings", *entries, "The end."))))
+    assert result.book.chapters[0].paragraphs == (
+        "As shown in the drawings",
+        entries[0],
+        "The end.",
+    )
+
+
+@pytest.mark.parametrize("page", [0, 1], ids=["next-column", "next-page"])
+def test_a_pdf_paragraph_cut_before_a_figures_name_is_joined(page: int) -> None:
+    """A PDF marks the line that starts like a caption, and the rest of its block, as out of
+    place. Where a page or column break cut the sentence before it, all of it is the
+    sentence's own text, so it's joined to it."""
+    blocks = (
+        Block(("The yield had fallen for years, as we saw in",), page=0),
+        Block(("Fig. 3. It then went on to rise, until the",), page=page, out_of_place=True),
+        Block(("lever was moved.",), page=page, out_of_place=True),
+        Block(("Then the rain came.",), page=page),
+    )
+    book = Book("B", (), None, (), raw=(RawChapter("One", blocks),))
+    result = clean(book)
+    assert result.book.chapters[0].paragraphs == (
+        "The yield had fallen for years, as we saw in Fig. 3. It then went on to rise, until "
+        "the lever was moved.",
+        "Then the rain came.",
+    )
+    assert result.removed == ()
+
+
+def test_a_bare_label_in_a_paragraph_its_figure_cut_is_left_out_of_it() -> None:
+    """ "…In" / "Fig. 26." / "each of the two triangles…" (Hilbert's Foundations of Geometry):
+    the label and the line under it read like "Table I. was the first", so the PDF reader
+    leaves them in one block. The label is the figure's, and the paragraph goes on past it."""
+    blocks = (
+        Block(("Let us return to the general case. In",), page=0),
+        Block(("Fig. 26.", "each of the two triangles, find the point."), page=0),
+    )
+    book = Book("B", (), None, (), raw=(RawChapter("One", blocks),))
+    whole = "Let us return to the general case. In each of the two triangles, find the point."
+    left_out, read = clean(book), clean(book, CleanupOptions(captions=False))
+    assert left_out.book.chapters[0].paragraphs == (whole,)
+    assert [(r.rule, r.text) for r in left_out.removed] == [("captions", "Fig. 26.")]
+    assert read.book.chapters[0].paragraphs == (whole, "Fig. 26.")
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ("Figure 1: The yields of the", "Figure 3.2 shows how they rose."),
+        ("Table 4.1", "\u2014 The counties we visited."),
+    ],
+)
+def test_a_caption_that_took_in_a_line_naming_a_figure_is_read(lines: tuple[str, ...]) -> None:
+    """The PDF reader gives a caption that ends on "the" the line under it. A line that opens
+    by naming a figure used to be a caption of its own to it, so now it may be taken in: the
+    block is read rather than its text left out."""
+    blocks = (Block(lines, page=0, out_of_place=True),)
+    book = Book("B", (), None, (), raw=(RawChapter("One", blocks),))
+    assert clean(book).book.chapters[0].paragraphs == (" ".join(lines),)
+
+
+def test_paragraphs_that_name_figures_get_no_section_left_out() -> None:
+    """A caption that's read because it can't be told from text may look like a line of a
+    contents list ("Figure 1.2 The barn 12"). It mustn't make a list of the section."""
+    text = "The rain came down on the valley, and the farmers went home to wait for the spring."
+    sections = (
+        ("The Barn", ("Figure 1.2 The barn 12", text, "Copyright 1999 by Ann Lee")),
+        ("The Farm", ("Figure 3.2 The yield of wheat",)),
+    )
+    result = clean(_book(*sections))
+    assert result.skipped == frozenset()
+    assert [chapter.paragraphs for chapter in result.book.chapters] == [p for _, p in sections]
 
 
 def test_a_block_read_by_ocr_is_never_left_out_as_a_caption_or_a_table() -> None:

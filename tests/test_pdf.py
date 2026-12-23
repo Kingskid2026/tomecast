@@ -7637,6 +7637,60 @@ def test_a_centred_line_under_a_bare_caption_label_is_read(tmp_path: Path) -> No
     _assert_nothing_lost(path, " ".join(WELL[:4]), *caption, *MARGIN_PROSE)
 
 
+WHEAT = (
+    "The farmers met in the hall that evening to talk about the",
+    "harvest, and most of them had a good year to tell of.",
+)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        ("Figure 3.2 shows how the yield of wheat rose after the",
+         "war. The farmers who had used the new seed did far better",
+         "than those who had not."),
+        ("Table 4.1 lists the counties we visited.",),
+        ("Table I. was the first to be made, and the others came",
+         "after it in the spring."),
+    ],
+    ids=["decimal", "one-line", "lowercase"],
+)  # fmt: skip
+def test_a_paragraph_that_opens_with_a_figures_number_is_read(
+    tmp_path: Path, text: tuple[str, ...]
+) -> None:
+    """The stop in "3.2" was taken for one after the number, so the paragraph's first line, or
+    all of it, was left out as a caption."""
+    page = PageBuilder()
+    page.paragraph(WHEAT).paragraph(text).paragraph(MARGIN_PROSE)
+    path = build_pdf(tmp_path / "decimal.pdf", [page.page])
+
+    result = clean(read_pdf(path))
+
+    assert result.book.chapters[0].paragraphs == (
+        " ".join(WHEAT), " ".join(text), " ".join(MARGIN_PROSE),
+    )  # fmt: skip
+    assert result.removed == ()
+
+
+def test_a_paragraph_cut_by_a_page_before_a_figures_name_is_read_whole(tmp_path: Path) -> None:
+    """ "…as we saw in" at the foot of a page, and "Fig. 3. It then went on…" at the top of the
+    next, which starts like a caption: it was left out."""
+    cut = ("The yield had fallen for years before the war, as we saw in",)
+    rest = ("Fig. 3. It then went on to rise for ten years, until the",
+            "new seed was sold in every town.")  # fmt: skip
+    first, second = PageBuilder(), PageBuilder()
+    first.paragraph(WHEAT).paragraph(cut)
+    second.paragraph(rest, indent=0).paragraph(MARGIN_PROSE)
+    path = build_pdf(tmp_path / "cut.pdf", [first.page, second.page])
+
+    result = clean(read_pdf(path))
+
+    assert result.book.chapters[0].paragraphs == (
+        " ".join(WHEAT), " ".join((*cut, *rest)), " ".join(MARGIN_PROSE),
+    )  # fmt: skip
+    assert result.removed == ()
+
+
 # William Shakespeare, Sonnet 18 (1609).
 SONNET = (
     "Shall I compare thee to a summer's day?",
