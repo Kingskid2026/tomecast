@@ -2280,7 +2280,8 @@ def test_a_download_that_fails_partway_leaves_the_error_on_its_own_line(
     err = capsys.readouterr().err
     assert (
         "\r  Downloading test voice model: 50% of 2 MB\n"
-        "tomecast: error: test voice model failed its checksum check"
+        "tomecast: error: couldn't download test voice model from https://example.invalid/m.gguf: "
+        "only 1,000,000 of its 2,000,000 bytes arrived\n"
     ) in err
 
 
@@ -3482,6 +3483,58 @@ def _locked(path: Path) -> PermissionError:
     return PermissionError(errno.EACCES, "Permission denied", str(path))
 
 
+def _stat_fails(monkeypatch: pytest.MonkeyPatch, path: Path, code: int) -> None:
+    """Looking at ``path`` fails with ``code``, as it does for a real file in a folder the user
+    can't open. Raised here rather than with a real folder: root can open every folder, and
+    Path.exists() treats these errors differently from one Python version to the next."""
+    real = Path.stat
+
+    def fails(self: Path, *args: Any, **kwargs: Any) -> os.stat_result:
+        if self == path:
+            raise OSError(code, os.strerror(code), str(path))
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", fails)
+
+
+@pytest.mark.parametrize("code", [errno.EACCES, errno.ENAMETOOLONG, errno.ELOOP, errno.EIO])
+@pytest.mark.parametrize(
+    "arguments",
+    [["convert"], ["names"], ["preview", "Zorp", "--book"]],
+    ids=["convert", "names", "preview"],
+)
+def test_a_book_that_cant_be_looked_at_isnt_called_missing(
+    tmp_path: Path,
+    played: list[Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    arguments: list[str],
+    code: int,
+) -> None:
+    book = tmp_path / "locked" / "story.epub"
+    _stat_fails(monkeypatch, book, code)
+
+    assert cli.main([*arguments, str(book)]) == 1
+
+    err = capsys.readouterr().err
+    why = os.strerror(code)
+    assert err == f"tomecast: error: couldn't open story.epub: {why[:1].lower()}{why[1:]}\n"
+    assert FakeKokoro.texts == []
+
+
+@pytest.mark.parametrize("command", ["convert", "names"])
+@pytest.mark.parametrize("name", ["missing.epub", "notes.txt/story.epub"])
+def test_a_book_that_isnt_there_is_said_to_be_missing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], command: str, name: str
+) -> None:
+    (tmp_path / "notes.txt").write_text("A file, not a folder.")
+    missing = tmp_path / name
+
+    assert cli.main([command, str(missing)]) == 1
+
+    assert capsys.readouterr().err == f"tomecast: error: {missing} doesn't exist\n"
+
+
 @pytest.mark.parametrize("command", ["convert", "names"])
 def test_a_book_that_cant_be_opened_gets_a_plain_message(
     tmp_path: Path,
@@ -3909,6 +3962,73 @@ def test_preview_says_when_the_file_cant_be_written(
     assert cli.main(["preview", "Galadriel", "-o", str(out)]) == 1
     err = capsys.readouterr().err
     assert f"tomecast: error: couldn't write to {out}: permission denied\n" in err
+
+
+def _preview_downloads(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The engine isn't installed, so a preview that gets that far asks to download it."""
+    asset = Asset("Kokoro voice model", "https://example.invalid/m", "0" * 64, 190_000_000, "m")
+    monkeypatch.setattr(audiocpp, "required_assets", lambda use_gpu: (asset,))
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+
+
+@pytest.mark.parametrize("code", [errno.EACCES, errno.ENAMETOOLONG])
+def test_preview_refuses_a_file_it_cant_look_at_before_any_download(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], code: int
+) -> None:
+    out = tmp_path / "locked" / "word.wav"
+    _preview_downloads(monkeypatch)
+    _stat_fails(monkeypatch, out, code)
+
+    assert cli.main(["preview", "Galadriel", "-o", str(out)]) == 1
+
+    captured = capsys.readouterr()
+    why = os.strerror(code)
+    assert captured.err == (
+        f"tomecast: error: couldn't write to {out}: {why[:1].lower()}{why[1:]}\n"
+    )
+    assert "download" not in captured.out
+
+
+@pytest.mark.parametrize("there", [False, True], ids=["new", "--force"])
+def test_preview_refuses_a_file_it_cant_write_before_any_download(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], there: bool
+) -> None:
+    """A folder that can be looked in but not written to, or a read-only file with --force."""
+    out = tmp_path / "word.wav"
+    if there:
+        out.write_bytes(b"an older preview")
+    _preview_downloads(monkeypatch)
+    real = os.open
+
+    def locked(path: Any, *args: Any, **kwargs: Any) -> int:
+        if path == out:
+            raise _locked(out)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", locked)
+
+    assert cli.main(["preview", "Galadriel", "-o", str(out), "--force"]) == 1
+
+    captured = capsys.readouterr()
+    assert captured.err == f"tomecast: error: couldn't write to {out}: permission denied\n"
+    assert "download" not in captured.out
+
+
+def test_trying_the_preview_file_leaves_nothing_behind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The preview then stops at the download question: a new file isn't left empty, and the
+    one --force would replace keeps its sound."""
+    _preview_downloads(monkeypatch)
+    old = tmp_path / "old.wav"
+    old.write_bytes(b"an older preview")
+
+    for out in (tmp_path / "new.wav", old):
+        assert cli.main(["preview", "Galadriel", "-o", str(out), "--force"]) == 1
+        assert "downloads are needed" in capsys.readouterr().err
+
+    assert not (tmp_path / "new.wav").exists()
+    assert old.read_bytes() == b"an older preview"
 
 
 def test_preview_refuses_a_book_that_doesnt_exist(

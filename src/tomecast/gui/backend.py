@@ -13,6 +13,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -494,7 +495,8 @@ def _local_path(url: QUrl | str) -> Path | None:
         return Path(url.toLocalFile()) if url.isLocalFile() else None
     if url.startswith("file:"):
         return _local_path(QUrl(url))
-    return Path(url).expanduser() if url else None
+    # Not Path.expanduser, which raises for a user that doesn't exist (~nobody/book.epub).
+    return Path(os.path.expanduser(url)) if url else None
 
 
 class Backend(QObject):
@@ -1047,7 +1049,8 @@ class Backend(QObject):
     def chooseBookFolder(self) -> str:
         """The folder the file dialog should open in, as a ``file://`` URL."""
         saved = str(self._settings.value("lastBookFolder", "") or "")
-        folder = Path(saved) if saved and Path(saved).is_dir() else Path.home()
+        # Not Path.is_dir: before Python 3.14 it raises for a folder that can't be looked at.
+        folder = Path(saved) if saved and os.path.isdir(saved) else Path.home()
         return QUrl.fromLocalFile(str(folder)).toString()
 
     @Slot()
@@ -1079,7 +1082,16 @@ class Backend(QObject):
                 "errorMessage", f"Tomecast can't read {kind}. It reads {_FORMAT_LIST} books."
             )
             return
-        if not path.is_file():
+        # Not Path.is_file: for a book in a folder that can't be opened, Python 3.14 says there
+        # is no file, and older versions raise.
+        try:
+            found = stat.S_ISREG(path.stat().st_mode)
+        except (FileNotFoundError, NotADirectoryError, ValueError):  # ValueError: a NUL in it
+            found = False
+        except OSError as error:
+            self._update("errorMessage", f"Couldn't open {path.name}: {error.strerror or error}.")
+            return
+        if not found:
             self._update("errorMessage", f"Couldn't find {path.name}.")
             return
         self._settings.setValue("lastBookFolder", str(path.parent))

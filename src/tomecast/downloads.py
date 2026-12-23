@@ -1219,7 +1219,8 @@ def _locked(
 def _download(asset: Asset, destination: Path, progress: ProgressCallback | None) -> None:
     """Download ``asset`` to ``destination``, checking it against its pinned size and
     SHA-256. It never writes more than the pinned size: a server (or a captive portal) that
-    sends a different file, or one that never ends, is stopped before it fills the disk."""
+    sends a different file, or one that never ends, is stopped before it fills the disk. One
+    that sends less is a download that broke off, not a failed checksum."""
     if not asset.url.startswith(("https://", "file://")):
         raise DownloadError(f"refusing to download {asset.name} over an insecure URL")
     request = urllib.request.Request(asset.url, headers={"User-Agent": f"tomecast/{__version__}"})
@@ -1247,6 +1248,10 @@ def _download(asset: Asset, destination: Path, progress: ProgressCallback | None
                 done += len(block)
                 if progress:
                     progress(done, asset.size)
+        if done < asset.size:
+            # The server or a proxy closed the connection early: read1 returns b"" for that,
+            # as at the end of the file. It's the connection, not a file that was changed.
+            raise ConnectionError(f"only {done:,} of its {asset.size:,} bytes arrived")
     except (OSError, http.client.HTTPException) as error:  # e.g. IncompleteRead
         if isinstance(error, OSError) and error.errno in _DISK_FULL:
             raise  # ensure() says the disk is full, not that the download failed
