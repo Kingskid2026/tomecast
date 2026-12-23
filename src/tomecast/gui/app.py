@@ -197,7 +197,11 @@ def run(argv: Sequence[str] | None = None) -> int:
             del engine
             return finish(backend, 1)
         if args.book is not None:
-            backend.openBook(QUrl.fromLocalFile(str(args.book.expanduser().resolve())))
+            # os.path, not Path: Path.expanduser raises for a user that doesn't exist, and
+            # Path.resolve for a link that points to itself (Python 3.12). openBook says why
+            # such a book can't be opened.
+            book = os.path.realpath(os.path.expanduser(args.book))
+            backend.openBook(QUrl.fromLocalFile(book))
         code = app.exec()
         del engine  # the QML engine goes first, while the backend it uses still exists
         return finish(backend, code)

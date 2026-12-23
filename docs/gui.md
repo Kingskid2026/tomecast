@@ -97,7 +97,7 @@ A title loses a leading "Chapter N." and a bare number ("IV. ", "12. "). After d
 
 | Slot | Does |
 |---|---|
-| `openBook(url)` | read a book (a `file://` URL from the file dialog, or a dropped file), then go to `"chapters"`. A book that can't be read stays on `"drop"` with the reader's sentence in the banner. Most start with the file's name ("alice.epub isn't an EPUB: it's not a zip file."); one that doesn't name it starts "Couldn't read alice.epub:" ("… it's DRM-protected, and Tomecast can only read DRM-free books."), as the command line's does |
+| `openBook(url)` | read a book (a `file://` URL from the file dialog, or a dropped file), then go to `"chapters"`. A book that can't be read stays on `"drop"` with the reader's sentence in the banner, and so does one in a folder that can't be opened ("Couldn't open alice.epub: Permission denied."). Most start with the file's name ("alice.epub isn't an EPUB: it's not a zip file."); one that doesn't name it starts "Couldn't read alice.epub:" ("… it's DRM-protected, and Tomecast can only read DRM-free books."), as the command line's does |
 | `setChapterSelected(row, selected)` | |
 | `setSkipFrontMatter(on)` | |
 | `setSkipPageNumbers(on)` | cleans the book again with the new switch and refreshes the chapter list (see below) |

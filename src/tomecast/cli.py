@@ -884,13 +884,33 @@ _SLASHES = tuple(sep for sep in (os.sep, os.altsep) if sep)
 
 
 def _check_book(path: Path) -> None:
-    """Refuse a book path that isn't a file, saying what it is."""
-    if path.is_dir():
-        raise CliError(f"{path} is a folder, not a book file")
-    if not path.exists():
+    """Refuse a book path that isn't a file, saying what it is, or why it can't be looked at."""
+    try:
+        mode = _mode(path)
+    except OSError as error:
+        raise CliError(_os_problem(error, path, "open")) from error
+    if mode is None:
         raise CliError(f"{path} doesn't exist")
-    if not path.is_file():
+    if stat.S_ISDIR(mode):
+        raise CliError(f"{path} is a folder, not a book file")
+    if not stat.S_ISREG(mode):
         raise CliError(f"{path} isn't a file")
+
+
+def _mode(path: Path) -> int | None:
+    """What's at ``path`` (its ``st_mode``), or ``None`` if nothing is there.
+
+    Not ``Path.exists()`` or ``is_dir()``: for a path that can't be looked at (in a folder the
+    user can't open, or with a name longer than the disk allows), Python 3.14 says ``False``,
+    as if nothing were there, and older versions raise for some errors and not for others.
+
+    Raises:
+        OSError: if the path can't be looked at, so whether anything is there isn't known.
+    """
+    try:
+        return path.stat().st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return None
 
 
 def _output_path(given: str | None, output_format: Literal["m4b", "mp3"], book: Path) -> Path:
@@ -1771,17 +1791,22 @@ def _preview(args: argparse.Namespace) -> int:
     text = " ".join(args.text).strip()
     output: Path | None = args.output
     if output is not None:
-        if output.is_dir():
+        try:
+            mode = _mode(output)
+        except OSError as error:
+            raise CliError(_os_problem(error, output, "write to")) from error
+        if mode is not None and stat.S_ISDIR(mode):
             raise CliError(f"{output} is a folder: give the preview a file name ending in .wav")
         if output.suffix.lower() != ".wav":  # it's WAV audio, whatever the name says
             raise CliError(
                 f"{output} doesn't end in .wav: the preview is a WAV file, so give it a name "
                 f"like {output.with_suffix('.wav').name}"
             )
-        if output.exists() and not args.force:
+        if mode is not None and not args.force:
             raise CliError(f"{output} already exists (use --force to overwrite it)")
         if not output.parent.is_dir():
             raise CliError(f"the folder {output.parent} doesn't exist")
+        _try_preview_file(output, mode)
     elif find_player() is None:
         raise CliError(
             f"no audio player found ({', '.join(PLAYERS)}). Use -o FILE.wav to save the sound "
@@ -1870,6 +1895,23 @@ def _book_language(book: Path) -> str | None:
         return None
     except OSError as error:
         raise CliError(_os_problem(error, book, "open")) from error
+
+
+def _try_preview_file(output: Path, mode: int | None) -> None:
+    """Refuse a preview file that can't be written, before anything is downloaded or voiced.
+    ``mode`` is what :func:`_mode` says is there now: a file (``--force``) is opened and left
+    as it is, and a new one is made and removed."""
+    try:
+        if mode is None:
+            os.close(os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644))
+            with contextlib.suppress(OSError):
+                output.unlink()
+        elif stat.S_ISREG(mode):
+            os.close(os.open(output, os.O_WRONLY))
+    except FileExistsError:  # a dangling link: saving writes the file it points to
+        pass
+    except OSError as error:
+        raise CliError(_os_problem(error, output, "write to")) from error
 
 
 def _save_preview(wav: Path, output: Path) -> None:

@@ -890,6 +890,41 @@ def test_books_that_cant_be_read_explain_why(
     assert backend.errorMessage == ""
 
 
+@pytest.mark.parametrize("code", [errno.EACCES, errno.ENAMETOOLONG, errno.ELOOP])
+def test_a_book_that_cant_be_looked_at_isnt_called_missing(
+    make_backend: MakeBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
+    """In a folder the user can't open, say. openBook used to raise for it before Python 3.14,
+    and to say the book wasn't there from 3.14 on."""
+    book = tmp_path / "locked" / "story.epub"
+    real = Path.stat
+
+    def fails(self: Path, *args: Any, **kwargs: Any) -> os.stat_result:
+        if self == book:
+            raise OSError(code, os.strerror(code), str(book))
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", fails)
+    backend = make_backend()
+
+    backend.openBook(_url(book))
+
+    assert backend.errorMessage == f"Couldn't open story.epub: {os.strerror(code)}."
+    assert backend.screen == "drop"
+    assert backend.loading is False
+
+
+@pytest.mark.parametrize("name", ["~nobody-of-that-name/story.epub", "nul\0/story.epub"])
+def test_a_path_that_makes_no_sense_is_a_book_that_isnt_there(
+    make_backend: MakeBackend, name: str
+) -> None:
+    backend = make_backend()
+
+    backend.openBook(name)
+
+    assert backend.errorMessage == "Couldn't find story.epub."
+
+
 def test_a_broken_epub_shows_the_readers_error(
     qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
 ) -> None:
@@ -1741,6 +1776,16 @@ def test_failure_sentences_find_the_cause_and_the_folder(tmp_path: Path) -> None
         assert sentence(error, book, data) == (
             "Tomecast couldn't download the Kokoro voice model: the server answered with error "
             "404. Try again later."
+        )
+    # The server or a proxy closed the connection early: advice about the connection.
+    try:
+        raise DownloadError("couldn't download it", asset_name="Kokoro voice model") from (
+            ConnectionError("only 2 of its 5 bytes arrived")
+        )
+    except DownloadError as error:
+        assert sentence(error, book, data) == (
+            "Tomecast couldn't download the Kokoro voice model. Check the internet connection, "
+            "then press Start again."
         )
     # A checksum failure, and everything else, keep their own message.
     checksum = DownloadError("Kokoro voice model failed its checksum check. It wasn't used.")

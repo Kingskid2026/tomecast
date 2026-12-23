@@ -9,6 +9,8 @@ import os
 import re
 import shutil
 import socket
+import struct
+import sys
 import tarfile
 import threading
 import time
@@ -1097,6 +1099,127 @@ def test_a_download_cut_off_mid_way_keeps_the_old_build(
 
     assert prepared.notes == (UPDATE_NOT_DOWNLOADED_NOTE,)
     assert _version(root, new) == "v1"
+
+
+class _Server:
+    """A local web server that answers one request after another: each answer is the bytes of
+    the body it sends before it closes the connection, and whether it closes it with a reset.
+    The Content-Length is always the whole file's."""
+
+    def __init__(self, length: int, answers: Sequence[tuple[bytes, bool]]) -> None:
+        self.requests: list[bytes] = []
+        self._length, self._answers = length, answers
+        self._listener = socket.create_server(("127.0.0.1", 0))
+        self.url = f"http://127.0.0.1:{self._listener.getsockname()[1]}/model.bin"
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        for body, reset in self._answers:
+            connection, _ = self._listener.accept()
+            with connection:
+                self.requests.append(connection.recv(65536))
+                head = f"HTTP/1.1 200 OK\r\nContent-Length: {self._length}\r\n\r\n"
+                connection.sendall(head.encode() + body)
+                if reset:  # close with SO_LINGER at 0 seconds: a reset, not a clean end
+                    linger = struct.pack("hh" if sys.platform == "win32" else "ii", 1, 0)
+                    connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
+
+    def close(self) -> None:
+        self._thread.join(10)
+        self._listener.close()
+
+
+@pytest.fixture
+def serve(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[..., _Server]]:
+    """Start a :class:`_Server` and send every download to it (only https:// is accepted)."""
+    servers: list[_Server] = []
+    real = urllib.request.Request
+
+    def start(length: int, *answers: tuple[bytes, bool]) -> _Server:
+        server = _Server(length, answers)
+        servers.append(server)
+        monkeypatch.setattr(
+            "urllib.request.Request", lambda url, headers: real(server.url, headers=headers)
+        )
+        return server
+
+    yield start
+    for server in servers:
+        server.close()
+
+
+_MODEL = bytes(range(256)) * 2000  # 512,000 bytes: more than one read
+
+
+def _model_asset() -> Asset:
+    pinned = hashlib.sha256(_MODEL).hexdigest()
+    return Asset("test model", "https://example.invalid/m", pinned, len(_MODEL), "models/m.bin")
+
+
+@pytest.mark.parametrize("arrived", [0, 1, 200_000, len(_MODEL) - 1])
+def test_a_connection_closed_early_is_a_broken_download_not_a_bad_checksum(
+    tmp_path: Path, serve: Callable[..., _Server], arrived: int
+) -> None:
+    serve(len(_MODEL), (_MODEL[:arrived], False))
+    root = tmp_path / "data"
+
+    with pytest.raises(DownloadError) as caught:
+        ensure(_model_asset(), root)
+
+    assert str(caught.value) == (
+        "couldn't download test model from https://example.invalid/m: "
+        f"only {arrived:,} of its 512,000 bytes arrived"
+    )
+    assert caught.value.asset_name == "test model"  # what the window's advice goes by
+    assert isinstance(caught.value.__cause__, ConnectionError)
+    assert list((root / "models").iterdir()) == []  # the short file is never used, or kept
+
+
+def test_a_connection_that_is_reset_is_a_broken_download(
+    tmp_path: Path, serve: Callable[..., _Server]
+) -> None:
+    serve(len(_MODEL), (_MODEL[:200_000], True))
+    root = tmp_path / "data"
+
+    with pytest.raises(DownloadError, match="couldn't download test model") as caught:
+        ensure(_model_asset(), root)
+
+    assert caught.value.asset_name == "test model"
+    assert "checksum" not in str(caught.value)
+    assert list((root / "models").iterdir()) == []
+
+
+def test_the_right_size_with_the_wrong_bytes_still_fails_its_checksum(
+    tmp_path: Path, serve: Callable[..., _Server]
+) -> None:
+    changed = b"!" + _MODEL[1:]
+    serve(len(_MODEL), (changed, False))
+    asset, root = _model_asset(), tmp_path / "data"
+
+    with pytest.raises(DownloadError) as caught:
+        ensure(asset, root)
+
+    assert str(caught.value) == (
+        f"test model failed its checksum check (expected {asset.sha256}, got "
+        f"{hashlib.sha256(changed).hexdigest()}). The file was not used."
+    )
+    assert caught.value.asset_name is None
+    assert list((root / "models").iterdir()) == []
+
+
+def test_a_download_that_broke_off_starts_again_from_the_beginning(
+    tmp_path: Path, serve: Callable[..., _Server]
+) -> None:
+    server = serve(len(_MODEL), (_MODEL[:200_000], False), (_MODEL, False))
+    asset, root = _model_asset(), tmp_path / "data"
+    with pytest.raises(DownloadError, match="only 200,000 of its 512,000 bytes arrived"):
+        ensure(asset, root)
+
+    assert ensure(asset, root).read_bytes() == _MODEL
+
+    assert len(server.requests) == 2
+    assert not any(b"\r\nrange:" in request.lower() for request in server.requests)
 
 
 def test_waiting_for_another_tomecast_can_be_cancelled(tmp_path: Path) -> None:
