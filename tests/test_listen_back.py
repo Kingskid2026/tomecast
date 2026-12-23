@@ -7,6 +7,7 @@ back exactly which words each chunk's finished audio holds, and prove that none 
 
 from __future__ import annotations
 
+import contextlib
 import re
 from collections.abc import Mapping
 from pathlib import Path
@@ -27,7 +28,14 @@ from tomecast import listen_back, spoken_check
 from tomecast.audio import wav_info
 from tomecast.book import Book, Chapter
 from tomecast.chunking import Chunk
-from tomecast.convert import MissingAudioError, convert_book, plan_chunks
+from tomecast.convert import (
+    ConversionCancelled,
+    ConversionControl,
+    ConversionProgress,
+    MissingAudioError,
+    convert_book,
+    plan_chunks,
+)
 from tomecast.spoken_check import UncheckableTextError, WordsSkippedError, spoken_words
 from tomecast.textprep import TextPrep
 
@@ -259,11 +267,14 @@ def test_a_resumed_book_reuses_checked_chunks(tmp_path: Path) -> None:
     assert again.requests == [] and result.reused_chunks == len(chunks_of(b))
 
 
-def test_text_the_check_cant_read_is_refused_before_anything_is_voiced(tmp_path: Path) -> None:
+def test_with_no_other_voice_text_the_check_cant_read_is_refused_before_anything_is_voiced(
+    tmp_path: Path,
+) -> None:
     voice = SkippingVoice()
     russian = "Она сказала, что никогда не вернётся домой."
-    check = make_check(tmp_path, voice)
-    assert "Latin-script" in check.uncheckable(["Fine.", russian])
+    check = make_check(tmp_path, voice, on_unfixable="stop")
+    reason = check.uncheckable([*["Fine."] * 99, russian])  # however little of it there is
+    assert "Latin-script" in reason and "a standard voice can make this book" in reason
     assert check.uncheckable(["Fine.", "All good here."]) == ""
 
     with pytest.raises(listen_back.UncheckablePiece) as raised:
@@ -272,6 +283,130 @@ def test_text_the_check_cant_read_is_refused_before_anything_is_voiced(tmp_path:
     assert all(russian not in text for text, _seed in voice.requests)  # never voiced unchecked
     assert isinstance(raised.value.__cause__, UncheckableTextError)
     assert spoken_check.not_the_builds_fault(raised.value)
+
+
+GREEK = "Εν αρχη ην ο λόγος."  # as text prep leaves it: no ancient accents
+MIXED = (
+    "It was a fine day.",
+    GREEK,
+    "The sun was warm.",
+    "She wrote λόγος on the wall.",
+    "It was late.",
+    "They all went home.",
+)
+
+
+def test_a_few_lines_in_another_script_are_read_by_kokoro_and_the_book_is_whole(
+    tmp_path: Path,
+) -> None:
+    """One line of Greek used to keep the premium voice from a whole English book."""
+    voice = SkippingVoice()
+    b = book(*MIXED)
+    with make_check(tmp_path, voice) as check:
+        assert check.uncheckable(c.text for c in chunks_of(b)) == ""
+        convert_book(b, voice, tmp_path / "book.m4b", workdir=tmp_path / "work", checked=check)
+
+    (kokoro,) = FakeKokoroServer.made
+    assert kokoro.texts == [GREEK]
+    assert all(GREEK not in text for text, _seed in voice.requests)  # never voiced unchecked
+    greek = next(c for c in chunks_of(b) if c.text == GREEK)
+    assert check.read_by_fallback == [greek.id]
+    assert check.note == (
+        "Kokoro (bm_george) read 1 piece of text in another alphabet, which can't be checked "
+        "for skipped words in Fake premium (UK_George)."
+    )
+    assert_every_word_is_in_the_book(b, tmp_path / "work")
+
+
+def test_a_book_with_too_much_in_another_script_is_refused(tmp_path: Path) -> None:
+    check = make_check(tmp_path, SkippingVoice())
+    assert check.uncheckable([GREEK, *["Fine."] * 4]) == ""  # one piece in five
+    reason = check.uncheckable([GREEK, GREEK, *["Fine."] * 7])
+    assert "Latin-script" in reason and "a standard voice can make this book" in reason
+    assert check.uncheckable([GREEK]) != ""
+    assert check.uncheckable([]) == ""
+
+
+# --- The note, over a stop and a resume ------------------------------------------------------
+
+
+def _run_until(b: Book, tmp_path: Path, stop_after: int | None) -> listen_back.SpokenTextCheck:
+    """Make ``b`` in ``tmp_path / "work"`` as a new run of the program would, stopping once
+    ``stop_after`` pieces are done (``None``: to the end)."""
+    voice, control = SkippingVoice(), ConversionControl()
+
+    def progress(report: ConversionProgress) -> None:
+        if report.chunks_done == stop_after:
+            control.cancel()
+
+    stopped = pytest.raises(ConversionCancelled) if stop_after else contextlib.nullcontext()
+    with make_check(tmp_path, voice) as check, stopped:
+        convert_book(b, voice, tmp_path / "book.m4b", workdir=tmp_path / "work",
+                     checked=check, control=control, progress=progress)  # fmt: skip
+    return check
+
+
+def test_the_note_counts_what_kokoro_read_before_a_stop(tmp_path: Path) -> None:
+    b = book(STUBBORN, GREEK, *MIXED[2:], STUBBORN)
+    stubborn, greek, last = (c.id for c in chunks_of(b) if c.text in (STUBBORN, GREEK))
+    first = _run_until(b, tmp_path, stop_after=4)
+    assert first.read_by_fallback == [stubborn, greek]
+    check = _run_until(b, tmp_path, None)
+    assert check.read_by_fallback == [stubborn, greek, last]
+    assert check.note == (
+        "Kokoro (bm_george) read 3 pieces of text: 2 that Fake premium (UK_George) kept leaving "
+        "words out of, and 1 in another alphabet, which can't be checked for skipped words."
+    )
+    # A run that voices nothing still says who read what.
+    assert _run_until(b, tmp_path, None).note == check.note
+    assert_every_word_is_in_the_book(b, tmp_path / "work")
+
+
+def test_a_piece_voiced_again_is_no_longer_counted(tmp_path: Path) -> None:
+    b = book("It was a fine day.", STUBBORN)
+    stubborn = next(c for c in chunks_of(b) if c.text == STUBBORN)
+    assert _run_until(b, tmp_path, None).note is not None
+    chunk_audio(tmp_path / "work", stubborn).unlink()
+
+    voice = SkippingVoice()  # this time the voice says every word
+    voice.synthesize = lambda text, output: write_speech(output, text, RATE)  # type: ignore[method-assign]
+    for _run in range(2):  # and the run after that knows
+        with make_check(tmp_path, voice) as check:
+            convert_book(b, voice, tmp_path / "b.m4b", workdir=tmp_path / "work", checked=check)
+        assert check.read_by_fallback == [] and check.note is None
+
+
+def test_only_this_book_s_pieces_are_counted(tmp_path: Path) -> None:
+    """The work folder may hold pieces of chapters that are unticked now, or of a text that a
+    pronunciation fix has changed since."""
+    _run_until(book("It was a fine day.", STUBBORN), tmp_path, None)
+    changed = book("It was a fine day.", STUBBORN.replace("Jabberwock", "Walrus"))
+    assert _run_until(changed, tmp_path, None).note is None
+    assert _run_until(book("It was a fine day."), tmp_path, None).note is None
+    # Back to the first text: its audio is reused, and it's still Kokoro's.
+    assert _run_until(book("It was a fine day.", STUBBORN), tmp_path, None).note is not None
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [b"", b"{", b"\xff\xfe\x00", b"[1, 2]", b'{"a": 1, "b": ["c", "why"], "d": [2, "words"]}',
+     b"[" * 100_000],
+)  # fmt: skip
+def test_a_damaged_note_never_stops_the_book(tmp_path: Path, damage: bytes) -> None:
+    b = book("It was a fine day.", STUBBORN)
+    _run_until(b, tmp_path, stop_after=2)
+    (tmp_path / "work" / listen_back.FALLBACK_NOTE).write_bytes(damage)
+    check = _run_until(b, tmp_path, None)
+    assert len(check.read_by_fallback) == 1  # the one read in this run
+    assert_every_word_is_in_the_book(b, tmp_path / "work")
+
+
+def test_a_note_that_cant_be_written_never_stops_the_book(tmp_path: Path) -> None:
+    b = book(STUBBORN)
+    (tmp_path / "work" / listen_back.FALLBACK_NOTE).mkdir(parents=True)
+    check = _run_until(b, tmp_path, None)
+    assert len(check.read_by_fallback) == 1 and check.note is not None
+    assert_every_word_is_in_the_book(b, tmp_path / "work")
 
 
 def test_a_chunk_with_a_quote_in_another_script_is_read_by_kokoro_not_stopped(
@@ -302,7 +437,9 @@ def test_a_chunk_with_a_quote_in_another_script_is_read_by_kokoro_not_stopped(
 
 def test_a_book_in_another_language_is_refused(tmp_path: Path) -> None:
     check = make_check(tmp_path, SkippingVoice(), language="de")
-    assert check.uncheckable(["Guten Tag."]) == "the listen-back check only hears English so far"
+    assert check.uncheckable(["Guten Tag."]) == (
+        "the listen-back check only hears English so far; a standard voice can make this book"
+    )
     assert make_check(tmp_path, SkippingVoice(), language="en-GB").uncheckable(["Hi."]) == ""
     assert make_check(tmp_path, SkippingVoice(), language=None).uncheckable(["Hi."]) == ""
 

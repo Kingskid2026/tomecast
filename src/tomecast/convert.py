@@ -455,7 +455,9 @@ def convert_book(
     then the folder's name) instead of an M4B file. Everything else is the same.
 
     ``checked`` voices each chunk through the listen-back check (:data:`CheckedVoicing`), for
-    a voice that needs one (:class:`tomecast.listen_back.SpokenTextCheck`).
+    a voice that needs one (:class:`tomecast.listen_back.SpokenTextCheck`). If it has a
+    ``resume(workdir, [(chunk ID, text), ...])``, that is called with the book's chunks before
+    the first one, so it can keep notes in ``workdir`` for a run that picks the book up again.
     """
     warnings = list(book.warnings)  # what the reader couldn't read: a damaged page, say
     cover = book.cover
@@ -477,6 +479,9 @@ def convert_book(
     starting_over = bool(_pieces_below(chunk_dir, engine.sample_rate))
 
     queue = [chunk for chunks in plan for chunk in chunks]
+    resume = getattr(checked, "resume", None)  # a plain function has none
+    if callable(resume):
+        resume(workdir, [(chunk.id, chunk.text) for chunk in queue])
     chapter_count = len(selected)
 
     def report(done: int, chapter_index: int, seconds: float, stage: str = "voicing") -> None:
@@ -564,10 +569,13 @@ def convert_book(
     return ConversionResult(packaged.chapters, reused, tuple(warnings), packaged.output)
 
 
-def _chunk_file_name(chunk: Chunk) -> str:
+def chunk_key(chunk_id: str, text: str) -> str:
     """The chunk's ID plus a hash of its text, so stale audio is never reused for new text."""
-    digest = hashlib.sha256(chunk.text.encode()).hexdigest()[:12]
-    return f"{chunk.id}-{digest}.wav"
+    return f"{chunk_id}-{hashlib.sha256(text.encode()).hexdigest()[:12]}"
+
+
+def _chunk_file_name(chunk: Chunk) -> str:
+    return f"{chunk_key(chunk.id, chunk.text)}.wav"
 
 
 def _is_reusable(wav: Path, chunk: Chunk, speed: float, sample_rate: int) -> bool:

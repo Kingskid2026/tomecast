@@ -10,13 +10,15 @@ voice (Ming, #11) does. The check is handed to :func:`tomecast.convert.convert_b
 * the speech recogniser, an audio.cpp server on the CPU from the voice's own engine build
   (:class:`~tomecast.engines.recogniser.RecogniserServer`), started and stopped with the
   conversion;
-* the retry plan: a new seed, then smaller pieces, each checked
+* the retry plan: new seeds, then smaller pieces, each checked
   (:func:`~tomecast.spoken_check.speak_checked`);
 * and what happens to a chunk nothing fixes (``on_unfixable``). By default **Kokoro reads
   that whole chunk**, on the CPU of the same build (started only if it's needed, so the
   graphics card stays the voice's), and :attr:`SpokenTextCheck.note` tells the user. This
   matches what happens when the graphics card fails under the premium voice: Kokoro finishes.
   ``"stop"`` stops the book with the error instead (the audio made so far is kept).
+  Kokoro also reads the odd chunk the check can't read at all (a line of Greek in an English
+  book), so one doesn't keep a whole book from the premium voice.
 
 Nothing here counts against the engine build: words the voice kept leaving out, and text the
 check can't read, are the voice's (:func:`~tomecast.spoken_check.not_the_builds_fault`).
@@ -25,6 +27,8 @@ check can't read, are the voice's (:func:`~tomecast.spoken_check.not_the_builds_
 from __future__ import annotations
 
 import itertools
+import json
+import logging
 import tempfile
 from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
@@ -32,7 +36,7 @@ from typing import Literal, Protocol, cast
 
 from tomecast import spoken_check
 from tomecast.audio import wav_info
-from tomecast.convert import MissingAudioError
+from tomecast.convert import MissingAudioError, chunk_key
 from tomecast.engines.audiocpp import KokoroServer
 from tomecast.engines.recogniser import RecogniserServer, language_supported
 from tomecast.packaging import resample_wav
@@ -47,6 +51,16 @@ FALLBACK_VOICE = "af_heart"  # Kokoro's voice for an engine that doesn't name a 
 # with nothing in them mean it isn't working (or the voice makes no sound): stop, rather than
 # run the whole retry plan, and then Kokoro, on every chunk.
 DEAF_AFTER = 3
+# A book with more than this share of chunks the check can't read (another script) is refused:
+# the fallback voice would read too much of it.
+MAX_UNCHECKABLE = 0.2
+# The note in the work folder of the chunks the fallback voice read, and why, so that the run
+# that finishes a stopped book can tell the user about all of them.
+FALLBACK_NOTE = "read-by-fallback.json"
+# Why the fallback voice read a chunk.
+Reason = Literal["words", "script"]  # words kept missing; the check can't read its script
+
+_log = logging.getLogger(__name__)
 
 
 class UncheckablePiece(MissingAudioError):
@@ -90,7 +104,8 @@ class ListeningEngine(Protocol):
 
 
 class Fallback(Protocol):
-    """Another voice that reads a whole chunk the checked voice kept leaving words out of."""
+    """Another voice that reads a whole chunk the checked voice kept leaving words out of, or
+    that the check can't read."""
 
     @property
     def name(self) -> str:
@@ -218,7 +233,7 @@ class SpokenTextCheck:
     :meth:`start` and :meth:`close`.
 
     For each chunk it runs :func:`~tomecast.spoken_check.speak_checked`: voice and listen; if
-    words are missing, a new seed, then smaller pieces, each checked. The engine's ``seed`` is
+    words are missing, new seeds, then smaller pieces, each checked. The engine's ``seed`` is
     set for each request and put back. While ``engine.listen_back`` is False (Kokoro took over
     from the premium voice when the card failed, say), chunks are voiced once, unchecked; when
     it turns False partway through a chunk, the new voice reads all of that chunk.
@@ -226,8 +241,12 @@ class SpokenTextCheck:
     When nothing fixes a chunk, ``on_unfixable`` decides (:data:`Unfixable`): ``"kokoro"``
     (the default) has ``fallback`` read the whole chunk, and :attr:`note` says so; ``"stop"``
     raises ``WordsSkippedError``, a ``MissingAudioError``, so the book stops and keeps what it
-    made. Text the check can't read raises :class:`UncheckablePiece` before anything is
-    voiced; check the whole book first with :meth:`uncheckable`.
+    made. A chunk the check can't read goes straight to ``fallback`` too, or with ``"stop"``
+    raises :class:`UncheckablePiece` before it's voiced; check the whole book first with
+    :meth:`uncheckable`.
+
+    :func:`~tomecast.convert.convert_book` calls :meth:`resume` with the work folder, where the
+    chunks ``fallback`` read are noted (:data:`FALLBACK_NOTE`) for a run that picks the book up.
     """
 
     def __init__(
@@ -252,7 +271,11 @@ class SpokenTextCheck:
         self._voice_name = voice_name or engine.label
         self._recogniser = recogniser
         self.on_unfixable: Unfixable = on_unfixable
-        self.read_by_fallback: list[str] = []  # IDs of the chunks the fallback read
+        # The chunks the fallback read, by convert.chunk_key: (ID, why). Some may be an earlier
+        # run's that aren't in this one (a chapter that is unticked now): _read leaves them out.
+        self._fallback_read: dict[str, tuple[str, Reason]] = {}
+        self._book: frozenset[str] | None = None  # this run's chunks, once resume says
+        self._note_path: Path | None = None
 
     def __enter__(self) -> SpokenTextCheck:
         self.start()
@@ -288,15 +311,56 @@ class SpokenTextCheck:
         if self._fallback is not None:
             self._fallback.close()
 
+    @property
+    def _reads_the_rest(self) -> Fallback | None:
+        """The voice that reads what the checked voice can't, if it may."""
+        return self._fallback if self.on_unfixable == "kokoro" else None
+
+    def resume(self, workdir: Path, chunks: Iterable[tuple[str, str]]) -> None:
+        """Keep the note of what the fallback read in ``workdir``, and take up what an earlier
+        run left there. ``chunks`` are the (ID, text) of the book's chunks: only those count in
+        :attr:`note`. A damaged note is started again: it only says who read what."""
+        self._book = frozenset(chunk_key(chunk_id, text) for chunk_id, text in chunks)
+        self._note_path = workdir / FALLBACK_NOTE
+        self._fallback_read = {**_read_note(self._note_path), **self._fallback_read}
+
+    def _remember(self, chunk_id: str, text: str, reason: Reason | None) -> None:
+        """Note that the fallback read a chunk, and why, or (``None``) that it's being voiced
+        again, so an earlier note of it no longer holds."""
+        key = chunk_key(chunk_id, text)
+        if reason is None:
+            if self._fallback_read.pop(key, None) is None:
+                return
+        else:
+            self._fallback_read[key] = (chunk_id, reason)
+        if self._note_path is not None:
+            _write_note(self._note_path, self._fallback_read)
+
+    def _read(self, *reasons: Reason) -> list[str]:
+        return [
+            chunk_id
+            for key, (chunk_id, reason) in self._fallback_read.items()
+            if reason in reasons and (self._book is None or key in self._book)
+        ]
+
+    @property
+    def read_by_fallback(self) -> list[str]:
+        """The IDs of the book's chunks the fallback read, in this run or an earlier one whose
+        audio is reused."""
+        return self._read("words", "script")
+
     def uncheckable(self, texts: Iterable[str]) -> str:
         """Why the check can't read the book whose chunks are ``texts``, or "" if it can: so a
-        book is refused before anything is voiced, not at one of its chunks."""
+        book is refused before anything is voiced, not at one of its chunks. A few chunks in
+        another script are no reason when the fallback can read them: only a book with more
+        than :data:`MAX_UNCHECKABLE` of them is refused."""
+        advice = "; a standard voice can make this book"
         if not language_supported(self._language):
-            return "the listen-back check only hears English so far"
-        for text in texts:
-            if reason := spoken_check.uncheckable(text):
-                return reason
-        return ""
+            return f"the listen-back check only hears English so far{advice}"
+        reasons = [spoken_check.uncheckable(text) for text in texts]
+        unreadable = [reason for reason in reasons if reason]
+        allowed = MAX_UNCHECKABLE * len(reasons) if self._reads_the_rest is not None else 0
+        return f"{unreadable[0]}{advice}" if len(unreadable) > allowed else ""
 
     def __call__(self, chunk_id: str, text: str, voice: Callable[[str], Path]) -> list[Path]:
         """The WAVs that make up the chunk, in reading order (convert joins them).
@@ -306,9 +370,15 @@ class SpokenTextCheck:
         failed under the premium voice, and Kokoro took over), the new voice reads the whole
         chunk, once and unchecked, as it reads every chunk from then on: the parts the old
         voice made are dropped, so no chunk is in two voices or at two sample rates."""
+        self._remember(chunk_id, text, None)
         if not _listening(self._engine):
             return [voice(text)]
         engine = self._engine
+        fallback = self._reads_the_rest
+        if fallback is not None and spoken_check.uncheckable(text):
+            wav = fallback(text)
+            self._remember(chunk_id, text, "script")
+            return [wav]
 
         def seeded(piece: str, seed: int) -> Path:
             previous = engine.seed
@@ -322,8 +392,8 @@ class SpokenTextCheck:
             return wav
 
         strategy: spoken_check.OnUnfixable = spoken_check.stop
-        if self.on_unfixable == "kokoro" and self._fallback is not None:
-            strategy = spoken_check.UseOtherVoice(self._fallback, voice=self._fallback.name)
+        if fallback is not None:
+            strategy = spoken_check.UseOtherVoice(fallback, voice=fallback.name)
         try:
             checked = spoken_check.speak_checked(
                 chunk_id, text, seeded, self._listener, seed=engine.seed, plan=self._plan,
@@ -337,20 +407,62 @@ class SpokenTextCheck:
             # The whole chunk, if that's what the new voice was reading; else all of it again.
             return [changed.wav if changed.wav is not None else voice(text)]
         if checked.fallback is not None:
-            self.read_by_fallback.append(chunk_id)
+            self._remember(chunk_id, text, "words")
         return [piece.wav for piece in checked.pieces]
 
     @property
     def note(self) -> str | None:
-        """What to tell the user when the fallback read chunks: one sentence, or ``None``."""
-        if not self.read_by_fallback or self._fallback is None:
+        """What to tell the user when the fallback read chunks, in this run or an earlier one
+        whose audio is reused: one sentence, or ``None``."""
+        words, script = len(self._read("words")), len(self._read("script"))
+        if self._fallback is None or not words + script:
             return None
-        count = len(self.read_by_fallback)
-        pieces = "1 piece" if count == 1 else f"{count} pieces"
+        who, voice = self._fallback.name, self._voice_name
+        if not script:
+            return f"{who} read {_pieces(words)} of text that {voice} kept leaving words out of."
+        if not words:
+            return (
+                f"{who} read {_pieces(script)} of text in another alphabet, which can't be "
+                f"checked for skipped words in {voice}."
+            )
         return (
-            f"{self._fallback.name} read {pieces} of text that {self._voice_name} kept leaving "
-            "words out of."
+            f"{who} read {_pieces(words + script)} of text: {words} that {voice} kept leaving "
+            f"words out of, and {script} in another alphabet, which can't be checked for skipped "
+            "words."
         )
+
+
+def _pieces(count: int) -> str:
+    return "1 piece" if count == 1 else f"{count} pieces"
+
+
+def _read_note(path: Path) -> dict[str, tuple[str, Reason]]:
+    """What :func:`_write_note` wrote to ``path``. Nothing if there is no such file, and
+    whatever of it makes sense if it's damaged."""
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, RecursionError) as error:
+        _log.warning("the note of what the fallback voice read is damaged (%s)", error)
+        return {}
+    found: dict[str, tuple[str, Reason]] = {}
+    for key, entry in saved.items() if isinstance(saved, dict) else ():
+        match entry:
+            case [str(chunk_id), "words" | "script" as reason]:
+                found[key] = (chunk_id, reason)
+    return found
+
+
+def _write_note(path: Path, read: Mapping[str, tuple[str, Reason]]) -> None:
+    """Write the note whole or not at all. Failing to is no reason to stop a book: the next
+    chunk's audio says so if the disk is full."""
+    partial = path.with_name(path.name + ".partial")
+    try:
+        partial.write_text(json.dumps(read, indent=1) + "\n", encoding="utf-8")
+        partial.replace(path)
+    except OSError as error:
+        _log.warning("can't note what the fallback voice read (%s)", error)
 
 
 def listener_for(transcriber: spoken_check.Transcriber, prep: TextPrep) -> spoken_check.Listener:

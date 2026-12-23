@@ -107,15 +107,18 @@ def test_real_ming_skips_are_caught(text: str, heard: str, missing: str) -> None
 SENTENCE = "She had peeped into the book her sister was reading, but it had no pictures."
 
 
-def test_two_missing_words_are_a_skip_and_one_is_not() -> None:
-    # The headline threshold: a gap of two words fails, one word inside a sentence passes.
+def test_two_missing_words_are_a_skip_and_one_only_fails() -> None:
+    # The headline rule: any missing word fails, and a gap of two or more is a skip, which a
+    # new seed seldom fixes.
     two = compare(SENTENCE, SENTENCE.replace("the book ", ""))
     assert two.largest_gap == 2
     assert SkipRule().skipped(two)
     assert check(SENTENCE, SENTENCE.replace("the book ", ""))[0] is False
     one = compare(SENTENCE, SENTENCE.replace("the ", "", 1))
     assert one.largest_gap == 1
-    assert check(SENTENCE, SENTENCE.replace("the ", "", 1))[0] is True
+    assert check(SENTENCE, SENTENCE.replace("the ", "", 1))[0] is False
+    assert SkipRule().failed(one) and not SkipRule().skipped(one)
+    assert not SkipRule(every_word=False).failed(one)
     assert not SkipRule(min_gap=3).skipped(two)
 
 
@@ -165,11 +168,6 @@ def test_a_cut_off_ending_is_a_skip() -> None:
         ("the pleasure of making a daisy-chain", "the pleasure of making a daisychain"),
         ("she looked up to-day at the sky", "she looked up today at the sky"),
         ("and ran down stairs at once", "and ran downstairs at once"),
-        # One word swallowed by the recogniser.
-        ("and fortunately was just in time", "unfortunately was just in time"),
-        # A single dropped short word inside a sentence is below the threshold.
-        ("she had peeped into the book her sister was reading",
-         "she had peeped into book her sister was reading"),
         # The recogniser hearing extra words loses nothing.
         ("Oh dear, oh dear, I shall be late.", "Oh dear, oh dear, oh dear, I shall be late."),
         # A one-word sentence misheard, not missing.
@@ -313,7 +311,7 @@ def test_numbers_must_have_the_same_value(sent: str, heard: str, passes: bool) -
         ("We met at 12:05.", "We met at 12.05.", True),
         ("We met at 12:05.", "We met at 12.", False),
         ("It weighed 2.5 kg.", "It weighed two and a half kilograms.", True),
-        ("It cost 5.50 there.", "It cost 5.5 there.", True),
+        ("It cost 5.50 there.", "It cost 5.5 there.", False),
         ("A hundred and twenty men came.", "120 men came.", True),
         ("Agent 007 came.", "Agent 007 came.", True),
         ("On the 21st of June.", "On the 21 of June.", True),
@@ -461,10 +459,10 @@ def test_a_spoken_zero_after_the_point_left_out_is_lost() -> None:
     assert not passed
     assert comparison.words_lost == 2
     assert comparison.numbers_cut == 0  # the value didn't change: lost words, not a cut
-    # One trailing zero left out is one lost word, and passes like any other.
+    # One trailing zero left out is one lost word, not a changed number.
     passed, comparison = check(PREP("It cost 5.50 there."), "It cost 5.5 there.",
                                prepare_heard=PREP)  # fmt: skip
-    assert passed, comparison.describe()
+    assert not passed
     assert (comparison.words_lost, comparison.numbers_cut) == (1, 0)
 
 
@@ -598,9 +596,8 @@ def test_single_words_add_up() -> None:
     assert SkipRule().skipped(comparison)
     # These words are numbers, and a list of numbers missing some changes value: that rule
     # is tested on its own below, so it's off here.
-    rule = SkipRule(min_total=4, cut_numbers=False)
-    assert not rule.skipped(comparison)
-    assert rule.skipped(comparison, already_lost=1)
+    assert SkipRule(cut_numbers=False).skipped(comparison)
+    assert not SkipRule(min_total=4, cut_numbers=False).skipped(comparison)
 
 
 def test_nothing_heard_loses_everything() -> None:
@@ -766,24 +763,224 @@ def drop_one_word_each(text: str, number: int) -> str:
     return " ".join(words[:1] + words[2:])
 
 
-def test_words_lost_add_up_across_the_pieces_of_a_chunk() -> None:
-    # Each 40-character piece loses one word and would pass on its own, but the chunk as a
-    # whole may not lose more than it could unsplit (3 words fail it).
+def test_a_word_lost_in_every_piece_is_never_let_through() -> None:
+    # Each 40-character piece loses only one word, whatever the seed.
     voice = FakeVoice(say=drop_one_word_each)
     with pytest.raises(WordsSkippedError):
         speak_checked(ID, TEXT, voice, listener(voice), seed=42)
 
 
-def test_pieces_may_lose_single_words_while_the_chunk_stays_under_the_limit() -> None:
-    def say(text: str, number: int) -> str:
-        if len(text) > 80:
-            return drop_one_word_each(text, number)
-        return text.replace("Either ", "")  # only the first piece loses a word
+# --- One missing word --------------------------------------------------------------------
 
-    voice = FakeVoice(say=say)
+# What Moonshine heard of Ming's audio of The Yellow Wallpaper and Dorian Gray (2026-12-22).
+# A second recogniser (Whisper base) heard the same words missing.
+ONE_WORD_LOST = [
+    ("I fancy it is the pattern that keeps her so still.",
+     "I fancy it is the pattern that keeps her so.", "still"),
+    ("“My darling,” said he, “I beg of you, for my sake and for our child’s sake, as well as "
+     "for your own.", "My darling, said he, I beg of you, for my sake and for our sake, as well "
+     "as for your own.", "childs"),
+    ("in twilight, candlelight, lamplight,", "In twilight candlelight,", "lamplight"),
+    ("“Don’t go walking about like that—you’ll", "Don't go walking about like that.", "youll"),
+    ("“Oh, please don’t, Lord Henry.", "Please don't, Lord Henry.", "oh"),
+    ("the pistachio-coloured peridot, rose-pink and wine-yellow topazes,",
+     "The pistachio-coloured rose pink and wine-yellow toposes,", "peridot"),
+]  # fmt: skip
+
+
+@pytest.mark.parametrize(("text", "heard", "word"), ONE_WORD_LOST)
+def test_one_missing_word_fails(text: str, heard: str, word: str) -> None:
+    passed, comparison = check(text, heard, prepare_heard=PREP)
+    assert not passed
+    assert comparison.words_lost == 1
+    assert f'"{word}" (heard nothing)' in comparison.describe()
+    assert check(text, text, prepare_heard=PREP)[0]
+
+
+def test_a_repeated_word_does_not_hide_a_longer_gap() -> None:
+    # The two copies of "to" let the gap be read as two of one word, which used to pass.
+    text = "You see I have something more to expect, to look forward to, to watch."
+    comparison = compare(text, "You see, I have something more to expect to look forward to.")
+    assert [gap.expected for gap in comparison.gaps] == [("to", "watch")]
+    assert SkipRule().skipped(comparison)
+    comparison = compare("Round and round and round—round and round and round—it spins!",
+                         "Round and round and round and round, it spins.")  # fmt: skip
+    assert comparison.largest_gap == comparison.words_lost == 3
+
+
+@pytest.mark.parametrize(
+    ("text", "heard"),
+    [
+        ("Come to-morrow.", "Come tomorrow."),
+        ("We shall sleep downstairs to-night, and take the boat home to-morrow.",
+         "We shall sleep downstairs tonight and take the boat home tomorrow."),
+        ("our companion in to-night’s adventure", "Our companion in tonight's adventure."),
+        ("Come tomorrow.", "Come to-morrow."),
+        ("It is fine to-day.", "It is fine today."),
+        ("with windows that look all ways, and air", "With windows that look always and air."),
+        ("a nice little crib all ready for me", "A nice little crib already for me."),
+        ("at the time of my mother’s re-marriage", "At the time of my mother's remarriage."),
+        ("the anger of a passer-by, whom", "The anger of a passerby, whom."),
+        ("In 220 and more,", "In two hundred twenty and more."),
+    ],
+)  # fmt: skip
+def test_a_word_written_joined_or_split_loses_nothing(text: str, heard: str) -> None:
+    passed, comparison = check(PREP(text), heard, prepare_heard=PREP)
+    assert passed, comparison.describe()
+    assert comparison.words_lost == 0
+
+
+@pytest.mark.parametrize(
+    ("text", "heard"),
+    [
+        ("Come to-morrow.", "Come."),  # the whole word
+        ("from morning to night", "from morning night"),  # not "to-night"
+        ("He had a while to wait.", "He had while to wait."),
+        ("We went to town to-day.", "We went town today."),
+        ("They all ran a way off.", "They ran a way off."),
+    ],
+)
+def test_a_join_never_hides_a_lost_word(text: str, heard: str) -> None:
+    passed, comparison = check(text, heard)
+    assert not passed
+    assert comparison.words_lost >= 1
+
+
+@pytest.mark.parametrize(
+    ("text", "heard"),
+    [
+        ("I did not love him.", "I did love him."),
+        ("There is no hope.", "There is hope."),
+        ("I shall never go.", "I shall go."),
+        # Heard as something, but not as a negation.
+        ("I shall never go.", "I shall ever go."),
+        ("I didn’t love him.", "I did love him."),
+        ("She couldn’t see it.", "She could see it."),
+        ("You can’t go.", "You can go."),
+        ("It was not so.", "It was a so."),
+    ],
+)
+def test_a_lost_negation_is_never_accepted(text: str, heard: str) -> None:
+    passed, comparison = check(text, heard, prepare_heard=PREP)
+    assert not passed
+    assert comparison.words_lost >= 1
+
+
+@pytest.mark.parametrize(
+    ("text", "heard"),
+    [
+        ("I did not love him.", "I didn't love him."),
+        ("I didn’t love him.", "I did not love him."),
+        ("I cannot go.", "I can't go."),
+        ("I can’t go.", "I can not go."),
+        ("“No,” he said.", "Know, he said."),
+        ("But none the less you must come.", "But nonetheless you must come."),
+        ("He smoked, as was his wont.", "He smoked, as was his want."),
+    ],
+)
+def test_a_negation_heard_another_way_passes(text: str, heard: str) -> None:
+    passed, comparison = check(text, heard, prepare_heard=PREP)
+    assert passed, comparison.describe()
+
+
+def test_a_lost_word_gets_new_seeds_and_a_clean_try_ends_them() -> None:
+    voice = FakeVoice(drop={0: " wonder ", 1: " wonder ", 2: " plenty "})
     result = speak_checked(ID, TEXT, voice, listener(voice), seed=42)
-    assert result.split
-    assert result.words_lost == 1
+    assert [text for text, _seed in voice.calls] == [TEXT] * 4  # never split
+    assert result.attempts == 4 and result.words_lost == 0
+    assert result.pieces[0].wav == Path("/fake/3.wav")  # the clean one
+    assert len(set(voice.seeds)) == 4
+
+
+def test_a_bigger_skip_after_a_lost_word_still_gets_every_new_seed() -> None:
+    # The best try decides what to do next, not the last one.
+    voice = FakeVoice(drop={0: " wonder ", 1: "to look about her and", 2: " wonder "})
+    result = speak_checked(ID, TEXT, voice, listener(voice), seed=42)
+    assert result.attempts == 4 and not result.split
+
+
+def test_a_word_no_seed_brings_back_is_split_for_then_read_by_the_other_voice() -> None:
+    def say_whole(text: str, number: int) -> str:
+        return text.replace("plenty ", "") if len(text) > 80 else text
+
+    voice = FakeVoice(say=say_whole)
+    result = speak_checked(ID, TEXT, voice, listener(voice), seed=42)
+    assert result.split and result.words_lost == 0
+    assert " ".join(p.text for p in result.pieces) == TEXT  # no text lost
+
+    voice = FakeVoice(say=lambda text, number: text.replace("plenty ", ""))
+    other = UseOtherVoice(lambda text: Path("/fake/kokoro.wav"), voice="Kokoro")
+    result = speak_checked(ID, TEXT, voice, listener(voice), seed=42, on_unfixable=other)
+    assert [p.text for p in result.pieces] == [TEXT]
+    assert result.fallback is not None and '"plenty"' in str(result.fallback)
+
+
+# --- Words nobody wrote ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "heard", "extra"),
+    [  # Ming, asked to stop mid-phrase
+        ("divided into panels representing scenes from the life of the",
+         "Divided into panels representing scenes from the life of the pies.", "pies"),
+        ("His name is Armitage—Percy Armitage—the",
+         "His name is Armitage, Percy Armitage, the Lum, Huton.", "lum huton"),
+        ("Total", "Total. Jode. Jode. Jade. Jade.", "jode jode jade jade"),
+        ("Hmmmm! he said.", "This, this, this, this, this, this, this, he said.",
+         "this this this this this this this"),
+        ("He went in and sat down.", "He went in, some more and then, and sat down.",
+         "some more and then"),
+    ],
+)  # fmt: skip
+def test_invented_words_fail(text: str, heard: str, extra: str) -> None:
+    passed, comparison = check(text, heard)
+    assert not passed
+    assert comparison.invented == (extra,)
+    assert "not in the text" in comparison.describe()
+
+
+@pytest.mark.parametrize(
+    ("text", "heard"),
+    [  # all from real transcripts of good audio
+        ("and Simonetto with his page,", "And some a neto with his page."),
+        ("in jewelled cap and acanthuslike curls,", "In jewelled cap and a canthus like curls."),
+        ("The audience probably thought it was a duet.",
+         "The audience probably thought it was a do it."),
+        ("lean yellow hands that were so overladen with rings.",
+         "Lean yellow hands that were so overlard and with rings."),
+        ("Savonarola’s influence must have been slight,",
+         "Save in a role as influence must have been slight."),
+        ("a flowerlike face and a necktie", "A flower like face and a neck tie."),
+        ("free distribution of Project Gutenberg™", "Free distribution of Project Gutenberg "
+         "trade mark."),
+        ("the three radicals √ √ √", "The three radicals square root square root square root."),
+        ("s cubed − + s − + − = zero;", "S cubed minus plus s minus plus minus equals 0."),
+    ],
+)  # fmt: skip
+def test_a_word_heard_in_pieces_or_a_mark_read_out_is_not_invented(text: str, heard: str) -> None:
+    passed, comparison = check(text, heard, prepare_heard=PREP)
+    assert passed, comparison.describe()
+
+
+def test_a_made_up_word_at_the_end_gets_new_seeds() -> None:
+    voice = FakeVoice(say=lambda text, number: f"{text} pies" if number < 2 else text)
+    result = speak_checked(ID, "scenes from the life of the", voice, listener(voice), seed=1)
+    assert result.attempts == 3 and result.pieces[0].wav == Path("/fake/2.wav")
+
+
+def test_a_retry_is_not_cut_after_a_word_that_leads_on() -> None:
+    text = (
+        "The orphreys were divided into panels representing scenes from the life of the Virgin, "
+        "and the coronation of the Virgin was figured in coloured silks upon the hood."
+    )
+    voice = FakeVoice(say=lambda said, number: said[:20] if len(said) > 80 else said)
+    result = speak_checked(ID, text, voice, listener(voice), seed=1)
+    pieces = [piece.text for piece in result.pieces]
+    assert pieces[0] == "The orphreys were divided into panels representing scenes from the life"
+    assert " ".join(pieces) == text
+
+
+# --- Seeds -------------------------------------------------------------------------------
 
 
 def test_retry_seeds_never_repeat() -> None:
@@ -815,6 +1012,7 @@ def test_seeds_stay_in_a_signed_32_bit_range() -> None:
     "plan",
     [
         {"reseeds": -1},
+        {"word_reseeds": -1},
         {"split_sizes": (40, 80)},
         {"split_sizes": (80, 0)},
         {"seed_step": 0},
@@ -964,7 +1162,8 @@ def test_the_listener_uses_its_respellings() -> None:
 
 
 def test_the_listener_uses_its_rule() -> None:
-    lenient = SkipRule(min_gap=99, min_total=99, min_unclear=99, whole_sentences=False)
+    lenient = SkipRule(min_gap=99, min_total=99, min_unclear=99, whole_sentences=False,
+                       every_word=False)  # fmt: skip
     voice = FakeVoice(drop={0: "to look about her and"})
     result = speak_checked(ID, TEXT, voice, Listener(FakeEars(voice), rule=lenient), seed=1)
     assert result.attempts == 1  # the lenient rule let the skip through

@@ -4894,10 +4894,31 @@ def test_the_done_screen_says_what_kokoro_read_for_a_voice_that_kept_skipping(
 
 # Mostly English, so the voice can read the book (one that is mostly Russian is refused sooner,
 # by the voice check, as the voice can't read it at all), but the check can't hear the Russian.
-RUSSIAN = (
+ONE_RUSSIAN_LINE = (
     "The rain kept falling on the old grey roofs of the town, and nobody went out. "
     "Она сказала, что никогда не вернётся домой."
 )
+RUSSIAN = ONE_RUSSIAN_LINE + " Он молчал."  # two pieces of the book's six: too many
+
+
+@pytest.mark.usefixtures("listening")
+def test_the_done_screen_says_kokoro_read_the_line_the_check_cant_read(
+    qtbot: QtBot, make_backend: MakeBackend, tmp_path: Path
+) -> None:
+    engines = ListeningEngines()
+    backend = make_backend(engines)
+    _open(qtbot, backend, _jabberwock_book(tmp_path, ONE_RUSSIAN_LINE))
+
+    _convert(qtbot, backend)
+
+    assert backend.screen == "done"
+    (kokoro,) = FakeKokoroServer.made
+    assert len(kokoro.texts) == 1 and kokoro.texts[0].startswith("Она")
+    assert not any("Она" in text for text in engines.texts)  # never voiced unchecked
+    assert (
+        "Kokoro (bm_george) read 1 piece of text in another alphabet, which can't be checked for "
+        "skipped words in Fake voice."
+    ) in backend.warnings
 
 
 @pytest.mark.usefixtures("listening")
