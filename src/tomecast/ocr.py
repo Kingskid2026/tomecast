@@ -15,6 +15,9 @@ PDF with a few picture pages names them in ``Book.picture_pages``). Then:
    or the CPU. Each page is cached as soon as it's read, so a stopped job carries on where it
    was, and the book is then read with those pages (``read_book(path, scanned=...)``).
 
+A PDF that is pictures under an earlier OCR's text can be read again (``--redo-ocr``):
+:func:`look_through` finds those pages, and :func:`read_scan` reads them like the others.
+
 Pages that couldn't be read in full or cleanly (the model kept looping, or kept stopping
 early, or couldn't read printed lines the layout model left out of its boxes, or a layout box
 cut its lines short, so part of them was read apart, or it wrote formula markup that couldn't
@@ -30,10 +33,12 @@ import contextlib
 import importlib.util
 import threading
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from pathlib import Path
+
+import pypdfium2 as pdfium
 
 from tomecast import manifest
 from tomecast.book import Book
@@ -49,8 +54,8 @@ from tomecast.downloads import (
 from tomecast.downloads import prepare as prepare_downloads
 from tomecast.engines import llamacpp
 from tomecast.engines.llamacpp import LlamaServer, LlamaServerError
-from tomecast.readers import read_book
-from tomecast.readers.pdf import _page_list
+from tomecast.readers import format_of, read_book
+from tomecast.readers.pdf import MAX_PAGES, _page_list
 from tomecast.readers.pdf_layout import Detector
 from tomecast.readers.scanned import (
     MERGE_AREA,
@@ -60,11 +65,14 @@ from tomecast.readers.scanned import (
     OcrUnavailable,
     ScannedPage,
     ScannedText,
+    Survey,
     TimeLeft,
     cache_folder,
     cache_key,
     ocr_pages,
     seconds_per_page,
+    survey,
+    without_no_text_mark,
 )
 
 MODEL = "MiniCPM-OCR"
@@ -103,9 +111,10 @@ def layout_extra_missing() -> str | None:
     return LAYOUT_EXTRA_MISSING.format(command=manifest.OCR_ADDON.install_extra)
 
 
-def missing(root: Path, use_gpu: bool) -> list[Asset]:
-    """What :func:`prepare` would download (never hashes, so it's quick)."""
-    return [asset for asset in assets(root, use_gpu) if needs_download(asset, root, verify=False)]
+def missing(root: Path, use_gpu: bool, *, verify: bool = False) -> list[Asset]:
+    """What :func:`prepare` would download. It never hashes, so it's quick, unless ``verify``
+    says to check a file that hasn't been checked yet, as :func:`prepare` does."""
+    return [asset for asset in assets(root, use_gpu) if needs_download(asset, root, verify=verify)]
 
 
 def download_size(root: Path, use_gpu: bool) -> int:
@@ -142,6 +151,74 @@ def prepare(
         cancelled=cancelled,
         on_wait=on_wait,
     )
+
+
+# --- Pages with an earlier OCR's text ----------------------------------------------------------
+
+# A page read again with OCR whose text has under this share of the letters its old text has
+# keeps the old text: the layout model took a paragraph for a picture, say. On a 1906 scan's 275
+# pages the share was 0.98 or more, and on 126 pages of reports read again from scans, some
+# crooked, 0.88 or more but on two contents pages (0.63 and 0.70), whose rows of dots the
+# earlier OCR had read as letters.
+OLD_TEXT_SHARE = 0.75
+
+
+def look_through(path: Path) -> Survey:
+    """Which pages of the PDF at ``path`` are pictures with no text, and which are pictures
+    under the text an earlier OCR left (:func:`tomecast.readers.scanned.survey`). None of
+    either for a book that isn't a PDF, or a PDF that can't be looked through (reading it says
+    why). It takes well under a second for a whole book.
+
+    Raises:
+        OSError: if the file can't be opened.
+    """
+    nothing = Survey(0, (), ())
+    if format_of(path) != "PDF":
+        return nothing
+    try:
+        document = pdfium.PdfDocument(path)
+    except pdfium.PdfiumError:
+        return nothing
+    try:
+        return survey(document) if len(document) <= MAX_PAGES else nothing
+    except pdfium.PdfiumError:
+        return nothing
+    finally:
+        document.close()
+
+
+def _letters(text: str) -> int:
+    return sum(character.isalpha() for character in text)
+
+
+def _better_as_they_were(
+    path: Path, results: Mapping[int, ScannedPage], old_text: Collection[int]
+) -> tuple[int, ...]:
+    """The pages of ``old_text`` on which OCR read nothing, or clearly less than the text they have
+    already (:data:`OLD_TEXT_SHARE`), so they keep that text and none of it is lost."""
+    again = [page for page in sorted(old_text) if page in results]
+    if not again:
+        return ()
+    kept: list[int] = []
+    document = pdfium.PdfDocument(path)
+    try:
+        for index in again:
+            page = document[index]
+            try:
+                textpage = page.get_textpage()
+                try:
+                    before = _letters(textpage.get_text_range())
+                finally:
+                    textpage.close()
+            finally:
+                page.close()
+            blocks = results[index].blocks
+            read = sum(_letters(without_no_text_mark(block.text)) for block in blocks)
+            if before and read < OLD_TEXT_SHARE * before:
+                kept.append(index)
+    finally:
+        document.close()
+    return tuple(kept)
 
 
 # --- The question -----------------------------------------------------------------------------
@@ -239,6 +316,7 @@ class ScanResult:
     warning: str | None = None  # why the card wasn't used, if it was wanted and didn't work
     # The pages as read, to read the book again with them (the AI layout pass does).
     scanned: ScannedText | None = None
+    kept: tuple[int, ...] = ()  # pages (0-based) that kept the text they had (``old_text``)
 
 
 class ScanControl:
@@ -374,6 +452,7 @@ def read_scan(
     progress: Callable[[Progress], None] | None = None,
     control: ScanControl | None = None,
     on_reading: Callable[[Reading], None] | None = None,
+    old_text: Collection[int] = (),
     detector: Detector | None = None,
     reader: ReaderFactory | None = None,
 ) -> ScanResult:
@@ -381,7 +460,9 @@ def read_scan(
     them. ``progress`` is called once before the first page (with what the cache had) and
     after each page; ``on_reading`` once the model is loaded, with where it reads
     (:class:`Reading`: when the card was wanted and isn't used, why, and the time on the
-    CPU). ``control`` can stop it (see :class:`ScanControl`).
+    CPU). ``control`` can stop it (see :class:`ScanControl`). ``old_text`` are the pages that
+    have text already, from an earlier OCR (:func:`look_through`). One that OCR reads nothing
+    on, or clearly less than it has, keeps its old text, and the book's warnings name it.
 
     ``detector`` and ``reader`` stand in for Heron and the llama-server reader (tests).
 
@@ -453,14 +534,17 @@ def read_scan(
     seconds = time.monotonic() - began
     if len(results) < len(wanted) or (control is not None and control.cancelled):
         return ScanResult(None, wanted, (), seconds, started.card, started.warning)
-    scanned = ScannedText(results, accept_problems=True)
+    kept = _better_as_they_were(path, results, old_text)
+    scanned = ScannedText(
+        {page: read for page, read in results.items() if page not in kept}, accept_problems=True
+    )
     stop = (lambda: control.cancelled) if control is not None else None
     try:
-        book = with_scan_warnings(read_book(path, scanned=scanned, cancelled=stop), scanned)
+        book = with_scan_warnings(read_book(path, scanned=scanned, cancelled=stop), scanned, kept)
     except Cancelled:  # Cancel while the book itself was read: as a Cancel before
         return ScanResult(None, wanted, (), seconds, started.card, started.warning)
     unread = unread_pages(scanned)
-    return ScanResult(book, wanted, unread, seconds, started.card, started.warning, scanned)
+    return ScanResult(book, wanted, unread, seconds, started.card, started.warning, scanned, kept)
 
 
 def unread_pages(scanned: ScannedText) -> tuple[int, ...]:
@@ -476,15 +560,18 @@ def layout_failed_pages(scanned: ScannedText) -> tuple[int, ...]:
     return tuple(sorted(page for page, read in scanned.pages.items() if read.layout_failed))
 
 
-def with_scan_warnings(book: Book, scanned: ScannedText) -> Book:
+def with_scan_warnings(book: Book, scanned: ScannedText, kept: Sequence[int] = ()) -> Book:
     """``book``, read with ``scanned``, with the warnings for the pages that couldn't be read
-    in full (:func:`unread_warning`) and the pages read without their layout
-    (:func:`layout_failed_warning`), if there are any."""
+    in full (:func:`unread_warning`), the pages read without their layout
+    (:func:`layout_failed_warning`) and the pages that ``kept`` the text they had
+    (:func:`kept_warning`), if there are any."""
     warnings: list[str] = []
     if unread := unread_pages(scanned):
         warnings.append(unread_warning(unread))
     if failed := layout_failed_pages(scanned):
         warnings.append(layout_failed_warning(failed))
+    if kept:
+        warnings.append(kept_warning(kept))
     return replace(book, warnings=(*book.warnings, *warnings)) if warnings else book
 
 
@@ -519,6 +606,15 @@ def layout_failed_warning(pages: Sequence[int]) -> str:
     return (
         f"{len(pages)} scanned pages were read as one block each, as the layout model failed "
         f"on them, so their text may be read out of order: {numbers}."
+    )
+
+
+def kept_warning(pages: Sequence[int]) -> str:
+    """The book's warning for pages read again that kept the text they had, as OCR read
+    nothing on them, or clearly less (:data:`OLD_TEXT_SHARE`)."""
+    return (
+        f"OCR read less on {_page_list(pages)} than the text already in the PDF, so that text "
+        "is read there."
     )
 
 

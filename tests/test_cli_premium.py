@@ -7,10 +7,13 @@ from typing import Any, ClassVar
 
 import pytest
 from epub_factory import NavPoint, Page, build_epub
+from fake_ocr import FakeReader, no_real_ocr
 from fake_speech import FakeKokoroServer, FakeRecogniserServer, skipping, write_speech
+from pdf_factory import PAGE_HEIGHT, PAGE_WIDTH, PageBuilder, build_pdf
 from test_cli import FakeKokoro
 
 from tomecast import cli, listen_back, machine, spoken_check, voices
+from tomecast.book import Book
 from tomecast.downloads import Asset, Prepared
 from tomecast.engines import audiocpp, ming, recogniser
 from tomecast.hardware import GpuDevice
@@ -178,6 +181,90 @@ def test_the_premium_voice_needs_a_graphics_card(
     assert cli.main(["convert", str(book), "--voice", "UK_George", "--no-gpu"]) == 1
     assert voices.NEEDS_GPU in capsys.readouterr().err
     assert FakeKokoro.made == []
+
+
+SCANNED = ["One dollar and eighty-seven cents.", "Three times Della counted it."]
+
+
+def _scan(tmp_path: Path) -> Path:
+    pages = [PageBuilder().picture(0, 0, PAGE_WIDTH, PAGE_HEIGHT).page for _ in SCANNED]
+    return build_pdf(tmp_path / "scan.pdf", pages, title="A Scan")
+
+
+@pytest.mark.parametrize("language", [[], ["--language", "en"]])
+def test_a_premium_voice_with_no_card_is_refused_before_ocr_reads_a_page(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    language: list[str],
+) -> None:
+    reader = FakeReader(SCANNED)
+    no_real_ocr(monkeypatch, reader)
+    arguments = ["convert", str(_scan(tmp_path)), "--ocr", "--voice", "UK_George", "--no-gpu"]
+
+    assert cli.main([*arguments, *language]) == 1
+
+    captured = capsys.readouterr()
+    assert voices.NEEDS_GPU in captured.err
+    assert reader.calls == 0
+    assert "with OCR" not in captured.out
+
+
+def test_a_scan_in_another_language_isnt_refused_with_a_premium_voice_and_no_card(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A French book goes to Kokoro whatever premium voice was chosen, so it needs no card."""
+    french = ["Il était une fois un prince.", "Il vivait dans un château."]
+    no_real_ocr(monkeypatch, FakeReader(french))
+    arguments = ["convert", str(_scan(tmp_path)), "--ocr", "--voice", "UK_George", "--no-gpu"]
+
+    assert cli.main([*arguments, "--language", "fr"]) == 0
+
+    (engine,) = FakeKokoro.made
+    assert not isinstance(engine, FakeMing)
+    assert " ".join(FakeKokoro.texts).split() == " ".join(french).split()
+    assert "hasn't been checked for French books yet" in capsys.readouterr().out
+
+
+def test_a_premium_voice_with_no_card_is_refused_before_the_ai_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from tomecast.ai import cleanup_pass
+
+    ran: list[str] = []
+
+    def layout(*args: object, **kwargs: object) -> Book:
+        ran.append("layout")
+        return Book("A Book", (), None, ())
+
+    def tidy(book: Book, root: Path, **kwargs: object) -> cleanup_pass.PassResult:
+        ran.append("cleanup")
+        return cleanup_pass.PassResult(book, None)
+
+    monkeypatch.setattr(cli, "_read_with_layout", layout)
+    monkeypatch.setattr(cleanup_pass, "run_pass", tidy)
+    text = PageBuilder().paragraph(["One dollar and eighty-seven cents."]).page
+    pdf = build_pdf(tmp_path / "text.pdf", [text], title="A Book")
+    no_card = ["--voice", "UK_George", "--no-gpu", "--ai-layout", "--ai-cleanup"]
+
+    for book in (pdf, _book(tmp_path)):
+        assert cli.main(["convert", str(book), *no_card]) == 1
+        assert voices.NEEDS_GPU in capsys.readouterr().err
+    assert ran == []
+
+    # The book says it's in French, so Kokoro reads it, and the pass runs.
+    assert cli.main(["convert", str(_book(tmp_path, language="fr")), *no_card]) == 0
+    assert ran == ["cleanup"]
+
+
+def test_the_early_refusal_with_gpu_says_why_there_is_no_card(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(cli, "vulkan_possible", lambda: False)
+    assert cli.main(["convert", str(_book(tmp_path)), "--voice", "UK_George", "--gpu"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out.count(cli.NO_VULKAN_NOTE) == 1
+    assert voices.NEEDS_GPU in captured.err
 
 
 def test_the_premium_voice_goes_up_to_twice_the_speed(

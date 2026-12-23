@@ -45,6 +45,7 @@ tomecast convert book.epub --format mp3       # a folder "book/" with one MP3 pe
 tomecast convert book.pdf --footnotes end     # read footnotes at the end of each chapter
 tomecast convert book.txt --ai-cleanup        # also leave out stray lines with a local AI model
 tomecast convert scan.pdf --ocr               # a scanned PDF: read its pages with OCR first
+tomecast convert scan.pdf --redo-ocr          # a scan with poor OCR text in it: read it again
 tomecast voices                               # list the 49 built-in voices
 tomecast names book.epub                      # list names the voice might get wrong
 tomecast preview "Galadriel"                  # hear a word (or -o word.wav to save it)
@@ -69,7 +70,7 @@ The window never overwrites a file: it picks a free name ("book (2)").
 
 | Command | What it does |
 |---|---|
-| `tomecast convert BOOK` | Makes the audiobook. `-o PATH` sets where it goes, `--format mp3` makes one MP3 per chapter, `--voice NAME` and `--speed N` (0.5 to 3.0) change the voice, `--language LANG` (`fr`, `en-GB`) sets the book's language when it doesn't say or says it wrong, `--gpu` or `--no-gpu` turns the graphics card on or off, `--ocr` reads a scanned PDF's pages first, `-y` downloads without asking, and `-f` overwrites an existing file |
+| `tomecast convert BOOK` | Makes the audiobook. `-o PATH` sets where it goes, `--format mp3` makes one MP3 per chapter, `--voice NAME` and `--speed N` (0.5 to 3.0) change the voice, `--language LANG` (`fr`, `en-GB`) sets the book's language when it doesn't say or says it wrong, `--gpu` or `--no-gpu` turns the graphics card on or off, `--ocr` reads a scanned PDF's pages first, `--redo-ocr` also reads again the pages that have text from an earlier OCR, `-y` downloads without asking, and `-f` overwrites an existing file |
 | `tomecast convert` cleanup options | `--keep-page-numbers` reads page numbers and running headers and footers (PDF; on pages read with `--ocr`, only the ones the layout model isn't sure of), `--keep-front-matter` reads the title page, copyright, contents, index, "Also by" lists and previews of other books, and `--footnotes end` reads footnotes at the end of their chapter (the default, `drop`, leaves them out) |
 | `tomecast convert` AI add-ons | `--ai-layout` reads a PDF's page layout with a small AI model (Docling Heron: 171 MB, downloaded once after asking; Apache 2.0). It needs the `layout` extra (see [AI page layout for PDFs](#ai-page-layout-for-pdfs)). `--ai-cleanup` runs the optional AI cleanup pass before the cleanup rules (see [The optional AI cleanup pass](#the-optional-ai-cleanup-pass)) |
 | `tomecast gui [BOOK]` | Opens the window, optionally with a book |
@@ -109,7 +110,8 @@ Before converting, Tomecast says how long the book will take on your computer, f
 A scanned PDF is pictures of pages, with no text in them (or only a library's small stamp at the edge, as scans from HathiTrust and Google Books have). Tomecast can read them with an OCR model, [MiniCPM-OCR 1.0](https://huggingface.co/openbmb/MiniCPM-OCR-1.0) (Apache 2.0), right on your computer, behind a layout model (Docling Heron) that finds the text blocks on each page. It's an add-on, off until you ask for it:
 
 - **In the window,** dropping a scan shows how many pages it has, about how long reading them takes here, and the download, with **Read the pages** and **Choose another book**. The pages are read under a grid of dots, one per page, and then you choose chapters as usual.
-- **On the command line,** `tomecast convert scan.pdf` says it's a scan and how long reading it would take; `tomecast convert scan.pdf --ocr` asks before downloading, then reads the pages and makes the audiobook. In a PDF that's mostly text, the pages that are only pictures are named (in the window, over the chapter list), and `--ocr` also reads them.
+- **On the command line,** `tomecast convert scan.pdf` says it's a scan and how long reading it would take; `tomecast convert scan.pdf --ocr` lists everything it has to download (the voice's files too) and asks once, then reads the pages and makes the audiobook. In a PDF that's mostly text, the pages that are only pictures are named (in the window, over the chapter list), and `--ocr` also reads them.
+- **A scan that already has text:** most scans from the Internet Archive carry the text of an earlier OCR, often with mistakes. Tomecast reads that text, as it's quick, and tells you. `tomecast convert scan.pdf --redo-ocr` reads those pages again with OCR instead. Pages of real text are left alone. If OCR fails, or reads clearly less on a page than the old text has, the old text is read there and Tomecast says so.
 - **The download** is about 1.9 GB, once (the OCR model, the layout model and llama.cpp). It needs Tomecast's `layout` extra, which the command under AI page layout above adds.
 - **Speed:** about 18 seconds a page on 4 CPU threads, and about 3 seconds on a graphics card, measured on a small book page. Each page is saved as it's read, so if you stop, it carries on from there next time.
 - **Nothing is dropped silently:** a page the model couldn't read in full keeps the text it did read, and is named (on the chapter list and when the book is done).

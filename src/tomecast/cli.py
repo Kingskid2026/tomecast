@@ -106,7 +106,7 @@ from tomecast.packaging import OutputExistsError, PackagingError, stretch_wav
 from tomecast.playback import PLAYERS, find_player, play
 from tomecast.readers import FORMATS, InvalidEbookError, ScannedPdfError, naming_the_book, read_book
 from tomecast.readers.heron import LayoutUnavailable
-from tomecast.readers.scanned import OcrUnavailable, ScannedText
+from tomecast.readers.scanned import OcrUnavailable, ScannedText, Survey
 from tomecast.speed import (
     audio_minutes,
     audiobook_bytes,
@@ -223,6 +223,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="read a scanned PDF's pages (pictures of text) with OCR, right on this computer. "
         f"{ocr.MODEL} is downloaded the first time, after asking (about "
         f"{_gigabytes(sum(asset.size for asset in manifest.OCR_ASSETS))})",
+    )  # fmt: skip
+    convert.add_argument(
+        "--redo-ocr", action="store_true",
+        help="like --ocr, and also read again the pages of a scanned PDF that have text from an "
+        "earlier OCR, instead of using that text (most scans from the Internet Archive have "
+        "one, often with mistakes)",
     )  # fmt: skip
     cleanup = convert.add_argument_group(
         "cleanup", "What to leave out. By default Tomecast reads the book, not the page."
@@ -565,6 +571,10 @@ def _convert(args: argparse.Namespace) -> int:
     _check_output(output, output_format, book_path, force=args.force)
 
     root = data_dir()
+    use_ocr: bool = args.ocr or args.redo_ocr
+    answers = _Answers()  # about the downloads: nothing is asked twice
+    pages = Survey(0, (), ())
+    old_text: tuple[int, ...] = ()  # with --redo-ocr, the pages an earlier OCR left text on
     scan: ScannedPdfError | None = None
     try:
         # The system first: the AI layout pass can take minutes, and a computer the voice
@@ -572,24 +582,54 @@ def _convert(args: argparse.Namespace) -> int:
         check_system()
         # With --ocr the usual reader reads the book first (in moments), for pages that are
         # pictures: then the AI layout pass, if it's asked for too, reads the book once, with
-        # the pages OCR read.
+        # the pages OCR read. A premium voice with no graphics card to run on also has the book
+        # read first, for its language: it's refused before anything slow starts, not after.
+        no_card = ming.is_ming_voice(args.voice) and not _addon_gpu(args.gpu)
+        look_first = use_ocr or no_card
         book = _read_book(
-            book_path, root, ai_layout=args.ai_layout and not args.ocr, assume_yes=args.yes
+            book_path, root, ai_layout=args.ai_layout and not look_first, assume_yes=args.yes
         )
-        if args.ai_layout and args.ocr and not book.picture_pages:
+        if no_card:
+            _voice_ahead(args, book.language, root)
+        pages = ocr.look_through(book_path)
+        if args.redo_ocr:
+            old_text = pages.hidden_text
+        reads_pages = use_ocr and bool(book.picture_pages or old_text)
+        if args.ai_layout and look_first and not reads_pages:
             book = _read_book(book_path, root, ai_layout=True, assume_yes=args.yes)
     except ScannedPdfError as error:
-        if not args.ocr:
+        if not use_ocr:
             raise CliError(f"{error}. {_ocr_hint(book_path, error)}") from error
         scan = error
+        if args.redo_ocr:
+            old_text = ocr.look_through(book_path).hidden_text
+            every = sorted({*error.pages, *old_text})
+            scan = ScannedPdfError(str(error), every, error.page_count)
     except InvalidEbookError as error:
-        raise CliError(naming_the_book(str(error), book_path.name)) from error
+        # The text an earlier OCR left can be what makes a PDF unreadable (letters that mean
+        # nothing, say): with --redo-ocr its pages are read from their pictures instead.
+        if args.redo_ocr:
+            pages = ocr.look_through(book_path)
+            old_text = pages.hidden_text
+        if not old_text:
+            raise CliError(naming_the_book(str(error), book_path.name)) from error
+        scan = ScannedPdfError(str(error), sorted({*pages.scanned, *old_text}), pages.pages)
     except EngineError as error:
         raise CliError(str(error)) from error
     except OSError as error:
         raise CliError(_os_problem(error, book_path, "open")) from error
+    if args.redo_ocr and not old_text:
+        print(
+            f"Note: --redo-ocr found no pages in {book_path.name} with text from an earlier OCR, "
+            "so the pages that have text are read as they are.",
+            file=sys.stderr,
+        )
     if scan is not None:  # with --ocr: the whole scan, read with OCR
-        book, _ = _read_scan(args, book_path, scan.pages, scan.page_count)
+        voice = _voice_ahead(args, None, root)  # no language: a PDF's reader gives none
+        book, _ = _read_scan(
+            args, book_path, scan.pages, scan.page_count,
+            voice=voice, answers=answers, old_text=old_text,
+        )  # fmt: skip
         _furniture_note(args)
         if args.ai_layout:
             print(
@@ -597,30 +637,40 @@ def _convert(args: argparse.Namespace) -> int:
                 "page by its layout already.",
                 file=sys.stderr,
             )
-    elif args.ocr and book.picture_pages:  # a few pages that are pictures: read them with OCR
-        scanned: ScannedText | None = None
+    elif reads_pages:  # a few pages that are pictures, or have an earlier OCR's text
+        voice = _voice_ahead(args, book.language, root)
+        read: ocr.ScanResult | None = None
+        wanted = sorted({*book.picture_pages, *old_text})
         try:
-            book, scanned = _read_scan(args, book_path, book.picture_pages, len(book.picture_pages))
+            book, read = _read_scan(
+                args, book_path, wanted, len(wanted),
+                voice=voice, answers=answers, old_text=old_text, ai_layout=args.ai_layout,
+            )  # fmt: skip
         except _OcrFailed as error:
             # The pages with text don't need OCR: the book is read without the picture pages,
             # which stay named, as they would be without --ocr (and as --ai-layout falls back
-            # to the usual reader).
-            _without_ocr_note(book_path, book.picture_pages, error)
+            # to the usual reader), and an earlier OCR's text is read as it is.
+            _without_ocr_note(book_path, book.picture_pages, error, old_text)
         else:
             _furniture_note(args)
+        scanned = read.scanned if read is not None else None
         if args.ai_layout:  # the pages with text, with the AI layout pass
             try:
-                book = _read_with_layout(book_path, root, assume_yes=args.yes, scanned=scanned)
+                book = _read_with_layout(
+                    book_path, root, assume_yes=args.yes, scanned=scanned, answers=answers
+                )
             except InvalidEbookError as error:
                 raise CliError(str(error)) from error
             except OSError as error:
                 raise CliError(_os_problem(error, book_path, "open")) from error
-            if scanned is not None:
-                book = ocr.with_scan_warnings(book, scanned)
+            if read is not None and scanned is not None:
+                book = ocr.with_scan_warnings(book, scanned, read.kept)
     if args.language is not None:  # for the rules, routing, the voice check and the tags
         book = dataclasses.replace(book, language=args.language)
     if args.ai_cleanup:
-        book = _ai_cleanup(book, root, assume_yes=args.yes, use_gpu=_addon_gpu(args.gpu))
+        book = _ai_cleanup(
+            book, root, assume_yes=args.yes, use_gpu=_addon_gpu(args.gpu), answers=answers
+        )
     cleaned = clean(book, _cleanup_options(args))
     book = cleaned.book
     chapters = cleaned.kept
@@ -632,8 +682,10 @@ def _convert(args: argparse.Namespace) -> int:
     # after hours of speech; the notes at the end repeat it.
     for warning in book.warnings:
         print(f"Note: {warning}")
-    if book.picture_pages and not args.ocr:  # named in the warnings: say how to read them
+    if book.picture_pages and not use_ocr:  # named in the warnings: say how to read them
         print(f"Note: run again with --ocr to read {ocr.page_list(book.picture_pages)} with OCR.")
+    if not args.redo_ocr and 2 * len(pages.hidden_text) > pages.pages:  # most of the book
+        print(f"Note: {_redo_hint(book_path, pages)}")
 
     use_gpu = _wants_gpu(args.gpu)
     route, speed, route_notes = _route(args.voice, book.language, args.speed, use_gpu, root)
@@ -656,7 +708,7 @@ def _convert(args: argparse.Namespace) -> int:
     for warning in script_notes:
         print(f"Note: {warning}", file=sys.stderr)
     try:
-        builds = _prepare(use_gpu, root, assume_yes=args.yes, voice=voice).builds
+        builds = _prepare(use_gpu, root, assume_yes=args.yes, voice=voice, answers=answers).builds
         workdir = work_folder(root, book_path, voice, speed, use_gpu=use_gpu, builds=builds)
     except OSError as error:
         raise CliError(_os_problem(error, root, "write to", "Tomecast's data folder")) from error
@@ -1019,6 +1071,24 @@ def _route(
     if speed > ming.MAX_SPEED:
         notes.append(ming.CAPPED_NOTE)
     return route, ming.capped_speed(speed), notes
+
+
+def _voice_ahead(args: argparse.Namespace, book_language: str | None, root: Path) -> str:
+    """The voice that will read the book, by the same rule (:func:`_route`), worked out before
+    OCR and the AI passes, which can take hours. ``book_language`` is what the book says
+    (``--language`` goes before it). The route's notes are printed later, with the others.
+
+    Raises:
+        CliError: for a premium voice with no graphics card to run it, if the book's language
+            wouldn't send it to a Kokoro voice.
+    """
+    language = args.language or book_language
+    try:
+        route, _speed, _notes = _route(args.voice, language, args.speed, _addon_gpu(args.gpu), root)
+    except CliError:
+        _wants_gpu(args.gpu)  # with --gpu, say why there's no card
+        raise
+    return route.voice
 
 
 def _engine(
@@ -1410,12 +1480,18 @@ def _read_book(path: Path, root: Path, *, ai_layout: bool, assume_yes: bool) -> 
 
 
 def _read_with_layout(
-    path: Path, root: Path, *, assume_yes: bool, scanned: ScannedText | None = None
+    path: Path,
+    root: Path,
+    *,
+    assume_yes: bool,
+    scanned: ScannedText | None = None,
+    answers: _Answers | None = None,
 ) -> Book:
     """Read a PDF with the AI layout pass, and say what it found and which pages (if any) the
     usual reader read instead. Everything it prints goes to stderr, the download's question
     too, so ``tomecast names`` prints only the names on stdout. ``scanned`` holds the pages
-    OCR read (``convert --ocr``), which are taken as it read them.
+    OCR read (``convert --ocr``), which are taken as it read them, and ``answers`` what was
+    asked before OCR started.
 
     If the model can't be downloaded (no connection, a full disk, a file that fails its
     checksum) or loaded (a damaged file, a processor ONNX Runtime can't run on), the usual
@@ -1428,18 +1504,19 @@ def _read_with_layout(
             f"{addon.install_extra}"
         )
     printer = _DownloadPrinter()
+    consent = _consent(
+        root,
+        assume_yes,
+        needed=f"the AI layout model needs downloading; run again with --yes to allow "
+        f"it, or without {addon.switch}",
+        refused=f"nothing was downloaded, so the book can't be read with {addon.switch}",
+        note=lambda missing: f"Licence: {addon.licence}.",
+        on_stderr=True,
+    )
     try:
         layout_pass.download(
             root,
-            consent=_consent(
-                root,
-                assume_yes,
-                needed=f"the AI layout model needs downloading; run again with --yes to allow "
-                f"it, or without {addon.switch}",
-                refused=f"nothing was downloaded, so the book can't be read with {addon.switch}",
-                note=lambda missing: f"Licence: {addon.licence}.",
-                on_stderr=True,
-            ),
+            consent=consent if answers is None else answers.before(consent),
             on_download=printer,
             on_wait=lambda: print(_WAITING_FOR_INSTALL, file=sys.stderr, flush=True),
         )
@@ -1545,31 +1622,62 @@ def _addon_gpu(requested: bool | None) -> bool:
 def _ocr_hint(book_path: Path, error: ScannedPdfError) -> str:
     """How to read a refused scan: "Run again with --ocr to read its 10 pages with OCR (about
     3 min here, after a 1.9 GB download, once)."."""
+    takes = _ocr_takes(book_path, error.pages, error.page_count)
+    if takes is None:
+        return "Run again with --ocr to read it with OCR."
+    pages = _plural(len(error.pages), "page")
+    return f"Run again with --ocr to read its {pages} with OCR ({takes})."
+
+
+def _redo_hint(book_path: Path, pages: Survey) -> str:
+    """That most of a PDF's pages have an earlier OCR's text, and how to read them again:
+    "275 of the 284 pages are scans with text from an earlier OCR, which can have mistakes. To
+    read them again with OCR, run again with --redo-ocr (about 14 min here)."."""
+    old = pages.hidden_text
+    takes = _ocr_takes(book_path, old, pages.pages)
+    one = len(old) == 1
+    return (
+        f"{len(old):,} of the {_plural(pages.pages, 'page')} {'is a scan' if one else 'are scans'} "
+        f"with text from an earlier OCR, which can have mistakes. To read {'it' if one else 'them'}"
+        f" again with OCR, run again with --redo-ocr{f' ({takes})' if takes else ''}."
+    )
+
+
+def _ocr_takes(book_path: Path, pages: Sequence[int], page_count: int) -> str | None:
+    """What reading ``pages`` with OCR takes here: "about 3 min here, after a 1.9 GB download,
+    once". ``None`` if the PDF can't be opened."""
     root = data_dir()
     use_gpu = _addon_gpu(None)
     try:
         offer = ocr.make_offer(
             book_path,
-            error.pages,
-            error.page_count,
+            pages,
+            page_count,
             root=root,
             use_gpu=use_gpu,
             threads=recommend(scan_machine()).threads,
         )
     except OSError:
-        return "Run again with --ocr to read it with OCR."
-    where = f"{_rough_minutes(offer.seconds / 60)} here"
+        return None
+    takes = f"{_rough_minutes(offer.seconds / 60)} here"
     if offer.download:
-        where += f", after a {_gigabytes(offer.download)} download, once"
-    pages = _plural(len(error.pages), "page")
-    return f"Run again with --ocr to read its {pages} with OCR ({where})."
+        takes += f", after a {_gigabytes(offer.download)} download, once"
+    return takes
 
 
-def _without_ocr_note(book_path: Path, pages: Sequence[int], error: Exception) -> None:
-    """Say that OCR failed on a PDF's few picture pages, so the book is read without them."""
-    are = "is" if len(pages) == 1 else "are"
+def _without_ocr_note(
+    book_path: Path, pages: Sequence[int], error: Exception, old_text: Sequence[int] = ()
+) -> None:
+    """Say that OCR failed on a PDF's few picture pages (``pages``), so the book is read
+    without them, and on the pages that have an earlier OCR's text (``old_text``), so that
+    text is read."""
+    so = []
+    if old_text:
+        so.append(f"the old text on {ocr.page_list(old_text)} is read")
+    if pages:
+        so.append(f"{ocr.page_list(pages)} {'is' if len(pages) == 1 else 'are'} left out")
     print(
-        f"Note: OCR couldn't be used, so {ocr.page_list(pages)} {are} left out and the rest of "
+        f"Note: OCR couldn't be used, so {', '.join(so)} and the rest of "
         f"{book_path.name} is read as usual (run again to try OCR again):",
         file=sys.stderr,
     )
@@ -1595,12 +1703,100 @@ class _OcrFailed(CliError):
     them instead."""
 
 
+class _Answers:
+    """What the user has already said yes or no to downloading in this run. OCR can take hours,
+    so everything the run needs is asked about before it starts (:func:`_ask_ahead`), and the
+    later steps, which download their own files, don't ask again."""
+
+    def __init__(self) -> None:
+        self._agreed: set[Asset] = set()
+        self._declined: set[Asset] = set()
+
+    def ask(self, consent: Consent, missing: Sequence[Asset], updates: bool) -> None:
+        """Ask ``consent`` about ``missing`` now, and keep the answer."""
+        (self._agreed if consent(missing, updates) else self._declined).update(missing)
+
+    def before(self, consent: Consent) -> Consent:
+        """``consent``, asked only about what hasn't been answered yet."""
+
+        def answered(missing: Sequence[Asset], updates: bool) -> bool:
+            new = [asset for asset in missing if asset not in self._agreed]
+            if not new:
+                return True
+            if all(asset in self._declined for asset in new):
+                return False
+            return consent(new, updates)
+
+        return answered
+
+
+def _ask_ahead(
+    args: argparse.Namespace,
+    root: Path,
+    *,
+    voice: str,
+    use_gpu: bool,
+    ai_layout: bool,
+    answers: _Answers,
+) -> None:
+    """Ask, once, about everything a run with OCR has to download: OCR's files, the voice's and
+    the AI add-ons' (``ai_layout``: the layout pass will read the book too). A no stops the run
+    before any page is read, and so does having nobody to ask.
+
+    What the run can go on without keeps its own question, when nothing else is missing: an
+    engine's update (the build in use stays) and the AI cleanup pass (the rules clean the book).
+    """
+    for_ocr = ocr.missing(root, use_gpu, verify=True)
+    for_voice = [a for a in voices.required_assets(voice, use_gpu) if needs_download(a, root)]
+    layout = [layout_pass.MODEL] if ai_layout and needs_download(layout_pass.MODEL, root) else []
+    cleanup = [LFM3_QAD_Q4_0] if args.ai_cleanup and needs_download(LFM3_QAD_Q4_0, root) else []
+    missing = list(dict.fromkeys((*for_ocr, *layout, *for_voice)))
+    needed = [a for a in missing if not a.archive or build_in_use(a, root) is None]
+
+    def note(listed: Sequence[Asset]) -> str:
+        notes = [
+            f"Licences: {ocr.LICENCES}." if for_ocr else None,
+            voices.premium_note(for_voice),
+            _cleanup_licence() if LFM3_QAD_Q4_0 in listed else None,
+        ]
+        return "\n".join(said for said in notes if said)
+
+    consent = _consent(
+        root,
+        args.yes,
+        needed="the OCR add-on needs downloading; run again with --yes to allow it"
+        if for_ocr
+        else "downloads are needed; run again with --yes to allow them",
+        refused="nothing was downloaded, so the scanned pages can't be read"
+        if for_ocr
+        else "nothing was downloaded, so the book can't be converted",
+        note=note,
+    )
+    if needed:
+        answers.ask(consent, [*missing, *cleanup], False)
+        return
+    if missing:
+        answers.ask(consent, missing, True)
+    if cleanup:
+        answers.ask(_cleanup_consent(root, args.yes), cleanup, False)
+
+
 def _read_scan(
-    args: argparse.Namespace, book_path: Path, pages: Sequence[int], page_count: int
-) -> tuple[Book, ScannedText]:
+    args: argparse.Namespace,
+    book_path: Path,
+    pages: Sequence[int],
+    page_count: int,
+    *,
+    voice: str,
+    answers: _Answers,
+    old_text: Sequence[int] = (),
+    ai_layout: bool = False,
+) -> tuple[Book, ocr.ScanResult]:
     """Read ``pages`` of the PDF with the OCR add-on (``--ocr``), downloading it first after
-    asking, and return the book and the pages as read. The pages are saved as they're read,
-    so a run stopped with Ctrl-C carries on where it was.
+    asking (about everything the run needs, ``voice``'s files too: :func:`_ask_ahead`), and
+    return the book and what was read. The pages are saved as they're read, so a run stopped
+    with Ctrl-C carries on where it was. ``old_text`` are the pages that have an earlier OCR's
+    text (``--redo-ocr``).
 
     Raises:
         CliError: if the ``layout`` extra isn't installed, or the user said no to the
@@ -1623,18 +1819,20 @@ def _read_scan(
         f"{_rough_minutes(offer.seconds / 60)} here. {ocr.ABOUT}."
     )
 
+    _ask_ahead(args, root, voice=voice, use_gpu=use_gpu, ai_layout=ai_layout, answers=answers)
     downloads = _DownloadPrinter()
+    consent = _consent(
+        root,
+        args.yes,
+        needed="the OCR add-on needs downloading; run again with --yes to allow it",
+        refused="nothing was downloaded, so the scanned pages can't be read",
+        note=lambda missing: f"Licences: {ocr.LICENCES}.",
+    )
     try:
         ocr.prepare(
             root,
             use_gpu,
-            consent=_consent(
-                root,
-                args.yes,
-                needed="the OCR add-on needs downloading; run again with --yes to allow it",
-                refused="nothing was downloaded, so the scanned pages can't be read",
-                note=lambda missing: f"Licences: {ocr.LICENCES}.",
-            ),
+            consent=answers.before(consent),
             on_download=downloads,
             on_wait=_waiting_for_install,
         )
@@ -1674,6 +1872,7 @@ def _read_scan(
             threads=threads,
             progress=printer.update,
             on_reading=reading,
+            old_text=old_text,
         )
     except KeyboardInterrupt:
         printer.finish()
@@ -1692,7 +1891,7 @@ def _read_scan(
         raise _OcrFailed("reading the scanned pages stopped before the end")
     # Pages read only in part are in the book's warnings, said before the voice starts.
     print(f"Read {_plural(len(pages), 'scanned page')} in {_duration(result.seconds)}.")
-    return result.book, result.scanned
+    return result.book, result
 
 
 class _OcrPagePrinter:
@@ -1894,10 +2093,15 @@ def _voice_text(engine: VoiceEngine, text: str, output: Path) -> None:
         concatenate_wavs(parts, output, gap_seconds=0.2)
 
 
-def _ai_cleanup(book: Book, root: Path, *, assume_yes: bool, use_gpu: bool) -> Book:
-    """Run the AI cleanup pass (``--ai-cleanup``) and say what it did, and where: on the
-    graphics card when ``use_gpu`` and there's one to use, else on the CPU. It never stops the
-    conversion: if it can't run, the book is cleaned by the rules alone, with a note."""
+def _cleanup_licence() -> str:
+    """The AI cleanup model's licence, shown before the model is downloaded."""
+    licence = manifest.LFM3_LICENCE
+    return f"Licence: {licence.name}. {licence.summary}\nRead it at {licence.url}"
+
+
+def _cleanup_consent(root: Path, assume_yes: bool) -> Consent:
+    """Ask before downloading the AI cleanup pass's files. The book can be made without the
+    pass, so a no, or nobody to ask, doesn't stop the run."""
     from tomecast.ai import cleanup_pass  # only loaded when the pass is asked for
 
     def consent(missing: Sequence[Asset], updates: bool) -> bool:
@@ -1911,9 +2115,7 @@ def _ai_cleanup(book: Book, root: Path, *, assume_yes: bool, use_gpu: bool) -> B
             print(f"  • {asset.name} ({_megabytes(asset.size)})")
         print(f"Total: {cleanup_pass.gigabytes(total)}, saved in {root}")
         if LFM3_QAD_Q4_0 in missing:  # the model's licence, before the model is downloaded
-            licence = cleanup_pass.LICENCE
-            print(f"Licence: {licence.name}. {licence.summary}")
-            print(f"Read it at {licence.url}")
+            print(_cleanup_licence())
         if assume_yes:
             return True
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
@@ -1925,6 +2127,17 @@ def _ai_cleanup(book: Book, root: Path, *, assume_yes: bool, use_gpu: bool) -> B
             print()
             answer = ""
         return answer.strip().lower() in {"y", "yes"}
+
+    return consent
+
+
+def _ai_cleanup(
+    book: Book, root: Path, *, assume_yes: bool, use_gpu: bool, answers: _Answers
+) -> Book:
+    """Run the AI cleanup pass (``--ai-cleanup``) and say what it did, and where: on the
+    graphics card when ``use_gpu`` and there's one to use, else on the CPU. It never stops the
+    conversion: if it can't run, the book is cleaned by the rules alone, with a note."""
+    from tomecast.ai import cleanup_pass  # only loaded when the pass is asked for
 
     stream: TextIO = sys.stderr
     printer = _DownloadPrinter()
@@ -1954,7 +2167,7 @@ def _ai_cleanup(book: Book, root: Path, *, assume_yes: bool, use_gpu: bool) -> B
     result = cleanup_pass.run_pass(
         book,
         root,
-        consent=consent,
+        consent=answers.before(_cleanup_consent(root, assume_yes)),
         on_download=printer,
         progress=chapter_done,
         on_start=started,
@@ -2263,10 +2476,12 @@ def _prepare(
     assume_yes: bool,
     take_over: bool = False,
     voice: str = DEFAULT_VOICE,
+    answers: _Answers | None = None,
 ) -> Prepared:
     """Download what a run needs (after asking), and switch to new engine builds only once
     they pass their self-check. Prints a note when an update was kept back. ``take_over``
-    (``tomecast scan``) checks this Tomecast's own builds even where a newer one chose."""
+    (``tomecast scan``) checks this Tomecast's own builds even where a newer one chose.
+    ``answers`` holds what was asked before OCR started, which isn't asked again."""
     printer = _DownloadPrinter()
 
     consent = _consent(
@@ -2285,7 +2500,7 @@ def _prepare(
             root,
             voice,
             use_gpu,
-            consent=consent,
+            consent=consent if answers is None else answers.before(consent),
             on_download=printer,
             on_check=checking,
             take_over=take_over,
