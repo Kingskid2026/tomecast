@@ -1246,6 +1246,29 @@ def test_paragraphs_that_name_figures_get_no_section_left_out() -> None:
     assert [chapter.paragraphs for chapter in result.book.chapters] == [p for _, p in sections]
 
 
+@pytest.mark.parametrize(
+    ("entries", "skipped"),
+    [
+        (("Figure 1.1 The farm 3", "Figure 1.2 The barn 12", "Figure 1.3 The mill 20"), {0}),
+        (
+            (
+                "Fig. 7. this decomposition into triangles of the first kind. Fig. 8. It then "
+                "went on to rise. Fig. 9. each of the two triangles was found to be equal.",
+            ),
+            set(),
+        ),
+    ],
+    ids=["list", "text"],
+)
+def test_a_section_of_only_figures_names_is_left_out_only_as_a_list(
+    entries: tuple[str, ...], skipped: set[int]
+) -> None:
+    """An untitled page of nothing but paragraphs that open with a figure's name."""
+    result = clean(_book(("", entries), ("Chapter 1", _prose("Horatio", 3))))
+    assert result.skipped == skipped
+    assert result.book.chapters[0].paragraphs == entries
+
+
 def test_a_block_read_by_ocr_is_never_left_out_as_a_caption_or_a_table() -> None:
     """A block read by OCR (``Block.scanned``) is never left out as a table or a caption,
     whatever its role or its words: a layout model's label is no proof of either, and each

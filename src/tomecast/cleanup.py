@@ -230,7 +230,7 @@ def _clean(book: Book, options: CleanupOptions) -> tuple[CleanupResult, list[int
     )
     matter = _find_matter(own_texts, book.title, chapter_lines, index_lines, authors=book.authors)
     if unnamed != own_texts:
-        matter = _agreed_matter(matter, unnamed, book, chapter_lines, index_lines)
+        matter = _agreed_matter(matter, own_texts, unnamed, book, chapter_lines, index_lines)
     skipped = frozenset(i for i, kind in enumerate(matter) if kind in options.skip)
     for index in sorted(skipped):
         kind = matter[index]
@@ -255,6 +255,7 @@ _Cleaned = tuple[Chapter, Chapter, list[str], list[str], Chapter]
 
 def _agreed_matter(
     matter: Sequence[Matter | None],
+    texts: Sequence[Chapter],
     unnamed: Sequence[Chapter],
     book: Book,
     lines: Sequence[Sequence[str]],
@@ -263,7 +264,9 @@ def _agreed_matter(
     """``matter``, less the sections that are front or back matter only with the paragraphs
     that open with a figure's name ("Figure 3.2 The barn 12"), which ``unnamed`` leaves out.
     Such a paragraph may be a caption that's read because it can't be told from text, so it
-    mustn't make the section around it look like a list, and get it left out."""
+    mustn't make the section around it look like a list, and get it left out. A section with
+    no title and nothing but such paragraphs is one only if each of them (in ``texts``)
+    ends in a page number, as a list of figures does."""
     held = [i for i, chapter in enumerate(unnamed) if chapter.title or chapter.paragraphs]
     without = _find_matter(
         [unnamed[i] for i in held],
@@ -272,7 +275,10 @@ def _agreed_matter(
         [listed[i] for i in held],
         authors=book.authors,
     )
-    agreed = list(matter)
+    agreed = [
+        kind if all(_ends_with(p, _ENDS_WITH_PAGE) for p in text.paragraphs) else None
+        for kind, text in zip(matter, texts, strict=True)
+    ]
     for index, kind in zip(held, without, strict=True):
         agreed[index] = kind if matter[index] is not None else None
     return tuple(agreed)
